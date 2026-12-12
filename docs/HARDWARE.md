@@ -72,6 +72,18 @@ Measured under Windows XP on 2026-12-11:
   `line 14 9.0`), so both usbd ran on their 100 ms poll and acpid found its events "without an interrupt". Line 9
   has four owners here (acpid's SCI, both usbd, audiod), and the kernel opens a shared line only when every owner
   has answered.
+  - The owner that never answered was acpid: while it waited on `bios-usb` it took the SCI's first interrupt and
+    didn't answer, so the line stayed shut all session (QEMU reproduction and fix on `port/vaio-irq9`, 9ea475142;
+    acpid now answers on every wake and on its 1 s look). On the machine (2026-12-12, `vaio/line9.conf`, logs and
+    frames in `results/vaio-c1msx-irq9-20261212/line9-hw-1*`): 64 one-block reads from the flash drive behind
+    00:14.0 took a median 5992 us (min 4300, 90th percentile 8375, one of 278 ms) where the poll gave about 100 ms;
+    vitals at 60 s: `line 9 6.3`, `line 9 longest shut 142.40 ms (acpid's answer)`, `line 11 longest shut 29.46 ms
+    (acpid's answer)`, nothing unanswered, no undriven function holding the line. The desktop with both fixes
+    (build f7e83c0ea757, `results/vaio-c1msx-desktop-20261212/*-f7e83*`): 1280x600, first frame at 3.8 s, SSH 104 s
+    after XP went down; ping 10.7 ms average over 20 (6.2-19.3), where it was 107; vitals at 60 s: `line 9 8.7`,
+    `line 9 longest shut 36.39 ms (usbd-14's answer)`, 21 MiB free of 110, 62 threads, 38% busy. Still to explain:
+    the same line's `line 14 longest shut 4239.09 ms (atad's answer)`, `line 1 longest shut 313.28 ms` and `line 12
+    longest shut 244.87 ms (i8042d's answer)`; the figures cover the whole session, the start included.
 - **The panel** (2026-12-12, build 6f088fb42698, `cargo xtask install|run vaio`; logs and a camera frame in
   `results/vaio-c1msx-desktop-20261212/radeond-desktop-2*`): the BIOS drives the LVDS panel at its own timing (PLL
   8/77/4, 64969 kHz, 1688 x 640 total, 60.14 Hz) with an 800x600 picture in the middle (FP_HORZ_STRETCH and
