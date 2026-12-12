@@ -55,6 +55,12 @@ Measured under Windows XP on 2026-12-11:
     11 01 01 11 and 0x74 (`LNKU`, 00:14.0's) at 01: every link with a device behind it on line 9, LNK4 (slot 0x0e,
     empty) off. Every link's `_PRS` offers line 9 alone (level, active low, shared). So acpid gives 00:0f.0 its line
     before usbd starts (`acpi_runtime::links`, user/acpid/src/pc.rs).
+  - On the machine after a cold start (usb-pirq-1, the switch-off and the clock's alarm before it): the links are
+    on, and only the functions' Interrupt Line registers say 255. acpid found five such, all on line 9: 00:06.0
+    (LNK8), 00:08.0 (LNK7), 00:0a.0 and 00:12.0 (LNK3), 00:0f.0 (LNK5): "5 functions given a line (0 links set),
+    0 left without". usbd-0f then started and found the one device on 00:0f.0, a UFI reader with no medium (the
+    Memory Stick slot), and said input ready; usbd-14 had the hub, the flash drive (961 MiB) and the AX88179 (link
+    up, 1000 Mb/s). The kit ended by `end=cycle` and XP was back 238 s after its restart, with no hand.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
