@@ -6,7 +6,7 @@ replaces the remaining "sibling" entries with what the machine itself reports.
 
 ## Our machine
 
-Measured under Windows XP on 2026-12-11 and 2026-12-12:
+Measured under Windows XP on 2026-12-11:
 
 - **128 MB fitted, 112 MB visible.** No module in the slot. The Code Morphing Software keeps 0x07000000-0x08000000;
   the CPU reads that range as 0xff. So every RAM budget here is 112 MB, not 240.
@@ -25,6 +25,27 @@ Measured under Windows XP on 2026-12-11 and 2026-12-12:
 - **Clock:** the RTC's battery is dead; the clock reads 2000-01-01 after power-up.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
+- **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
+  and 1279:0395): 1002:4c59 Radeon, 104c:8023 FireWire, 10b9:1533 ISA bridge, 10b9:5229 rev c4 IDE, 10b9:5237
+  rev 03 OHCI, 10b9:5451 rev 02 audio, 10b9:5457 modem, 10b9:7101 PMU, 10cf:2011 camera, 10ec:8139 rev 10, 1180:0475
+  rev 80 CardBus, 1279:0395 (XP has met rev 02 and rev 03), 1279:0396, 1279:0397. The same set as the C1MHP's, so
+  the inventory below stands; BARs still come from config space.
+- **USB devices XP has met:** 054c:0069 "Sony Memory Stick Reader/Writer" (internal), **044e:3001 "USB Bluetooth
+  Driver (CSR)"** (the internal module), 0b95:1790 AX88179 Ethernet behind 2109:2817 (VIA Labs "Generic USB Hub";
+  2109:8817 is the same hub's billboard device), and passing visitors: sticks, an HP printer, a Canon scanner, an ATI
+  TV Wonder.
+- **Disks XP has met:** the Toshiba above, and a Hitachi DK23EA-60 (the machine's earlier disk).
+- **ACPI devices** (XP's `Enum\ACPI`): ACPI0003 AC adapter, PNP0C0A battery, PNP0C0C power button, PNP0C0D lid,
+  PNP0C0B fan, PNP0C09 embedded controller, thermal zone, SNY5001 "Sony Notebook Control", SNY6001 "Sony
+  Programmable I/O Control" (the SPIC), and SNY9004 "Sony Stick-type Pointing Device". The DSDT's `MSE0` gives
+  SNY9004 with compatible ID PNP0F13 and IRQ 12, and `KBC0` (PNP0303) ports 60/64 and IRQ 1: the stick is a PS/2
+  mouse on the i8042 under Sony's own ID.
+- **ACPI tables:** in `acpi/tests/vaio-c1msx/`, exported from XP's registry with `vaio/xp.py acpi`. DSDT revision 1,
+  14289 bytes, OEM SONY "E0", with `_S0`, `_S3`, `_S4`, `_S5` (sleep type 5), the EC at `\_SB.PCI0.ISA.EC0`, `SPIC`,
+  `SNC` and `\_OSI` calls. FADT revision 2 (132 bytes): SCI 9, SMI command port 0xb1 with ACPI_ENABLE 0xf0, PM1a
+  event 0x8000, PM1a control 0x8086, PM2 control 0x8030, PM timer 0x8008, GPE0 at 0x8018 (16 bytes), reset by 0xfe to
+  I/O port 0x64, century register 50, boot flags 0x2 (an i8042 is present). `acpi/tests/vaio_c1msx.rs` checks the
+  kernel's parsing of them.
 
 ## Where the facts come from
 
@@ -71,7 +92,7 @@ The **Evidence** column says which: `C1MSX` (Sony's documents or the owner's dum
 | USB | two ALi M5237 OHCI (USB 1.1), two ports each | 10b9:5237 rev 03 @00:0f.0 and @00:14.0 | mem e8103000 and **000e0000**; IRQ 9 | `drivers/usb/host/ohci-pci.c` (+ BIOS handoff in `pci-quirks.c`) | works; take both from the BIOS early | sibling [S5][S6]; one port on the body and one on the replicator C1MSX [S1] |
 | Video | ATI Mobility Radeon M6 LY (RV100), PCI, 8 MB | 1002:4c59 @00:0c.0 | FB f0000000 (128 MB BAR), I/O 2800, MMIO e8110000 (64K), IRQ 9 | `drivers/video/fbdev/aty/radeon_base.c`; DRM `drivers/gpu/drm/radeon` | works; reports 0 MB of video memory (assume 8); DDC fails, panel comes from the video BIOS table; needs re-POST after S3 | sibling [S5][S8]; "MOBILITY RADEON-M, 8 MB" C1MSX [S1] |
 | Panel | 8.9" 1280x600 TFT | | | timing from the video BIOS panel table | no published modeline | C1MSX [S1]; sibling [S22] |
-| Keyboard, stick | i8042 interface of the embedded controller (Hitachi H8S/2149) | | ports 60/64, IRQ 1 and 12 | `i8042`, `atkbd`, `psmouse` | works; plain PS/2 mouse | sibling [S5][S6][S15] |
+| Keyboard, stick | i8042 interface of the embedded controller (Hitachi H8S/2149) | ACPI PNP0303; stick SNY9004 (compatible PNP0F13) | ports 60/64, IRQ 1 and 12 | `i8042`, `atkbd`, `psmouse` | works; plain PS/2 mouse | IDs and resources C1MSX (DSDT); sibling [S5][S6][S15] |
 | Jog dial, Fn keys, capture button, Bluetooth power | Sony programmable I/O controller (SPIC), `sonypi` type 2 | | I/O 1080 and 1084, IRQ 11 | `drivers/char/sonypi.c`, `drivers/platform/x86/sony-laptop.c` | works; shares the EC's ports with ACPI | sibling [S6][S12][S15] |
 | Embedded controller | ACPI EC (the H8S) | | ports 62/66, GPE 1 | `drivers/acpi/ec.c` | brightness, battery, fan, temperature registers | sibling [S12][S15] |
 | Battery, AC, lid, power button, thermal | ACPI objects (BAT1, ACAD, LID, PWRB, ...) | | SCI on IRQ 9 | ACPI battery, AC, button, thermal | works; APM unusable; power-off needs ACPI | sibling [S12][S18] |
@@ -81,7 +102,7 @@ The **Evidence** column says which: `C1MSX` (Sony's documents or the owner's dum
 | FireWire | TI TSB43AB22 OHCI-1394, S400, one 4-pin port | 104c:8023 @00:09.0 | mem e8102000 (2K), e8104000 (16K), IRQ 9 | `drivers/firewire/ohci.c` | works; two siblings have 104c:8021 | sibling [S5][S11]; port C1MSX [S1] |
 | CardBus | Ricoh R5C475, one Type II slot | 1180:0475 rev 80 @00:12.0 | mem 10000000, IRQ 9 | `yenta_socket` | works | sibling [S5]; slot C1MSX [S1] |
 | Memory Stick | internal USB reader (Sony MSC-U03) | USB 054c:0069 | internal USB port | `usb-storage` with an `unusual_devs.h` entry: UFI over control/bulk, single LUN | works with the entry; hung 2.4 without it | sibling [S8]; slot C1MSX [S1] |
-| Bluetooth 1.1 | USB module (CSR-based on siblings) | USB ID not found | internal USB port | `btusb` | off the bus until powered through the SPIC | sibling [S23][S8]; built in C1MSX [S1] |
+| Bluetooth 1.1 | USB module, CSR-based | USB 044e:3001 | internal USB port | `btusb` | off the bus until powered through the SPIC | USB ID and CSR C1MSX (XP's device list); sibling [S23][S8]; built in C1MSX [S1] |
 | Modem | ALi M5457 AC-link soft modem | 10b9:5457 @00:08.0 | mem e8101000, I/O 1c00, IRQ 9 | **none in mainline** (out-of-tree Smart Link `slmodem` only) | unsupported | sibling [S5][S8] |
 | Camera and MPEG-2 encoder | Fujitsu MB86393 with a Philips SAA7114 | 10cf:2011 @00:0a.0, class 0480 | I/O 2000, mem e8200000 (1 MB), IRQ 9 | **none**: `meye` never supported this chip (it drove the older Kawasaki one) and left mainline in 6.3 | unsupported | C1MSX [S3]; sibling [S5][S6] |
 | TV tuner (in the bundled port replicator), bundled wireless LAN PC card | not identified | | | | | C1MSX [S1] |
@@ -148,14 +169,14 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 
 ## Not known for the C1MSX until it runs
 
-- Its own PCI listing, BARs and revisions; the Code Morphing Software version; whether CPUID family reads 5 or 6.
+- Its BARs and IRQ routing as Dross sees them; whether CPUID family reads 5 or 6.
 - Which VBE modes the video BIOS offers (VBE 2.0 on siblings; whether 1280x600 is among them is not recorded), and
-  the panel's exact timing.
+  the panel's exact timing. The video BIOS couldn't be dumped from XP over telnet (NTVDM's `debug` fails there).
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
-- The DSDT: Sony's SNC device, whether the SPIC is declared in ACPI, the battery's methods.
-- The Bluetooth module's USB ID, and which OHCI port it and the Memory Stick reader are on.
-- The FireWire chip (104c:8023 expected; two siblings have 104c:8021).
-- The TV tuner in the port replicator and the bundled wireless LAN card.
+- The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
+  needs the AML run).
+- Which OHCI port the Bluetooth module and the Memory Stick reader are on.
+- The TV tuner in the port replicator and the bundled wireless LAN card (this machine has neither).
 
 ## Sources
 
