@@ -102,11 +102,26 @@ Measured under Windows XP on 2026-12-11:
   The driver then refused every later transaction on the late answer's unread byte, so 209 battery and adapter reads
   failed in 74 s and the lid and power button went too. With ff2c8567f37c (the unread byte read away, the status
   looked at before the deadline, 500 ms a transaction as Linux allows) acpid logged the slow ones: reads of 0x96,
-  0xa4 and 0xa5 took 48.7, 52.4 and 31.8 ms during the start, none after, and nothing failed in the session. Still
-  open: a restarted acpid waits for `bios-usb`, which init sends once. In that session's first minute line 9 was shut
+  0xa4 and 0xa5 took 48.7, 52.4 and 31.8 ms during the start, none after, and nothing failed in the session. A
+  restarted acpid waited for `bios-usb`, which init sends once (`initctl restart acpid` at ff2c8: run 2 still waiting
+  after 20 s); since f4a773259 a later run that finds ACPI mode on goes on (at 42c9fa4e2: run 2 owned the EC, read
+  the battery and was ready 0.3 s after the restart). In that session's first minute line 9 was shut
   once for 1013 ms on acpid's answer, during its start; 13.75 ms (usbd-14) the minute after. atad's "longest shut"
   (5.8 s) is the gap between disk commands: it answers its last interrupt when it next waits, by design, and line 14
   is edge-triggered and only its own.
+- **Dross resident on D:** (2026-12-12, build 42c9fa4e2ba9; logs in
+  `results/vaio-c1msx-resident-20261212/`). `vaio/xp.py resident` from XP laid out `D:\dross\boot.img` and
+  `data.img` (boot.img in 2 pieces on the disk, which filedisk serves) and made GRUB's default Dross from D:; after
+  `xp.py restart` Dross answered SSH with 38.6 s of uptime. From then on `cargo xtask install vaio` found the build in
+  the boot slot ("already the VAIO's boot image") and `cargo xtask run vaio` restarted it over SSH, ready 53 s after
+  the reboot, with no XP: GRUB's command line `restart=cycle dross-boot-slot=boot`, ali-watchdog left the M7101
+  stopped (not a trial), boot-update "nothing pending". The vitals at 60 s: 15 MiB free (21 at f7e83, which had no
+  filedisk for D:, boot-update, ali-watchdog or the bridge's driver), 76 threads, 34% busy, the CPU at 367 MHz.
+- **The Raspberry Pi bridge** (same run): a Pi Zero 2 W as a USB CDC-ECM gadget (1d6b:0104) in the AX88179's hub at
+  port 1.4. usbd-14 set it up in 45 ms on `ethernet2` beside the AX88179 on `ethernet`; the gadget said 12 Mb/s; netd
+  had DHCP 192.168.78.28/24 from the Pi 8.7 s after the kernel started, with its DNS. From the VAIO: the Pi 31 ms
+  (4/4), 1.1.1.1 70 ms through the Pi's Wi-Fi, example.com resolved and fetched with wget, the cable to pinkerton
+  26 ms at the same time; no bad or dropped frames in the driver's 5 s counts.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
