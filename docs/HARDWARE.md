@@ -247,7 +247,8 @@ BARs are whatever the BIOS assigned and differ between siblings: read them from 
    Brightness is EC register 0x96, the battery EC 0xa0-0xb2.
 6. **Memory Stick reader** needs UFI over control/bulk and single LUN.
 7. **Camera.** The owner traced camera, SAA7114 and MB86393 over I2C and GPIO [S3] and no driver came of it. The
-   BIOS leaves the device with I/O and memory decoding off [S5].
+   BIOS leaves the device with I/O and memory decoding off [S5]. What the chip needs, from Sony's XP driver, and
+   Dross's driver for it (`user/mb86393`) are in `vaio/CAMERA.md`.
 8. **Suspend.** ACPI offers S3, S4 and S5 [S12]. S3 resume worked on Linux 2.6.10 apart from the Radeon re-POST
    [S8] and failed on FreeBSD [S15].
 
