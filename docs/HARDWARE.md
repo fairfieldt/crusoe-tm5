@@ -122,6 +122,17 @@ Measured under Windows XP on 2026-12-11:
   had DHCP 192.168.78.28/24 from the Pi 8.7 s after the kernel started, with its DNS. From the VAIO: the Pi 31 ms
   (4/4), 1.1.1.1 70 ms through the Pi's Wi-Fi, example.com resolved and fetched with wget, the cable to pinkerton
   26 ms at the same time; no bad or dropped frames in the driver's 5 s counts.
+- **LongRun** (2026-12-12, `vaio/longrun.conf` at 564ba695b, no display driver; crops and frames in
+  `results/vaio-era-20261212/longrun-1-*`): five speeds 367-867 MHz, the kernel's boot window 0-100% leaning to
+  performance (powerd: "power source not known"). LongRun alone took a fully loaded CPU from 367 to 867 MHz in a median
+  86.37 ms (84.49-97.72, 5 of 5; 533 at 18.83, 667 at 45.64, 800 at 71.96 ms) leaning to performance and 116.99 ms
+  (116.57-126.45) leaning to economy, and never climbed for keystroke-sized work: 5 ms of work at 867 MHz every 100 ms
+  took a median 11.72 ms, about 867/367 times 5 ms, the speeds read after it 367 MHz 24 times and 533 6 times (26 and 4 leaning to economy). With
+  powerd's hold, an input at idle reached 867 MHz in a median 2.66 ms (1.71-3.75, 5 of 5) and under full load 2.34 ms
+  (1.45-5.13); the same 5 ms of work took 4.95 ms (4.94-7.13), at 867 all 30 times, 2.4 times sooner; the hold let go
+  after 1504.48 ms (1502.08-1505.51). The hold's own reading of the speed every 0.1 ms didn't reach 867 MHz in 2000 ms
+  without an input, so those times are the hold's. Idle, under either leaning: 99.9% of the time at 367 MHz, 2 speed
+  changes a minute, the floor held 0.0%, 19.9 wakes/s from halt, all of them the timer.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
