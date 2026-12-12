@@ -50,6 +50,11 @@ Measured under Windows XP on 2026-12-11:
   - After a cold start the BIOS leaves 00:0f.0 with no interrupt line (255), command 0x12 and HcControl 0xc0
     (suspended), so usbd-0f can't start; under XP, and after XP's warm restarts, it is on line 9 like 00:14.0.
     00:14.0 comes up with the BIOS's keyboard emulation on (legacy register 0x119), which usbd ends (0x100).
+    00:0f.0's pin A is the DSDT's `LNK5` (`\_SB.PCI0._PRT`), whose router setting is the low half of the ISA
+    bridge's register 0x4a (`PIR5`, the value as Linux's `pirq_ali_set` maps it: 1 is line 9). XP leaves 0x48-0x4b at
+    11 01 01 11 and 0x74 (`LNKU`, 00:14.0's) at 01: every link with a device behind it on line 9, LNK4 (slot 0x0e,
+    empty) off. Every link's `_PRS` offers line 9 alone (level, active low, shared). So acpid gives 00:0f.0 its line
+    before usbd starts (`acpi_runtime::links`, user/acpid/src/pc.rs).
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
