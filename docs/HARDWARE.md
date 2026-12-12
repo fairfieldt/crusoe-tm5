@@ -263,8 +263,8 @@ taken out [S10].
 
 **atad's way, a stage at a time** (user/atad/src/main.rs, `%dma`): the setup is `pata_ali`'s for revision C4 beside
 a north bridge that isn't ALi's (0x4a |= 0x20, 0x4b |= 0x09, 0x53 |= 0x01, the primary engine's simplex bit cleared,
-the cable read from 0x4a, FIFO 0x08 and Ultra DMA timing per disk, the controller before SET FEATURES), never the ISA
-bridge; each command goes table, direction with Start clear, ATA command, Start, and only the engine is read until it
+the cable read from 0x4a, FIFO 0x08 and Ultra DMA timing per disk, the controller before SET FEATURES, a latency
+timer below 16 raised to 64 as `pci_set_master` does), never the ISA bridge; each command goes table, direction with Start clear, ATA command, Start, and only the engine is read until it
 latches the interrupt or the command's 30 s are up, as libata does; and before any request goes by DMA each disk's
 first sectors are read both ways and must match byte for byte, or DMA ends for the run. Each kit runs without USB
 drivers (so a watchdog restart after a hang doesn't stop at "0211"), with the M7101 watchdog armed and the disk never
