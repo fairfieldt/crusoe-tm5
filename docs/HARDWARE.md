@@ -81,8 +81,8 @@ Measured under Windows XP on 2026-12-11:
     (acpid's answer)`, nothing unanswered, no undriven function holding the line. The desktop with both fixes
     (build f7e83c0ea757, `results/vaio-c1msx-desktop-20261212/*-f7e83*`): 1280x600, first frame at 3.8 s, SSH 104 s
     after XP went down; ping 10.7 ms average over 20 (6.2-19.3), where it was 107; vitals at 60 s: `line 9 8.7`,
-    `line 9 longest shut 36.39 ms (usbd-14's answer)`, 21 MiB free of 110, 62 threads, 38% busy. Still to explain:
-    the same line's `line 14 longest shut 4239.09 ms (atad's answer)`, `line 1 longest shut 313.28 ms` and `line 12
+    `line 9 longest shut 36.39 ms (usbd-14's answer)`, 21 MiB free of 110, 62 threads, 38% busy. Still to explain, from the
+    same vitals: `line 14 longest shut 4239.09 ms (atad's answer)`, `line 1 longest shut 313.28 ms` and `line 12
     longest shut 244.87 ms (i8042d's answer)`; the figures cover the whole session, the start included.
 - **The panel** (2026-12-12, build 6f088fb42698, `cargo xtask install|run vaio`; logs and a camera frame in
   `results/vaio-c1msx-desktop-20261212/radeond-desktop-2*`): the BIOS drives the LVDS panel at its own timing (PLL
