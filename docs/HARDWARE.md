@@ -1,7 +1,30 @@
 # Sony VAIO PictureBook PCG-C1MSX: hardware and how Linux supports it
 
-Survey of 2026-12-11, from the web only: nothing here has been measured on our machine yet. Phase 2 (first boot on
-the hardware) replaces the "sibling" entries with what the machine itself reports.
+Survey of 2026-12-11, from the web, then corrected on 2026-12-12 with what another project measured on our machine
+under Windows XP (section "Our machine", which wins wherever the two disagree). Phase 2 (first boot on the hardware)
+replaces the remaining "sibling" entries with what the machine itself reports.
+
+## Our machine
+
+Measured under Windows XP on 2026-12-11 and 2026-12-12:
+
+- **128 MB fitted, 112 MB visible.** No module in the slot. The Code Morphing Software keeps 0x07000000-0x08000000;
+  the CPU reads that range as 0xff. So every RAM budget here is 112 MB, not 240.
+- **CPU:** `GenuineTMx86`, Crusoe TM5800 at 867 MHz, Code Morphing Software 4.3.0-9-197. BIOS Sony/Phoenix R0248E0.
+- **Disk:** Toshiba MK8026GAX, 80 GB, with **no 48-bit LBA** (IDENTIFY word 83 bit 10 clear): every command is
+  LBA28. It aborts SET FEATURES for multiword DMA modes; UDMA 5 is its only DMA. Programmed I/O on the M5229 is
+  proven byte-exact. A DMA command the controller's bus-master engine wasn't set up to serve wedged the IDE bus
+  mid-transfer three times (port reads then hang the CPU; only a power cycle recovers). Those attempts ran beside
+  XP's own disk driver, so they don't show that DMA can't work, but a driver must start with programmed I/O and
+  treat DMA as a separate, guarded step.
+- **Layout:** MBR partition 1 NTFS (Windows XP Professional SP2, `C:`, bootable) at LBA 63, 0x4A89182 sectors;
+  partition 2 an extended partition up to sector 0x950E4C0. The user's rule: the MBR and partition table are never
+  changed; Dross boots from files on `C:` beside XP.
+- **No port replicator.** So the RTL8139's jack and the replicator's USB port are absent; the network is a USB
+  Ethernet adapter with a hub (ASIX AX88179) in one of the two body USB ports, both on the left edge.
+- **Clock:** the RTC's battery is dead; the clock reads 2000-01-01 after power-up.
+- **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
+  the controller alone this says little, but every field must be a physical address.
 
 ## Where the facts come from
 
@@ -27,7 +50,7 @@ The **Evidence** column says which: `C1MSX` (Sony's documents or the owner's dum
 - **Timers:** the 8254, the RTC, and a 32-bit ACPI PM timer at port 0x8008. No HPET table. The TSC is documented as
   counting at the nominal rate whatever LongRun does [S26], but one sibling calibrated it at two different rates on
   two boots [S15]: measure it.
-- **256 MB of RAM, 240 MB visible.** 128 MB soldered and a 128 MB module, at most 384 MB [S1]. The Code Morphing
+- **RAM: 112 MB visible on ours (above).** 128 MB soldered and a slot for a module, at most 384 MB [S1]. The Code Morphing
   Software keeps the top 16 MB; that range is missing from the BIOS memory map rather than marked reserved, so PCI
   memory must never be assigned just above the map's end (a sibling's CardBus bridge was put there by Linux 2.4)
   [S12]. Host bridge config 0x4A-0x4B has bits 31-16 of where it starts [S27].
