@@ -61,6 +61,17 @@ Measured under Windows XP on 2026-12-11:
     0 left without". usbd-0f then started and found the one device on 00:0f.0, a UFI reader with no medium (the
     Memory Stick slot), and said input ready; usbd-14 had the hub, the flash drive (961 MiB) and the AX88179 (link
     up, 1000 Mb/s). The kit ended by `end=cycle` and XP was back 238 s after its restart, with no hand.
+- **The desktop** (2026-12-12, build 8d3070df7722, `cargo xtask install|run|stop vaio` with nobody there; logs in
+  `results/vaio-c1msx-desktop-20261212/`): every service up once, no restarts (powerd, acpid, both usbd, i8042d,
+  atad, filedisk, audiod, fsd, netd, dropbear, logd, resourced, settingsd, session, launcher, tray). The first
+  frame 3.4 s after the kernel started, at 800x600 (the BIOS's only VBE mode; the panel is 1280x600), the Terminal
+  open. The AX88179 had link at 9.2 s; DHCP from the controller (`vaio/cable_dhcp.py`) gave 192.168.77.2, and SSH
+  with the build's key answered 97 s after XP went down (run 2). At 60 s: 23 MiB free of 110, CPU 26% busy at
+  533 MHz, 136 wakes/s. `stop`'s reboot ended the session and switched the machine off within 7 s; XP was back
+  about 130 s after it. Ping over the adapter took 107 ms: **line 9 counted no interrupts** (vitals: `line 9 0.0`,
+  `line 14 9.0`), so both usbd ran on their 100 ms poll and acpid found its events "without an interrupt". Line 9
+  has four owners here (acpid's SCI, both usbd, audiod), and the kernel opens a shared line only when every owner
+  has answered.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
