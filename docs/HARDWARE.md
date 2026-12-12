@@ -15,10 +15,11 @@ Measured under Windows XP on 2026-12-11:
   MSR, CX8, SEP, CMOV and MMX; no SSE. Transmeta's leaves run to 0x80860007 (task #2609's capture).
 - **Disk:** Toshiba MK8026GAX, 80 GB, with **no 48-bit LBA** (IDENTIFY word 83 bit 10 clear): every command is
   LBA28. It aborts SET FEATURES for multiword DMA modes; UDMA 5 is its only DMA. Programmed I/O on the M5229 is
-  proven byte-exact. A DMA command the controller's bus-master engine wasn't set up to serve wedged the IDE bus
-  mid-transfer three times (port reads then hang the CPU; only a power cycle recovers). Those attempts ran beside
-  XP's own disk driver, so they don't show that DMA can't work, but a driver must start with programmed I/O and
-  treat DMA as a separate, guarded step.
+  proven byte-exact. Task #2609's DMA attempts from XP kernel drivers ended in two hard freezes (only a power cycle
+  recovered) and one stall that cleared by itself; every one of them set the engine's direction backwards and ran
+  beside XP's own disk driver, and both freezes followed a write to the ISA bridge's 0x79 (section "IDE DMA"). They
+  don't show that DMA can't work, but a driver must start with programmed I/O and treat DMA as a separate, guarded
+  step.
 - **Layout:** MBR partition 1 NTFS (Windows XP Professional SP2, `C:`, bootable) at LBA 63, 0x4A89182 sectors;
   partition 2 an extended partition up to sector 0x950E4C0, holding one logical NTFS volume, `D:` (partition 5 to
   Dross; 40,007,729,152 bytes, empty but for `RECYCLER` and `System Volume Information` before Dross). The user's
@@ -203,7 +204,7 @@ The **Evidence** column says which: `C1MSX` (Sony's documents or the owner's dum
 | CPU | Transmeta Crusoe TM5800, 867 MHz; L1 64K+64K, L2 512K | | | `arch/x86/kernel/cpu/transmeta.c`; LongRun: `drivers/cpufreq/longrun.c` | works | C1MSX [S1][S2]; flags sibling [S5] |
 | Host bridge | Transmeta virtual north bridge | 1279:0395 @00:00.0, 1279:0396 @00:00.1, 1279:0397 @00:00.2 | mem e8000000 (1 MB) | none needed | | sibling [S5] |
 | South bridge | ALi M1535+ (says M1533) | 10b9:1533 @00:07.0 | PIRQ router | `arch/x86/pci/irq.c` (ALi router) | **never write config 0x79** (hangs the machine) | sibling [S5][S9] |
-| Hard disk | ALi M5229 IDE rev c4, UDMA100; 40 GB 2.5" disk | 10b9:5229 @00:10.0, prog-if a0 | legacy 1f0/3f6, IRQ 14; bus master I/O 1400 | `drivers/ata/pata_ali.c` | works; 2.4's `alim15x3` hung on the 0x79 write; BIOS leaves bus-master DMA marked off | sibling [S5]; disk C1MSX [S1] |
+| Hard disk | ALi M5229 IDE rev c4, UDMA100; 40 GB 2.5" disk | 10b9:5229 @00:10.0, prog-if a0 | legacy 1f0/3f6, IRQ 14; bus master I/O 1400 | `drivers/ata/pata_ali.c` | works; 2.4's `alim15x3` hung on the 0x79 write; the C1MRX ran UDMA(100) without it [S10] | sibling [S5]; disk C1MSX [S1] |
 | USB | two ALi M5237 OHCI (USB 1.1), two ports each | 10b9:5237 rev 03 @00:0f.0 and @00:14.0 | mem e8103000 and **000e0000**; IRQ 9 | `drivers/usb/host/ohci-pci.c` (+ BIOS handoff in `pci-quirks.c`) | works; take both from the BIOS early | sibling [S5][S6]; one port on the body and one on the replicator C1MSX [S1] |
 | Video | ATI Mobility Radeon M6 LY (RV100), PCI, 8 MB | 1002:4c59 @00:0c.0 | FB f0000000 (128 MB BAR), I/O 2800, MMIO e8110000 (64K), IRQ 9 | `drivers/video/fbdev/aty/radeon_base.c`; DRM `drivers/gpu/drm/radeon` | works; reports 0 MB of video memory (assume 8); DDC fails, panel comes from the video BIOS table; needs re-POST after S3 | sibling [S5][S8]; "MOBILITY RADEON-M, 8 MB" C1MSX [S1] |
 | Panel | 8.9" 1280x600 TFT | | | timing from the video BIOS panel table | no published modeline | C1MSX [S1]; sibling [S22] |
@@ -228,9 +229,9 @@ BARs are whatever the BIOS assigned and differ between siblings: read them from 
 
 1. **ALi IDE.** Linux 2.4's `alim15x3` wrote ISA bridge config 0x79 and locked up the C1MV, C1MRX and C1MHP
    [S9][S10][S8]. `pata_ali` skips it when the north bridge isn't ALi's. A driver here never writes the ISA bridge.
-   In programmed I/O atad leaves the BIOS's timings alone; only with `%dma=udma` does it set the M5229's FIFO and
-   Ultra DMA timing registers (0x4a, 0x4b, 0x53, 0x54-0x57) as `pata_ali` does for revision C4, never the PIO timings
-   (0x58-0x5b).
+   In programmed I/O atad leaves the BIOS's timings alone; only with `%dma=once`, `reads` or `udma` does it set the
+   M5229's FIFO and Ultra DMA timing registers (0x4a, 0x4b, 0x53, 0x54-0x57) as `pata_ali` does for revision C4,
+   never the PIO timings (0x58-0x5b). Section "IDE DMA" has the rest.
 2. **EC and USB legacy emulation.** With ACPI on and no OHCI driver, reading the battery produced spurious
    keystrokes; with USB loaded, `sonypi`'s direct EC reads failed [S6]. Both drivers were using ports 62/66. Take
    both OHCI controllers from the BIOS first (this ends its keyboard emulation), and let one program own the EC.
@@ -251,6 +252,50 @@ BARs are whatever the BIOS assigned and differ between siblings: read them from 
    Dross's driver for it (`user/mb86393`) are in `vaio/CAMERA.md`.
 8. **Suspend.** ACPI offers S3, S4 and S5 [S12]. S3 resume worked on Linux 2.6.10 apart from the Radeon re-POST
    [S8] and failed on FreeBSD [S15].
+
+## IDE DMA
+
+**What was tried before** (task #2609, 2026-12-12): Windows XP kernel drivers (`hardware/dumptools/` in the
+transmeta-exploration project), each started while XP's own IDE driver owned the channel, spinning with interrupts
+off, with no watchdog armed.
+
+- `cmside2`: one READ and one WRITE DMA. The read came back zeros; the machine stopped answering and was back a minute
+  or two later with no power cycle: a stall.
+- `cmsidediag` (tests E1-E16, reads only) ran to its end. Under XP: PCI command and status 0x02900005, bus-master
+  ports at 0x1400 with status 0x00 (neither "DMA capable" bit set), the secondary channel's engine all ones; config
+  0x4a 0x20, 0x4b 0xc1, 0x53 0x8b, FIFO 0x54 0x55 (programmed I/O), Ultra DMA 0x56 0x0f (mode 5); IDENTIFY word 88
+  0x203f (Ultra DMA 5 set). Its DMA reads moved nothing or ended with status 0xd1 (BSY DRDY DSC ERR as Status: the
+  disk still busy, likely). E16 read the ISA bridge's 0x79 as 0x80, set bit 1, and read back 0xff.
+- `cmsdiga2` (the same with gated reads, E17 and E18): hard freeze, no log.
+- `cmsmin1`: 0x79 |= 0x02, then one 512-byte READ DMA: hard freeze.
+
+What they got wrong, from their sources: Bus Master Command bit 3 backwards in every command (0x01 for a disk read;
+bit 3 set means the engine writes memory, which a disk read needs: SFF-8038i section 2.1, and libata's
+`if (!rw) dmactl |= ATA_DMA_WR`); Start set before the ATA command everywhere but E15 (the specification and libata
+start the engine after it); the FIFO left at programmed I/O under Ultra DMA timing; 0x79 written in the same run
+before both hard freezes (the write that hung 2.4 on the C1MV [S9], and which `pata_ali` makes only beside ALi's own
+north bridge); and XP's driver on the same channel throughout. "Revision 0xa0" in that session's notes is the
+programming interface byte; the chip is revision c4. No log shows which access hung. The C1MRX, with this machine's
+Transmeta north bridge (1279:0395) and an M5229 at c4, ran its disk at UDMA(100) under 2.4 once the 0x79 write was
+taken out [S10].
+
+**atad's way, a stage at a time** (user/atad/src/main.rs, `%dma`): the setup is `pata_ali`'s for revision C4 beside
+a north bridge that isn't ALi's (0x4a |= 0x20, 0x4b |= 0x09, 0x53 |= 0x01, the primary engine's simplex bit cleared,
+the cable read from 0x4a, FIFO 0x08 and Ultra DMA timing per disk, the controller before SET FEATURES, a latency
+timer below 16 raised to 64 as `pci_set_master` does), never the ISA bridge; each command goes table, direction with Start clear, ATA command, Start, and only the engine is read until it
+latches the interrupt or the command's 30 s are up, as libata does; and before any request goes by DMA each disk's
+first sectors are read both ways and must match byte for byte, or DMA ends for the run. Each kit runs without USB
+drivers (so a watchdog restart after a hang doesn't stop at "0211"), with the M7101 watchdog armed and the disk never
+written, and puts each step that could stop the machine on the screen before it takes it:
+
+0. `vaio/ide-dma-0.conf`, `%dma=survey`: the controller's configuration and the engine's registers read, what the
+   setup would write said, nothing written; 64 MiB timed in programmed I/O with the processor's busy share.
+1. `vaio/ide-dma-1.conf`, `%dma=once`: the setup and one READ DMA of sector 0 against programmed I/O; then
+   programmed I/O.
+2. `vaio/ide-dma-2.conf`, `%dma=reads %dma-proof=131072`: 64 MiB proven both ways, then 64 MiB timed by DMA.
+3. Writes by DMA, only into `D:\dross\data.img`'s own clusters through filedisk, once stage 2 has passed.
+
+DMA becomes the desktop's default only after the stages pass on the machine, and only by the integrator's merge.
 
 ## Reference boot log (C1MHP, Linux 2.4.20-pre10) [S5]
 
