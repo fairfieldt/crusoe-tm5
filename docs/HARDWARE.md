@@ -1,0 +1,164 @@
+# Sony VAIO PictureBook PCG-C1MSX: hardware and how Linux supports it
+
+Survey of 2026-12-11, from the web only: nothing here has been measured on our machine yet. Phase 2 (first boot on
+the hardware) replaces the "sibling" entries with what the machine itself reports.
+
+## Where the facts come from
+
+No `lspci` or `dmesg` from a C1MSX was found. What is confirmed for the C1MSX itself comes from Sony Japan's spec
+sheet and manual [S1][S2] and one owner's PCI dump of the camera encoder [S3]. Everything else is from its siblings,
+mainly the European PCG-C1MHP (the C1MSX is the Japanese version of the same generation), whose complete `lspci -vv`,
+`dmesg` and `/proc/cpuinfo` are on the kernel list [S5][S6]. The camera encoder's dump has the same IDs, the same
+BARs and the same Sony subsystem ID (104d:80ec) as the C1MHP, and the C1MHP, C1MV, C1MRX and C1MZX all list the
+same fifteen PCI functions at the same addresses, so the C1MHP's inventory is taken as the C1MSX's until the
+machine says otherwise.
+
+The **Evidence** column says which: `C1MSX` (Sony's documents or the owner's dump) or `sibling`.
+
+## What shapes the port
+
+- **A 32-bit CPU with no SSE.** Transmeta Crusoe TM5800, 867 MHz. It has `fpu vme de pse tsc msr cx8 sep cmov mmx`
+  and Transmeta's `longrun lrti`. It has no PAE, PGE, MTRR, PAT, local APIC, machine check, CLFLUSH, FXSR, SSE,
+  SYSCALL, NX or long mode. CPUID's highest basic leaf is 1. Family reads 6 on one sibling and 5 on another (firmware
+  can set it), so features are tested by their bits, never by family.
+- **One interrupt controller pair and one line for all of PCI.** Two 8259s, no APIC of either kind, no MADT. Every
+  PCI function is on IRQ 9, shared with the ACPI SCI. IDE is on 14, the keyboard on 1, the stick on 12, Sony's
+  programmable I/O controller on 11, the RTC on 8.
+- **Timers:** the 8254, the RTC, and a 32-bit ACPI PM timer at port 0x8008. No HPET table. The TSC is documented as
+  counting at the nominal rate whatever LongRun does [S26], but one sibling calibrated it at two different rates on
+  two boots [S15]: measure it.
+- **256 MB of RAM, 240 MB visible.** 128 MB soldered and a 128 MB module, at most 384 MB [S1]. The Code Morphing
+  Software keeps the top 16 MB; that range is missing from the BIOS memory map rather than marked reserved, so PCI
+  memory must never be assigned just above the map's end (a sibling's CardBus bridge was put there by Linux 2.4)
+  [S12]. Host bridge config 0x4A-0x4B has bits 31-16 of where it starts [S27].
+- **BIOS boot.** Phoenix BIOS, PCI BIOS 2.10, config mechanism 1, ACPI 1.0 (`PTLTD`), APM 1.2 that worked for nobody.
+  It boots the internal disk, Sony's USB floppy drive and three Sony CD drives (two i.LINK, one PC Card) [S2];
+  siblings were also PXE-booted. There is no serial, parallel or infrared port [S1].
+- **Code Morphing.** Transmeta advises against self-modifying code and against code and data sharing a page, and
+  says there is no write-combining [S28].
+
+## Inventory
+
+| Device | Chip | PCI ID @ address (sibling) | Resources (sibling) | Linux driver | Linux status and quirks | Evidence |
+|---|---|---|---|---|---|---|
+| CPU | Transmeta Crusoe TM5800, 867 MHz; L1 64K+64K, L2 512K | | | `arch/x86/kernel/cpu/transmeta.c`; LongRun: `drivers/cpufreq/longrun.c` | works | C1MSX [S1][S2]; flags sibling [S5] |
+| Host bridge | Transmeta virtual north bridge | 1279:0395 @00:00.0, 1279:0396 @00:00.1, 1279:0397 @00:00.2 | mem e8000000 (1 MB) | none needed | | sibling [S5] |
+| South bridge | ALi M1535+ (says M1533) | 10b9:1533 @00:07.0 | PIRQ router | `arch/x86/pci/irq.c` (ALi router) | **never write config 0x79** (hangs the machine) | sibling [S5][S9] |
+| Hard disk | ALi M5229 IDE rev c4, UDMA100; 40 GB 2.5" disk | 10b9:5229 @00:10.0, prog-if a0 | legacy 1f0/3f6, IRQ 14; bus master I/O 1400 | `drivers/ata/pata_ali.c` | works; 2.4's `alim15x3` hung on the 0x79 write; BIOS leaves bus-master DMA marked off | sibling [S5]; disk C1MSX [S1] |
+| USB | two ALi M5237 OHCI (USB 1.1), two ports each | 10b9:5237 rev 03 @00:0f.0 and @00:14.0 | mem e8103000 and **000e0000**; IRQ 9 | `drivers/usb/host/ohci-pci.c` (+ BIOS handoff in `pci-quirks.c`) | works; take both from the BIOS early | sibling [S5][S6]; one port on the body and one on the replicator C1MSX [S1] |
+| Video | ATI Mobility Radeon M6 LY (RV100), PCI, 8 MB | 1002:4c59 @00:0c.0 | FB f0000000 (128 MB BAR), I/O 2800, MMIO e8110000 (64K), IRQ 9 | `drivers/video/fbdev/aty/radeon_base.c`; DRM `drivers/gpu/drm/radeon` | works; reports 0 MB of video memory (assume 8); DDC fails, panel comes from the video BIOS table; needs re-POST after S3 | sibling [S5][S8]; "MOBILITY RADEON-M, 8 MB" C1MSX [S1] |
+| Panel | 8.9" 1280x600 TFT | | | timing from the video BIOS panel table | no published modeline | C1MSX [S1]; sibling [S22] |
+| Keyboard, stick | i8042 interface of the embedded controller (Hitachi H8S/2149) | | ports 60/64, IRQ 1 and 12 | `i8042`, `atkbd`, `psmouse` | works; plain PS/2 mouse | sibling [S5][S6][S15] |
+| Jog dial, Fn keys, capture button, Bluetooth power | Sony programmable I/O controller (SPIC), `sonypi` type 2 | | I/O 1080 and 1084, IRQ 11 | `drivers/char/sonypi.c`, `drivers/platform/x86/sony-laptop.c` | works; shares the EC's ports with ACPI | sibling [S6][S12][S15] |
+| Embedded controller | ACPI EC (the H8S) | | ports 62/66, GPE 1 | `drivers/acpi/ec.c` | brightness, battery, fan, temperature registers | sibling [S12][S15] |
+| Battery, AC, lid, power button, thermal | ACPI objects (BAT1, ACAD, LID, PWRB, ...) | | SCI on IRQ 9 | ACPI battery, AC, button, thermal | works; APM unusable; power-off needs ACPI | sibling [S12][S18] |
+| Power management | ALi M7101 PMU | 10b9:7101 @00:11.0 | I/O 8000-803f, 8040-805f | ACPI core | PM timer at 8008 | sibling [S5][S15] |
+| Audio | ALi M5451 with a Yamaha YMF753 AC'97 codec | 10b9:5451 rev 02 @00:06.0 | I/O 1800, mem e8100000, IRQ 9 | `sound/pci/ali5451/ali5451.c` | works | sibling [S5][S8] |
+| Ethernet | Realtek RTL8100BL (says RTL-8139C); the jack is on the port replicator | 10ec:8139 rev 10 @00:0b.0 | I/O 2400, mem e8102800, IRQ 9 | `8139too` | works | sibling [S5]; replicator jack C1MSX [S1] |
+| FireWire | TI TSB43AB22 OHCI-1394, S400, one 4-pin port | 104c:8023 @00:09.0 | mem e8102000 (2K), e8104000 (16K), IRQ 9 | `drivers/firewire/ohci.c` | works; two siblings have 104c:8021 | sibling [S5][S11]; port C1MSX [S1] |
+| CardBus | Ricoh R5C475, one Type II slot | 1180:0475 rev 80 @00:12.0 | mem 10000000, IRQ 9 | `yenta_socket` | works | sibling [S5]; slot C1MSX [S1] |
+| Memory Stick | internal USB reader (Sony MSC-U03) | USB 054c:0069 | internal USB port | `usb-storage` with an `unusual_devs.h` entry: UFI over control/bulk, single LUN | works with the entry; hung 2.4 without it | sibling [S8]; slot C1MSX [S1] |
+| Bluetooth 1.1 | USB module (CSR-based on siblings) | USB ID not found | internal USB port | `btusb` | off the bus until powered through the SPIC | sibling [S23][S8]; built in C1MSX [S1] |
+| Modem | ALi M5457 AC-link soft modem | 10b9:5457 @00:08.0 | mem e8101000, I/O 1c00, IRQ 9 | **none in mainline** (out-of-tree Smart Link `slmodem` only) | unsupported | sibling [S5][S8] |
+| Camera and MPEG-2 encoder | Fujitsu MB86393 with a Philips SAA7114 | 10cf:2011 @00:0a.0, class 0480 | I/O 2000, mem e8200000 (1 MB), IRQ 9 | **none**: `meye` never supported this chip (it drove the older Kawasaki one) and left mainline in 6.3 | unsupported | C1MSX [S3]; sibling [S5][S6] |
+| TV tuner (in the bundled port replicator), bundled wireless LAN PC card | not identified | | | | | C1MSX [S1] |
+
+BARs are whatever the BIOS assigned and differ between siblings: read them from config space.
+
+## Quirks a driver has to know
+
+1. **ALi IDE.** Linux 2.4's `alim15x3` wrote ISA bridge config 0x79 and locked up the C1MV, C1MRX and C1MHP
+   [S9][S10][S8]. `pata_ali` skips it when the north bridge isn't ALi's. A driver here leaves the BIOS's timings
+   alone and never writes the ISA bridge.
+2. **EC and USB legacy emulation.** With ACPI on and no OHCI driver, reading the battery produced spurious
+   keystrokes; with USB loaded, `sonypi`'s direct EC reads failed [S6]. Both drivers were using ports 62/66. Take
+   both OHCI controllers from the BIOS first (this ends its keyboard emulation), and let one program own the EC.
+3. **Radeon M6.** Reports 0 MB of video memory; assume 8 MB as `radeonfb` does [S8]. DDC fails, so the panel comes
+   from the video BIOS at C000:0 ("Panel ID string: 1280x600") [S22]; the table's layout is in
+   `radeon_get_panel_info_BIOS` (`drivers/video/fbdev/aty/radeon_monitor.c`). The picture sat a few millimetres high
+   until both syncs were driven active-high [S8][S21]. DPMS doesn't switch the backlight off [S8]. XFree86 logged
+   `PLL parameters: rf=2700 rd=60 min=12000 max=35000; xclk=16600` and a 65 MHz clock for the panel mode [S22].
+4. **Hidden RAM** (above): PCI memory goes above installed RAM, not above the memory map's end. `e0000-e3fff` is in
+   no memory map entry, and the BIOS parks the second OHCI's BAR there [S5][S15].
+5. **SPIC, type 2** (`drivers/char/sonypi.c`). Set up through the EC: register 0x9d = port high byte, 0x9c = low
+   byte, 0x9b = IRQ select (0x80 = IRQ 11). Ports tried are 1080, 10a0, 10c0, 10e0; the second port is base + 4 and
+   its bit 1 is "busy". Events: data = `inb(base)`, type = `inb(base + 0x12)`. Bluetooth power is call 0x96.
+   Brightness is EC register 0x96, the battery EC 0xa0-0xb2.
+6. **Memory Stick reader** needs UFI over control/bulk and single LUN.
+7. **Camera.** The owner traced camera, SAA7114 and MB86393 over I2C and GPIO [S3] and no driver came of it. The
+   BIOS leaves the device with I/O and memory decoding off [S5].
+8. **Suspend.** ACPI offers S3, S4 and S5 [S12]. S3 resume worked on Linux 2.6.10 apart from the Radeon re-POST
+   [S8] and failed on FreeBSD [S15].
+
+## Reference boot log (C1MHP, Linux 2.4.20-pre10) [S5]
+
+```
+BIOS-e820: 0000000000000000 - 000000000009b000 (usable)
+BIOS-e820: 000000000009b000 - 00000000000a0000 (reserved)
+BIOS-e820: 00000000000c0000 - 00000000000d0000 (reserved)
+BIOS-e820: 00000000000dc000 - 00000000000e0000 (reserved)
+BIOS-e820: 00000000000e4000 - 0000000000100000 (reserved)
+BIOS-e820: 0000000000100000 - 000000000eef0000 (usable)
+BIOS-e820: 000000000eef0000 - 000000000eefc000 (ACPI data)
+BIOS-e820: 000000000eefc000 - 000000000ef00000 (ACPI NVS)
+BIOS-e820: 000000000ef00000 - 000000000f000000 (usable)
+BIOS-e820: 00000000fff80000 - 0000000100000000 (reserved)
+CPU: Processor revision 1.4.1.0, 867 MHz
+CPU: Code Morphing Software revision 4.3.0-9-197
+CPU:     After generic, caps: 0080893f 0081813f 0000004e 00000000
+mtrr: detected mtrr type: none
+PCI: Using IRQ router ALI [10b9/1533] at 00:07.0
+PCI: No IRQ known for interrupt pin A of device 00:10.0.
+ALI15X3: chipset revision 196
+ide0: ALI15X3 Bus-Master DMA disabled (BIOS)
+
+flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
+
+  0:      64839          XT-PIC  timer
+  1:        487          XT-PIC  keyboard
+  2:          0          XT-PIC  cascade
+  8:          3          XT-PIC  rtc
+  9:       4414          XT-PIC  acpi, eth0, Ricoh Co Ltd RL5c475, ALi Audio Accelerator
+ 12:        993          XT-PIC  PS/2 Mouse
+ 14:       9315          XT-PIC  ide0
+```
+
+## Not known for the C1MSX until it runs
+
+- Its own PCI listing, BARs and revisions; the Code Morphing Software version; whether CPUID family reads 5 or 6.
+- Which VBE modes the video BIOS offers (VBE 2.0 on siblings; whether 1280x600 is among them is not recorded), and
+  the panel's exact timing.
+- INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
+- The DSDT: Sony's SNC device, whether the SPIC is declared in ACPI, the battery's methods.
+- The Bluetooth module's USB ID, and which OHCI port it and the Memory Stick reader are on.
+- The FireWire chip (104c:8023 expected; two siblings have 104c:8021).
+- The TV tuner in the port replicator and the bundled wireless LAN card.
+
+## Sources
+
+- [S1] Sony Japan, PCG-C1MSX specification: https://www.sony.jp/products/Consumer/PCOM/PCG-C1MSX/spec.html
+- [S2] Sony Japan, PCG-C1MS manual: https://contents.sony.jp/support/vaio/download/man/4662753011.pdf
+- [S3] r-engine list, a C1MSX owner's dump: https://sourceforge.net/p/r-engine/mailman/message/142091/
+- [S5] C1MHP `lspci -vv`, `dmesg`, `cpuinfo`: https://lkml.iu.edu/hypermail/linux/kernel/0211.0/1334.html
+- [S6] its follow-ups in the same directory: 1339 (interrupts, ACPI and the keyboard), 1349 (USB), 1350 (sonypi),
+  1407 (meye), 1416 (EC ports), 1470 and 1729 (the OHCI fix)
+- [S8] C1MHP notes: https://silicon-verl.de/home/flo/software/c1mhp/
+- [S9] C1MV IDE hang: https://lkml.iu.edu/hypermail/linux/kernel/0203.3/0635.html
+- [S10] C1MRX: https://lkml.iu.edu/hypermail/linux/kernel/0208.0/0989.html
+- [S11] C1MZX `lspci`: https://lkml.iu.edu/hypermail/linux/kernel/0408.1/0620.html
+- [S12] C1MZX page with `dmesg`: http://web.archive.org/web/20030405232218/http://groebert.org:80/felix/c1mzx/
+- [S15] FreeBSD 5.4 on a C1MVP: http://web.archive.org/web/20060101211118/http://boontheekul.com:80/picturebook/
+- [S16] C1MV/C1MVP service manual (chip names, block diagram):
+  https://www.informaticanapoli.it/download/MANUALI/Sony/Sony-Vaio-PCG-C1MV-MVP.pdf
+- [S18] C1MV: http://web.archive.org/web/20020829035711/http://kitenet.net:80/~joey/picturebook-c1mv/
+- [S21] C1MRX sync polarity: https://sakurapup.com/forum1/viewtopic.php?f=14&start=165&t=128
+- [S22] XFree86 log with the panel and PLL lines: https://lists.debian.org/debian-x/2002/10/msg00155.html
+- [S23] BlueZ's VAIO notes: http://web.archive.org/web/2004/http://www.holtmann.org/linux/bluetooth/vaio.html
+- [S25] Transmeta, Crusoe CPUID:
+  http://web.archive.org/web/20050316094916/http://www.cs.auc.dk:80/~fleury/bug_cms/CMS_Reverse/TM5800/Crusoe_CPUID_5-7-02.pdf
+- [S26] Transmeta, Crusoe MSRs:
+  http://web.archive.org/web/20050316102703/http://www.cs.auc.dk:80/~fleury/bug_cms/CMS_Reverse/TM5800/Crusoe_MSR_4-10-02.pdf
+- [S27] Transmeta, TM5800 BIOS guide: http://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_BIOSGuide_6-14-02.pdf
+- [S28] Transmeta, software optimisation guide:
+  http://web.archive.org/web/20050316101445/http://www.cs.auc.dk:80/~fleury/bug_cms/CMS_Reverse/TM5800/Crusoe_SWOptGuide_8-3-01.pdf
+- Linux mainline for every driver path named above.
