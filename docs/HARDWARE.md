@@ -20,8 +20,12 @@ Measured under Windows XP on 2026-12-11:
   XP's own disk driver, so they don't show that DMA can't work, but a driver must start with programmed I/O and
   treat DMA as a separate, guarded step.
 - **Layout:** MBR partition 1 NTFS (Windows XP Professional SP2, `C:`, bootable) at LBA 63, 0x4A89182 sectors;
-  partition 2 an extended partition up to sector 0x950E4C0. The user's rule: the MBR and partition table are never
-  changed; Dross boots from files on `C:` beside XP.
+  partition 2 an extended partition up to sector 0x950E4C0, holding one logical NTFS volume, `D:` (partition 5 to
+  Dross; 40,007,729,152 bytes, empty but for `RECYCLER` and `System Volume Information` before Dross). The user's
+  rule: the MBR, the extended partition's tables and the partition types are never changed and `D:` is not
+  reformatted; GRUB's loader and menu are files on `C:` beside XP, and Dross's boot slots and data disk
+  (`D:\dross\boot.img`, `data.img`, from `vaio/xp.py resident`) are files XP made on `D:`, written only inside
+  their clusters (user/filedisk).
 - **No port replicator.** So the RTL8139's jack and the replicator's USB port are absent; the network is a USB
   Ethernet adapter with a hub (ASIX AX88179) in one of the two body USB ports, both on the left edge.
 - **Clock:** the RTC's battery is dead; the clock reads 2000-01-01 after power-up.
