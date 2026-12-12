@@ -174,8 +174,10 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 ## Not known for the C1MSX until it runs
 
 - Its BARs and IRQ routing as Dross sees them; what CPUID shows before Dross unhides the BIOS's mask.
-- Which VBE modes the video BIOS offers (VBE 2.0 on siblings; whether 1280x600 is among them is not recorded), and
-  the panel's exact timing. The video BIOS couldn't be dumped from XP over telnet (NTVDM's `debug` fails there).
+- Which VBE modes the video BIOS offers beyond what GRUB took from its list (VBE 2.0 on siblings), and the panel's
+  exact timing. On the machine (2026-12-12) GRUB set 800x600x32, so the BIOS offers neither 1280x600 nor 1024x600
+  in 32-bit colour: the loader's framebuffer is the middle 800 columns of the panel, and the full width waits for
+  the native video driver. The video BIOS couldn't be dumped from XP over telnet (NTVDM's `debug` fails there).
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
 - The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
   needs the AML run).
