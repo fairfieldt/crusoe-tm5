@@ -102,9 +102,9 @@ Measured under Windows XP on 2026-12-11:
   6 a channel at once, nearer 8 over time through the FRC. radeond reads that and scans out RGB565 (CRTC_PIX_WIDTH 4,
   port/vaio-pixels16): 5 bits of red and blue, a bit short of the panel, made up over area by the window server's 4x4
   ordered dither (flat 565 colours, black and white never dither); half the bytes over PCI and in video memory (1.5
-  MB a frame, not 3); and the window server composes at 16 bits, its screen and window copies at half the memory. The
-  first run of that radeond on the machine should log `radeond: the panel shows 18 bits: ...` with the table's setup
-  word beside it.
+  MB a frame, not 3); and the window server composes at 16 bits, its screen and window copies at half the memory
+  (on vaio-vm with the Terminal open, 2.2 MiB more free; vaio.toml has the census). The first run of that radeond on
+  the machine should log `radeond: the panel shows 18 bits: ...` with the table's setup word beside it.
 - **The EC's speed** (2026-12-12): in two desktop starts at f7e83c0ea757 one EC transaction missed the shared EC
   driver's 50 ms limit (SPIC._STA during namespace initialization, which ended acpid's run, and BAT1._STA at 3.4 s).
   The driver then refused every later transaction on the late answer's unread byte, so 209 battery and adapter reads
