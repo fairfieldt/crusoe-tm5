@@ -248,7 +248,11 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
 - The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
   needs the AML run).
-- Which OHCI port the Bluetooth module and the Memory Stick reader are on.
+- Which OHCI port the Bluetooth module is on. The Memory Stick reader (054c:0069) is on 00:0f.0, alone there. On
+  2026-12-12 (`vaio/bluetooth-power.conf`, `results/vaio-c1msx-unattended-20261212/bt-power-1*`) acpid switched
+  the module on through the SPIC ("SPIC ... at 0x1080 on line 11 (edge); Bluetooth on, as asked", then an SPIC
+  event 0x2f kind 0x05) only after both usbd had enumerated their ports, and neither showed a new device in the
+  20 s after: usbd's OHCI backend has no late enumeration yet (port/vaio-ecm adds it).
 - The TV tuner in the port replicator and the bundled wireless LAN card (this machine has neither).
 
 ## Sources
