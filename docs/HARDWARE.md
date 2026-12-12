@@ -72,6 +72,14 @@ Measured under Windows XP on 2026-12-11:
   `line 14 9.0`), so both usbd ran on their 100 ms poll and acpid found its events "without an interrupt". Line 9
   has four owners here (acpid's SCI, both usbd, audiod), and the kernel opens a shared line only when every owner
   has answered.
+- **The panel** (2026-12-12, build 6f088fb42698, `cargo xtask install|run vaio`; logs and a camera frame in
+  `results/vaio-c1msx-desktop-20261212/radeond-desktop-2*`): the BIOS drives the LVDS panel at its own timing (PLL
+  8/77/4, 64969 kHz, 1688 x 640 total, 60.14 Hz) with an 800x600 picture in the middle (FP_HORZ_STRETCH and
+  FP_VERT_STRETCH 0: no scaling). The video BIOS's panel table ("1280x600") has the same dividers and totals, so
+  radeond takes the table's mode, 1280x600 at 65000 kHz, syncs 1432-1544 and 604-610, 60.17 Hz, and sets it on a
+  surface at the end of video memory (0x50f000). The window server drew 1280x600, its first frame 3.7 s after the
+  kernel started, and the camera showed the desktop filling the panel edge to edge. The first try, which refused any
+  running mode smaller than the table's, kept 800x600 (`radeond-desktop-1`).
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
@@ -223,8 +231,8 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 - Its BARs and IRQ routing as Dross sees them; what CPUID shows before Dross unhides the BIOS's mask.
 - Which VBE modes the video BIOS offers beyond what GRUB took from its list (VBE 2.0 on siblings), and the panel's
   exact timing. On the machine (2026-12-12) GRUB set 800x600x32, so the BIOS offers neither 1280x600 nor 1024x600
-  in 32-bit colour: the loader's framebuffer is the middle 800 columns of the panel, and the full width waits for
-  the native video driver. The video BIOS couldn't be dumped from XP over telnet (NTVDM's `debug` fails there).
+  in 32-bit colour: the loader's framebuffer is the middle 800 columns of the panel. radeond now sets the full width
+  (above, "The panel"). The video BIOS couldn't be dumped from XP over telnet (NTVDM's `debug` fails there).
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
 - The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
   needs the AML run).
