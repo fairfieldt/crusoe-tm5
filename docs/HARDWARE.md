@@ -25,12 +25,23 @@ Measured under Windows XP on 2026-12-11:
 - **No port replicator.** So the RTL8139's jack and the replicator's USB port are absent; the network is a USB
   Ethernet adapter with a hub (ASIX AX88179) in one of the two body USB ports, both on the left edge.
 - **Clock:** the RTC's battery is dead; the clock reads 2000-01-01 after power-up.
-- **Restarts and the watchdog** (2026-12-12, runs with nobody there, `vaio/xp.py boot`): the M7101's watchdog
-  (configuration register 0xcc, as Linux's `alim1535_wdt`) resets the machine. Armed from GRUB for 2 minutes, it
-  reset an idle Dross after 117 s, and POST, NTLDR and GRUB ran as after any restart. Two restarts XP made at once
-  from a telnet session stopped in POST at "0211: Keyboard error, press <F1> to resume" with nothing on the
-  keyboard (the user has seen it now and then before); Dross's own restart, through the same FADT reset register
-  (0xfe to port 0x64), and the watchdog's didn't.
+- **Restarts, the watchdog and the clock's alarm** (2026-12-12, runs with nobody there, `vaio/xp.py boot`):
+  - The M7101's watchdog (configuration register 0xcc, as Linux's `alim1535_wdt`) resets the machine. Armed from
+    GRUB for 2 minutes, it reset an idle Dross after 117 s, and POST, NTLDR and GRUB ran as after any restart.
+  - Every warm restart after XP has run stops in POST at "0211: Keyboard error, press <F1> to resume", with nothing
+    on the keyboard (seven of seven; the user had seen it now and then before). That includes XP's own restart and
+    the watchdog's restart from the end of XP's shutdown (`vaio/xp-restart/drossrst.c`). It still happens with the
+    keyboard reset and the stick stopped first, with ACPI mode handed back (SMI 0xf1), and with both OHCI
+    controllers woken and reset to their power-on state (the driver's lights showed XP leaves both running in D0).
+    Dross's own restart (the FADT reset register, 0xfe to port 0x64) never stops there, nor does the watchdog's
+    from Dross, with or without i8042d, nor does a power-on. So the cause is still unknown. `xp.py probe` (DrossProbe,
+    a read-only driver) ruled out a Simple Boot Flag (the RSDT lists only FACP and SSDT) and a warm-boot flag (XP
+    leaves 0x472 at 0).
+  - A switch-off clears it. The clock's alarm switches the machine on from ACPI S4 (`_S4` 4, PM1a control 0x8086,
+    RTC_EN in PM1 enable 0x8002) when its day-of-month alarm is set too. That alarm is in CMOS register 0x0d's bits
+    0-5 (the FADT's DAY_ALRM); the BIOS leaves 0x0d (13) there, which never matches. With only hour, minute and
+    second set, a switch-off into S5 stayed off. With the day set too, S4 woke 10 s later into a clean POST (round
+    trip 7). So `boot` has XP end its shutdown that way.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
