@@ -41,7 +41,15 @@ Measured under Windows XP on 2026-12-11:
     RTC_EN in PM1 enable 0x8002) when its day-of-month alarm is set too. That alarm is in CMOS register 0x0d's bits
     0-5 (the FADT's DAY_ALRM); the BIOS leaves 0x0d (13) there, which never matches. With only hour, minute and
     second set, a switch-off into S5 stayed off. With the day set too, S4 woke 10 s later into a clean POST (round
-    trip 7). So `boot` has XP end its shutdown that way.
+    trips 7 and 8). So `boot` has XP end its shutdown that way.
+  - It isn't XP's alone: after Dross's usbd had taken 00:14.0 and set up what is behind it (the adapter's hub,
+    2109:2817, with the AX88179, a flash drive and 2109:8817), Dross's own warm restart stopped at 0211 too
+    (usb-restart-1). What survives a warm restart and trips the BIOS looks like the USB devices' state; their
+    power, which a switch-off cuts, clears it. So the kernel's `end=cycle` (i586/README.md) ends a run the same way,
+    and `boot` asks for it: with usbd in the kit, XP to Dross to XP needed no hand (usb-cycle-1, 236 s).
+  - After a cold start the BIOS leaves 00:0f.0 with no interrupt line (255), command 0x12 and HcControl 0xc0
+    (suspended), so usbd-0f can't start; under XP, and after XP's warm restarts, it is on line 9 like 00:14.0.
+    00:14.0 comes up with the BIOS's keyboard emulation on (legacy register 0x119), which usbd ends (0x100).
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
