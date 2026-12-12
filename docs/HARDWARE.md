@@ -121,6 +121,23 @@ Measured under Windows XP on 2026-12-11:
   had DHCP 192.168.78.28/24 from the Pi 8.7 s after the kernel started, with its DNS. From the VAIO: the Pi 31 ms
   (4/4), 1.1.1.1 70 ms through the Pi's Wi-Fi, example.com resolved and fetched with wget, the cable to pinkerton
   26 ms at the same time; no bad or dropped frames in the driver's 5 s counts.
+- **The hardware cursor** (2026-12-12, port/vaio-radeon-accel's kit at f2b8f752f, merged a602bebaa; camera frames in
+  `results/vaio-radeon-accel-20261212/cursor-1*`): radeond's cursor shapes in ARGB at the end of video memory showed
+  the arrow at (200,100), the resize arrows cut off at the top-left corner (the hotspot clipping), the arrow at
+  (1000,500), the same arrow still there after radeond's restart and after its crash, and no pointer after the
+  release, in that order, with no black square or jumble (so the image is read in the right mode).
+- **The camera chip** (2026-12-12, port/vaio-camera's stage 1 kit; camera frames in
+  `results/vaio-c1msx-camera-20261212/camera-1*`): the MB86393 at 00:0a.0 (10cf:2011) answered in D0 on line 9, its
+  GPIO read 0xc8e7beba after the reset, and in 70 s on the shared line it raised none of the line's 205 wakes (all
+  other devices'), so a camera driver that answers line 9 doesn't steal or lose anyone's interrupt. Every check
+  passed. Capture is stages 2-4.
+- **Bluetooth** (2026-12-12, the installed desktop after XP with the machine's Bluetooth slider at ON;
+  `results/vaio-c1msx-resident-20261212/kmsg-bt-switch-on.log`): the module (044e:3001) is on **OHCI 00:0f.0 root
+  port 2**, beside the Memory Stick reader on port 1, as XP's registry also says (its root hub's parent is PCI device
+  15, function 0). Powered at the start, it enumerated 2.1 s after the kernel started: full speed, class e0/01/01,
+  interfaces e0/01/01 (HCI), e0/01/01 (SCO) and fe/01/00 (DFU, a CSR BlueCore's). usbd had no driver for it; 0.11 s
+  later acpid's SPIC start switched Bluetooth off (its default, `%bluetooth=on` to change), and usbd-0f saw the port
+  drop and removed the device. Driver work is port/vaio-bluetooth.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
@@ -277,11 +294,11 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
 - The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
   needs the AML run).
-- Which OHCI port the Bluetooth module is on. The Memory Stick reader (054c:0069) is on 00:0f.0, alone there. On
-  2026-12-12 (`vaio/bluetooth-power.conf`, `results/vaio-c1msx-unattended-20261212/bt-power-1*`) acpid switched
-  the module on through the SPIC ("SPIC ... at 0x1080 on line 11 (edge); Bluetooth on, as asked", then an SPIC
-  event 0x2f kind 0x05) only after both usbd had enumerated their ports, and neither showed a new device in the
-  20 s after: usbd's OHCI backend has no late enumeration yet (port/vaio-ecm adds it).
+- Whether the Bluetooth module, switched on through the SPIC after usbd has enumerated, arrives on 00:0f.0 port 2
+  (its port; above, "Bluetooth"). On 2026-12-12 (`vaio/bluetooth-power.conf`,
+  `results/vaio-c1msx-unattended-20261212/bt-power-1*`, and later the ecm-bridge kit with hot-plug) acpid logged
+  "SPIC ... at 0x1080 on line 11 (edge); Bluetooth on, as asked" after usbd had enumerated and no new device showed
+  in the frames read; the first run had no late enumeration, and the slider's position then is not known.
 - The TV tuner in the port replicator and the bundled wireless LAN card (this machine has neither).
 
 ## Sources
