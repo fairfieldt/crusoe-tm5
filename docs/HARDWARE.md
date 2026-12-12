@@ -11,6 +11,8 @@ Measured under Windows XP on 2026-12-11:
 - **128 MB fitted, 112 MB visible.** No module in the slot. The Code Morphing Software keeps 0x07000000-0x08000000;
   the CPU reads that range as 0xff. So every RAM budget here is 112 MB, not 240.
 - **CPU:** `GenuineTMx86`, Crusoe TM5800 at 867 MHz, Code Morphing Software 4.3.0-9-197. BIOS Sony/Phoenix R0248E0.
+  Under XP, CPUID leaf 1 reads family 5, model 4, stepping 3 (EAX 0x543) with EDX 0x0080893f: FPU, VME, DE, PSE, TSC,
+  MSR, CX8, SEP, CMOV and MMX; no SSE. Transmeta's leaves run to 0x80860007 (task #2609's capture).
 - **Disk:** Toshiba MK8026GAX, 80 GB, with **no 48-bit LBA** (IDENTIFY word 83 bit 10 clear): every command is
   LBA28. It aborts SET FEATURES for multiword DMA modes; UDMA 5 is its only DMA. Programmed I/O on the M5229 is
   proven byte-exact. A DMA command the controller's bus-master engine wasn't set up to serve wedged the IDE bus
@@ -112,8 +114,10 @@ BARs are whatever the BIOS assigned and differ between siblings: read them from 
 ## Quirks a driver has to know
 
 1. **ALi IDE.** Linux 2.4's `alim15x3` wrote ISA bridge config 0x79 and locked up the C1MV, C1MRX and C1MHP
-   [S9][S10][S8]. `pata_ali` skips it when the north bridge isn't ALi's. A driver here leaves the BIOS's timings
-   alone and never writes the ISA bridge.
+   [S9][S10][S8]. `pata_ali` skips it when the north bridge isn't ALi's. A driver here never writes the ISA bridge.
+   In programmed I/O atad leaves the BIOS's timings alone; only with `%dma=udma` does it set the M5229's FIFO and
+   Ultra DMA timing registers (0x4a, 0x4b, 0x53, 0x54-0x57) as `pata_ali` does for revision C4, never the PIO timings
+   (0x58-0x5b).
 2. **EC and USB legacy emulation.** With ACPI on and no OHCI driver, reading the battery produced spurious
    keystrokes; with USB loaded, `sonypi`'s direct EC reads failed [S6]. Both drivers were using ports 62/66. Take
    both OHCI controllers from the BIOS first (this ends its keyboard emulation), and let one program own the EC.
@@ -169,7 +173,7 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 
 ## Not known for the C1MSX until it runs
 
-- Its BARs and IRQ routing as Dross sees them; whether CPUID family reads 5 or 6.
+- Its BARs and IRQ routing as Dross sees them; what CPUID shows before Dross unhides the BIOS's mask.
 - Which VBE modes the video BIOS offers (VBE 2.0 on siblings; whether 1280x600 is among them is not recorded), and
   the panel's exact timing. The video BIOS couldn't be dumped from XP over telnet (NTVDM's `debug` fails there).
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
