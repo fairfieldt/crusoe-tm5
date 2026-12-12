@@ -92,6 +92,16 @@ Measured under Windows XP on 2026-12-11:
   surface at the end of video memory (0x50f000). The window server drew 1280x600, its first frame 3.7 s after the
   kernel started, and the camera showed the desktop filling the panel edge to edge. The first try, which refused any
   running mode smaller than the table's, kept 800x600 (`radeond-desktop-1`).
+- **The EC's speed** (2026-12-12): in two desktop starts at f7e83c0ea757 one EC transaction missed the shared EC
+  driver's 50 ms limit (SPIC._STA during namespace initialization, which ended acpid's run, and BAT1._STA at 3.4 s).
+  The driver then refused every later transaction on the late answer's unread byte, so 209 battery and adapter reads
+  failed in 74 s and the lid and power button went too. With ff2c8567f37c (the unread byte read away, the status
+  looked at before the deadline, 500 ms a transaction as Linux allows) acpid logged the slow ones: reads of 0x96,
+  0xa4 and 0xa5 took 48.7, 52.4 and 31.8 ms during the start, none after, and nothing failed in the session. Still
+  open: a restarted acpid waits for `bios-usb`, which init sends once. In that session's first minute line 9 was shut
+  once for 1013 ms on acpid's answer, during its start; 13.75 ms (usbd-14) the minute after. atad's "longest shut"
+  (5.8 s) is the gap between disk commands: it answers its last interrupt when it next waits, by design, and line 14
+  is edge-triggered and only its own.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
