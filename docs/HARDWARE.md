@@ -304,7 +304,32 @@ written, and puts each step that could stop the machine on the screen before it 
 1. `vaio/ide-dma-1.conf`, `%dma=once`: the setup and one READ DMA of sector 0 against programmed I/O; then
    programmed I/O.
 2. `vaio/ide-dma-2.conf`, `%dma=reads %dma-proof=131072`: 64 MiB proven both ways, then 64 MiB timed by DMA.
-3. Writes by DMA, only into `D:\dross\data.img`'s own clusters through filedisk, once stage 2 has passed.
+3. `vaio/ide-dma-3-pio.conf`, then `vaio/ide-dma-3.conf` (`%dma=udma %dma-proof=131072 %dma-write-proof=32768`):
+   writes, only into `D:\dross\data.img`'s own clusters. atad's only client is filedisk, which writes only inside the
+   file's clusters (as on the desktop's line); a write's sector address is the same by DMA as in programmed I/O. fsd
+   mounts data.img and file-speed writes a 32 MiB file and then a 64 MiB one through it, each synced, read back,
+   compared and removed. The first 16 MiB written by DMA are each read back in programmed I/O before the request is
+   answered; sectors that read back other than asked end DMA and are written again in programmed I/O. The
+   programmed-I/O run comes first: its file-speed lines are what stage 3's are compared with.
+
+**On the machine** (2026-12-12, kits from port/vaio-era run by the integrator; crops in
+`results/vaio-era-20261212/ide-dma-{0,1}-1-*`): stages 0 and 1 passed, with no freeze and XP back without a hand
+each time (294 s, 287 s).
+
+- Stage 0, after a switch-off and the BIOS's start (`xp.py boot`): PCI command 0x0005 (I/O, bus mastering on),
+  status 0x0290, latency timer already 64, BAR4 0x1401, line 255 pin 1. 0x4a 0x20, 0x4b 0xc1, 0x53 0x81, FIFO 0x54
+  0x09, Ultra DMA 0x56 0x0f: 0x53 and 0x54 differ from what `cmsidediag` read under XP (0x8b, 0x55). The primary
+  engine: command 0x00, status 0xa0 (simplex and drive 0 DMA-capable set), table 0x0009b368; the secondary's all
+  ones. 0x4a bit 0 reads 0: an 80-wire cable as pata_ali reads it. The disk: words 49 0x2f00, 53 0x0007, 63 0x0007,
+  88 0x203f (Ultra DMA 5 set). 64 MiB read from the start in programmed I/O: 7643 ms, 8780 kB/s, the processor 99%
+  busy.
+- Stage 1: the setup wrote 0x4b 0xc1 to 0xc9 (0x4a and 0x53 already as pata_ali wants them) and the master's timing
+  0x54 0x09 to 0x08, 0x56 0x0f kept; sector 0 by DMA matched programmed I/O. Its times, DMA 1206 us and programmed
+  I/O 58431 us, are one sector each, the DMA read right after the programmed one of the same sector: they say how long
+  the disk took to answer, not how fast either moves data, and one pair doesn't say why the first took 58 ms. Then
+  the controller back to programmed I/O, pata_ali's way for an ATA disk (FIFO nibble 0x05, Ultra DMA nibble 0: 0x54
+  0x05, 0x56 0x00, not the BIOS's 0x09 and 0x0f), and 64 MiB in programmed I/O took 7649 ms, 8772 kB/s, 99% busy,
+  against stage 0's 7643 ms under the BIOS's values: no difference that matters to programmed I/O.
 
 DMA becomes the desktop's default only after the stages pass on the machine, and only by the integrator's merge.
 
