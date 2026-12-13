@@ -4,6 +4,24 @@ Survey of 2026-12-11, from the web, then corrected on 2026-12-12 with what anoth
 under Windows XP (section "Our machine", which wins wherever the two disagree). Phase 2 (first boot on the hardware)
 replaces the remaining "sibling" entries with what the machine itself reports.
 
+## Dross support on the physical C1MSX
+
+This table distinguishes measurements on the VAIO from the Linux survey below. A device ID, a QEMU pass
+or an XP driver is not an end-to-end Dross test.
+
+| Subsystem | Verified on this VAIO | Boundary of that result |
+|---|---|---|
+| Boot and internal disk | Resident Dross boots through GRUB from D:; SSH install, trial confirmation and restart work. | The updated per-image app installer also needs a failed-trial rollback test. XP remains the recovery path; no repartitioning. |
+| ALi IDE | Sustained UDMA5 reads matched PIO across 64 MiB, with 0 retries/resets. | PIO is still the deployed default. No physical write-DMA result follows from the read test. |
+| Keyboard and pointing stick | i8042d reports both devices; the installed desktop accepts input. | This does not certify every Japanese/Fn key combination. |
+| Radeon M6 | Native 1280×600 scanout and the hardware pointer, including cursor restart. | An engine copy/fill timing is not an accelerated desktop. GART uploads are unverified. |
+| USB and network | Both OHCI controllers enumerate; AX88179 cable SSH, and CDC-ECM over the Pi with DHCP, DNS and Internet access. | The internal Memory Stick reader enumerates; that alone does not verify a card's contents. |
+| Power and memory | Restart via ACPI and RTC wake; watchdog reset; LongRun boosts on input. Dross sees 112 MiB of 128 MiB fitted. | No native-VLIW execution or access to the 16 MiB CMS reserve is implied. |
+| Motion Eye | Firmware starts; stage 2c identified the SAA7115 and verified mailbox transactions. | Frame capture, colours and Camera/Photobooth reopen on the resident desktop remain to be verified. See [CAMERA.md](CAMERA.md). |
+| Bluetooth | With the slider on, btd powered the CSR controller and completed two classic discovery cycles. | Pairing, encrypted input delivery and reconnecting a real keyboard/mouse are not established. See [btd](../user/btd/README.md). |
+| Audio | audiod identified M5451 rev 02 and YMF753; the codec and service reported ready. | Enumeration is not proof of audible speaker output or a microphone recording. |
+| Other interfaces | PCI inventory includes FireWire, CardBus and the modem. | No end-to-end Dross result here. The replicator, its Ethernet jack/tuner, and bundled WLAN card are not fitted. |
+
 ## Our machine
 
 Measured under Windows XP on 2026-12-11:
@@ -152,7 +170,7 @@ Measured under Windows XP on 2026-12-11:
   15, function 0). Powered at the start, it enumerated 2.1 s after the kernel started: full speed, class e0/01/01,
   interfaces e0/01/01 (HCI), e0/01/01 (SCO) and fe/01/00 (DFU, a CSR BlueCore's). usbd had no driver for it; 0.11 s
   later acpid's SPIC start switched Bluetooth off (its default, `%bluetooth=on` to change), and usbd-0f saw the port
-  drop and removed the device. Driver work is port/vaio-bluetooth.
+  drop and removed the device. Later, the bt-1 kit exercised power and discovery twice: see the support table above.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
@@ -344,7 +362,7 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
  14:       9315          XT-PIC  ide0
 ```
 
-## Not known for the C1MSX until it runs
+## Open firmware and accessory questions
 
 - Its BARs and IRQ routing as Dross sees them; what CPUID shows before Dross unhides the BIOS's mask.
 - Which VBE modes the video BIOS offers beyond what GRUB took from its list (VBE 2.0 on siblings), and the panel's
@@ -354,11 +372,6 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
 - The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
   needs the AML run).
-- Whether the Bluetooth module, switched on through the SPIC after usbd has enumerated, arrives on 00:0f.0 port 2
-  (its port; above, "Bluetooth"). On 2026-12-12 (`vaio/bluetooth-power.conf`,
-  `results/vaio-c1msx-unattended-20261212/bt-power-1*`, and later the ecm-bridge kit with hot-plug) acpid logged
-  "SPIC ... at 0x1080 on line 11 (edge); Bluetooth on, as asked" after usbd had enumerated and no new device showed
-  in the frames read; the first run had no late enumeration, and the slider's position then is not known.
 - The TV tuner in the port replicator and the bundled wireless LAN card (this machine has neither).
 
 ## Sources
