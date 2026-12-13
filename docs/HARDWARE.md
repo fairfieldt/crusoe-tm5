@@ -15,10 +15,11 @@ Measured under Windows XP on 2026-12-11:
   MSR, CX8, SEP, CMOV and MMX; no SSE. Transmeta's leaves run to 0x80860007 (task #2609's capture).
 - **Disk:** Toshiba MK8026GAX, 80 GB, with **no 48-bit LBA** (IDENTIFY word 83 bit 10 clear): every command is
   LBA28. It aborts SET FEATURES for multiword DMA modes; UDMA 5 is its only DMA. Programmed I/O on the M5229 is
-  proven byte-exact. A DMA command the controller's bus-master engine wasn't set up to serve wedged the IDE bus
-  mid-transfer three times (port reads then hang the CPU; only a power cycle recovers). Those attempts ran beside
-  XP's own disk driver, so they don't show that DMA can't work, but a driver must start with programmed I/O and
-  treat DMA as a separate, guarded step.
+  proven byte-exact. Task #2609's DMA attempts from XP kernel drivers ended in two hard freezes (only a power cycle
+  recovered) and one stall that cleared by itself; every one of them set the engine's direction backwards and ran
+  beside XP's own disk driver, and both freezes followed a write to the ISA bridge's 0x79 (section "IDE DMA"). They
+  don't show that DMA can't work, but a driver must start with programmed I/O and treat DMA as a separate, guarded
+  step.
 - **Layout:** MBR partition 1 NTFS (Windows XP Professional SP2, `C:`, bootable) at LBA 63, 0x4A89182 sectors;
   partition 2 an extended partition up to sector 0x950E4C0, holding one logical NTFS volume, `D:` (partition 5 to
   Dross; 40,007,729,152 bytes, empty but for `RECYCLER` and `System Volume Information` before Dross). The user's
@@ -96,6 +97,15 @@ Measured under Windows XP on 2026-12-11:
   surface at the end of video memory (0x50f000). The window server drew 1280x600, its first frame 3.7 s after the
   kernel started, and the camera showed the desktop filling the panel edge to edge. The first try, which refused any
   running mode smaller than the table's, kept 800x600 (`radeond-desktop-1`).
+- **The panel's colours** (read from the same run's log): the BIOS left LVDS_GEN_CNTL 0x083dffa1: LVDS on, panel
+  format bit 0, and frame modulation (bits 4-5) 2, four grey levels, the FRC a panel of 6 bits a channel takes (Linux's
+  `radeon_combios.c` fills those bits from the panel table's setup word at offset 0x39). So the panel shows 18 bits:
+  6 a channel at once, nearer 8 over time through the FRC. radeond reads that and scans out RGB565 (CRTC_PIX_WIDTH 4,
+  port/vaio-pixels16): 5 bits of red and blue, a bit short of the panel, made up over area by the window server's 4x4
+  ordered dither (flat 565 colours, black and white never dither); half the bytes over PCI and in video memory (1.5
+  MB a frame, not 3); and the window server composes at 16 bits, its screen and window copies at half the memory
+  (on vaio-vm with the Terminal open, 2.2 MiB more free; vaio.toml has the census). The first run of that radeond on
+  the machine should log `radeond: the panel shows 18 bits: ...` with the table's setup word beside it.
 - **The EC's speed** (2026-12-12): in two desktop starts at f7e83c0ea757 one EC transaction missed the shared EC
   driver's 50 ms limit (SPIC._STA during namespace initialization, which ended acpid's run, and BAT1._STA at 3.4 s).
   The driver then refused every later transaction on the late answer's unread byte, so 209 battery and adapter reads
@@ -116,11 +126,33 @@ Measured under Windows XP on 2026-12-11:
   the reboot, with no XP: GRUB's command line `restart=cycle dross-boot-slot=boot`, ali-watchdog left the M7101
   stopped (not a trial), boot-update "nothing pending". The vitals at 60 s: 15 MiB free (21 at f7e83, which had no
   filedisk for D:, boot-update, ali-watchdog or the bridge's driver), 76 threads, 34% busy, the CPU at 367 MHz.
+- **IDE DMA reads** (stage 2, `results/vaio-era-20261212/ide-dma-2-1-screen/`, frames 334, 394 and 418).
+  The Toshiba disk on the ALi M5229 read 131072 sectors at Ultra DMA 5 and every byte matched programmed I/O.
+  The separate 64 MiB timed read reached 35.65 MB/s at 36% CPU busy (8.78 MB/s for stage 0 programmed I/O).
+  The survey passed 6/6. At shutdown atad reported 1095 DMA operations, no resets or retries, and bus mastering
+  off. This proves sustained reads, not writes, and is not a measurement of application launch time.
 - **The Raspberry Pi bridge** (same run): a Pi Zero 2 W as a USB CDC-ECM gadget (1d6b:0104) in the AX88179's hub at
   port 1.4. usbd-14 set it up in 45 ms on `ethernet2` beside the AX88179 on `ethernet`; the gadget said 12 Mb/s; netd
   had DHCP 192.168.78.28/24 from the Pi 8.7 s after the kernel started, with its DNS. From the VAIO: the Pi 31 ms
   (4/4), 1.1.1.1 70 ms through the Pi's Wi-Fi, example.com resolved and fetched with wget, the cable to pinkerton
   26 ms at the same time; no bad or dropped frames in the driver's 5 s counts.
+- **The hardware cursor** (2026-12-12, port/vaio-radeon-accel's kit at f2b8f752f, merged a602bebaa; camera frames in
+  `results/vaio-radeon-accel-20261212/cursor-1*`): radeond's cursor shapes in ARGB at the end of video memory showed
+  the arrow at (200,100), the resize arrows cut off at the top-left corner (the hotspot clipping), the arrow at
+  (1000,500), the same arrow still there after radeond's restart and after its crash, and no pointer after the
+  release, in that order, with no black square or jumble (so the image is read in the right mode).
+- **The camera chip** (2026-12-12, port/vaio-camera's stage 1 kit; camera frames in
+  `results/vaio-c1msx-camera-20261212/camera-1*`): the MB86393 at 00:0a.0 (10cf:2011) answered in D0 on line 9, its
+  GPIO read 0xc8e7beba after the reset, and in 70 s on the shared line it raised none of the line's 205 wakes (all
+  other devices'), so a camera driver that answers line 9 doesn't steal or lose anyone's interrupt. Every check
+  passed. Capture is stages 2-4.
+- **Bluetooth** (2026-12-12, the installed desktop after XP with the machine's Bluetooth slider at ON;
+  `results/vaio-c1msx-resident-20261212/kmsg-bt-switch-on.log`): the module (044e:3001) is on **OHCI 00:0f.0 root
+  port 2**, beside the Memory Stick reader on port 1, as XP's registry also says (its root hub's parent is PCI device
+  15, function 0). Powered at the start, it enumerated 2.1 s after the kernel started: full speed, class e0/01/01,
+  interfaces e0/01/01 (HCI), e0/01/01 (SCO) and fe/01/00 (DFU, a CSR BlueCore's). usbd had no driver for it; 0.11 s
+  later acpid's SPIC start switched Bluetooth off (its default, `%bluetooth=on` to change), and usbd-0f saw the port
+  drop and removed the device. Driver work is port/vaio-bluetooth.
 - **OHCI:** XP keeps its descriptors below 1 MiB. Descriptors injected beside XP's driver halted; with Dross owning
   the controller alone this says little, but every field must be a physical address.
 - **PCI** (XP's `Enum\PCI`, IDs and revisions; every function with Sony's subsystem 104d:80ec except the ISA bridge
@@ -186,7 +218,7 @@ The **Evidence** column says which: `C1MSX` (Sony's documents or the owner's dum
 | CPU | Transmeta Crusoe TM5800, 867 MHz; L1 64K+64K, L2 512K | | | `arch/x86/kernel/cpu/transmeta.c`; LongRun: `drivers/cpufreq/longrun.c` | works | C1MSX [S1][S2]; flags sibling [S5] |
 | Host bridge | Transmeta virtual north bridge | 1279:0395 @00:00.0, 1279:0396 @00:00.1, 1279:0397 @00:00.2 | mem e8000000 (1 MB) | none needed | | sibling [S5] |
 | South bridge | ALi M1535+ (says M1533) | 10b9:1533 @00:07.0 | PIRQ router | `arch/x86/pci/irq.c` (ALi router) | **never write config 0x79** (hangs the machine) | sibling [S5][S9] |
-| Hard disk | ALi M5229 IDE rev c4, UDMA100; 40 GB 2.5" disk | 10b9:5229 @00:10.0, prog-if a0 | legacy 1f0/3f6, IRQ 14; bus master I/O 1400 | `drivers/ata/pata_ali.c` | works; 2.4's `alim15x3` hung on the 0x79 write; BIOS leaves bus-master DMA marked off | sibling [S5]; disk C1MSX [S1] |
+| Hard disk | ALi M5229 IDE rev c4, UDMA100; 40 GB 2.5" disk | 10b9:5229 @00:10.0, prog-if a0 | legacy 1f0/3f6, IRQ 14; bus master I/O 1400 | `drivers/ata/pata_ali.c` | works; 2.4's `alim15x3` hung on the 0x79 write; the C1MRX ran UDMA(100) without it [S10] | sibling [S5]; disk C1MSX [S1] |
 | USB | two ALi M5237 OHCI (USB 1.1), two ports each | 10b9:5237 rev 03 @00:0f.0 and @00:14.0 | mem e8103000 and **000e0000**; IRQ 9 | `drivers/usb/host/ohci-pci.c` (+ BIOS handoff in `pci-quirks.c`) | works; take both from the BIOS early | sibling [S5][S6]; one port on the body and one on the replicator C1MSX [S1] |
 | Video | ATI Mobility Radeon M6 LY (RV100), PCI, 8 MB | 1002:4c59 @00:0c.0 | FB f0000000 (128 MB BAR), I/O 2800, MMIO e8110000 (64K), IRQ 9 | `drivers/video/fbdev/aty/radeon_base.c`; DRM `drivers/gpu/drm/radeon` | works; reports 0 MB of video memory (assume 8); DDC fails, panel comes from the video BIOS table; needs re-POST after S3 | sibling [S5][S8]; "MOBILITY RADEON-M, 8 MB" C1MSX [S1] |
 | Panel | 8.9" 1280x600 TFT | | | timing from the video BIOS panel table | no published modeline | C1MSX [S1]; sibling [S22] |
@@ -211,9 +243,9 @@ BARs are whatever the BIOS assigned and differ between siblings: read them from 
 
 1. **ALi IDE.** Linux 2.4's `alim15x3` wrote ISA bridge config 0x79 and locked up the C1MV, C1MRX and C1MHP
    [S9][S10][S8]. `pata_ali` skips it when the north bridge isn't ALi's. A driver here never writes the ISA bridge.
-   In programmed I/O atad leaves the BIOS's timings alone; only with `%dma=udma` does it set the M5229's FIFO and
-   Ultra DMA timing registers (0x4a, 0x4b, 0x53, 0x54-0x57) as `pata_ali` does for revision C4, never the PIO timings
-   (0x58-0x5b).
+   In programmed I/O atad leaves the BIOS's timings alone; only with `%dma=once`, `reads` or `udma` does it set the
+   M5229's FIFO and Ultra DMA timing registers (0x4a, 0x4b, 0x53, 0x54-0x57) as `pata_ali` does for revision C4,
+   never the PIO timings (0x58-0x5b). Section "IDE DMA" has the rest.
 2. **EC and USB legacy emulation.** With ACPI on and no OHCI driver, reading the battery produced spurious
    keystrokes; with USB loaded, `sonypi`'s direct EC reads failed [S6]. Both drivers were using ports 62/66. Take
    both OHCI controllers from the BIOS first (this ends its keyboard emulation), and let one program own the EC.
@@ -234,6 +266,50 @@ BARs are whatever the BIOS assigned and differ between siblings: read them from 
    Dross's driver for it (`user/mb86393`) are in `vaio/CAMERA.md`.
 8. **Suspend.** ACPI offers S3, S4 and S5 [S12]. S3 resume worked on Linux 2.6.10 apart from the Radeon re-POST
    [S8] and failed on FreeBSD [S15].
+
+## IDE DMA
+
+**What was tried before** (task #2609, 2026-12-12): Windows XP kernel drivers (`hardware/dumptools/` in the
+transmeta-exploration project), each started while XP's own IDE driver owned the channel, spinning with interrupts
+off, with no watchdog armed.
+
+- `cmside2`: one READ and one WRITE DMA. The read came back zeros; the machine stopped answering and was back a minute
+  or two later with no power cycle: a stall.
+- `cmsidediag` (tests E1-E16, reads only) ran to its end. Under XP: PCI command and status 0x02900005, bus-master
+  ports at 0x1400 with status 0x00 (neither "DMA capable" bit set), the secondary channel's engine all ones; config
+  0x4a 0x20, 0x4b 0xc1, 0x53 0x8b, FIFO 0x54 0x55 (programmed I/O), Ultra DMA 0x56 0x0f (mode 5); IDENTIFY word 88
+  0x203f (Ultra DMA 5 set). Its DMA reads moved nothing or ended with status 0xd1 (BSY DRDY DSC ERR as Status: the
+  disk still busy, likely). E16 read the ISA bridge's 0x79 as 0x80, set bit 1, and read back 0xff.
+- `cmsdiga2` (the same with gated reads, E17 and E18): hard freeze, no log.
+- `cmsmin1`: 0x79 |= 0x02, then one 512-byte READ DMA: hard freeze.
+
+What they got wrong, from their sources: Bus Master Command bit 3 backwards in every command (0x01 for a disk read;
+bit 3 set means the engine writes memory, which a disk read needs: SFF-8038i section 2.1, and libata's
+`if (!rw) dmactl |= ATA_DMA_WR`); Start set before the ATA command everywhere but E15 (the specification and libata
+start the engine after it); the FIFO left at programmed I/O under Ultra DMA timing; 0x79 written in the same run
+before both hard freezes (the write that hung 2.4 on the C1MV [S9], and which `pata_ali` makes only beside ALi's own
+north bridge); and XP's driver on the same channel throughout. "Revision 0xa0" in that session's notes is the
+programming interface byte; the chip is revision c4. No log shows which access hung. The C1MRX, with this machine's
+Transmeta north bridge (1279:0395) and an M5229 at c4, ran its disk at UDMA(100) under 2.4 once the 0x79 write was
+taken out [S10].
+
+**atad's way, a stage at a time** (user/atad/src/main.rs, `%dma`): the setup is `pata_ali`'s for revision C4 beside
+a north bridge that isn't ALi's (0x4a |= 0x20, 0x4b |= 0x09, 0x53 |= 0x01, the primary engine's simplex bit cleared,
+the cable read from 0x4a, FIFO 0x08 and Ultra DMA timing per disk, the controller before SET FEATURES, a latency
+timer below 16 raised to 64 as `pci_set_master` does), never the ISA bridge; each command goes table, direction with Start clear, ATA command, Start, and only the engine is read until it
+latches the interrupt or the command's 30 s are up, as libata does; and before any request goes by DMA each disk's
+first sectors are read both ways and must match byte for byte, or DMA ends for the run. Each kit runs without USB
+drivers (so a watchdog restart after a hang doesn't stop at "0211"), with the M7101 watchdog armed and the disk never
+written, and puts each step that could stop the machine on the screen before it takes it:
+
+0. `vaio/ide-dma-0.conf`, `%dma=survey`: the controller's configuration and the engine's registers read, what the
+   setup would write said, nothing written; 64 MiB timed in programmed I/O with the processor's busy share.
+1. `vaio/ide-dma-1.conf`, `%dma=once`: the setup and one READ DMA of sector 0 against programmed I/O; then
+   programmed I/O.
+2. `vaio/ide-dma-2.conf`, `%dma=reads %dma-proof=131072`: 64 MiB proven both ways, then 64 MiB timed by DMA.
+3. Writes by DMA, only into `D:\dross\data.img`'s own clusters through filedisk, once stage 2 has passed.
+
+DMA becomes the desktop's default only after the stages pass on the machine, and only by the integrator's merge.
 
 ## Reference boot log (C1MHP, Linux 2.4.20-pre10) [S5]
 
@@ -278,11 +354,11 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
 - The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
   needs the AML run).
-- Which OHCI port the Bluetooth module is on. The Memory Stick reader (054c:0069) is on 00:0f.0, alone there. On
-  2026-12-12 (`vaio/bluetooth-power.conf`, `results/vaio-c1msx-unattended-20261212/bt-power-1*`) acpid switched
-  the module on through the SPIC ("SPIC ... at 0x1080 on line 11 (edge); Bluetooth on, as asked", then an SPIC
-  event 0x2f kind 0x05) only after both usbd had enumerated their ports, and neither showed a new device in the
-  20 s after: usbd's OHCI backend has no late enumeration yet (port/vaio-ecm adds it).
+- Whether the Bluetooth module, switched on through the SPIC after usbd has enumerated, arrives on 00:0f.0 port 2
+  (its port; above, "Bluetooth"). On 2026-12-12 (`vaio/bluetooth-power.conf`,
+  `results/vaio-c1msx-unattended-20261212/bt-power-1*`, and later the ecm-bridge kit with hot-plug) acpid logged
+  "SPIC ... at 0x1080 on line 11 (edge); Bluetooth on, as asked" after usbd had enumerated and no new device showed
+  in the frames read; the first run had no late enumeration, and the slider's position then is not known.
 - The TV tuner in the port replicator and the bundled wireless LAN card (this machine has neither).
 
 ## Sources
