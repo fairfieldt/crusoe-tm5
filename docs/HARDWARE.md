@@ -11,13 +11,13 @@ or an XP driver is not an end-to-end Dross test.
 
 | Subsystem | Verified on this VAIO | Boundary of that result |
 |---|---|---|
-| Boot and internal disk | Resident Dross boots through GRUB from D:; SSH install, trial confirmation and restart work. | The updated per-image app installer also needs a failed-trial rollback test. XP remains the recovery path; no repartitioning. |
+| Boot and internal disk | Resident Dross boots through GRUB from D:; SSH install, trial confirmation and restart work. | Build `7d54815ee` installed its 19 app entries and confirmed on hardware, Terminal ready 57 s after restart. Both failed-trial rollback paths were tested in QEMU. XP remains the recovery path; no repartitioning. |
 | ALi IDE | Sustained UDMA5 reads matched PIO across 64 MiB, with 0 retries/resets. | PIO is still the deployed default. No physical write-DMA result follows from the read test. |
 | Keyboard and pointing stick | i8042d reports both devices; the installed desktop accepts input. | This does not certify every Japanese/Fn key combination. |
 | Radeon M6 | Native 1280×600 scanout and the hardware pointer, including cursor restart. | An engine copy/fill timing is not an accelerated desktop. GART uploads are unverified. |
 | USB and network | Both OHCI controllers enumerate; AX88179 cable SSH, and CDC-ECM over the Pi with DHCP, DNS and Internet access. | The internal Memory Stick reader enumerates; that alone does not verify a card's contents. |
 | Power and memory | Restart via ACPI and RTC wake; watchdog reset; LongRun boosts on input. Dross sees 112 MiB of 128 MiB fitted. | No native-VLIW execution or access to the 16 MiB CMS reserve is implied. |
-| Motion Eye | Firmware starts; stage 2c identified the SAA7115 and verified mailbox transactions. | Frame capture, colours and Camera/Photobooth reopen on the resident desktop remain to be verified. See [CAMERA.md](CAMERA.md). |
+| Motion Eye | Camera captured 320×240; after a driver restart Photobooth captured 640×480. Both apps reported 4.1 fps shown. | Colour fidelity, saved strips, and preview performance still need testing. See [CAMERA.md](CAMERA.md). |
 | Bluetooth | With the slider on, btd powered the CSR controller and completed two classic discovery cycles. | Pairing, encrypted input delivery and reconnecting a real keyboard/mouse are not established. See [btd](../user/btd/README.md). |
 | Audio | audiod identified M5451 rev 02 and YMF753; the codec and service reported ready. | Enumeration is not proof of audible speaker output or a microphone recording. |
 | Other interfaces | PCI inventory includes FireWire, CardBus and the modem. | No end-to-end Dross result here. The replicator, its Ethernet jack/tuner, and bundled WLAN card are not fitted. |
@@ -149,6 +149,11 @@ Measured under Windows XP on 2026-12-11:
   The separate 64 MiB timed read reached 35.65 MB/s at 36% CPU busy (8.78 MB/s for stage 0 programmed I/O).
   The survey passed 6/6. At shutdown atad reported 1095 DMA operations, no resets or retries, and bus mastering
   off. This proves sustained reads, not writes, and is not a measurement of application launch time.
+- **Physical desktop response** (same `7d54815ee` desktop; `results/vaio-c1msx-takeover-20261212/physical-perf-7d54815ee-1`).
+  10900 trace records, none lost. Injected-key to estimated last damaged scanline p95 24.34 ms; scroll 18.73 ms;
+  drag 57.89 ms; pointer to hardware-cursor update 0.32 ms. Scanline timing is an estimate, not a light sensor
+  measurement. Idle free memory 48552 KiB; idle CPU busy 9.2%; warm Terminal first frame 1.43 s.
+  Drag, idle and warm launch missed the 33 ms, 5% and 0.5 s goals respectively.
 - **IDE writes, physical scratch test** (`results/vaio-c1msx-takeover-20261212/`, `scratch-pio-1-screen`
   frames 366, 456, 486 and 510; `scratch-dma-1-screen` frames 340, 696, 948 and 1092).
   On a separate 192 MiB ext4 image on D:, programmed I/O wrote and synced 64 MiB in 9.704 s and
