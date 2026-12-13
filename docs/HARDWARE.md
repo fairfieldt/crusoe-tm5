@@ -17,7 +17,7 @@ or an XP driver is not an end-to-end Dross test.
 | Radeon M6 | Native 1280×600 scanout and the hardware pointer, including cursor restart. | VRAM acceleration reduced window-drag p95 by 34–37%. No GART uploads. |
 | USB and network | Both OHCI controllers enumerate; AX88179 cable SSH, and CDC-ECM over the Pi with DHCP, DNS and Internet access. | The internal Memory Stick reader enumerates; that alone does not verify a card's contents. |
 | Power and memory | Restart via ACPI and RTC wake; watchdog reset; LongRun boosts on input. Dross sees 112 MiB of 128 MiB fitted. | No native-VLIW execution or access to the 16 MiB CMS reserve is implied. |
-| Motion Eye | Camera captured 320×240; after a driver restart Photobooth captured 640×480. Both apps reported 4.1 fps shown. | Colour fidelity, saved strips, and preview performance still need testing. See [CAMERA.md](CAMERA.md). |
+| Motion Eye | Camera captured 320×240; after a driver restart Photobooth captured 640×480. On `49060bcb6` the apps reported 10.5 and 11.3 fps respectively. | Colour fidelity and saved strips still need testing. See [CAMERA.md](CAMERA.md). |
 | Bluetooth | With the slider on, btd powered the CSR controller and completed two classic discovery cycles. | Classic keyboard pairing, encrypted input and reconnect passed with a simulated peer only. See [btd](../user/btd/README.md). |
 | Audio | audiod identified M5451 rev 02 and YMF753; the codec and service reported ready. | Enumeration is not proof of audible speaker output or a microphone recording. |
 | Other interfaces | PCI inventory includes FireWire, CardBus and the modem. | No end-to-end Dross result here. The replicator, its Ethernet jack/tuner, and bundled WLAN card are not fitted. |
@@ -187,6 +187,16 @@ Measured under Windows XP on 2026-12-11:
   On every atad start the driver checks reads again before exposing the disk, and checks the first 16 MiB
   of actual writes. A read proof failure blocks publication; a write mismatch ends DMA and requires verified
   PIO repair. The driver never writes a pattern to a user file to qualify DMA.
+- **Resident disk acceptance** (`49060bcb6`, `results/vaio-dma-20261213/`). The installed desktop, with no
+  scratch benchmark or dependency on the test file, confirmed 63 s from restart. On the normal `/disk`
+  filesystem both 32 and 64 MiB files matched host SHA-256 after sync (`resident-fs-roundtrip.log`).
+  The Toshiba's first 32826 sectors written by DMA matched independent PIO readback. After `sync` and
+  `initctl restart atad`, the old driver reported flushed, parked, quiet, bus mastering off, memory
+  returned, 8349 DMA commands and zero retries or resets. The new driver verified 64 MiB again. Neither
+  filedisk nor fsd restarted. A fresh 256 KiB file synced and read back unchanged (`driver-restart.log`).
+  `python3 vaio/perf/perf.py run --target vaio --slow 3 --scenarios idle,typing,output,scroll,clear,drag,pointer,launcher,apps
+  --apps terminal,notepad,settings` recorded 11251 events, none lost. Over 90 s idle CPU was 6.6%
+  vs 9.7% at `ced3194be`; this comparison includes both disk and Terminal changes.
 - **The Raspberry Pi bridge** (same run): a Pi Zero 2 W as a USB CDC-ECM gadget (1d6b:0104) in the AX88179's hub at
   port 1.4. usbd-14 set it up in 45 ms on `ethernet2` beside the AX88179 on `ethernet`; the gadget said 12 Mb/s; netd
   had DHCP 192.168.78.28/24 from the Pi 8.7 s after the kernel started, with its DNS. From the VAIO: the Pi 31 ms
