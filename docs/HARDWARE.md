@@ -126,6 +126,11 @@ Measured under Windows XP on 2026-12-11:
   the reboot, with no XP: GRUB's command line `restart=cycle dross-boot-slot=boot`, ali-watchdog left the M7101
   stopped (not a trial), boot-update "nothing pending". The vitals at 60 s: 15 MiB free (21 at f7e83, which had no
   filedisk for D:, boot-update, ali-watchdog or the bridge's driver), 76 threads, 34% busy, the CPU at 367 MHz.
+- **IDE DMA reads** (stage 2, `results/vaio-era-20261212/ide-dma-2-1-screen/`, frames 334, 394 and 418).
+  The Toshiba disk on the ALi M5229 read 131072 sectors at Ultra DMA 5 and every byte matched programmed I/O.
+  The separate 64 MiB timed read reached 35.65 MB/s at 36% CPU busy (8.78 MB/s for stage 0 programmed I/O).
+  The survey passed 6/6. At shutdown atad reported 1095 DMA operations, no resets or retries, and bus mastering
+  off. This proves sustained reads, not writes, and is not a measurement of application launch time.
 - **The Raspberry Pi bridge** (same run): a Pi Zero 2 W as a USB CDC-ECM gadget (1d6b:0104) in the AX88179's hub at
   port 1.4. usbd-14 set it up in 45 ms on `ethernet2` beside the AX88179 on `ethernet`; the gadget said 12 Mb/s; netd
   had DHCP 192.168.78.28/24 from the Pi 8.7 s after the kernel started, with its DNS. From the VAIO: the Pi 31 ms
