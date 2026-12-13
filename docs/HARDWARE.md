@@ -12,7 +12,7 @@ or an XP driver is not an end-to-end Dross test.
 | Subsystem | Verified on this VAIO | Boundary of that result |
 |---|---|---|
 | Boot and internal disk | Resident Dross boots through GRUB from D:; SSH install, trial confirmation and restart work. | Build `7d54815ee` installed its 19 app entries and confirmed on hardware, Terminal ready 57 s after restart. Both failed-trial rollback paths were tested in QEMU. XP remains the recovery path; no repartitioning. |
-| ALi IDE | Sustained UDMA5 reads matched PIO across 64 MiB, with 0 retries/resets. | PIO is still the deployed default. No physical write-DMA result follows from the read test. |
+| ALi IDE | Sustained UDMA5 reads matched PIO across 64 MiB, with 0 retries/resets. | Resident UDMA5 reads and writes. First 16 MiB written checked against PIO; 96 MiB scratch test passed. |
 | Keyboard and pointing stick | i8042d reports both devices; the installed desktop accepts input. | This does not certify every Japanese/Fn key combination. |
 | Radeon M6 | Native 1280×600 scanout and the hardware pointer, including cursor restart. | VRAM acceleration reduced window-drag p95 by 34–37%. No GART uploads. |
 | USB and network | Both OHCI controllers enumerate; AX88179 cable SSH, and CDC-ECM over the Pi with DHCP, DNS and Internet access. | The internal Memory Stick reader enumerates; that alone does not verify a card's contents. |
@@ -171,10 +171,22 @@ Measured under Windows XP on 2026-12-11:
   On a separate 192 MiB ext4 image on D:, programmed I/O wrote and synced 64 MiB in 9.704 s and
   read and compared every byte in 12.621 s, both at 99% CPU busy. The 32 MiB check also passed;
   both files were removed, the filesystem unmounted cleanly and XP's resident data file was unchanged.
-  The DMA write trial did **not** reach a write. While atad was qualifying reads against PIO, filedisk
+  The first DMA write trial did **not** reach a write. While atad was qualifying reads against PIO, filedisk
   timed out waiting for RESET and the filesystem never mounted. The 515 DMA operations accounted for all
   131072 read sectors. No timed files were written; at shutdown the drive was flushed, parked and quiet,
-  with no resets or resends and bus mastering off. Keep the resident desktop on PIO.
+  with no resets or resends and bus mastering off.
+- **IDE DMA writes and resident startup** (`results/vaio-dma-20261213/qual-desktop.log`, `b2382b2d4`).
+  After the delayed provider fix, the physical ALi M5229 and Toshiba MK8026GAX proved 131072 sectors
+  by matching each DMA read against PIO. The first 32768 sectors written by DMA were read back in PIO
+  before acknowledging each command. The writes alone took 832807 µs and the separate PIO check
+  3066576 µs. Before serving the desktop, filedisk wrote, flushed and checked a disposable NTFS file on
+  D: with guards at each end. 32 MiB: 5792806 µs write including the PIO check, 1806182 µs full compare.
+  64 MiB: 4684737 µs write, 3587842 µs full compare. These are not ext4 file-speed timings. The guarded
+  benchmark exists only on `measure/vaio-dma-disposable`; see `test/vaio-dma-qualified-ntfs` for its
+  synthetic disk regression tests. The desktop enables the same atad mode with only its normal clients.
+  On every atad start the driver checks reads again before exposing the disk, and checks the first 16 MiB
+  of actual writes. A read proof failure blocks publication; a write mismatch ends DMA and requires verified
+  PIO repair. The driver never writes a pattern to a user file to qualify DMA.
 - **The Raspberry Pi bridge** (same run): a Pi Zero 2 W as a USB CDC-ECM gadget (1d6b:0104) in the AX88179's hub at
   port 1.4. usbd-14 set it up in 45 ms on `ethernet2` beside the AX88179 on `ethernet`; the gadget said 12 Mb/s; netd
   had DHCP 192.168.78.28/24 from the Pi 8.7 s after the kernel started, with its DNS. From the VAIO: the Pi 31 ms
@@ -353,7 +365,7 @@ a north bridge that isn't ALi's (0x4a |= 0x20, 0x4b |= 0x09, 0x53 |= 0x01, the p
 the cable read from 0x4a, FIFO 0x08 and Ultra DMA timing per disk, the controller before SET FEATURES, a latency
 timer below 16 raised to 64 as `pci_set_master` does), never the ISA bridge; each command goes table, direction with Start clear, ATA command, Start, and only the engine is read until it
 latches the interrupt or the command's 30 s are up, as libata does; and before any request goes by DMA each disk's
-first sectors are read both ways and must match byte for byte, or DMA ends for the run. Each kit runs without USB
+first sectors are read both ways and must match byte for byte, or DMA ends for the run. The first three kits (stages 0–2) run without USB
 drivers (so a watchdog restart after a hang doesn't stop at "0211"), with the M7101 watchdog armed and the disk never
 written, and puts each step that could stop the machine on the screen before it takes it:
 
