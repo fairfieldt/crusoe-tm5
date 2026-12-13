@@ -136,6 +136,26 @@ Measured under Windows XP on 2026-12-11:
   once for 1013 ms on acpid's answer, during its start; 13.75 ms (usbd-14) the minute after. atad's "longest shut"
   (5.8 s) is the gap between disk commands: it answers its last interrupt when it next waits, by design, and line 14
   is edge-triggered and only its own.
+- **Battery and AC.** Once the USB drivers own both controllers, the EC's `_REG` sets `ECOK`. `BAT1` and `ACAD` then
+  read through the EC rather than the BIOS's SMI mailbox: EC 0x81 bit 0 is pack present, bit 2 adapter online.
+  `BAT1._BIF` reports mWh, not mAh. `_BST` turns signed EC current into rate magnitude in mW and preserves the unknown
+  rate (0xffff becomes 0xffffffff). Charge percentage is remaining / last full; powerd's signed mA comes from rate
+  and measured voltage, negative if discharging. In the operator's 20261213T054940Z boot, the first batch took
+  298 ms and reported 100%, 12525 mV, 7 mA, online and charging. This is a reading from the machine, not a
+  calibration or evidence of an AC disconnect.
+
+  acpid formerly made each poll a new timed reading but changed its generation only on Notify. Two different
+  readings of that generation are invalid to powerd, which retires the source until restarted. With `5843fd8ba`,
+  each new AML batch gets its own generation; replies for five seconds can reuse the original batch unchanged.
+  AC or battery Notify expires it sooner. A steady pack does not need an interrupt to stay fresh. From the
+  ordinary shell, `cat /dev/kmsg | grep 'powerd: ACPI sample'` follows the validated samples (one per minute;
+  stop with Ctrl-C). Compare `started_ns` and `generation`, not just percentage. A field is known only if its
+  bit is set in `valid`; `flags` bit 10 is adapter online and bit 8 system charging.
+
+  `cargo test -p acpi-runtime --test vaio_c1msx` exercises these methods and `_Q50`/`_Q51` on this DSDT with
+  modelled EC values. A timeout reading EC 0x81 during the battery's `_STA` makes uACPI omit the device in that
+  discovery pass; a later pass finds it. acpid retries missing battery/adapter discovery on this Sony. The ordinary
+  vaio-vm graph can check service restart and absence of fabricated measurements, not battery readings.
 - **Dross resident on D:** (2026-12-12, build 42c9fa4e2ba9; logs in
   `results/vaio-c1msx-resident-20261212/`). `vaio/xp.py resident` from XP laid out `D:\dross\boot.img` and
   `data.img` (boot.img in 2 pieces on the disk, which filedisk serves) and made GRUB's default Dross from D:; after
@@ -454,8 +474,8 @@ flags           : fpu vme de pse tsc msr cx8 sep cmov mmx longrun lrti
   in 32-bit colour: the loader's framebuffer is the middle 800 columns of the panel. radeond now sets the full width
   (above, "The panel"). The video BIOS couldn't be dumped from XP over telnet (NTVDM's `debug` fails there).
 - INT 13h extensions, PXE on this model, and USB boot beyond Sony's floppy drive.
-- The battery's methods and the SPIC's resources as the DSDT's methods return them (the tables are in hand; this
-  needs the AML run).
+- Changes to battery readings and the tray during a physical AC disconnect/reconnect. See “Battery and AC” above
+  for the measured startup reading and interpreted DSDT tests.
 - The TV tuner in the port replicator and the bundled wireless LAN card (this machine has neither).
 
 ## Sources
