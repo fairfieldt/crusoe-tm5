@@ -14,11 +14,11 @@ or an XP driver is not an end-to-end Dross test.
 | Boot and internal disk | Resident Dross boots through GRUB from D:; SSH install, trial confirmation and restart work. | Build `7d54815ee` installed its 19 app entries and confirmed on hardware, Terminal ready 57 s after restart. Both failed-trial rollback paths were tested in QEMU. XP remains the recovery path; no repartitioning. |
 | ALi IDE | Sustained UDMA5 reads matched PIO across 64 MiB, with 0 retries/resets. | PIO is still the deployed default. No physical write-DMA result follows from the read test. |
 | Keyboard and pointing stick | i8042d reports both devices; the installed desktop accepts input. | This does not certify every Japanese/Fn key combination. |
-| Radeon M6 | Native 1280×600 scanout and the hardware pointer, including cursor restart. | An engine copy/fill timing is not an accelerated desktop. GART uploads are unverified. |
+| Radeon M6 | Native 1280×600 scanout and the hardware pointer, including cursor restart. | VRAM acceleration reduced window-drag p95 by 34–37%. No GART uploads. |
 | USB and network | Both OHCI controllers enumerate; AX88179 cable SSH, and CDC-ECM over the Pi with DHCP, DNS and Internet access. | The internal Memory Stick reader enumerates; that alone does not verify a card's contents. |
 | Power and memory | Restart via ACPI and RTC wake; watchdog reset; LongRun boosts on input. Dross sees 112 MiB of 128 MiB fitted. | No native-VLIW execution or access to the 16 MiB CMS reserve is implied. |
 | Motion Eye | Camera captured 320×240; after a driver restart Photobooth captured 640×480. Both apps reported 4.1 fps shown. | Colour fidelity, saved strips, and preview performance still need testing. See [CAMERA.md](CAMERA.md). |
-| Bluetooth | With the slider on, btd powered the CSR controller and completed two classic discovery cycles. | Pairing, encrypted input delivery and reconnecting a real keyboard/mouse are not established. See [btd](../user/btd/README.md). |
+| Bluetooth | With the slider on, btd powered the CSR controller and completed two classic discovery cycles. | Classic keyboard pairing, encrypted input and reconnect passed with a simulated peer only. See [btd](../user/btd/README.md). |
 | Audio | audiod identified M5451 rev 02 and YMF753; the codec and service reported ready. | Enumeration is not proof of audible speaker output or a microphone recording. |
 | Other interfaces | PCI inventory includes FireWire, CardBus and the modem. | No end-to-end Dross result here. The replicator, its Ethernet jack/tuner, and bundled WLAN card are not fitted. |
 
@@ -154,6 +154,18 @@ Measured under Windows XP on 2026-12-11:
   drag 57.89 ms; pointer to hardware-cursor update 0.32 ms. Scanline timing is an estimate, not a light sensor
   measurement. Idle free memory 48552 KiB; idle CPU busy 9.2%; warm Terminal first frame 1.43 s.
   Drag, idle and warm launch missed the 33 ms, 5% and 0.5 s goals respectively.
+- **Radeon M6 desktop acceleration** (`results/vaio-c1msx-takeover-20261212/render-abba-1/physical-radeon.md`).
+  Four fresh starts on the physical machine, control `f3df25653` / engine `cfc9eba2e` / engine / control.
+  Same binaries with just the session's VRAM engine grant changed. `python3 vaio/perf/perf.py run --target vaio
+  --slow 3 --scenarios typing,drag,pointer,launcher` measured drag p95 58.56 / 36.91 / 37.47 / 56.79 ms;
+  missed refreshes 97 / 55 / 56 / 105. CPU busy during drag fell from 57.6–58.7% to 48.2–48.4%.
+  Typing did not improve. Both accelerated samples still missed the 33 ms drag goal.
+- **Shell launch wakeup** (`results/vaio-c1msx-takeover-20261212/physical-launch-1`). On one boot of
+  `7d54815ee`, run `python3 vaio/perf/perf.py run --target vaio --slow 3 --scenarios apps --apps
+  terminal,notepad,settings,terminal,terminal` before and after shipping the launcher from `6db123e30`
+  through `desktop/tools/ship.py`. Service run 2 was verified shipped. Median warm first frame for Terminal
+  (three launches each) fell from 1348.8 to 482.1 ms. Single warm samples: Notepad 1891.0 → 933.7 ms,
+  Settings 2230.8 → 1344.2 ms. No cold-start comparison: both runs shared a boot and its caches.
 - **IDE writes, physical scratch test** (`results/vaio-c1msx-takeover-20261212/`, `scratch-pio-1-screen`
   frames 366, 456, 486 and 510; `scratch-dma-1-screen` frames 340, 696, 948 and 1092).
   On a separate 192 MiB ext4 image on D:, programmed I/O wrote and synced 64 MiB in 9.704 s and
