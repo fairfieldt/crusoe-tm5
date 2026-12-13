@@ -145,7 +145,7 @@ Measured under Windows XP on 2026-12-11:
   `results/vaio-c1msx-camera-20261212/camera-1*`): the MB86393 at 00:0a.0 (10cf:2011) answered in D0 on line 9, its
   GPIO read 0xc8e7beba after the reset, and in 70 s on the shared line it raised none of the line's 205 wakes (all
   other devices'), so a camera driver that answers line 9 doesn't steal or lose anyone's interrupt. Every check
-  passed. Capture is stages 2-4.
+  passed. Stage 2c then measured the read-to-acquire mailbox and identified the SAA7115. Capture is stages 3–4.
 - **Bluetooth** (2026-12-12, the installed desktop after XP with the machine's Bluetooth slider at ON;
   `results/vaio-c1msx-resident-20261212/kmsg-bt-switch-on.log`): the module (044e:3001) is on **OHCI 00:0f.0 root
   port 2**, beside the Memory Stick reader on port 1, as XP's registry also says (its root hub's parent is PCI device
