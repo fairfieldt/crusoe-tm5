@@ -149,6 +149,15 @@ Measured under Windows XP on 2026-12-11:
   The separate 64 MiB timed read reached 35.65 MB/s at 36% CPU busy (8.78 MB/s for stage 0 programmed I/O).
   The survey passed 6/6. At shutdown atad reported 1095 DMA operations, no resets or retries, and bus mastering
   off. This proves sustained reads, not writes, and is not a measurement of application launch time.
+- **IDE writes, physical scratch test** (`results/vaio-c1msx-takeover-20261212/`, `scratch-pio-1-screen`
+  frames 366, 456, 486 and 510; `scratch-dma-1-screen` frames 340, 696, 948 and 1092).
+  On a separate 192 MiB ext4 image on D:, programmed I/O wrote and synced 64 MiB in 9.704 s and
+  read and compared every byte in 12.621 s, both at 99% CPU busy. The 32 MiB check also passed;
+  both files were removed, the filesystem unmounted cleanly and XP's resident data file was unchanged.
+  The DMA write trial did **not** reach a write. While atad was qualifying reads against PIO, filedisk
+  timed out waiting for RESET and the filesystem never mounted. The 515 DMA operations accounted for all
+  131072 read sectors. No timed files were written; at shutdown the drive was flushed, parked and quiet,
+  with no resets or resends and bus mastering off. Keep the resident desktop on PIO.
 - **The Raspberry Pi bridge** (same run): a Pi Zero 2 W as a USB CDC-ECM gadget (1d6b:0104) in the AX88179's hub at
   port 1.4. usbd-14 set it up in 45 ms on `ethernet2` beside the AX88179 on `ethernet`; the gadget said 12 Mb/s; netd
   had DHCP 192.168.78.28/24 from the Pi 8.7 s after the kernel started, with its DNS. From the VAIO: the Pi 31 ms
