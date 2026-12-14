@@ -373,6 +373,41 @@ previous image, and boot-update restored that image as current. Its exact boot S
 afterward. This proves the preflight and Dross boot-slot rollback path, not the processor's separate CMS recovery
 selection path.
 
+### 10. Recovery selector and first-write engine
+
+The reset area is a set of relocated fragments, not one linear image. With those relocations corrected, the loader
+chain is visible statically. Native `0x52240` copies the 32-byte footer at flash `0x7ffd0` to `0x52740`. The first
+envelope load at `0x52520..0x52570` uses footer `+0x14`, value `0xfffc0000`, which identifies the normal allocation.
+If that loader reports failure, `0x525b0..0x525c0` sets `r30=1` and `0x525e0..0x525f0` retries the same loader with
+footer `+0x18`, value `0xfff90000`, which identifies recovery. Before CMS handoff, `0x526f0..0x52730` copies `r30`
+into bit 2 of the working RAM copy of OEM `+0x438`. CMS then reflects that value into the documented CPUID recovery
+bit. This establishes normal-first, recovery-second selection for an envelope-load failure. It does not yet prove
+fallback after a valid CMS starts and later hangs.
+
+A read-only live trial checked the only later-chip recovery-status MSRs that documentation suggested. On this TM5800,
+both reads of `0x80868074` and both reads of `0x80868075` faulted; the documented CPUID recovery bit read zero. The
+retained report is `recovery-info-trial-20261214/transmeta-recovery-info-20261214.txt`, SHA-256
+`ca6fa75933a527c62dbd9236071fe7f2bcf739876fa50cb1f7f6197cc5ec99ec`. The trial issued no MSR writes, PCI writes,
+flash commands, ROM-window writes, or mode-EEPROM writes. The watchdog again restored the exact stock boot image.
+This rules out those Efficeon-era status MSRs as a TM5800 recovery control; it does not supply a software force-
+recovery mechanism.
+
+`dross/user/pcid/src/transmeta_flash.rs` now models the first physical transaction offline. Its public operation can
+address only logical sector `0x0c` through bank 1 offset `0x40000`; recovery, boot, OEM, BIOS, and mode EEPROM ranges
+are absent from its interface. Before its first command it requires:
+
+1. the exact stock sector SHA-256 `a7a207d648747199ee19ab5af8ece88f49f37e0e2642e96ded42ec34a144286e`;
+2. the exact candidate sector SHA-256 `f47e009b606251ea3a61b5f4570b0307afcdee2827bab6803252d3d1bacc1270`;
+3. exactly 24 changes, all at offsets `0x3f..0x56`; and
+4. a byte-for-byte match between the live selected sector and the supplied stock sector.
+
+It implements the Fujitsu sector erase and byte-program sequences, bounded DQ7/DQ5 polling with the required DQ5
+confirmation read, an `f0` reset after erase and programming, full erased-sector verification, and a full candidate
+readback. Every error after the first command resets and stops. The simulator covers successful rewrite, wrong length,
+policy and live-baseline rejection before any command, DQ5 and timeout on erase and program, corrupt erased state, and
+corrupt final readback. This is not a live writer: there is no Dross handle, physical mapping, bank selector, or
+executable entry point connected to the model.
+
 ## Reproducing the offline analysis
 
 From the repository root, set the evidence directory to the primary checkout's retained results and run:
@@ -463,23 +498,20 @@ normal and recovery images stored in flash are unsigned, however. A separately c
 therefore install a rebuilt resident image without forging the updater signature, provided all boot-time layout and
 integrity requirements are honored.
 
-The recovery copy being byte-identical to normal gives a useful rollback asset, but only if it remains untouched and
-the recovery-selection path is understood before the first write. A binary backup is not by itself a recovery
-mechanism.
+The recovery copy being byte-identical to normal gives a useful rollback asset, but only if it remains untouched.
+Static code now establishes normal-first, recovery-second selection when envelope loading fails. A successful forced
+recovery boot, and fallback after a valid image begins executing and then fails, remain unproved. A binary backup is
+not by itself a recovery mechanism.
 
 The next safe sequence is:
 
-1. Determine how the boot code selects normal versus recovery CMS and demonstrate that transition without changing
-   either image.
-2. Build the smallest observable modified payload, initially an inert version/banner change, and confirm that the
-   rebuilt envelope fits wholly inside the normal-CMS allocation.
-3. Build a write-disabled live preflight that consumes the bundled candidate, revalidates the full selected-bank
-   baseline and live protection state, and reports the exact sector plan without exposing erase or program methods.
-4. Model and test bounded DQ7/DQ5 polling, reset-on-error, sector-by-sector stop behavior, and complete readback before
-   adding a live writer. Preserve the offline planner's exact hashes and sector allow-list.
-5. For the first authorized write, allow only normal-CMS sectors; forbid the recovery image, boot code, both OEM tables, BIOS
-   bank, and mode-bit EEPROM. Read back and hash every programmed sector before reboot.
-6. Once a modified CMS runs, add a bounded export primitive for the hidden 16 MiB range. This can recover the exact
+1. Demonstrate a recovery boot without changing either image, or establish an independent external restoration path.
+2. Keep the already-built banner-only candidate and write-disabled live preflight as the fixed first-write inputs.
+3. Connect the tested transaction engine to a separately audited, fixed bank-1 mapping only after the executable can
+   re-prove every preflight predicate and cannot name any sector except `0x0c`.
+4. For the first explicitly authorized write, forbid the recovery image, boot code, both OEM tables, BIOS bank, and
+   mode-bit EEPROM. Read back and hash the complete programmed sector before reboot.
+5. Once a modified CMS runs, add a bounded export primitive for the hidden 16 MiB range. This can recover the exact
    live translator image and runtime state that ordinary x86 and IDE DMA cannot see.
 
 No flash-write experiment should begin merely because the image format is understood. It still needs a reviewed
@@ -500,6 +532,8 @@ Primary retained evidence is under `results/vaio-cms-software-20261213/`:
   protection status, exact restoration, and zero erase/program proof;
 - `preflight-trial-20261214/transmeta-flash-preflight-20261214.txt`: live candidate, baseline, sector-plan,
   protection, restore, and zero erase/program preflight proof, with the same directory's boot-slot rollback logs;
+- `recovery-info-trial-20261214/transmeta-recovery-info-20261214.txt`: read-only TM5800 recovery indications and
+  unsupported later-chip MSRs, with no writes or flash commands;
 - `software-avenues.md`, `sony-recovery.md`, `upgrade-protocol.md`, and `capsule-auth.md`: contemporaneous detailed
   avenue reports. Their interim conclusions are superseded where this later recovery record says otherwise.
 
