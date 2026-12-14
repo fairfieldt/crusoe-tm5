@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Compare a real qemu-system-tm5 process against the Python TM5 model."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from cms_frontend import baseline
+from tm5 import CODE, RAM, ROM, CPU, Memory, NOP, Stop
+from rv32_frontend import State, run as run_guest
+from rv32_tm5 import Native, Program, imm, rr
+
+
+def fixture(start, code, entry, stop, regs, rom, ram, budget):
+    bitmap = sum(1 << r for r in regs)
+    header = struct.pack("<4s9IQ62I", b"TM5T", start, len(code), entry, stop, budget,
+                         rom[0], len(rom[1]), ram[0], len(ram[1]), bitmap,
+                         *(regs.get(i, 0) for i in range(62)))
+    return header + code + rom[1] + ram[1]
+
+
+def reference(start, code, entry, stop, regs, rom, ram, budget):
+    m = Memory()
+    m.map(CODE, start, code)
+    if rom[1]:
+        m.map(ROM, *rom)
+    if ram[1]:
+        m.map(RAM, *ram)
+    cpu = CPU(m, entry, regs)
+    reason = "boundary"
+    try:
+        cpu.run((stop,), budget)
+    except Stop as exc:
+        reason = exc.reason
+    flags = cpu.flags
+    bits = 0 if flags is None else (16 | int(flags.z) | (int(flags.s) << 1)
+                                    | (int(flags.c) << 2) | (int(flags.o) << 3))
+    return dict(stop=reason, pc=cpu.pc, bundles=cpu.steps, commits=cpu.commits,
+                pending=len(cpu.pending), flags=bits,
+                regs={str(r): v for r, v in cpu.regs.items()},
+                ram=m.read(RAM, ram[0], len(ram[1])).hex() if ram[1] else "")
+
+
+def run(qemu, scratch, evidence):
+    binary = Path(scratch) / "fixture.bin"
+    cmd = [qemu, "-M", "tm5-test", "-accel", "tcg", "-nodefaults", "-nographic",
+           "-kernel", str(binary)]
+    passed = []
+
+    def check(name, code, *, start=0, entry=None, stop=None, regs=None,
+              rom=(0, b""), ram=(0, b""), budget=20000):
+        args = (start, code, entry if entry is not None else start,
+                stop if stop is not None else start + len(code), regs or {}, rom, ram, budget)
+        expected = reference(*args)
+        binary.write_bytes(fixture(*args))
+        proc = subprocess.run(cmd, capture_output=True, timeout=10, text=True)
+        rc = 0 if expected["stop"] == "boundary" else 2
+        if proc.returncode != rc:
+            raise AssertionError((name, proc.returncode, proc.stderr[:400], proc.stdout[:400]))
+        actual = json.loads(proc.stdout)
+        if actual != expected:
+            diff = {k: [str(v)[:160], str(actual.get(k))[:160]]
+                    for k, v in expected.items() if v != actual.get(k)}
+            raise AssertionError((name, diff))
+        passed.append(name)
+        print(f'{name}  {actual["bundles"]} bundles  {actual["stop"]}  pc={actual["pc"]:#x}')
+        return actual
+
+    def pair(a, b):
+        return struct.pack("<2I", a, b)
+
+    def alu(atom, literal=NOP):
+        return pair(literal, atom | 0xC0000000)
+
+    def long(d, v):
+        return alu(imm(0x183, d, 63, 0), v)
+
+    check("first", alu(imm(0x103, 0, 63, 7)))
+    check("parallel", alu(imm(0x103, 1, 0, -8), imm(0x103, 0, 0, 4)), regs={0: 8})
+    check("wide", long(0, 0x80000000) + long(1, 0xFFFFFFFF) +
+          b"".join(alu(rr(op, 2, 0, 1)) for op in (0x100, 0x120, 0x130, 0x138, 0x170)) +
+          b"".join(alu(imm(op, 3, 0, 7)) for op in (0x103, 0x123, 0x13B, 0x163, 0x173,
+                                                     0x093, 0x09B)) +
+          alu(imm(0x1BB, 4, 63, 0), 0x80808080) + alu(imm(0x1A3, 5, 4, 0), 0xFF) +
+          alu(imm(0x1F3, 62, 0, 0), 1))
+    check("link-return", pair(0x82000002, 0xF4B00000) + pair(0x80000003, 0xF4B00000)
+          + pair(0, 0xF4B00000))
+    check("memory", pair(NOP, 0x20000000 | rr(0x44, 28, 1, 63)) +
+          pair(NOP, 0xA0000000 | rr(0x50, 2, 20, 63)), regs={1: 0xDEADBEEF},
+          ram=(0, bytes(4)))
+    check("unknown", alu(0x1FF00000))
+    check("unknown-slot", pair(0xFFFFFFFF, imm(0x103, 0, 63, 1) | 0xC0000000))
+    check("unaligned", pair(NOP, 0xA0000000 | rr(0x50, 1, 4, 0)), regs={0: 1})
+    check("overlap", alu(imm(0x103, 0, 63, 1), imm(0x103, 0, 63, 2)))
+    check("unseeded", alu(imm(0x103, 0, 1, 7)))
+    check("unmapped", pair(NOP, 0xA0000000 | rr(0x44, 28, 63, 63)))
+    check("unsupported-csr", alu(NOP, 0x5600F603))
+    check("budget", pair(0x80000000, 0xF4B00000), budget=5)
+    check("prior-flags", alu(rr(0x170, 62, 0, 0)) +
+          pair(0xA8000003, 0xE0000000 | imm(0x173, 62, 0, 1)) +
+          alu(0x1FF00000), regs={0: 2})
+    check("truncated", pair(0, NOP))
+    # Exercise the actual gate-2 emitter. Trace each complete microprogram
+    # in QEMU before the Python backend publishes the corresponding result.
+    guest = struct.pack("<7I", 0x00300093, 0x00110133, 0xFFF08093, 0xFE009CE3,
+                        0x04000093, 0x0020A023, 0x0010A183)
+    state = State(bytearray(guest).ljust(128, b"\0"))
+    execute = Program.execute
+    launches = 0
+
+    def differential(program, registers, histogram, trace, *, data=None):
+        nonlocal launches
+        launches += 1
+        check(f"rv32-{launches:02d}", bytes(program.code), regs=registers,
+              ram=(0, bytes(data) if data is not None else b""))
+        return execute(program, registers, histogram, trace, data=data)
+
+    with patch.object(Program, "execute", differential):
+        result = run_guest(state, Native(), budget=20)
+    if (result.trap != ("load-misaligned", 65) or state.retired != 12
+            or state.ram[64:68] != bytes.fromhex("06000000") or launches != 14):
+        raise AssertionError(("RV32I differential run", launches, result))
+
+    if evidence:
+        flash = baseline(evidence)
+        code = flash[0x722CC:0x7232C]
+        for start, end, dst in ((0x73A6C, 0x74298, 0x519C4), (0x7429C, 0x79168, 0x521F4)):
+            for bad in (False, True):
+                source = bytearray(flash[start:end + 4])
+                source[0] ^= int(bad)
+                src = 0xFFF80000 + start
+                name = f"sony-{start:x}" + ("-bad" if bad else "")
+                result = check(name, code, start=0x50678, stop=0x506C0 if bad else 0x506D8,
+                               regs={40: src, 41: src + len(source) - 4, 42: dst},
+                               rom=(src, bytes(source)), ram=(dst, bytes(end - start)))
+                if result["stop"] != "boundary" or bytes.fromhex(result["ram"]) != source[:-4]:
+                    raise AssertionError(name)
+        check("sony-cms-entry", flash_payload(flash), start=0x11ADD0)
+    print(f"{len(passed)} differential cases passed")
+
+
+def flash_payload(flash):
+    from cms_flash_inspect import NORMAL_START, envelope_at
+    cms = envelope_at(flash, NORMAL_START, "normal")[1]
+    return cms[0x8CDD0:0x8CDE0]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("qemu", type=Path)
+    parser.add_argument("--evidence", type=Path, default=os.environ.get("VAIO_CMS_EVIDENCE"))
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir=args.qemu.parent) as scratch:
+        run(args.qemu, scratch, args.evidence)

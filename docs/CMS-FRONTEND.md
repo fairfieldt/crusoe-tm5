@@ -8,13 +8,13 @@ of four operand/address modes, 16 opcodes reach identical native branch targets 
 The two maps even survive a release change. This gives us specific routines to model and compare.
 A stable function for submitting arbitrary intermediate operations to the optimizer remains unproven.
 
-**Build a small native interpreter now, in parallel with a reference RISC-V frontend.** Start with
-extracted functions, then put a tested native CPU model behind QEMU TCG if whole-machine execution
-becomes useful. [The first working interpreter slice](cms_native_trace.py) runs the actual boot
-copy/checksum loop. It has no ability to execute the whole CMS or to access the VAIO.
+**Offline execution now works for a recovered subset.** The native interpreter runs real
+boot fragments. The RV32I frontend runs a small guest on a reference backend and on native
+bundles. A separate QEMU target agrees with the interpreter on 34 cases. Full Sony
+cold boot remains open. Neither the tools nor the QEMU test board access the VAIO.
 
-The proposed RISC-V target here is a **guest ISA implemented by CMS on a real Crusoe**. A QEMU
-target would implement **Crusoe’s native VLIW ISA** and run that firmware on another computer.
+The eventual RISC-V target is a **guest ISA implemented by CMS on a real Crusoe**. The QEMU
+target implements part of **Crusoe’s native VLIW ISA** and runs bundles on another computer.
 These are different translation directions.
 
 ## Scope and evidence
@@ -601,19 +601,11 @@ state, the vendor update mailbox and real native special registers are separate
 interfaces. A guest RDMSR result does not establish a native CSR number. Keep all
 ROM content read-only and all device effects local to the test model.
 
-### When to add QEMU support
+### Remaining work beyond the fixture board
 
-A small interpreter is a **parallel aid now** and a useful prerequisite for trusting
-a new native backend. Full QEMU support can wait. A QEMU RISC-V CPU can provide a
-reference for guest-visible outcomes. An existing QEMU x86 CPU can run x86 software.
-Neither decodes the Sony native bundles. A native target would require its own CPU
-state, reset behavior, disassembler, exception helpers, TLB/address-space semantics and
-TCG translation. A Sony board model is a separate piece of work.
-
-- Begin with one QEMU translation block per bundle or short sequence and explicit
-  helper calls for speculative state. Compare every bundle and exit against the small
-  interpreter before adding chaining. Preserve a map from host faults back to native
-  bundle PCs and the last guest commit point. See [QEMU translator internals](https://www.qemu.org/docs/master/devel/tcg.html)
+- Section 7 describes the running QEMU target. Before adding chaining, preserve a map
+  from host faults back to native bundle PCs and the last guest commit point.
+  See [QEMU translator internals](https://www.qemu.org/docs/master/devel/tcg.html)
   and [TCG operations](https://www.qemu.org/docs/master/devel/tcg-ops.html).
 - Use [QEMU memory regions and address spaces](https://www.qemu.org/docs/master/devel/memory.html)
   for ROM views, RAM, chipset windows and MMIO. Invalidate translated native code
@@ -738,3 +730,61 @@ If that object binds every operation to EIP, segment or flag state, maintain an
 independent frontend and backend. If a narrow operation interface survives, test it
 against the same corpus before considering deeper reuse. Neither experiment requires
 a firmware installation or a working full-system emulator.
+
+## 7. Gate 3 result, a native Crusoe system target in QEMU
+
+**Passed for the native fixture board.** The [source patch](tm5-qemu/0001-native-tm5.patch)
+adds `tm5-softmmu`, a QOM CPU and a `tm5-test` machine. Upstream is
+[QEMU 11.1.0](https://download.qemu.org/qemu-11.1.0.tar.xz), tag commit
+`84f07211cc5b4fc6a371559bf8a5de4fb068e648`, release archive SHA-256
+`6ee1d1a61f68212476b27108c26da5f449dc09b626d42f8279ba0dc2e08fa858`.
+The [build script](tm5-qemu/build.sh) checks the archive before extraction.
+It builds only `qemu-system-tm5` and runs [the differential suite](tm5-qemu/compare.py).
+The release sources, build and temporary fixtures stay under `target/vaio-tm5-qemu`.
+
+```sh
+export VAIO_CMS_EVIDENCE=/Users/fairfieldt/dev/dross/results/vaio-cms-software-20261213
+JOBS=20 dross/vaio/tm5-qemu/build.sh
+qemu=target/vaio-tm5-qemu/qemu-11.1.0/build/qemu-system-tm5
+"$qemu" -machine help
+python3 -B dross/vaio/tm5-qemu/compare.py "$qemu" --evidence "$VAIO_CMS_EVIDENCE"
+```
+
+Verified from a fresh extraction on macOS arm64 using Clang, Python 3.14.7,
+Homebrew GLib 2.90.1, pkg-config and Ninja 1.13.0. The QEMU build creates a
+Python environment and may fetch dependencies. Without the evidence directory,
+29 generated tests are available. Five additional real-image tests use the Sony
+captures. No CMS binaries are included in the patch.
+
+The translator fetches little-endian native words using QEMU’s instruction
+translator API. A translation block covers one 8- or 16-byte bundle, with TCG
+constants passed to an independent C helper that validates and executes the slots
+transactionally. The C helper publishes the next PC and QEMU dispatches the
+next block. All Python interaction is outside the QEMU process. The test runner
+launches `-M tm5-test -accel tcg -nodefaults -nographic -kernel FILE` and
+compares the JSON result against the Python model. Comparisons include PC,
+all initialized registers, flags, bundle and commit counts, pending-store count,
+every byte in the declared RAM region, and stop reason.
+
+| Suite | Cases | Observed result |
+|---|---:|---|
+| Synthetic native | 15 | Arithmetic, parallel slots, old flags, link and return, memory forwarding and rejection of invalid inputs agree |
+| Gate 2 RV32I example | 14 | Every native microprogram emitted by the sum and fault demonstration agrees, with the host retaining guest control flow and retirement |
+| Stored Sony loops | 4 | Valid inputs reach `506d8`. Changed inputs reach `506c0`. Both implementations run 1,573 or 15,133 bundles with byte-identical copies |
+| Stored CMS entry | 1 | Both stop on unknown ALU at `11add0` before publishing effects |
+
+**Fixture ABI.** The 296-byte little-endian `TM5T` header holds four magic bytes,
+nine u32 fields, one u64 initial-register bitmap, and 62 u32 values for r0–r61.
+The fields in order are code base, code length, entry, stop PC, bundle budget, ROM
+base, ROM length, RAM base, RAM length. The three byte arrays follow in that order.
+Reaching the requested boundary returns process status zero. Bad fixture input
+returns 1. Unknown operations, bad memory, and budget stops return 2.
+
+This initial machine limits code addresses and each data view to 2 MiB, uses a
+64-entry pending store queue and caps the budget at one million bundles. Registers
+and flags are functional state. The helper handles only the supported integer,
+link and memory forms. It rejects special registers, including those that the
+Python harness can deliberately supply. It does not emulate a real TM5800 reset,
+the Sony chipset, store replay on asynchronous faults, floating point, migration
+or native debugger support. A bootable Sony board requires independent evidence
+for the remaining opaque operations and devices.
