@@ -412,6 +412,23 @@ written, and puts each step that could stop the machine on the screen before it 
    answered; sectors that read back other than asked end DMA and are written again in programmed I/O. The
    programmed-I/O run comes first: its file-speed lines are what stage 3's are compared with.
 
+**CMS capture kit:** `vaio/cms-dump.conf` tests the period report that an IDE controller can fetch TM5800 CMS memory
+which x86 loads cannot see (https://www.realworldtech.com/crusoe-exposed/3/). It targets only the observed
+0x07000000-0x08000000 range. atad parses the disk's MBR and extended-partition chain and selects a 255-sector scratch
+range after every partition and a 16-sector guard (0x950e4d1 on this disk). It PIO-saves that range, proves the
+ordinary host-memory-to-disk DMA direction there, writes one physical-memory chunk at a time and PIO-reads it back,
+then ends DMA and PIO-restores, flushes and verifies the saved range. Only after restoration passes does `cms-save`
+receive read-only memory and exclusively create `cms-4.3.0-9-197.bin` and its report inside `D:\dross\data.img`; it
+syncs, reopens and compares each file. Unit tests cover a full multi-chunk capture, control mismatch, physical bus
+failure, and restore mismatch.
+
+**CMS result (2026-12-13):** two cold-boot runs completed without a disk difference and produced identical 16 MiB
+files containing only `ff` (SHA-256 `dffab0dd410657cb30c7b2fd7f2586a4792e8472e58882b3532581f8111a646d`). The
+second run recorded host TOM 0x0700, unchanged IDE PCI status 0x0290, and bus-master status 0x20 to 0x24: the transfer
+completed without the engine's failure bit, but the protected range was returned as ones. The vendor CMS MSR mailbox
+was then tested read-only and likewise exposed no resident CMS image. `vaio/CMS.md` has the exact evidence, updater
+format and the recovery-first path toward booting a modified CMS.
+
 **On the machine** (2026-12-12, kits from port/vaio-era run by the integrator; crops in
 `results/vaio-era-20261212/ide-dma-{0,1}-1-*`): stages 0 and 1 passed, with no freeze and XP back without a hand
 each time (294 s, 287 s).
