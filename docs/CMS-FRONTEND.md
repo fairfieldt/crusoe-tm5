@@ -149,7 +149,7 @@ cannot establish the silicon reset PC by itself.
 
 **Inferred from native instructions.** Addresses in this graph refer to the loaded fragments.
 Edges indicate likely data flow or branch destinations. Arrows omit intervening instructions.
-Only the checksum leaf has been executed in the model.
+Section 5 identifies which fragments were subsequently executed in isolation.
 
 ```text
 early ROM                       select OEM copy, relocate small fragments
@@ -446,7 +446,78 @@ whole-cache invalidation until it has a differential test for each finer-grained
 
 ## 5. Native emulation and QEMU
 
-### What already runs
+### Gate 1 result, recovered integer and boot-fragment model
+
+**Passed for this explicit subset.** [tm5.py](tm5.py) now executes a native bundle
+at a time. [tm5_boot.py](tm5_boot.py) runs independent, bounded entry probes. The
+CPU does **not** cold-boot Sony CMS. In particular the first raw ROM instruction
+and the first CMS instruction both encounter unmodeled opcode `118`. A whole-system
+emulator still needs native privilege, device, pipeline and recovery semantics.
+
+```sh
+python3 -B dross/vaio/tm5_boot.py "$VAIO_CMS_EVIDENCE"
+python3 -B -m unittest discover -s dross/vaio -p 'test_tm5*.py'
+```
+
+Add `--trace` for per-bundle JSON lines on standard error. Standard output
+contains deterministic per-probe hashes, operation counts, unique PCs, commit
+counts, final raw bundle, stop reason and operands. The test pins the canonical
+summary, including every trace hash, to SHA-256
+`682d0b3b4411a8698f9331a026e0d21eea2ccf8813528e6cafe5994f9dba2814`.
+Across 31 probes the model executed 33,731 bundles, 33,693 modeled commits,
+and 28 distinct operation names. Seven probes reached designated exits. The
+remaining 24 stopped on a classified unknown. These counts include loops and
+negative controls. They do not measure the percentage of the ISA recovered.
+
+| Entry or group | What executed | Remaining boundary |
+|---|---|---|
+| ROM `03ff0000`, CMS `11add0` | Decoded first bundle | ALU `118`, both stop before execution |
+| `50ba8` and `51fd8` | Both callers and copy loops. Each copied section and sum matches. Two changed inputs take mismatch arm | Success `506d8` LSU `2c`, failure `506c0` LSU `45` |
+| `52240` | Copied all 32 footer bytes and consumed the directory displacement | `52328` accesses unmapped RAM `20000` |
+| `52348,52520,525e0` | Decoded three independent envelope headers through `55818` | `55830` writes unmodeled special state |
+| `523c0,524b8,52640` and four boot-table code addresses | Loaded vectors or entered bodies independently | LSU `2c` or unmodeled CSR in the fifth slot |
+| `52520` with no seeded CSR | Stop before a bank-control read | `52530`, special register 54 |
+| `525a0` with simulated prior loader result, then `526f0` separately | Two selector paths and working OEM bits `0/4` | Diagnostic helper `500b8`, handoff LSU `2c` at `52730` |
+| `55a28` | All three real magic checks reach `55a98`. Each changed word reaches `55a80` | Explicit stop before next loader step |
+| `11add8,116220` | Partial setup and initialization | ALU `148` and `740` at `11ade0,116250` |
+| `a6920` | Read CPUID leaf 2 into the four output registers. Matches the machine report exactly | Explicit stop at `a68a8` |
+
+The three header probes produced the following register tuples, in order
+`r25` source, `r26` compressed member, `r27` load base, `r28` length and `r32` handoff.
+
+```text
+boot       ffff916c  ffff919c  46000    7320   46000
+normal     fffc0000  fffc0070  8e000  11c821  11add0
+recovery   fff90000  fff90070  8e000  11c821  11add0
+```
+
+**Explicit inputs.** The harness maps code, data and ROM separately, creates fresh
+private RAM on every probe, and selects the ROM bank before entry. It seeds stack,
+working OEM pointer, callback arguments and a small number of special-register
+values. For example the seeded selector reads 6 from class `560` index 54. The
+unseeded control stops there. These stand-ins do not switch a physical bus.
+The preloaded boot and CMS code came from independent gzip decoding in Python.
+The harness never skips an unknown instruction and resumes in the same trace.
+Starting a new probe after an unknown is an explicit, independent experiment.
+
+**Supported CPU contract.** The decoder recognizes all four bundle length and
+slot forms below. Execution supports the observed forms of add, subtract, AND,
+OR, signed 8-bit and selected long immediates, immediate logical shifts, subtract
+and AND flags, selected conditional branches, direct and link transfers, aligned
+LE32 loads/stores and explicit special-register cells. A bundle samples prior
+registers and flags, including for its branch and memory address. It rejects
+competing destinations, missing register values, unsupported encodings, invalid
+addresses and unmodeled CSR accesses before publishing state. A step budget
+bounds every run. [Tests](test_tm5.py) exercise every implemented family,
+including comparisons, aliasing, forwarding, rollback and fault atomicity.
+
+Uncommitted stores forward to reads while remaining invisible in backing RAM.
+A commit publishes them and snapshots modeled state. Explicit harness rollback
+restores that point and discards pending stores. These are functional reference
+rules. They do not establish the TM5800’s precise shadow mask, exception timing,
+permission checks, memory ordering, floating point or native replay behavior.
+
+### Independent checksum-loop control
 
 [The native test interpreter](cms_native_trace.py) fetches captured bytes from
 F `722cc`, corresponding to N `50678` in the `500a4` fragment. Inputs are

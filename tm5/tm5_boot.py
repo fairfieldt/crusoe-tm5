@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Deterministic offline probes of the Sony TM5800 ROM and decoded CMS entries."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import sys
+
+from cms_flash_inspect import BOOT_START, NORMAL_START, envelope_at, reconstruct_recovery
+from cms_frontend import baseline, check, reset_checks
+from tm5 import CODE, RAM, ROM, CPU, Memory, Stop, trace_line
+
+
+class Board:
+    """Read-only image inputs. Each probe gets a fresh private RAM view."""
+
+    def __init__(self, flash):
+        reset_checks(flash)
+        self.flash = flash
+        self.boot = envelope_at(flash, BOOT_START, "boot")[1]
+        self.normal, self.cms, _ = envelope_at(flash, NORMAL_START, "normal")
+        self.recovery = reconstruct_recovery(flash)
+        check(self.recovery == self.normal, "different ROM builds")
+        self.code = {
+            0x03FF0000: flash[0x70000:0x71B2C],
+            0x50000: flash[0x71B64:0x71C04],
+            0x500A4: flash[0x71CF8:0x73614],
+            0x519C4: flash[0x73A6C:0x74298],
+            0x521F4: flash[0x7429C:0x79168],
+            0x46000: self.boot, 0x8E000: self.cms,
+        }
+
+    def cpu(self, pc, regs, *, bank=0, trace=None, csrs=None, corrupt=False):
+        mem = Memory()
+        for base, data in self.code.items():
+            mem.map(CODE, base, data)
+        flash = self.flash[bank * 0x80000:(bank + 1) * 0x80000]
+        if corrupt:
+            raw = bytearray(flash)
+            raw[0x73A6C] ^= 1
+            raw[0x7429C] ^= 1
+            flash = raw
+        mem.map(ROM, 0xFFF80000, flash)
+        mem.map(RAM, 0x45000, bytes(0x1000))
+        mem.map(RAM, 0x46000, self.boot)
+        mem.map(RAM, 0x50000, bytes(0x7400))
+        mem.map(RAM, 0x80000, self.flash[0x7BE00:0x7C600])
+        mem.map(RAM, 0x8E000, self.cms)
+        return CPU(mem, pc, regs, csrs, trace)
+
+
+def probes(board, trace=None):
+    cases = {}
+    coverage, stops = Counter(), Counter()
+
+    def run(name, pc, regs, *, until=(), bank=0, corrupt=False, csrs=None,
+            footer=False, bad_magic=False):
+        emit = None if trace is None else lambda line: trace(name, line)
+        c = board.cpu(pc, regs, bank=bank, corrupt=corrupt, csrs=csrs, trace=emit)
+        if footer:
+            backing, offset = c.mem.locate(RAM, 0x52740, 32)
+            backing[offset:offset + 32] = board.flash[0x7FFD0:0x7FFF0]
+        if bad_magic:
+            rom = bytearray(c.mem.banks[ROM][0][1])
+            rom[regs[25] - 0xFFF80000] ^= 1
+            c.mem.banks[ROM] = [(0xFFF80000, bytes(rom))]
+        try:
+            c.run(end=until)
+        except Stop as exc:
+            key = exc.reason
+            if key.startswith("unknown-") or key == "unmodeled-csr":
+                key += "/" + "/".join(map(str, exc.fields[:2]))
+            stops[key] += 1
+        coverage.update(c.counts)
+        cases[name] = c.report()
+        return c
+
+    run("reset-start", 0x03FF0000, {})
+    for i, (start, end, dst) in enumerate(((0x73A6C, 0x74298, 0x519C4),
+                                           (0x7429C, 0x79168, 0x521F4))):
+        for corrupt in (False, True):
+            label = f"relocate-{i}" + ("-bad" if corrupt else "")
+            cpu = run(label, [0x50BA8, 0x51FD8][i], {}, corrupt=corrupt)
+            cases[label]["copy_equal"] = (cpu.mem.read(RAM, dst, end - start)
+                                           == board.flash[start:end])
+    regs = {40: 1, 41: 0x80000}
+    csr = {(0x560, 54): 6, (0x5E0, 55): 0}
+    f = run("footer", 0x52240, regs, csrs=csr)
+    cases["footer"]["footer_equal"] = (f.mem.read(RAM, 0x52740, 32)
+                                       == board.flash[0x7FFD0:0x7FFF0])
+    common = {**dict.fromkeys(range(25, 34), 0), 26: 0x80000, 47: 0x45FD0}
+    loader_csrs = {**csr, (0x4E0, 48): 0}
+    for key, pc, bank in (("boot", 0x52348, 0), ("normal", 0x52520, 1),
+                          ("recovery", 0x525E0, 0)):
+        loader = run("loader-" + key, pc, {**common, 0: 0x52740, 27: 0x52740},
+                     csrs=loader_csrs, footer=True, bank=bank)
+        cases["loader-" + key]["header"] = [
+            hex(loader.regs[r]) for r in (25, 26, 27, 28, 32)]
+    run("boot-vector", 0x523C0, common)
+    run("boot-vector-cell", 0x524B8, common)
+    run("boot-third", 0x52640, common)
+    callbacks = {**common, 40: 0, 41: 0x80000, 58: 0x52410}
+    run("boot-table-first", 0x463A8, callbacks)
+    run("boot-table-third", 0x46A08, callbacks)
+    run("boot-table-fourth", 0x47158, callbacks)
+    run("boot-table-fifth", 0x49F20, callbacks)
+    run("selector-unseeded", 0x52520, common, footer=True, bank=1)
+    for fallback in (False, True):
+        mode = "recovery" if fallback else "normal"
+        entry = 0 if fallback else 0x11ADD0
+        run("selector-after-" + mode, 0x525A0,
+            {**common, 25: entry, 27: 0x52740}, footer=True, csrs=csr)
+        end = run("handoff-" + mode, 0x526F0,
+                  {25: 0x11ADD0, 26: 0x80000, 28: 0x80000, 29: 1, 30: int(fallback)})
+        cases["handoff-" + mode]["working_flags"] = int.from_bytes(
+            end.mem.read(RAM, 0x80438, 4), "little")
+    for name, source, bank in (("boot", 0xFFFF916C, 0), ("normal", 0xFFFC0000, 1),
+                               ("recovery", 0xFFF90000, 0)):
+        for invalid in (False, True):
+            run("magic-" + name + ("-bad" if invalid else ""), 0x55A28,
+                {25: source, 26: source + (0x30 if name == "boot" else 0x70)},
+                bank=bank, bad_magic=invalid, until=(0x55A80, 0x55A98))
+    run("cms-entry", 0x11ADD0, {})
+    run("cms-setup", 0x11ADD8, {})
+    run("cms-init", 0x116220, {40: 1, 41: 1, 42: 0x80000, 43: 0x258B74})
+    cpuid = run("cms-cpuid", 0xA6920, {37: 0x183A50, 35: 0x183A50, 47: 0x45FD0},
+                until=(0xA68A8,))
+    cases["cms-cpuid"]["leaf2"] = [hex(cpuid.regs[r]) for r in (0, 3, 1, 2)]
+    return {"cases": cases, "executed_operations": dict(sorted(coverage.items())),
+            "unsupported": dict(sorted(stops.items()))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("evidence", type=Path)
+    parser.add_argument("--trace", action="store_true", help="print each bundle to stderr")
+    args = parser.parse_args()
+
+    def emit(name, line):
+        print(trace_line({"probe": name, "event": json.loads(line)}), file=sys.stderr)
+
+    result = probes(Board(baseline(args.evidence)), emit if args.trace else None)
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

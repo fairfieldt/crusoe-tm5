@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+
+import hashlib
+import os
+from pathlib import Path
+import struct
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from tm5 import CODE, RAM, ROM, CPU, Flags, Memory, MASK, NOP, Stop, decode, trace_line
+from tm5_boot import Board, baseline, probes
+
+
+def rr(op, d, a, b):
+    return op << 20 | d << 14 | a << 8 | b << 2 | 3
+
+
+def ri(op, d, a, imm):
+    return op << 20 | d << 14 | a << 8 | (imm & 255)
+
+
+def alu(op, second=NOP, commit=True):
+    return (second, op | 0x40000000 | (int(commit) << 31))
+
+
+def cpu(*bundles, regs=None, trace=None):
+    m = Memory()
+    m.map(CODE, 0, b"".join(struct.pack(f"<{len(b)}I", *b) for b in bundles))
+    m.map(RAM, 0, bytes(12))
+    return CPU(m, 0, regs, trace=trace)
+
+
+class TestTM5(unittest.TestCase):
+    def test_forms(self):
+        self.assertEqual(decode((7, 0xD8303F00)).literal, 7)
+        self.assertEqual(decode((NOP, 0xE0000000)).branch, NOP)
+        self.assertEqual(decode((0, NOP, NOP, 0x83B00600)).literal, 0)
+        self.assertEqual(decode((0, NOP | 1 << 31, NOP, 0x83B00600)).branch, 0)
+        for words in [(), (NOP,), (NOP, NOP), (0, 0xD4B00000, 0, 0)]:
+            with self.assertRaisesRegex(Stop, "truncated"):
+                decode(words)
+
+    def test_integer(self):
+        for op, val in {0x100: 4, 0x120: 1, 0x130: 2, 0x138: 3, 0x170: 2}.items():
+            c = cpu(alu(rr(op, 2, 0, 1)), regs={0: 3, 1: 1})
+            c.step()
+            self.assertEqual(c.read_reg(2), val)
+        for op, x, v, expected in [(0x103, 0, -1, MASK), (0x123, 15, -8, 8),
+                                   (0x13B, 15, 16, 31), (0x163, 7, 8, 0),
+                                   (0x173, 5, -1, 6), (0x93, 3, 31, 1 << 31),
+                                   (0x9B, MASK, 31, 1)]:
+            c = cpu(alu(ri(op, 2, 0, v)), regs={0: x})
+            c.step()
+            self.assertEqual(c.read_reg(2), expected)
+            if op == 0x163:
+                self.assertTrue(c.flags.z)
+        for op, val in {0x183: 0, 0x1A3: 0, 0x1F3: 2, 0x1BB: MASK}.items():
+            reg = 63 if op == 0x1BB else 0
+            c = cpu(alu(ri(op, 1, reg, 0), MASK), regs={0: 1})
+            c.step()
+            self.assertEqual(c.read_reg(1), val if op != 0x1A3 else 1)
+        c = cpu(alu(rr(0x139, 1, 63, 63)))
+        c.step()
+        self.assertEqual(c.read_reg(1), MASK)
+
+    def test_comparisons(self):
+        for a in (0, 1, 0x7FFFFFFF, 0x80000000, MASK):
+            for b in (0, 1, 0x7FFFFFFF, 0x80000000, MASK):
+                f = Flags.sub(a, b)
+                sa, sb = [int.from_bytes(v.to_bytes(4, "little"), "little", signed=True)
+                          for v in (a, b)]
+                for cc, expect in ((2, a < b), (4, a == b), (6, a <= b),
+                                   (8, bool((a - b) & (1 << 31))), (12, sa < sb), (14, sa <= sb)):
+                    self.assertEqual(f.condition(cc), expect)
+                    self.assertNotEqual(f.condition(cc + 1), expect)
+        with self.assertRaisesRegex(Stop, "condition"):
+            f.condition(10)
+
+    def test_parallel_and_prior_flags(self):
+        c = cpu(alu(ri(0x103, 0, 0, 1), ri(0x103, 1, 0, 2)),
+                (0xA8000003, 0xE0000000 | ri(0x173, 62, 0, 1)), regs={0: 1})
+        c.flags = Flags.sub(1, 1)
+        c.step()
+        self.assertEqual(c.regs, {0: 2, 1: 3})
+        c.step()
+        self.assertEqual(c.pc, 24)
+        self.assertFalse(c.flags.z)
+
+    def test_memory_commit_forward_and_rollback(self):
+        store = (ri(0x103, 0, 0, 4), 0x20000000 | rr(0x44, 12, 1, 0))
+        load = (NOP, 0x20000000 | rr(0x50, 2, 4, 63))
+        c = cpu(store, load, alu(NOP), regs={0: 0, 1: 0x44332211})
+        c.step()
+        c.step()
+        self.assertEqual(c.read_reg(2), 0x44332211)
+        self.assertEqual(c.mem.read(RAM, 0, 4), bytes(4))
+        c.rollback()
+        self.assertEqual((c.pc, c.regs, c.pending), (0, {0: 0, 1: 0x44332211}, {}))
+        c.run((24,), 3)
+        c.rollback()
+        self.assertEqual(c.mem.read(RAM, 0, 4), bytes.fromhex("11223344"))
+        self.assertEqual(c.pc, 24)
+
+    def test_indirect_and_direct(self):
+        c = cpu((0x82000002, 0xF4B00000), (0x80000004, 0xF4B00000),
+                (0, 0xF4B00000), (0, 0xF4B00000), (0x02000000, 0xF4B00000))
+        for pc in (16, 8, 32, 8):
+            c.step()
+            self.assertEqual(c.pc, pc)
+        self.assertEqual(c.regs[58], 40)
+        c = cpu(alu(NOP, 0x46803A03), alu(NOP, 0x46007A03), regs={0: 24})
+        c.run((16,), 2)
+        self.assertEqual(c.read_reg(1), 24)
+
+    def test_csr_and_spaces(self):
+        c = cpu(alu(NOP, 0x56803603), alu(NOP, 0x56007603),
+                (NOP, 0xA40081FF), regs={0: 9})
+        c.csrs[(0x560, 54)] = 3
+        c.mem.map(ROM, 0, bytes.fromhex("decafbad"))
+        c.run((24,), 3)
+        self.assertEqual(c.regs[1], 9)
+        self.assertEqual(c.regs[2], 0xADFBCADE)
+
+    def test_faults_do_not_publish(self):
+        for words, reason in [
+            (alu(0xFFFFFFFF), "unknown-alu"),
+            (alu(NOP, 0x5E8037FF), "unmodeled-csr"),
+            (alu(ri(0x103, 0, 1, 1)), "uninitialized-register"),
+            (alu(ri(0x103, 0, 0, 1), ri(0x103, 0, 0, 2)), "destination"),
+            (alu(ri(0x173, 62, 0, 1), ri(0x173, 62, 0, 2)), "flags-collision"),
+            ((0xA8000002, 0xF4B00000), "uninitialized-flags"),
+            ((0x80800003, 0xF4B00000), "unknown-branch"),
+            ((0, 0xF4B00000), "pc-alignment"),
+            ((NOP, 0xA2C00003), "unknown-lsu"),
+            ((NOP, 0xA0000000 | rr(0x50, 1, 4, 0)), "alignment"),
+            ((NOP, 0xA0000000 | rr(0x50, 1, 0, 63)), "memory-space"),
+            ((ri(0x103, 0, 0, 1), 0xA0000000 | rr(0x44, 28, 0, 2)), "unmapped"),
+            ((1, NOP, NOP, 0x83B00600), "unconsumed-literal"),
+        ]:
+            with self.subTest(words=words):
+                c = cpu(words, regs={0: 1, 2: 12, 58: 7})
+                old = c.regs.copy()
+                with self.assertRaisesRegex(Stop, reason):
+                    c.step()
+                self.assertEqual((c.pc, c.steps, c.regs), (0, 0, old))
+                self.assertEqual(c.stops[reason], 1)
+                self.assertFalse(c.pending)
+                self.assertEqual(c.mem.read(RAM, 0, 12), bytes(12))
+
+    def test_bounds_and_traces(self):
+        hashes = []
+        for _ in range(2):
+            log = []
+            c = cpu((0x80000000, 0xF4B00000), trace=log.append)
+            with self.assertRaisesRegex(Stop, "budget"):
+                c.run(budget=5)
+            self.assertEqual(len(log), 6)
+            hashes.append(c.report()["sha256"])
+            with self.assertRaises(ValueError):
+                c.mem.map(CODE, 0, b"x")
+            with self.assertRaises(ValueError):
+                c.mem.map(ROM, MASK, b"xx")
+        self.assertEqual(hashes[0], hashes[1])
+
+
+@unittest.skipUnless(os.environ.get("VAIO_CMS_EVIDENCE"), "requires local Sony evidence")
+class TestSonyBoot(unittest.TestCase):
+    def test_boot(self):
+        x = probes(Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"]))))
+        self.assertEqual(hashlib.sha256(trace_line(x).encode()).hexdigest(),
+                         "682d0b3b4411a8698f9331a026e0d21eea2ccf8813528e6cafe5994f9dba2814")
+        cases = x["cases"]
+        self.assertTrue(cases["footer"]["footer_equal"])
+        for i in (0, 1):
+            self.assertTrue(cases[f"relocate-{i}"]["copy_equal"])
+            self.assertFalse(cases[f"relocate-{i}-bad"]["copy_equal"])
+        for key in ("boot", "normal", "recovery"):
+            self.assertEqual(cases["magic-" + key]["pc"], "0x55a98")
+            self.assertEqual(cases["magic-" + key + "-bad"]["pc"], "0x55a80")
+        self.assertEqual(cases["handoff-normal"]["working_flags"], 0)
+        self.assertEqual(cases["handoff-recovery"]["working_flags"], 4)
+        self.assertEqual(cases["cms-cpuid"]["leaf2"], ["0x0", "0x4030009", "0xc5", "0x0"])
+        self.assertEqual(cases["loader-normal"]["header"][2:], ["0x8e000", "0x11c821", "0x11add0"])
+        self.assertEqual(cases["loader-recovery"]["header"][2:], cases["loader-normal"]["header"][2:])
+
+
+if __name__ == "__main__":
+    unittest.main()
