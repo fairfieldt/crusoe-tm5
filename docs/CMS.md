@@ -148,29 +148,73 @@ https://phantom.sannata.org/viewtopic.php?start=22&t=23634
 The tc1000 package is useful as a format and protocol specimen. It must not be installed on the Sony: the OEM
 compatibility data and flash layout have not been shown compatible, and no complete Sony flash backup exists yet.
 
+## Software avenues checked on 2026-12-13
+
+The detailed reports and read-only captures are in `results/vaio-cms-software-20261213/` in the primary checkout.
+No CMS download, flash command, SDRAM-controller write, or nonvolatile write was issued.
+
+1. **Sony recovery media:** all ten C1MSX/C1MZX discs were hash-checked and their PAC files, InstallShield sets,
+   archives and factory images were expanded and searched. They contain no Sony CMS image, `.cru`, CMS updater,
+   CMS driver, key or update log. `sony-recovery.md` records the complete negative result.
+2. **Official update protocol:** the Compaq driver and DLL expose five CMS-mediated regions: normal CMS, recovery
+   CMS, OEM configuration, boot code and the write-cycle table. Downloads synchronously validate and program flash;
+   the second IOCTL family is an error fallback, not stage/commit. There is no volatile loader, next-boot selector or
+   recovery-mode setter. `upgrade-protocol.md` has the IOCTL and MSR maps.
+3. **Capsule authentication:** two public capsules have the same valid embedded DSA-1024 public parameters, but none
+   of the tested trailer assignments, byte orders or common SHA-1 ranges verifies with that key. There is no repeated
+   DSA component, obvious unsigned-field bypass, or Windows-side signature check: acceptance is inside CMS.
+   `cru_inspect.py` reproduces the format and cryptographic tests; `capsule-auth.md` records their limits.
+4. **Recovery mode:** CPUID reports recovery inactive. The official software can query this bit, but contains no
+   supported transition into recovery. Its only recovery-CMS operation is a nonvolatile download. Forcing an
+   undocumented transition without a complete flash image would not be a recoverable experiment.
+5. **Virtual ROM-bank control:** a read-only Dross observer found host-bridge A1 equal to `0x06`, which happens to
+   equal the later TM5900 ROMCTL default for parallel bank 3. The TM5800 guide, however, explicitly reserves A1-A3.
+   Two guarded attempts to use only the successor's `0xc0`/`0x40` mode commands returned by watchdog/reboot but did
+   not produce the proof-of-restoration report, so no bank-select write was attempted. The captured 512 KiB system
+   window is the Sony/Phoenix x86 BIOS bank, not CMS. The unproved ROMCTL experiment was removed rather than retained
+   as an option.
+6. **SDRAM aliasing:** function 1 reports `SD_CTRL=0x00000100`: bank 1 is the valid live bank, while bank 0 and its
+   geometry are zero. The documented VERIFY operation can only change the error register; COMMIT is what applies an
+   address-map change, and a failed commit can clear VALID. Reprogramming the live SDRAM controller is therefore not
+   a safe read primitive for the hidden 16 MiB.
+
+The successful observer also saved the top 512 KiB ROM window and the 64 KiB legacy window. It wrote only PCI
+configuration address port 0xcf8, never configuration data, and mapped both ROM ranges read-only. Its evidence is
+`transmeta-observe-20261213.txt`, `transmeta-system-rom-20261213.bin` and
+`transmeta-legacy-rom-20261213.bin`.
+
+### Boot path for later probes
+
+The repository's older one-off-kit path deliberately stages a kernel and bundle through XP, so the inventory run and
+the guarded A1 attempts each made an XP round trip. Resident Dross already supports full `boot.bin` trial images over
+SSH, with a chipset-watchdog rollback. Further hardware probes must use that resident trial path, or a direct
+resident native service; XP is not the default experiment harness anymore.
+
 ## Path to a modified CMS
 
 The order matters:
 
-1. **Back up the nonvolatile state.** Read the complete 2 MiB MBM29F016A at least twice with an external programmer
-   and compare the reads. Read the 93LC56BT mode ROM separately. Preserve the untouched chip if a spare or emulator
-   can be used. The flash is a 48-pin TSOP, 2M x 8, with 32 uniform 64 KiB sectors.
-2. **Map the Sony image.** Split the full dump into the three CMS banks and BIOS bank; identify primary/recovery boot,
-   CMS and OEM/configuration records. Compare those structures with both available tc1000 updates and their driver
-   protocol.
+1. **Continue off-machine Sony-specific recovery.** Analyze the captured Phoenix BIOS for vendor flash/bank-control
+   code, and search period Sony service releases and Transmeta development material for a C1-series capsule, a debug
+   mailbox, or Crusoe upgrade-security definitions. These are now the least risky software leads.
+2. **Recover and map the Sony image.** If a safe bank-read primitive is found, capture each 512 KiB bank twice and
+   compare it before interpreting primary/recovery CMS and OEM/configuration records. Do not assume the successor's
+   ROMCTL semantics apply to TM5800.
 3. **Resolve authentication off-machine.** Trace the `.cru` header and three 20-byte trailer values into the
    payload's `dsa_verify` call sites. Determine whether verification protects only field updates, the booted image,
    or both. Do not infer that physical programming bypasses boot verification.
-4. **Use the TDM connector for the first modified boot.** The design guide says the 30-pin TDCA is used for flashing
+4. **Back up the nonvolatile state before any write.** If software still cannot produce a complete verified dump,
+   read the 2 MiB MBM29F016A and separate 93LC56BT externally before issuing an update or changing a mode bit.
+5. **Use the TDM connector for the first modified boot.** The design guide says the 30-pin TDCA is used for flashing
    CMS and mode ROM, JTAG/ICE, and processor reset, and that the TDM can supply its own serial flash. An external,
    level-safe flash emulator or recovered TDM is therefore the best candidate for selecting a test image without
    erasing the Sony flash. First identify the connector orientation and continuity on this board; do not attach a
    generic JTAG adapter blindly.
-5. **Make the smallest observable modification.** Once a reversible boot path exists, change a version/banner datum
+6. **Make the smallest observable modification.** Once a reversible boot path exists, change a version/banner datum
    or another inert payload byte, rebuild the exact container, and prove the modified bytes ran. Native VLIW code
    changes come only after the image format, decompression and verification boundaries are understood.
 
 Other PCI bus masters are now low priority: they reach the same host bridge that returned ones to IDE. SMRAM control
-does not expose CMS RAM, and the x86-visible X-Bus window is held on the BIOS bank by EPROMA[2:1]. A software-only
-flash dump becomes interesting again only if a documented CMS mailbox operation or a safe way to control those bank
-signals is found.
+does not expose CMS RAM, and the x86-visible X-Bus window is held on the BIOS bank by EPROMA[2:1]. The remaining
+software-only dump leads are Sony-specific flash/bank code in the captured BIOS, an undiscovered CMS debug mailbox,
+or a documented TM5800-safe way to control those bank signals.
