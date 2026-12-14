@@ -215,12 +215,26 @@ upgrade policy           0x00000000
 ```
 
 Sony's CMS code reads the policy dword at OEM offset `0x438` and masks its low two bits. The period policy mapping
-classifies value zero as the secure/default update policy. Bit 2 is tested separately elsewhere; it is also zero in
-this image, but its exact Crusoe-era meaning has not been named without stronger evidence.
+classifies value zero as the secure/default update policy. A later TM5700/TM5900 guide names bit 2 as the option
+that exposes processor GPIO through virtual ROMCTL bit 5. Sony's entire policy dword is zero, so that later virtual
+GPIO route is not configured here. Because the document is for a later Crusoe generation, this is a safe exclusion,
+not proof of the TM5800's positive unlock mechanism.
 
 Each OEM table embeds the same 296-byte write-cycle record at offset `0x43c`. Its SHA-256 is
 `a4705f7f8e0308a3868c995631475ec7eb780a155f8c83f2780a968976082584`, exactly matching the earlier mailbox capture.
 That independent match supports both the flash layout and the updater-region interpretation.
+
+The 32-entry initialization-cycle table at OEM offset `0x220` has eight populated records. All have action value
+`0x01`, meaning initialization only; none has the documented `0x02` before-upgrade or `0x04` after-upgrade action.
+The records write `0xdd` to I/O ports `0x80` and `0x90`, then repeat ALi device 7 function 0 writes of `0x06` to
+PCI register `0x47` and `0x01` to register `0x7f`. Register `0x47` is the ALi BIOS chip-select control register. The
+exact `0x06` value does not set its flash-read/write bit, so these records are initialization, not Sony's flash
+unlock.
+
+The write-cycle header is `0x00501461` with bitmap `0x000007ff`. Its encoded shape is one reset record, six erase
+records, four program records, and one poll descriptor. The command bytes reproduce the Fujitsu/AMD x8 sequence:
+reset `f0`; sector erase `aa 55 80 aa 55 30`; byte program `aa 55 a0` followed by the dynamic address/data record;
+then DQ7/DQ5 polling. The flash command algorithm is therefore no longer an unknown.
 
 ### 8. Recovering the updater signature verifier
 
@@ -256,13 +270,60 @@ SP23689  7d0dbb4f9c84b75a67aadfe896465ec61613891a
 SP24459  65b733b22fd1f5640547d82c9d0b07e6fde5dd40
 ```
 
-The parser receives a flag whose low bit controls whether DSA verification is required. Two observed callers set the
-bit and one clears it. Mapping that unsigned caller to an exact update region remains future work; it is not yet a
-demonstrated bypass.
+The parser receives a flag whose low bit controls whether DSA verification is required. The caller mapping is now
+complete. The five mailbox selectors use state structures at `0x1bc924` through `0x1bc964` in 16-byte steps for
+normal CMS, recovery CMS, OEM configuration, boot code, and the write-cycle table. Normal/recovery reach the parser
+at `0xad830` with the flag set. In selector 2's paired validation, boot code reaches `0xada30` with the flag set and
+OEM configuration reaches `0xadaa0` with the flag clear. The sole unsigned parser path is therefore the OEM table,
+not normal CMS, recovery CMS, or a general capsule bypass.
 
 The Sony normal and recovery resident containers have neither the signed marker nor the 60-byte signature trailer,
 yet the machine boots them. DSA is therefore an admission rule for signed field-update capsules, not a universal
 boot-time signature over the resident CMS. This does not rule out other layout or integrity checks during boot.
+
+### 9. Static write-path trace and rollback plan
+
+The native update route wraps programming with helpers at `0xaa6f8` and `0xaa790`. The OEM dword at `+0x424` is a
+bitmask, not a literal native-register selector. Sony's two OEM copies contain `0x00000206`, with bits 1, 2, and 9
+set. The clear helper explicitly tests mask `0x04`; when enabled, it reads native location `0x47c`, clears bit
+`0x4000`, and writes the value back. The set helper uses the same OEM field and native location, setting `0x4000`.
+
+The primary flash transaction calls the set helper before the programming operation and the clear helper after it.
+An error-cleanup path also calls the clear helper. Two other routines, at `0xb37b0` and `0xb4558`, explicitly test
+the same OEM mask `0x04` before accessing `0x47c`; they force `0x8000` high and `0x4000` low. The public CMS 4.4
+payload independently contains the same structure at shifted native addresses (`0xaabe0`, `0xaac70`, `0xb3fa0`,
+and `0xb4d28`). This confirms that Sony's bit 2 enables the native `0x47c` path; it does not disable it.
+
+The call ordering strongly identifies `0x47c` bit `0x4000` as the temporary-unprotect assertion, with clearing it as
+the fail-safe state. The period public documents do not name native location `0x47c`, however, and it has not been
+observed live. The connection from this native bit to processor output G2 therefore remains a high-confidence
+inference, not a measured fact.
+
+The later virtual-ROMCTL GPIO alternative is also unavailable under Sony's OEM policy: its documented enable bit,
+`upgrade_options` bit 2, is clear. A write to A1 bit 5 would therefore be an unsupported live experiment, not an
+evidence-based unlock probe, and is excluded from the current plan.
+
+The TM5800 board guide says temporary sector unprotection raises the parallel flash RESET# pin to roughly 12 V under
+control of processor output G2/SB_GPIO_B, which x86 cannot directly drive. The recovered code now supplies the likely
+processor-side assertion and deassertion sequence, but it executes inside native CMS code. Identifying it does not by
+itself provide an x86-callable first-write route. A software-only bootstrap still needs a bounded way to invoke that
+native bracket without first submitting a modified capsule to the signed updater. It is also not yet proved which
+sectors were factory-protected on this particular chip. No live register or flash-command experiment was made while
+tracing this code.
+
+`dross/vaio/cms_flash_plan.py` is a fail-closed offline planner for the first modified image. It:
+
+1. requires the exact six two-pass lower-bank captures and the exact Phoenix BIOS hash;
+2. revalidates normal/recovery equality, both OEM copies, policy, write recipe, and the erased tail of the normal slot;
+3. accepts a candidate only with the stock load, entry, compatibility fields, and decompressed payload size;
+4. constructs the proposed 2 MiB image in memory and permits differences only in sectors `0x0c` through `0x13`, the
+   `0xc0000..0x140000` normal-CMS slot;
+5. requires the recovery prefix and continuation, boot code, both OEM tables, BIOS, and every byte outside that slot
+   to remain exact; and
+6. emits per-sector before/after hashes and an explicit `hardware_write_authorized: false` result.
+
+Running it against the retained evidence with the unmodified normal image reports no changed sectors, every
+protected range exact, and zero hardware writes. A live writer has deliberately not been implemented.
 
 ## Reproducing the offline analysis
 
@@ -281,6 +342,24 @@ python3 dross/vaio/cms_flash_inspect.py \
 ```
 
 Add `--json` for offsets, lengths, versions, and all component hashes. The command is read-only.
+
+To validate a proposed replacement without producing or writing a flash image:
+
+```sh
+evidence_dir=/Users/fairfieldt/dev/dross/results/vaio-cms-software-20261213
+python3 dross/vaio/cms_flash_plan.py \
+  "$evidence_dir/transmeta-flash-bank0-run1-20261213.bin" \
+  "$evidence_dir/transmeta-flash-bank1-run1-20261213.bin" \
+  "$evidence_dir/transmeta-flash-bank2-run1-20261213.bin" \
+  --repeat \
+  "$evidence_dir/transmeta-flash-bank0-run2-20261213.bin" \
+  "$evidence_dir/transmeta-flash-bank1-run2-20261213.bin" \
+  "$evidence_dir/transmeta-flash-bank2-run2-20261213.bin" \
+  --bios "$evidence_dir/transmeta-system-rom-20261213.bin" \
+  --candidate /path/to/rebuilt-normal.cru --json
+```
+
+The planner has no hardware access and always withholds write authorization.
 
 For either public `.cru` specimen:
 
@@ -318,16 +397,18 @@ mechanism.
 
 The next safe sequence is:
 
-1. Finish tracing the update routes, especially the caller that invokes the parser with signature checking disabled.
-2. Reverse the embedded write-cycle program and the CMS flash unlock/erase/program sequence without executing it.
-3. Map physical erase-sector boundaries and prove a proposed writer's address allow-list in a no-write simulation.
-4. Determine how the boot code selects normal versus recovery CMS and demonstrate that transition without changing
+1. Determine how the boot code selects normal versus recovery CMS and demonstrate that transition without changing
    either image.
-5. Build the smallest observable modified payload, initially an inert version/banner change, and confirm that the
+2. Find a software path that invokes only the native `0x47c` set/read/clear bracket without issuing an erase or
+   program command. Require a baseline readback, asserted readback, deasserted readback, and cleanup on every exit;
+   if no such callable path exists, retain the software-bootstrap blocker rather than guessing from x86.
+3. Build the smallest observable modified payload, initially an inert version/banner change, and confirm that the
    rebuilt envelope fits wholly inside the normal-CMS allocation.
-6. For the first write, allow only normal-CMS sectors; forbid the recovery image, boot code, both OEM tables, BIOS
+4. Build a live writer only after the first two blockers are closed, preserving the offline planner's exact baseline
+   hashes, sector allow-list, and fail-closed checks.
+5. For the first write, allow only normal-CMS sectors; forbid the recovery image, boot code, both OEM tables, BIOS
    bank, and mode-bit EEPROM. Read back and hash every programmed sector before reboot.
-7. Once a modified CMS runs, add a bounded export primitive for the hidden 16 MiB range. This can recover the exact
+6. Once a modified CMS runs, add a bounded export primitive for the hidden 16 MiB range. This can recover the exact
    live translator image and runtime state that ordinary x86 and IDE DMA cannot see.
 
 No flash-write experiment should begin merely because the image format is understood. It still needs a reviewed

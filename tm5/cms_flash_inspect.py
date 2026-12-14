@@ -26,8 +26,13 @@ NORMAL_START = 0xC0000
 BOOT_START = 0x7916C
 OEM_OFFSETS = (0x7BE00, 0x7E200)
 OEM_BYTES = 0x800
+INIT_CYCLE_OFFSET = 0x220
+INIT_CYCLE_RECORD_BYTES = 16
+INIT_CYCLE_RECORDS = 32
 WRITE_CYCLE_OFFSET = 0x43C
 WRITE_CYCLE_BYTES = 296
+WRITE_CYCLE_RECORD_BYTES = 12
+WRITE_CYCLE_RECORDS = 24
 
 
 class FlashError(ValueError):
@@ -132,6 +137,125 @@ def summarize_key(payload: bytes, load_base: int) -> list[dict[str, Any]]:
     return summaries
 
 
+def selected_lanes(byte_enable: int) -> list[int]:
+    return [lane for lane in range(4) if byte_enable & (1 << lane)]
+
+
+def decode_init_cycles(data: bytes) -> dict[str, Any]:
+    table_bytes = INIT_CYCLE_RECORD_BYTES * INIT_CYCLE_RECORDS
+    table = data[INIT_CYCLE_OFFSET : INIT_CYCLE_OFFSET + table_bytes]
+    if len(table) != table_bytes:
+        raise FlashError("OEM init-cycle table is truncated")
+
+    command_names = {
+        0x03: "I/O write",
+        0x0B: "PCI configuration write",
+    }
+    records = []
+    for index in range(INIT_CYCLE_RECORDS):
+        offset = index * INIT_CYCLE_RECORD_BYTES
+        raw = table[offset : offset + INIT_CYCLE_RECORD_BYTES]
+        if raw == bytes(INIT_CYCLE_RECORD_BYTES):
+            continue
+        reserved, address = struct.unpack_from("<II", raw)
+        command, byte_enable, action, padding = struct.unpack_from("<BBBB", raw, 8)
+        value = u32(raw, 12)
+        lanes = selected_lanes(byte_enable)
+        actions = []
+        if action & 0x01:
+            actions.append("initialization")
+        if action & 0x02:
+            actions.append("before-upgrade")
+        if action & 0x04:
+            actions.append("after-upgrade")
+        record: dict[str, Any] = {
+            "index": index,
+            "table_offset": f"0x{offset:x}",
+            "reserved": f"0x{reserved:08x}",
+            "address": f"0x{address:08x}",
+            "command": f"0x{command:02x}",
+            "command_name": command_names.get(command, "unknown"),
+            "byte_enable": f"0x{byte_enable:x}",
+            "action_raw": f"0x{action:02x}",
+            "actions": actions,
+            "unknown_action_bits": f"0x{action & ~0x07:02x}",
+            "padding": f"0x{padding:02x}",
+            "data": f"0x{value:08x}",
+            "selected_lanes": lanes,
+            "selected_values": [
+                f"0x{(value >> (8 * lane)) & 0xff:02x}" for lane in lanes
+            ],
+        }
+        if command == 0x03:
+            record["io_ports"] = [f"0x{address + lane:x}" for lane in lanes]
+        elif command == 0x0B:
+            idsel = address & ~0x7FF
+            if idsel and idsel & (idsel - 1) == 0:
+                record["pci_device"] = idsel.bit_length() - 1 - 11
+            record["pci_function"] = (address >> 8) & 7
+            register = address & 0xFC
+            record["pci_registers"] = [
+                f"0x{register + lane:02x}" for lane in lanes
+            ]
+        records.append(record)
+
+    return {
+        "offset": f"0x{INIT_CYCLE_OFFSET:x}",
+        "record_bytes": INIT_CYCLE_RECORD_BYTES,
+        "record_slots": INIT_CYCLE_RECORDS,
+        "populated_records": len(records),
+        "records": records,
+    }
+
+
+def decode_write_cycle(write_cycle: bytes) -> dict[str, Any]:
+    if len(write_cycle) != WRITE_CYCLE_BYTES:
+        raise FlashError("OEM write-cycle table has the wrong size")
+    header, cycle_bitmap = struct.unpack_from("<II", write_cycle)
+    counts = {
+        "reset": header & 0xF,
+        "erase": (header >> 4) & 0xF,
+        "program": (header >> 8) & 0xF,
+        "poll": (header >> 12) & 0xF,
+    }
+    executable = counts["reset"] + counts["erase"] + counts["program"]
+    described = executable + counts["poll"]
+    if described > WRITE_CYCLE_RECORDS:
+        raise FlashError("OEM write-cycle header describes too many records")
+
+    roles = (
+        ["reset"] * counts["reset"]
+        + ["erase"] * counts["erase"]
+        + ["program"] * counts["program"]
+        + ["poll"] * counts["poll"]
+    )
+    records = []
+    for index in range(described):
+        offset = 8 + index * WRITE_CYCLE_RECORD_BYTES
+        word0, word1, word2 = struct.unpack_from("<III", write_cycle, offset)
+        records.append(
+            {
+                "index": index,
+                "role_inferred": roles[index],
+                "table_offset": f"0x{offset:x}",
+                "word0": f"0x{word0:08x}",
+                "word1": f"0x{word1:08x}",
+                "word2": f"0x{word2:08x}",
+                "command_byte": f"0x{(word2 >> 16) & 0xff:02x}",
+                "executable_bitmap_bit": bool(cycle_bitmap & (1 << index)),
+            }
+        )
+
+    return {
+        "header_raw": f"0x{header:08x}",
+        "cycle_bitmap_raw": f"0x{cycle_bitmap:08x}",
+        "counts_inferred": counts,
+        "poll_algorithm_inferred": (header >> 20) & 0xF,
+        "unclassified_header_bits": f"0x{header & 0xFF0F0000:08x}",
+        "records": records,
+    }
+
+
 def inspect_oem(data: bytes, offset: int) -> dict[str, Any]:
     if len(data) != OEM_BYTES:
         raise FlashError("OEM table has the wrong size")
@@ -150,6 +274,7 @@ def inspect_oem(data: bytes, offset: int) -> dict[str, Any]:
     write_cycle = data[
         WRITE_CYCLE_OFFSET : WRITE_CYCLE_OFFSET + WRITE_CYCLE_BYTES
     ]
+    native_control_options = u32(data, 0x424)
     return {
         "flash_offset": f"0x{offset:x}",
         "bytes": len(data),
@@ -158,6 +283,17 @@ def inspect_oem(data: bytes, offset: int) -> dict[str, Any]:
         "config_version": data[0x12],
         "processor": c_string(data, 0x1BE, 0x30),
         "name": c_string(data, 0x1EE, 0x20),
+        "native_control_options_offset": "0x424",
+        "native_control_options_raw": f"0x{native_control_options:08x}",
+        "native_control_options_set_bits": [
+            bit for bit in range(32) if native_control_options & (1 << bit)
+        ],
+        # Three independent native routines test mask 0x4 before accessing
+        # location 0x47c and changing bit 0x4000.  Keep this explicitly
+        # labelled as an inference until a live readback proves the signal.
+        "native_47c_bit14_path_enabled_inferred": bool(
+            native_control_options & 0x04
+        ),
         "upgrade_oem_id0": f"0x{u32(data, 0x428):08x}",
         "upgrade_oem_id1": f"0x{u32(data, 0x42C):08x}",
         "upgrade_policy_raw": f"0x{policy:08x}",
@@ -168,6 +304,8 @@ def inspect_oem(data: bytes, offset: int) -> dict[str, Any]:
         "write_cycle_offset": f"0x{WRITE_CYCLE_OFFSET:x}",
         "write_cycle_bytes": len(write_cycle),
         "write_cycle_sha256": sha256(write_cycle),
+        "init_cycles": decode_init_cycles(data),
+        "write_cycle": decode_write_cycle(write_cycle),
     }
 
 
