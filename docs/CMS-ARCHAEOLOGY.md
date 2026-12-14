@@ -339,6 +339,24 @@ image after preserving the report on disk.
 Running it against the retained evidence with the unmodified normal image reports no changed sectors, every
 protected range exact, and zero hardware writes. A live writer has deliberately not been implemented.
 
+The first deterministic candidate is made by `dross/vaio/cms_make_candidate.py`. It changes only the resident
+container's version field from `20020207 23:55 official release 4.3.0#7` to
+`20020207 23:55 dross trial 4.3.0#7`; the compressed payload remains byte-for-byte stock. The candidate is 460,773
+bytes with SHA-256 `f1af4663df84cb1a746b6d7df0946dddad3c6571e79a59d726e05632eb2c7d8d`. There are 24 changed bytes, all in
+the 112-byte header and all in flash sector `0x0c`.
+
+`dross/vaio/transmeta-flash-preflight.conf` packages that candidate read-only for a live, write-disabled preflight.
+Before its fixed autoselect/reset probe, it requires the exact candidate size, hash, header, and version; exact BIOS
+hash; two exact reads of each bank; stock normal and recovery hashes and equality; erased normal-slot tail; exactly
+24 banner-only changes; and a computed changed-sector mask containing only sector `0x0c`. It reports
+`writer_present=0` and `hardware_write_authorized=0`; there is no erase or program method.
+
+The optimized i586 preflight binary was audited after the final build. Its only ROM-window stores are the fixed
+Fujitsu autoselect/reset values: `aa` at `0x555`, `55` at `0x2aa`, `90` at `0x555`, and `f0` at offset zero. There is
+no `80`, `30`, `a0`, or `10` erase/program store. The candidate planner still reports both remaining blockers:
+normal-to-recovery boot selection has not been demonstrated on this Sony, and no live writer or post-program readback
+path exists.
+
 ## Reproducing the offline analysis
 
 From the repository root, set the evidence directory to the primary checkout's retained results and run:
@@ -377,6 +395,19 @@ python3 dross/vaio/cms_flash_plan.py \
 
 The planner has no hardware access and always withholds write authorization.
 
+To make the exact banner-only candidate used by the preflight:
+
+```sh
+mkdir -p target/vaio-cms-preflight
+python3 dross/vaio/cms_make_candidate.py \
+  target/vaio-romctl-direct-dump/sony-normal.cru \
+  target/vaio-cms-preflight/sony-normal-dross-banner.cru \
+  --version '20020207 23:55 dross trial 4.3.0#7' --json
+```
+
+The generator refuses to replace an output, decompresses both containers, and requires an identical payload and no
+change outside the version field.
+
 For either public `.cru` specimen:
 
 ```sh
@@ -398,6 +429,15 @@ FEATURES=filedisk/native i586/build.sh bundle transmeta-romctl-dump \
 
 It was deployed as an unconfirmed resident Dross trial with chipset-watchdog rollback. Re-running a hardware trial is
 not required for ordinary image analysis; the retained two-pass captures are the inputs.
+
+The write-disabled preflight is built from `dross/` with:
+
+```sh
+FEATURES=filedisk/native i586/build.sh bundle transmeta-flash-preflight \
+  vaio/transmeta-flash-preflight.conf atad filedisk fsd \
+  pcid=transmeta-romctl service-check=initctl-fixture \
+  normal-cms=../target/vaio-cms-preflight/sony-normal-dross-banner.cru
+```
 
 ## What this means for a modified CMS
 
