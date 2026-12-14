@@ -625,7 +625,52 @@ TCG translation. A Sony board model is a separate piece of work.
 
 ## 6. Building a RISC-V frontend
 
-**Proposed first milestone.** One little-endian RV32I hart in flat RAM, aligned
+### Gate 2 result, one RV32I hart
+
+**Passed for flat memory with host retirement.** [rv32_frontend.py](rv32_frontend.py)
+defines the proposed CMS-facing interface and reference semantics.
+[rv32_tm5.py](rv32_tm5.py) emits real native bundle encodings into private code
+memory, runs them on the gate 1 CPU and compares every guest exit and complete
+architectural state against the reference. This is a new offline interface.
+The Sony scheduler has no known public ABI for accepting these objects.
+
+```sh
+python3 -B dross/vaio/rv32_tm5.py
+python3 -B dross/vaio/rv32_tm5.py --native-trace
+python3 -B -m unittest discover -s dross/vaio -p 'test_tm5*.py'
+```
+
+The demonstration sums 3 + 2 + 1, stores `06000000` at guest address 64, then
+traps on a word load at address 65. It retires 12 instructions, leaves PC at 24
+and reports exactly one native store. The CLI also accepts a flat binary loaded
+at zero in 64 KiB of zero-filled RAM. A guest trap is a reported exit. A backend
+disagreement or budget exhaustion fails the comparison. No host system call
+is dispatched on guest ECALL.
+
+| Interface | Contract |
+|---|---|
+| `State` | Guest bytearray, PC, x0–x31 and retired count. Initial x0 must be zero |
+| `decode(u32) → Op` | Base operation, destination, two sources and reconstructed immediate. Unsupported extensions trap |
+| `Backend.evaluate(state, op) → Exit` | No guest mutation. Return next PC, optional register result, optional staged store, or raise a guest trap |
+| `step(state, backend)` | Fetch with 4-byte alignment, decode, evaluate and publish exactly once. A trap leaves state at the faulting instruction |
+| `Program.execute` | Native `r0/r1` hold prior source operands, `r2` guest PC, `r3/r4` temporary results. A fresh instance per microprogram avoids an implicit state ABI |
+
+All 40 RV32I base operations have test cases. The native backend uses integer
+bundles for arithmetic, target and address computation, compare flags and
+private word transfers. The host interprets flags for guest branches, specializes
+register shifts to the current low five bits, checks guest addresses, handles
+subword lanes and retires state. FENCE has no outstanding work to order in this
+single-hart model. ECALL and EBREAK are exits. There is no hidden fallback to
+the reference evaluator when a native bundle fails.
+
+[Tests](test_tm5_rv32.py) compare 1,040 seeded single-instruction cases, exhaust
+the B/I/S immediate domains, check J immediate boundaries, exercise algebraic
+identities and verify traps, including a load to x0 and misaligned JALR with
+overlapping source and destination. Both paths share decoding, address checks
+and retirement. Direct encoding and expected-result tests complement the
+differential checks. This is not independent hardware conformance evidence.
+
+**Scope.** One little-endian RV32I hart in flat RAM, aligned
 32-bit instructions, deterministic misaligned-data traps and no devices. The
 [RV32I specification](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html)
 is the guest contract. Make illegal instructions, ECALL, EBREAK and memory faults
@@ -685,9 +730,9 @@ relationships, liveness and the exit-to-state map through the scheduler.
 
 ### Decision point
 
-The next high-value demonstration is a tiny RV block that retires identically in
-a reference implementation and in independently generated native bundles, including
-one faulting memory operation. In parallel, follow a single existing `b8` descriptor
+The differential demonstration now includes a faulting load. A useful next test
+would chain multiple guest operations into one native speculation interval
+and prove precise replay. In parallel, follow a single existing `b8` descriptor
 through native code to identify the first stable output object of the second decoder.
 If that object binds every operation to EIP, segment or flag state, maintain an
 independent frontend and backend. If a narrow operation interface survives, test it
