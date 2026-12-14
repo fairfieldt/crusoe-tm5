@@ -1,0 +1,624 @@
+# A RISC-V frontend for the VAIO’s Crusoe TM5800
+
+Sony VAIO PCG-C1MSX · CMS 4.3.0-9-197 · 2026-12-14 · analysis baseline `6f953dfc3`
+
+**The strongest boundary found is between two x86 decoders and a set of shared native helpers.**
+The image has an interpreter-style dispatch table and a separate descriptor-driven decoder. In each
+of four operand/address modes, 16 opcodes reach identical native branch targets through both structures.
+The two maps even survive a release change. This gives us specific routines to model and compare.
+A stable function for submitting arbitrary intermediate operations to the optimizer remains unproven.
+
+**Build a small native interpreter now, in parallel with a reference RISC-V frontend.** Start with
+extracted functions, then put a tested native CPU model behind QEMU TCG if whole-machine execution
+becomes useful. [The first working interpreter slice](cms_native_trace.py) runs the actual boot
+copy/checksum loop. It has no ability to execute the whole CMS or to access the VAIO.
+
+The proposed RISC-V target here is a **guest ISA implemented by CMS on a real Crusoe**. A QEMU
+target would implement **Crusoe’s native VLIW ISA** and run that firmware on another computer.
+These are different translation directions.
+
+## Scope and evidence
+
+- **Observed** means present in the captured bytes, a retained hardware report or a reproducible computation.
+- **Inferred** means supported by code and data flow, sometimes using a partial native decoder.
+- **Hypothesis** names a candidate interpretation and a way to challenge it.
+- **Proposed** describes new design choices. Unknowns remain explicit.
+
+Use `F` for logical offsets in bank order, `N` for native addresses, and `G` for guest addresses.
+Intervals are half open. All multibyte fields below are little-endian unless stated otherwise.
+For a decoded CMS byte, file offset = `N - 0x8e000`. For a decoded boot byte, subtract `0x46000`.
+Raw reset fragments require their own relocation map. Neither formula converts to x86 physical RAM.
+
+The [capture history](CMS-ARCHAEOLOGY.md) and [earlier machine notes](CMS.md) establish the
+hardware and provenance. The [TM5800 system guide](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=96)
+describes the combined flash arrangement. The VAIO has 128 MiB, with a 16 MiB reservation above
+G `0x07000000`. We have the **complete stored CMS images**, their boot environment and BIOS.
+We do not have a snapshot of the reservation after boot. Native stack, heap, generated translation
+blocks and mutable guest state cannot be read out of a gzip file.
+
+### Reproduce offline
+
+From the worktree root with the retained results on this machine, run
+
+```sh
+export VAIO_CMS_EVIDENCE=/Users/fairfieldt/dev/dross/results/vaio-cms-software-20261213
+python3 -B dross/vaio/cms_frontend.py "$VAIO_CMS_EVIDENCE"
+python3 -B dross/vaio/cms_native_trace.py "$VAIO_CMS_EVIDENCE"
+python3 -B -m unittest discover -s dross/vaio -p 'test_cms*.py'
+```
+
+[The map reader](cms_frontend.py) verifies the exact Sony bank hashes and repeat reads,
+BIOS, both envelopes and both decoded payloads. It emits the flash directory, seven
+LE32 sums, both opcode maps in summary, common branch targets, and the operation and reason
+dictionaries. Add `--details` for all 2,048 opcode entries, their 40-byte descriptors and
+eight-way subgroups. The numeric mode labels are an interpretation discussed below.
+For the cross-release check, pass `--public /path/to/decompressed-4.4.0-3.bin` or set
+`VAIO_CMS_PUBLIC` to that path for the tests. That independent specimen is optional.
+Without `VAIO_CMS_EVIDENCE` the tests skip the two real-image cases.
+
+The tools read local files and print to standard output. They never attach to the laptop,
+create an installable image, or change a captured file. No binary fixture belongs in Git.
+[The existing flash inspector](cms_flash_inspect.py) provides the full OEM and envelope inventory.
+The original evidence consists of `transmeta-flash-bank{0,1,2}-run{1,2}-20261213.bin`,
+`transmeta-system-rom-20261213.bin` and `transmeta-observe-20261213.txt`.
+
+| Object | SHA-256 |
+|---|---|
+| F `000000–080000` bank 0, both passes | `e4c31dba69a994446e15495e503b8632f9101c77fa0d4fd23aed2adb317db74a` |
+| F `080000–100000` bank 1, both passes | `a1e1dffe3c63f2a83584c9def1a2b246e98e419540378de2007724844135b276` |
+| F `100000–180000` bank 2, both passes | `d5ec9268677132dc677f9fa77d9123adb0becb6b2bb5d150e2278b3acbfb239d` |
+| Banks 0–2 concatenated | `33b292994434b9b091e60af653a19723bb40b5fa4fcb2fc888c33163577eebb3` |
+| F `180000–200000` Phoenix BIOS | `c41bece0836ac298156e0a4451c681d8715af49c8ea1b2df027e83127c5078ce` |
+| Each reconstructed CMS envelope | `fdc5fb2b1a8dc5de42c85b85b09df8b59558b883e40fb87e1a758ed4ebac489e` |
+| Each decoded CMS | `411dd08c3ffa08c20a871f460223112f94e4d0b65d3eace758ccc6741ce63d0f` |
+| Raw F `70000–7916c` | `aa26a43231c89923e67c325d28aa3a277ea46edbaabd533a651a2829c9b9ee51` |
+| Boot envelope | `5c8b9ea66e20b543d0660e4a8ec3c781b6096d7cde2d43b60f59652adaff502b` |
+| Decoded boot | `b889d64d4e49d908cc7969c5db3f34c80891486fb9c00e303111b3a45821ee1d` |
+| Each OEM record | `fe2910f1812b3f980d3f25826e9d15cf4262ddc630e6b38d8c73f15130c8c695` |
+
+## 1. The flash describes its own geometry
+
+**Observed.** The word at F `7fff4` is `0007fe00`. Follow it to magic `a9876543`,
+version `0c` and length `b4`. A compare at CMS N `ab640` uses this magic.
+Each entry starts with four words, here called `kind, extra0, extra1, count`. Each of
+`count` extents is `u32 length, i32 displacement, u32 bank`. Its logical start
+is `(bank + 1) * 0x80000 + displacement`. F `7feb0` holds `ffffffff`.
+The two extra words and high half of kind have no fully recovered type definitions.
+
+| Entry F | Raw kind | Extents F in order | Interpretation |
+|---|---|---|---|
+| `7fe0c` | `00000000` | `c0000–100000`, `100000–180000` | Normal CMS allocation |
+| `7fe34` | `00000001` | `10000–70000`, `80000–c0000` | Recovery allocation |
+| `7fe5c` | `00050002` | `7be00–7c600` | OEM A |
+| `7fe78` | `00010003` | `7e200–7ea00` | OEM B |
+| `7fe94` | `00010004` | `70000–80000` | Shared boot sector, includes the OEM areas |
+
+Allocation and occupancy differ. Normal occupies F `c0000–1307e5`. Three zero bytes precede
+`ff` fill to `180000`. Recovery occupies F `10000–70000` followed by `80000–907e5`.
+F `00000–10000` and `907e5–c0000` are zero. Removing the boot sector from the recovery
+stream yields **exact byte equality before and after decompression**. There is one software
+build, reachable by two storage paths. A separate reduced recovery translator was unnecessary.
+The [planner](cms_flash_plan.py) deliberately caps its candidate at F `140000`.
+The directory’s larger normal extent confers no assurance about safe alteration.
+
+### Envelope fields
+
+| Offset | Normal and recovery | Boot | Evidence |
+|---|---|---|---|
+| `00,04` | `795b6151,0` | same | `Qa[y` and a zero word |
+| `08,0c` | `70,707e5` | `30,2c50` | Gzip offset and total envelope bytes |
+| `10,14` | `d,43cf0a63` | `9,0` | Flags and unidentified value, interpretation open |
+| `18,1c` | `04030009,c5` | `0,0` | CMS version and build also present in CPUID |
+| `20` | `0` | `0` | Unknown |
+| `24,28` | `8e000,11c821` | `46000,7320` | Native load base and decoded length |
+| `2c` | `11add0` | `46000` | Handoff value, code for CMS and a table for boot |
+| `30–70` | `20020207 23:55 official release 4.3.0#7` plus zeros | absent | 64-byte banner |
+
+The CMS member consumes 460,661 bytes with no tail. The boot member consumes 11,295 bytes
+followed by one zero. All three decode as gzip directly, with no observed confidentiality
+layer. Capsule authentication is a separate question.
+
+## 2. Reset, boot, and recovery selection
+
+**Observed.** F `70000–7916c` comprises multiple fragments. A single linear origin such as
+`50400` used by an early exploratory listing produces misleading branch targets. For example,
+F `77ad8` belongs at N `55a30`. A direct branch from F `77ae0` then lands on the error arm
+at N `55a80`. Its companion at F `77b20` returns to N `55a40`.
+
+Each sum below is the low 32 bits of the sum of unsigned little-endian dwords over the interval.
+The following dword at the exclusive end equals that sum in all seven cases. Some intervals start
+with zeros. A matching sum alone cannot uniquely locate their starts.
+
+| F interval | Sum at end | Mapping and evidence |
+|---|---|---|
+| `70000–71b2c` | `d3d88a7e` | Early ROM code, direct branch coordinates around `03ff0000` and data literals `ffffxxxx` |
+| `71b30–71b50` | `bb551a76` | Short fragment with branch-like words, destination unconfirmed |
+| `71b64–71c04` | `200b07f2` | F `71630,71640,71650` name source, end and N `50000` |
+| `71cf8–73614` | `35677c96` | F `71ba4,71bb4,71bbc` name source, end and N `500a4` |
+| `73618–73a68` | `6781c666` | Source and end at F `72764,72784`, conditional path, destination uncertain |
+| `73a6c–74298` | `f99972f4` | N `50ba8–50bc0` supplies source, end and N `519c4` to `50678` |
+| `7429c–79168` | `e6449ffb` | N `51fd8–51ff0` supplies source, end and N `521f4` to `50678` |
+
+A second transfer at F `70330–70398` references F `71c08–71cf8` and N `50000`.
+The overlap suggests alternate or successive contents in this range. A single merged static
+image would lose that distinction. F `7e000` begins with `80fffc00`, whose low 23 bits
+shifted left three give `03ffe000`. A Transmeta copyright follows at F `7e024`. The word
+cannot establish the silicon reset PC by itself.
+
+### Handoff graph
+
+**Inferred from native instructions.** Addresses in this graph refer to the loaded fragments.
+Edges indicate likely data flow or branch destinations. Arrows omit intervening instructions.
+Only the checksum leaf has been executed in the model.
+
+```text
+early ROM                       select OEM copy, relocate small fragments
+    50bc0 -> 50678              copy to 519c4 and sum
+    51ff0 -> 50678              copy to 521f4 and sum
+    52240 .. 522c0              copy 32 bytes at F 7ffd0 into N 52740
+    52348 .. 52350 -> 55768     boot envelope at ROM address ffff916c
+    523c0 .. 52400              load [46000], likely call 463a8
+    52520 .. 52570 -> 55768     normal, source [52740 + 14]
+    525b0 .. 525c0              nonzero result -> 52430, zero sets r30 = 1
+    525e0 .. 525f0 -> 55768     alternate, source [52740 + 18]
+    526f0 .. 52730              reflect r30 into working OEM flags, transfer via r25
+    11add0 -> 11b700            CMS entry and early range transfer
+           -> 116220            initialization, reference to nuc_initialize at 1166c0
+```
+
+The copied footer words are `1004,80000,10000,ffff0000,fffffe00,fffc0000,fff90000,0`.
+The last two nonzero values agree with the directory’s normal and recovery displacements.
+The shifts at `52538–52550` and `525a0–525c0` extract bank-related bits from `1004`.
+The first path feeds `fffc0000`, the alternate `fff90000`. N `55768` consumes an
+envelope address in `r40`, derives offsets `08,24,28,2c` at `557b8–55810`, and compares
+the magic at `55a30` or `55a70`. It reaches helpers `55180` and `55268` and a range loop
+at `55bb8`. One path returns zero via `55930`. Another moves `r32` into `r40` at `55c78`.
+The exact error coverage, bank transitions and behavior on a hang after handoff remain unknown.
+This evidence establishes a plausible **loader fallback**, with no guarantee of recovery from a
+valid image that later fails. An OS watchdog only helps once its own environment is running.
+
+**Boot table.** Decoded N `46000–4d320` begins with `463a8,47f04,46a08,47158,49f20`
+and zeros. The main path reads the first word. N `524b8–524e0` loads the second and dereferences
+it again, consistent with `47f04` being a mutable cell, initially zero and unaligned for code.
+N `52640–52680` uses the third. Native `47178` also branches to `46a08`.
+Both `463e8` and `46a70` target `4c1d0`. These are concrete anchors for extracting the
+call interface. Names for the boot callbacks, their return codes and their device dependencies
+are still unknown. Starting an emulator by fetching instructions at `46000` would execute data.
+
+### OEM data and the recovery indication
+
+The two `800`-byte records are identical. `OEM Conf Header`, configured length `6a4` at `+10`,
+version `0c` at `+12`, and `OEM Conf Footer` at `+7f0` frame each record.
+F `7ea00` holds `fabbaabe` immediately after the second. F `700d8–70120` refers to the
+marker, compares it with this literal and handles addresses `ffffe200` and `ffffbe00`.
+The marker also corresponds to the directory’s `ffffea00` field for both OEM regions.
+
+| OEM offset | Observed contents and role |
+|---|---|
+| `+40–88`, `+88–d0` | Identical `48`-byte arrays, precise field meanings unknown |
+| `+1be`, `+1ee` | TM5800 processor string and `Transmeta` |
+| `+220–420` | 32 initialization records of 16 bytes, eight populated, involving ports 80/90 and ALi PCI function 7.0 registers 47/7f |
+| `+424` | Native control options `206` |
+| `+428,+42c` | OEM identifiers `20485,0` |
+| `+430,+434` | Both initially zero. N `522d0–522f0` writes a native control value and the directory displacement into the working copy |
+| `+438` | Initially zero. The low two bits govern update policy. The loader separately writes bit 2 in RAM |
+| `+43c–564` | 296-byte flash-cycle description matching the update mailbox capture |
+| `+614` | Compatibility value `b` |
+
+**Strong inference.** N `526f0–52728` prepares the handoff through `r25` and replaces
+bit 2 of working OEM `+438` with `r30 << 2`. CMS N `a66c0–a6700` tests that bit and
+conditionally ORs bit 0 into the CPUID table’s `+1c` word. This is leaf `80860001` EDX.
+The [TM5800 BIOS guide, pp. 15–16](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_BIOSGuide_6-14-02.pdf#page=15)
+calls EDX bit 0 the recovery indication. The retained normal-boot reading is `4e`, with bit 0 clear.
+The chain is consistent with the guide. A later chipset’s description of a similarly placed
+configuration flag is weaker evidence for this firmware. We have no independent observation of a
+recovery boot in this capture.
+
+**Authentication.** The stored CMS and signed update files use distinct conventions.
+For the official path, the existing [capsule analysis](CMS-ARCHAEOLOGY.md) and
+[inspector](cru_inspect.py) identify the parser at N `ac860`, SHA-1 path around `ab010`,
+and DSA verification call `ab368 → ae840`. The two signed public capsules verify against the
+same public key embedded in both Sony copies. The resident images have no matching trailer.
+This says nothing about acceptance of arbitrary replacement code, nor does it supply a signing key.
+
+## 3. Native runtime and guest-facing interfaces
+
+### CMS entry and memory
+
+**Observed.** The handoff `11add0` is at byte offset `8cdd0` in the decoded CMS. Start
+disassembling there. A linear sweep from `8e000` can consume this instruction as the upper
+half of a preceding zero-filled bundle. At `11add8,11ade0,11adf0` the code sets `r48,r49,r47`
+to `1757e0,177730,1cc360`. The first two also open a range table at `1836e0`.
+
+| N interval | Evidence and probable use |
+|---|---|
+| `8e000–179ab0` | Code-rich region with embedded data and tables. Final branch-like word at `179aa8` followed by a northbridge diagnostic |
+| `1757e0–177730` | `1f50` bytes. `11b700` works in `1000`-byte steps, compares `r48/r49` and loads alternating words. Candidate local program-memory image |
+| `177730–177a10–177d10–178040–178850` | Four more contiguous ranges in `1836e0` table. Other callers of `11b700` include `a5740,a57c0,a5890,127390,127440` |
+| `179ab0–1aa821` | Diagnostics, auxiliary instruction patterns, tables, descriptors, version data and other mixed content. Some words here are executable templates |
+| Above `1aa821` | Stack seed `1cc360`, literal `258b74` into `r43` at `11ae10` and other references imply mutable storage outside the image |
+
+**Inference.** N `116220` copies `r40,r41,r42,r43` into `r28,r30,r27,r29`.
+The path uses `r27+56c` and native location `7f8`. At the final earlier handoff
+N `52730`, `r40=1`, `r41` derives from `r29` and `r42` from `r26`, a plausible
+working OEM pointer. Parallel-slot timing and intervening calls matter. A register assignment
+at an entry is not a stable callable ABI. The `1f50` span fits the 8 KiB local program
+store discussed in the [independent Crusoe report](https://archive.org/download/Transmeta-crusoe-exposed/CrusoeExposed.pdf).
+Its precise transfer mechanism still needs a native trace.
+
+### From a fetched x86 byte to a native handler
+
+**Observed.** Three code references at `109ab0,109b20,109b60` contain `17d6c4`.
+The next `2000` bytes at that address are 8 × 256 LE32 entries. Let `O` mean
+32-bit operand size, `A` mean 32-bit address size and `E` mean a preceding `0f`.
+For Boolean values zero or one, the inferred lookup is
+
+```text
+cell    = 0x17d6c4 + 0x1000*E + 0x800*O + 0x400*A + 4*opcode
+word    = read32(cell)
+handler = word & ~7
+tag     = word & 7
+```
+
+| x86 bytes | O16 A16 | O16 A32 | O32 A16 | O32 A32 | Meaning |
+|---|---|---|---|---|---|
+| `00` | `fd055` | `fd056` | `fd055` | `fd056` | ADD byte |
+| `01` | `fd085` | `fd086` | `fd0d5` | `fd0d6` | ADD word or dword |
+| `0f` | `10a1d4` | `10a1d4` | `10a1d4` | `10a1d4` | Escape |
+| `66` | `10a68c` | `10a68c` | `10a0c4` | `10a0c4` | Operand prefix |
+| `67` | `10a424` | `10a09c` | `10a424` | `10a09c` | Address prefix |
+| `90` | `10b570` | `10b570` | `10b570` | `10b570` | NOP / common continuation |
+| `b8` | `109750` | `109750` | `109778` | `109778` | Immediate to AX or EAX |
+| `c3` | `f9790` | `f9790` | `f97b0` | `f97b0` | Near return |
+| `0f 31` | `f9500` | `f9500` | `f9500` | `f9500` | RDTSC |
+| `0f a2` | `f7ce8` | `f7ce8` | `f7ce8` | `f7ce8` | CPUID |
+
+These are **raw words**. For example `10a68c` targets `10a688`. That prefix path adds
+`800` at `10a698`. The `67` path adds `400` at `10a430`, and `0f` adds `1000` at
+`10a1d0`. All three return to `109cc8`. These independently recover the strides.
+The fetch loop around `10b5b0–10b600` and prefix loop at `109cd0–109d18` combine a
+fetched byte and a table pointer, test low bits, and prepare an indirect target. The tags
+change from 1/5 to 2/6 with address size. Bit 2 occurs on several prefixes and also
+ordinary instructions. Their complete semantics remain open. Each extended page has
+101 entries pointing to `f5998`, a likely shared exceptional or unsupported path.
+
+**Guest-state evidence.** The eight `b8–bf` immediate MOV dword handlers start at
+`109778 + 60*i`, in hexadecimal. At each target `+20` the apparent destination field
+is `i`. At `+28` the branch is `800216ae`, targeting `10b570`. The handlers consume
+four bytes against two on the other path. This independently supports the native mapping
+
+| Native | Guest or local role in these paths | Confidence |
+|---|---|---|
+| `r0,r1,r2,r3` | EAX, ECX, EDX, EBX | Strong, MOV and CPUID agree |
+| `r4,r5,r6,r7` | ESP, EBP, ESI, EDI | Strong for MOV, unproved across helper calls |
+| `r8,r24` | Saved/current and tentative instruction positions | Hypothesis from `10b570` and `10b5c0` |
+| `r34` | Byte fetch cursor advanced by instruction length | Strong within the loop |
+| `r30,r36` | Selected dispatch page and prefix-adjusted working page | Strong within the loop |
+| `r47` | Native stack pointer, distinct from guest ESP | Strong from frame adjustments |
+| `r62,r63` | Discard destination and zero source, respectively | Consistent with native report and checksum leaf |
+
+These assignments are path-specific. For example `116220` is an initialization context,
+and `a6820` allocates a native frame. It would be unsafe to appropriate an apparently
+unused register across a callback. The independent report proposes 48 shadowed integer
+registers. The image’s diagnostic area includes `%weflags` at `181562`, `%aeflags` at
+`181559`, selector and limit names at `181508` and `1814b3`, `%fl_stack_eip` at
+`18146d`, `%link` at `1813e4` and `%from` at `1813de`. The strings are evidence
+of modeled state. They do not specify a physical register encoding.
+
+### A second decoder, including its groups
+
+The literal at `bca50` selects a second structure. Four `2800`-byte primary pages begin
+at `18415c`. Each entry is **40 decimal bytes**, ten little-endian dwords. This time
+the mode index is `m = O + 2*A`. Reusing the dispatch page order transposes two cases.
+
+| O, A sizes | Dispatch primary | Descriptor primary | Descriptor extended | Auxiliary base |
+|---|---|---|---|---|
+| 16,16 | `17d6c4` | `18415c` | `18e15c` | `17b8c4` |
+| 32,16 | `17dec4` | `18695c` | `19275c` | `17c040` |
+| 16,32 | `17dac4` | `18915c` | `196d5c` | `17c7bc` |
+| 32,32 | `17e2c4` | `18b95c` | `19b35c` | `17cf38` |
+
+**Observed.** The first word selects the role of the second. All four modes satisfy
+
+| Kind | Cases | Second word |
+|---|---|---|
+| 0 | Ordinary, special and empty leaves | Auxiliary pointer or zero |
+| 1 | `0f` | Corresponding extended page |
+| 2 | `67` | Primary page `m XOR 2` |
+| 3 | 17 primary and 7 extended groups | Eight consecutive descriptors, likely ModR/M.reg |
+| 4 | `f0` | Zero |
+| 5 | `66` | Primary page `m XOR 1` |
+| 6,7 | `f3,f2` | Zero |
+| 8 | `26,2e,36,3e,64,65` | Segment indices `a–f` |
+
+Each extended page has `2800` bytes of opcodes followed by 24 groups of `140` bytes
+each, total stride `4600`. The extended groups are `00,01,71,72,73,ba,c7`.
+The first primary group `80` points to `19121c` in mode 0, the final `ff` to
+`19261c`. The four modes together account for 2,816 records through `19f95c`.
+Prefix edges express table connectivity. Repeated prefixes also encounter runtime
+state tests, so blindly toggling the page for every prefix is insufficient.
+
+**Field hypotheses.** In mode zero, `00` has words
+`0 17b8c4 8 0 ffff 10040003 0 0 3f 0`. Word `+08` behaves like a class
+selector, with `2c` for immediate register MOV, `12` for short conditional jumps,
+and `3c` for CPUID. The `40–47` INC series encodes its register at bits 27–25
+of `+14`. The `+20` value `3e` for INC against `3f` for ADD is consistent with
+an arithmetic flag-write mask that excludes carry for INC. `+18` differs between
+ADD, AND and SUB. No complete bitfield definitions are established for these words.
+
+The auxiliary region is heterogeneous. Every mode has 397 distinct non-null leaf
+references within a `77c`-byte span. The entries for `b8–bf` point at words
+`100–107`, and those for `70–7f` point at `100–10f`. By contrast the CPUID
+auxiliary pointer in mode zero is `17ba30`, holding `83014d04 74800003`. The
+direct branch target is `a6820`, exactly as in the independent handler at
+`f7ce8` with first word `82014d04`. The differing upper bits deserve separate
+analysis. Across each mode, 16 pairs have matching direct first-branch targets,
+including `cc`, `cf`, `ec–ef`, `fa`, `fb`, `0f 33`, `0f a2` and `0f aa`.
+The target of `cf` moves from `97ae0` to `99240` for 32-bit operands.
+
+**Inference.** The first map resembles an interpreter and the second an instruction
+analysis or translation frontend. Mixed data and branch templates plus the shared
+helpers explain how two paths can agree on difficult operations. The role of the
+second map in final code generation still needs a producer-to-consumer trace.
+
+**Cross-release control.** Decompressed public CMS 4.4.0-3, SHA-256
+`02252dc83335563c593ff97b9acac0152f0185210804f604defad71cbb44fdf7`, moves
+the three bases to `185174,18b288,183334`. All 2,048 low tag values match.
+So do **all 2,816 descriptors**, after expressing kinds 1/2/3/5 relative to the
+descriptor base and nonzero kind-0 pointers as one plus their offset from the
+auxiliary base. Null remains zero. The equal SHA-256 values for each pair of maps are
+
+```text
+tags         c2c2b56b22a6df2f969633a9a2ca16fc5840a5dfcb168c2babc7170310ce0dc8
+descriptors  b0b3503620fa63429c3b60f37269157fb1dd166cf09886113dea582b0469d6a3
+```
+
+The comparison deliberately excludes actual handler addresses and auxiliary contents.
+It establishes structural continuity across two releases, without assuming identical
+helper implementations or a supported extension interface.
+
+### Worked path through CPUID
+
+`0f a2 → f7ce8 → a6820` reaches register-dependent table selection. The fixed
+regions start at `183980` for standard leaves, `1839c0` for `80000000` and
+`183a30` for `80860000`. N `a68c0–a6910` bounds the Transmeta range at
+`80860007` and also calls `124380` for dynamic values. N `a6928–a6940` loads
+the four results into `r0,r3,r1,r2` for EAX, EBX, ECX, EDX. The retained CPUID
+report independently gives `04030009,c5` in leaf 2 EBX/ECX, as at `183a54–183a5c`.
+
+Leaves 3–6 at `183a60–183aa0` begin zero. N `a6718` computes that destination and
+`a6740` loads `1a8674`. A byte-copy loop at `a6790–a67d0` on one path supplies
+the payload’s 64-byte build string, which duplicates the envelope field.
+**A change confined to the outer header may therefore leave CPUID unchanged.**
+Do not use the displayed banner alone as proof of which image executed.
+
+## 4. What survives of the translation pipeline
+
+The [Transmeta architecture paper, pp. 7–13](https://datasheets.chipdb.org/Transmeta/pdfs/paper_aklaiber_19jan00.pdf#page=9)
+describes interpretation, optimization of frequently executed code, reuse of translated
+blocks, shadowed register state, gated stores and replay on faults. The following
+Sony-specific evidence is consistent with that architecture. It does not yield a
+pass order, hot threshold or complete in-memory structure layout.
+
+| Evidence N | What it establishes |
+|---|---|
+| `b3610 → 17a288` | Diagnostic for `x86simb_initialize` |
+| `1166c0 → 17f82c` | Diagnostic for `nuc_initialize` |
+| `128330 → 17fe34`, `128340 → 17fe46` | Scheduler atoms and input |
+| `13e2f0 → 180edf` | End of a transform named `PDCM`, expansion of the acronym unknown |
+| `143ae0 → 180fb4` | Diagnostic coupling virtual time, commit and cycle placement |
+| `182250–182634` | 249 pointers to operation names in reverse string storage |
+| `183c84–183d14` | 36 pointers to padded reason strings at `17a000–17a264` |
+
+The operation-name indices include `08 ADD`, `0a ADDI`, `20 BR`, `21 BR_UNLK`,
+`31 CMIT`, `33 DEAD`, `73 LABEL`, `74 LD`, `78 LDCHK`, `7f LOCK`, `80 MOV`,
+`b2 ROLLBK`, `b8 SEGCKR`, `b9 SEGCKW`, `cb ST`, `cf STCHK`, `e2 VTIME`,
+`e6 WRCSR` and `f2–f4 XLATE/XLATECHK/XLATECHKI`. The mostly alphabetical order
+and entries like `DEAD` and `LABEL` make this a plausible compiler or diagnostics
+vocabulary. **Do not feed the indices to a native assembler.** For instance, the
+copy loop’s addition uses native opcode `100`.
+
+The reason dictionary includes `02 Self Check Fails`, `05 Store buf full`,
+`0a XLATE failed`, `12 Excess SelfReval`, `13 DMA write`, `1b Trial Promoted`,
+`1d Sibling Promoted` and `22 Excess Rollbacks`. These support hypotheses about
+translation invalidation and multiple versions, without proving how often any occurs.
+
+### Translation cache ownership
+
+Embedded `GC_VERIFY` messages let us recover invariants even before identifying field
+offsets. The left addresses below are code literals and the right addresses are strings.
+
+| Code → diagnostic N | Structural inference |
+|---|---|
+| `ec970 → 17aa6c`, `ec8a0 → 17ab24` | A region named `Attack` has `gtcp` records, accounting for active/free bytes and a zero-size terminal record |
+| `eedc0 → 17ae08` | Unassigned blocks must remain on a free list |
+| `f0e70 → 17af48`, `f0ef0 → 17afb0`, `f0f48 → 17b00c` | A `Logue` participates in a circular list with a `tc` and has a checked main-loop target and branch opcode |
+| `f1750 → 17b238`, `f1818 → 17b284` | A `Tblock` must be reachable from a global block list and a physical-page map |
+| `f3600 → 17b64c`, `f34b0 → 17b69c` | A `Tcache` block refers to `Tblock` objects, with reverse membership and self-revalidation checks |
+
+**Working model.** Guest physical page → one or more Tblocks ↔ translation cache
+entries ↔ dispatch or link records. A page change can invalidate many entries and links.
+The direction and cardinality of every edge still need checking against native loads
+and stores. The strongest next experiment is to follow `f1818` backward to its page
+index expression and `f3600` to its back-pointer comparisons. Only then assign
+structure offsets. A first RISC-V implementation can replace this machinery with
+whole-cache invalidation until it has a differential test for each finer-grained policy.
+
+## 5. Native emulation and QEMU
+
+### What already runs
+
+[The native test interpreter](cms_native_trace.py) fetches captured bytes from
+F `722cc`, corresponding to N `50678` in the `500a4` fragment. Inputs are
+`r40` source, `r41` exclusive end with the expected sum at that address, and
+`r42` destination. The model uses a bounded read-only ROM region and a private
+byte array for destination RAM. It decodes only the observed bundle forms, operands
+and branches. Unsupported operations, ambiguous writes, unsupported commit cases,
+out-of-bounds data and excessive steps stop the run. It has no device model.
+
+| PC N | Inferred action |
+|---|---|
+| `50678` | Clear `r46` |
+| `50680` | Load word through old `r40` while advancing `r40` by four |
+| `50688` | Compare advanced source with exclusive end |
+| `50690` | Add word to `r46` modulo 2³², store through old `r42`, advance `r42`, branch back while below end |
+| `506a0` | Read expected sum |
+| `506b0` | Compare sum, also produce all ones in `r43` |
+| `506b8` | Branch to `506d8` for equal, otherwise fall through to `506c0` |
+
+The real `50690` bundle is `a400a0d0 900baeb7 103aaa04 84472dab`.
+Its branch uses prior comparison state, the store uses the old address and the addition
+and pointer advance become visible together. Reordering the slots naively as scalar
+instructions can silently produce a shifted copy. The interpreter stops *before* either
+exit executes. All exercised bundles carry the putative commit bit. The test says
+nothing about long speculative runs or recovery from a real native fault.
+
+| Source F | Destination N | Bytes equal | Executed bundles | Sum | Exit | One-bit change in private input |
+|---|---|---:|---:|---|---|---|
+| `73a6c` | `519c4` | 2,092 | 1,573 | `f99972f4` | `506d8` | `506c0` |
+| `7429c` | `521f4` | 20,172 | 15,133 | `e6449ffb` | `506d8` | `506c0` |
+
+This is a **consistency test using the stored sums and exact source bytes**. We have
+no independent silicon instruction trace. The model deliberately avoids generalizing
+the comparison to cases where signed and unsigned ordering differ. The expected
+bundle count is `4 + 3 * (bytes / 4)`. The negative controls change the first byte
+in a temporary data buffer. They never alter the source files.
+
+### The next CPU model
+
+Use the [independent report](https://archive.org/download/Transmeta-crusoe-exposed/CrusoeExposed.pdf)
+and its [partial disassembler](https://archive.org/download/Transmeta-crusoe-exposed/CrusoeReport-Part2-Disasm.cpp)
+as hypotheses. Keep the raw dwords beside every decoded instruction. The known
+decoder has unrecognized opcodes and uncertain interpretations of branch-link and
+indirect fields. The observed bundle fields support this starting table.
+
+| `(word1 >> 29) & 3` | Bytes | Word order, low address first |
+|---|---:|---|
+| 0 | 16 | Long literal or BRU, ALU0, ALU1, LSU. Word 1 bit 31 selects BRU |
+| 1 | 8 | ALU1, LSU |
+| 2 | 8 | ALU1 or long literal, ALU0. The published decoder tests `(op & 187) == 183` in hex |
+| 3 | 8 | BRU, ALU0 |
+
+For typical ALU words the proposed fields are `op[28:20], d[19:14], a[13:8]`
+and `b[7:2]` or an 8-bit immediate. LSU fields depend on the memory space and
+operation. The leaf uses `040` with space field 1 for source and `044` with
+field 28 for destination. Those field values alone do not identify a complete
+address-space architecture. Direct BRU destinations here use `(word & 7fffff) << 3`.
+Do not globally infer a 26-bit virtual address width from a branch field.
+
+**Proposed interpreter boundary.** Make `step_bundle` take immutable pre-state and
+a memory interface, then return proposed writes, next PC, commit and fault information.
+Keep current and shadow register files, store queue and special state explicit. Test
+ordinary, exceptional and replay paths separately. Log PC, raw words, reads, writes,
+branch decision, pending stores and committed guest PC. Missing semantics should
+produce a structured stop with the exact PC. A guessed zero from an unknown device
+can produce a convincing but false successful boot.
+
+| Stage | What to model next | Exit test |
+|---|---|---|
+| 1. Native functions | Precise slot legality, immediate extension, flags, direct/indirect branches, link/return and spill frames | Reproduce both checksum cases. Then run individual `b8–bf` and `66/67/0f` handlers against known bytes and register deltas |
+| 2. Guest state | Segment and privilege checks, CPUID dispatch, helper calling convention, memory-space routing | Reproduce fixed vendor/version leaves and show exactly which values require runtime state |
+| 3. Speculation | Shadow masks, commit groups, gated stores, alias checks, rollback, replay, exception and interrupt priority | Inject a synthetic fault before/after a store. No duplicate effects and an exact restart PC |
+| 4. Firmware | Independent ROM and native RAM maps, overlays, local stores, bank controls, reset inputs, working OEM/boot data and stop-on-unknown MMIO | Trace the real `52240` path, including both footer inputs and the transfer to `11add0` in isolated runs |
+| 5. Whole machine | Native CPU plus TM5800 chipset, guest buses, interrupts, timer, relevant power and reset devices | Compare cold boot, BIOS-visible state, CPUID and PCI traces against retained observations |
+
+The [TM5800 BIOS guide](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_BIOSGuide_6-14-02.pdf)
+and the captured PCI functions `1279:0395/0396/0397` give external constraints. The
+combined-ROM window, ALi southbridge and X-Bus, mode EEPROM, DRAM bounds and interrupt
+routing still require board models. Firmware-facing I/O, x86 virtual MSRs, LongRun
+state, the vendor update mailbox and real native special registers are separate
+interfaces. A guest RDMSR result does not establish a native CSR number. Keep all
+ROM content read-only and all device effects local to the test model.
+
+### When to add QEMU support
+
+A small interpreter is a **parallel aid now** and a useful prerequisite for trusting
+a new native backend. Full QEMU support can wait. A QEMU RISC-V CPU can provide a
+reference for guest-visible outcomes. An existing QEMU x86 CPU can run x86 software.
+Neither decodes the Sony native bundles. A native target would require its own CPU
+state, reset behavior, disassembler, exception helpers, TLB/address-space semantics and
+TCG translation. A Sony board model is a separate piece of work.
+
+- Begin with one QEMU translation block per bundle or short sequence and explicit
+  helper calls for speculative state. Compare every bundle and exit against the small
+  interpreter before adding chaining. Preserve a map from host faults back to native
+  bundle PCs and the last guest commit point. See [QEMU translator internals](https://www.qemu.org/docs/master/devel/tcg.html)
+  and [TCG operations](https://www.qemu.org/docs/master/devel/tcg-ops.html).
+- Use [QEMU memory regions and address spaces](https://www.qemu.org/docs/master/devel/memory.html)
+  for ROM views, RAM, chipset windows and MMIO. Invalidate translated native code
+  when firmware relocates a fragment or writes a new translation. CMS’s x86 cache and
+  QEMU’s cache of translated native bundles are different layers.
+- Defer a full board until firmware traces identify the first necessary peripherals.
+  If the immediate objective is an independently generated RV block, direct execution
+  in a function harness provides a much smaller validation surface.
+
+## 6. Building a RISC-V frontend
+
+**Proposed first milestone.** One little-endian RV32I hart in flat RAM, aligned
+32-bit instructions, deterministic misaligned-data traps and no devices. The
+[RV32I specification](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html)
+is the guest contract. Make illegal instructions, ECALL, EBREAK and memory faults
+explicit exits. This target tests translation on a 32-bit native core. Booting the
+existing Dross RV64 kernel is a later and substantially larger target.
+
+```text
+RV bytes + context -> decode -> reference step -> architectural result or trap
+                           |
+                           +-> explicit IR -> native bundle scheduler -> native model
+                                                           |
+                          compare register, PC, memory and trap effects at retirement
+```
+
+Keep a guest state of `pc, x[32], pending_trap, context, retired` and a memory
+interface with distinct fetch, load and store operations. Enforce `x0 = 0` on read and
+discard writes only after computing side effects. Begin with a memory-backed register
+array and short-lived native temporaries. Thirty-one writable RISC-V registers plus
+guest PC, fault state and temporaries compete with CMS’s implicit register conventions.
+The proposed 48 shadowed registers do not constitute 48 free guest registers.
+
+A first independent IR need only express register reads, integer operations, checked
+loads, staged stores, conditional exits, traps and retirement with the **source guest PC**.
+Serialize memory and branches initially. For each operation record operand widths,
+sign extension, source PC, fall-through, possible faults and observable side effects.
+The existing operation-name strings supply vocabulary. Recovering an actual internal
+IR constructor would require tracking allocations, node fields, producer/consumer
+relationships, liveness and the exit-to-state map through the scheduler.
+
+| Existing component | Recommendation |
+|---|---|
+| Raw boot, OEM initialization, DRAM and power sequencing | Preserve as the board-specific substrate while learning the calling convention |
+| x86 prefixes, ModR/M, segmentation, flag dependencies, x87 state, CPUID and BIOS contract | Replace with an explicit guest contract or isolate behind a deliberate x86 compatibility path |
+| Checked memory, commits, alias handling, scheduling and block links | Candidates for reuse only after exact semantics and fault behavior are tested |
+| `Tblock`/`Tcache` invalidation | Start with a simple independent cache. Key by guest PC, ISA/context and physical source-page generation |
+| Phoenix BIOS | Expects x86 execution. A pure RISC-V environment needs its own entry state, memory map, timer and console instead of falling into the BIOS reset vector |
+
+### Differential corpus before native integration
+
+1. **Immediate and aliasing.** `addi x0,x1,1` discards its result. `addi x1,x1,-1`
+   wraps at 32 bits. Test shifts by zero and 31 and signed versus unsigned branches.
+2. **Control flow.** `jalr x1,0(x1)` uses the old source, clears target bit 0 and
+   writes the link only on success. With no compressed extension a taken target
+   misaligned by two traps at the branch. An untaken branch does not.
+3. **Memory and faults.** `lw x0,0(x1)` must still perform checks and can fault.
+   Check little-endian byte lanes, signed/unsigned loads, page ends, a fault after a
+   staged store and a replay next to a mock device read. Count the device effect once.
+4. **Code changes.** Add [Zifencei](https://docs.riscv.org/reference/isa/v20260120/unpriv/zifencei.html)
+   explicitly when introducing translated code reuse. Modify a translated page, execute
+   `FENCE.I`, then verify a subsequent fetch on this hart observes the new instruction.
+   Test two virtual aliases of one physical page before adding direct block links.
+5. **Kernel target.** Audit Dross’s [RV64 paging](../kernel/src/arch/riscv64/paging.rs),
+   [interrupts](../kernel/src/arch/riscv64/interrupts.rs) and actual compiled ISA
+   requirements. Plan for 64-bit execution and address arithmetic, privilege transitions,
+   CSRs, timer/IPI and SBI services, atomics and an [Sv39 MMU](https://docs.riscv.org/reference/isa/v20260120/priv/supervisor.html).
+   RV32I success alone cannot boot that kernel.
+
+### Decision point
+
+The next high-value demonstration is a tiny RV block that retires identically in
+a reference implementation and in independently generated native bundles, including
+one faulting memory operation. In parallel, follow a single existing `b8` descriptor
+through native code to identify the first stable output object of the second decoder.
+If that object binds every operation to EIP, segment or flag state, maintain an
+independent frontend and backend. If a narrow operation interface survives, test it
+against the same corpus before considering deeper reuse. Neither experiment requires
+a firmware installation or a working full-system emulator.
