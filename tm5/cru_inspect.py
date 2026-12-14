@@ -203,6 +203,50 @@ def transformed_hashes(value: bytes) -> dict[str, bytes]:
     }
 
 
+def reverse_bytes_in_words(value: bytes) -> bytes:
+    if len(value) % 4:
+        raise CruError("word-byte reversal requires a four-byte-aligned range")
+    return b"".join(
+        value[index : index + 4][::-1] for index in range(0, len(value), 4)
+    )
+
+
+def verify_cms_parser_signature(
+    data: bytes, trailer: list[bytes], key: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Reproduce the Crusoe 4.3 signed-capsule verifier.
+
+    Native SHA-1 consumes little-endian loaded words, while its compression
+    function uses the usual SHA-1 numeric word order. The equivalent portable
+    operation is to reverse the bytes in every input dword before hashlib.
+    The five resulting SHA-1 words then become least-significant bignum limbs.
+    """
+    if len(trailer) != 3 or len(data) < 48:
+        return None
+    authenticated = data[8:-40]
+    if len(authenticated) % 4:
+        return None
+    digest = sha1(reverse_bytes_in_words(authenticated))
+    decode = integer_decoders()
+    z = decode["big-words-low-first"](digest)
+    r = int.from_bytes(trailer[1], "little")
+    s = int.from_bytes(trailer[2], "little")
+    p, q, g, y = (key["values"][name] for name in ("p", "q", "g", "y"))
+    return {
+        "authenticated_start": "0x8",
+        "authenticated_end_exclusive": hex_int(len(data) - 40),
+        "authenticated_bytes": len(authenticated),
+        "input_word_order": "reverse bytes within each 32-bit word",
+        "sha1": digest.hex(),
+        "sha1_integer_order": "32-bit SHA-1 words as low limbs first",
+        "opaque_signed_tail_component": 0,
+        "r_component": 1,
+        "s_component": 2,
+        "signature_integer_order": "little-endian bytes",
+        "verified": dsa_verify(p, q, g, y, z, r, s),
+    }
+
+
 def simple_sha1_ranges(
     data: bytes,
     header: bytes,
@@ -210,12 +254,27 @@ def simple_sha1_ranges(
     payload: bytes,
     tail_offset: int,
 ) -> dict[str, bytes]:
+    authenticated_range = data[8:tail_offset]
+    # The two variable-length signature bignums are the final 40 bytes in the
+    # observed DSA-1024 capsules. The preceding 20-byte tail component is part
+    # of the authenticated input, not the digest supplied to dsa_verify.
+    parser_authenticated_range = data[8 : len(data) - 40]
     candidates = {
         "header": header,
         "gzip-member": gzip_member,
         "payload": payload,
         "header+gzip-member": header + gzip_member,
         "capsule-before-aligned-tail": data[:tail_offset],
+        # Keep the aligned-tail boundary as a nearby negative control for the
+        # recovered parser range below.
+        "capsule[8:aligned-tail]": authenticated_range,
+        "capsule[8:aligned-tail]-word-byte-reversed": reverse_bytes_in_words(
+            authenticated_range
+        ),
+        "capsule[8:final-two-tail-components]": parser_authenticated_range,
+        "capsule[8:final-two-tail-components]-word-byte-reversed": (
+            reverse_bytes_in_words(parser_authenticated_range)
+        ),
     }
     prefix_length = u32(header, 0x2C)
     if 0 < prefix_length <= len(payload):
@@ -333,6 +392,11 @@ def inspect_cru(path: Path) -> dict[str, Any]:
         warnings.append("signed header marker is not followed by a 60-byte aligned tail")
 
     dsa_keys = find_embedded_dsa(payload, load_base)
+    parser_signature = (
+        verify_cms_parser_signature(data, trailer, dsa_keys[0])
+        if trailer and dsa_keys
+        else None
+    )
     dsa_hits = test_trailer_as_dsa(trailer, dsa_keys[0]) if trailer and dsa_keys else []
     sha1_ranges = simple_sha1_ranges(
         data, header, gzip_member, payload, tail_offset
@@ -380,6 +444,7 @@ def inspect_cru(path: Path) -> dict[str, Any]:
         "embedded_dsa": dsa_keys,
         "embedded_dsa_trailer_verification_hits": dsa_hits,
         "embedded_dsa_computed_sha1_verification_hits": computed_sha1_dsa_hits,
+        "cms_parser_signature": parser_signature,
         "warnings": warnings,
     }
 
@@ -452,6 +517,14 @@ def print_human(result: dict[str, Any]) -> None:
         "  embedded-key DSA computed-SHA-1 interpretations that verify: "
         f"{len(result['embedded_dsa_computed_sha1_verification_hits'])}"
     )
+    if result["cms_parser_signature"]:
+        signature = result["cms_parser_signature"]
+        print(
+            "  recovered CMS-parser signature: "
+            f"verified={str(signature['verified']).lower()} "
+            f"range={signature['authenticated_start']}.."
+            f"{signature['authenticated_end_exclusive']}"
+        )
     for warning in result["warnings"]:
         print(f"  warning: {warning}")
 

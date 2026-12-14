@@ -1,5 +1,10 @@
 # Transmeta CMS archaeology
 
+The current end-to-end recovery record is [CMS-ARCHAEOLOGY.md](CMS-ARCHAEOLOGY.md). It includes the successful
+two-pass bank dump, reconstructed Sony images, and recovered capsule verifier. The earlier investigation notes below
+are retained for their experimental detail; where their interim status differs, the dated recovery record supersedes
+it.
+
 The goal is not only to recover the Sony VAIO PCG-C1MSX's Code Morphing Software, but to boot a deliberately modified
 CMS without making the machine unrecoverable. No CMS or flash write has been attempted.
 
