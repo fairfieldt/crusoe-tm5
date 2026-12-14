@@ -297,30 +297,44 @@ and `0xb4d28`). This confirms that Sony's bit 2 enables the native `0x47c` path;
 The call ordering strongly identifies `0x47c` bit `0x4000` as the temporary-unprotect assertion, with clearing it as
 the fail-safe state. The period public documents do not name native location `0x47c`, however, and it has not been
 observed live. The connection from this native bit to processor output G2 therefore remains a high-confidence
-inference, not a measured fact.
+inference rather than a measured fact. The live protection result below makes that native route unnecessary for the
+initial normal-CMS write, because the two target protection groups are already unprotected.
 
 The later virtual-ROMCTL GPIO alternative is also unavailable under Sony's OEM policy: its documented enable bit,
 `upgrade_options` bit 2, is clear. A write to A1 bit 5 would therefore be an unsupported live experiment, not an
 evidence-based unlock probe, and is excluded from the current plan.
 
 The TM5800 board guide says temporary sector unprotection raises the parallel flash RESET# pin to roughly 12 V under
-control of processor output G2/SB_GPIO_B, which x86 cannot directly drive. The recovered code now supplies the likely
-processor-side assertion and deassertion sequence, but it executes inside native CMS code. Identifying it does not by
-itself provide an x86-callable first-write route. A software-only bootstrap still needs a bounded way to invoke that
-native bracket without first submitting a modified capsule to the signed updater. It is also not yet proved which
-sectors were factory-protected on this particular chip. No live register or flash-command experiment was made while
-tracing this code.
+control of processor output G2/SB_GPIO_B, which x86 cannot directly drive. The recovered code supplies the likely
+processor-side assertion and deassertion sequence, but it executes inside native CMS code. This remains useful if a
+future image needs a protected group; it is no longer a first-write blocker for this machine.
+
+The read-only `protect-status` trial measured the Fujitsu protection state twice across banks 0 through 2. Its exact
+report is retained as `protection-trial-20261214/transmeta-flash-protection-20261214.txt`, SHA-256
+`8dc4fa5afded7bee09951f0e7d64dc2d5fa1fe71e7f8775da68feca2124e2b3a`. Each of the six observations identified
+manufacturer `0x04`, device `0xad`, and each of protection groups 0 through 5 returned status `0x00`. Normal CMS
+occupies groups 3 and 4, so both target groups are unprotected.
+
+The probe exposed only the fixed `aa 55 90` autoselect sequence and `f0` array reset. Its optimized machine code was
+audited before deployment and contained no `80`, `30`, `a0`, or `10` erase/program command path. The live run issued
+24 command writes, all autoselect or reset; it issued zero erase and zero program commands. After every selected-bank
+transaction it compared the full 512 KiB window byte-for-byte, explicitly restored A1 to `0x06`, required four exact
+readbacks, and compared the full Phoenix BIOS window. Both runs, all array restores, all A1 restores, and the final
+safe-state check passed. The trial was never confirmed, and the chipset watchdog returned to the prior resident Dross
+image after preserving the report on disk.
 
 `dross/vaio/cms_flash_plan.py` is a fail-closed offline planner for the first modified image. It:
 
-1. requires the exact six two-pass lower-bank captures and the exact Phoenix BIOS hash;
+1. requires the exact six two-pass lower-bank captures, the exact Phoenix BIOS hash, and the exact live protection
+   report above;
 2. revalidates normal/recovery equality, both OEM copies, policy, write recipe, and the erased tail of the normal slot;
 3. accepts a candidate only with the stock load, entry, compatibility fields, and decompressed payload size;
 4. constructs the proposed 2 MiB image in memory and permits differences only in sectors `0x0c` through `0x13`, the
    `0xc0000..0x140000` normal-CMS slot;
 5. requires the recovery prefix and continuation, boot code, both OEM tables, BIOS, and every byte outside that slot
    to remain exact; and
-6. emits per-sector before/after hashes and an explicit `hardware_write_authorized: false` result.
+6. records the measured unprotected status of normal groups 3 and 4; and
+7. emits per-sector before/after hashes and an explicit `hardware_write_authorized: false` result.
 
 Running it against the retained evidence with the unmodified normal image reports no changed sectors, every
 protected range exact, and zero hardware writes. A live writer has deliberately not been implemented.
@@ -356,6 +370,8 @@ python3 dross/vaio/cms_flash_plan.py \
   "$evidence_dir/transmeta-flash-bank1-run2-20261213.bin" \
   "$evidence_dir/transmeta-flash-bank2-run2-20261213.bin" \
   --bios "$evidence_dir/transmeta-system-rom-20261213.bin" \
+  --protection-report \
+  "$evidence_dir/protection-trial-20261214/transmeta-flash-protection-20261214.txt" \
   --candidate /path/to/rebuilt-normal.cru --json
 ```
 
@@ -399,21 +415,21 @@ The next safe sequence is:
 
 1. Determine how the boot code selects normal versus recovery CMS and demonstrate that transition without changing
    either image.
-2. Find a software path that invokes only the native `0x47c` set/read/clear bracket without issuing an erase or
-   program command. Require a baseline readback, asserted readback, deasserted readback, and cleanup on every exit;
-   if no such callable path exists, retain the software-bootstrap blocker rather than guessing from x86.
-3. Build the smallest observable modified payload, initially an inert version/banner change, and confirm that the
+2. Build the smallest observable modified payload, initially an inert version/banner change, and confirm that the
    rebuilt envelope fits wholly inside the normal-CMS allocation.
-4. Build a live writer only after the first two blockers are closed, preserving the offline planner's exact baseline
-   hashes, sector allow-list, and fail-closed checks.
-5. For the first write, allow only normal-CMS sectors; forbid the recovery image, boot code, both OEM tables, BIOS
+3. Build a write-disabled live preflight that consumes the bundled candidate, revalidates the full selected-bank
+   baseline and live protection state, and reports the exact sector plan without exposing erase or program methods.
+4. Model and test bounded DQ7/DQ5 polling, reset-on-error, sector-by-sector stop behavior, and complete readback before
+   adding a live writer. Preserve the offline planner's exact hashes and sector allow-list.
+5. For the first authorized write, allow only normal-CMS sectors; forbid the recovery image, boot code, both OEM tables, BIOS
    bank, and mode-bit EEPROM. Read back and hash every programmed sector before reboot.
 6. Once a modified CMS runs, add a bounded export primitive for the hidden 16 MiB range. This can recover the exact
    live translator image and runtime state that ordinary x86 and IDE DMA cannot see.
 
 No flash-write experiment should begin merely because the image format is understood. It still needs a reviewed
 write path, verified recovery transition, stable external power, and explicit authorization for the nonvolatile
-operation.
+operation. The native `0x47c`/12 V route is a fallback for protected groups, not a requirement for normal groups 3
+and 4 on the measured chip.
 
 ## Evidence and source trail
 
@@ -424,6 +440,8 @@ Primary retained evidence is under `results/vaio-cms-software-20261213/`:
 - `transmeta-system-rom-20261213.bin`: bank-3 Sony/Phoenix BIOS;
 - `transmeta-romctl-calibration-20261214.txt`: read-only evidence-path calibration;
 - `transmeta-romctl-c0-capture-20261214.txt` and its two images: the intermediate bank-0 proof;
+- `protection-trial-20261214/transmeta-flash-protection-20261214.txt`: repeated live Fujitsu identification,
+  protection status, exact restoration, and zero erase/program proof;
 - `software-avenues.md`, `sony-recovery.md`, `upgrade-protocol.md`, and `capsule-auth.md`: contemporaneous detailed
   avenue reports. Their interim conclusions are superseded where this later recovery record says otherwise.
 

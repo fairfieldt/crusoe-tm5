@@ -13,6 +13,7 @@ from cms_flash_plan import (
     PlanError,
     candidate_slot,
     sector_manifest,
+    validate_protection_report,
 )
 from cms_flash_inspect import (
     INIT_CYCLE_OFFSET,
@@ -22,6 +23,7 @@ from cms_flash_inspect import (
     decode_init_cycles,
     decode_write_cycle,
     inspect_oem,
+    sha256,
 )
 
 
@@ -41,6 +43,54 @@ def envelope(payload: bytes, version: str = "stock") -> bytes:
     compressed = gzip.compress(payload, mtime=0)
     struct.pack_into("<I", header, 0x0C, len(header) + len(compressed))
     return bytes(header) + compressed
+
+
+def protection_report() -> bytes:
+    fields = {
+        "transmeta_romctl": "1",
+        "operation": "protect-status",
+        "flash_commands": "autoselect-read-reset-only",
+        "rom_window_writes_nominal": "24",
+        "erase_commands": "0",
+        "program_commands": "0",
+        "restore_value": "0x06",
+        "host_vendor": "0x1279",
+        "host_device": "0x0395",
+        "isa_vendor": "0x10b9",
+        "isa_device": "0x1533",
+        "a1_initial": "06,06,06,06",
+        "identity_expected": "1",
+        "initial_exact": "1",
+        "isa_47_readbacks": "47,47,47,47",
+        "isa_identity_expected": "1",
+        "flash_write_decode_exact": "1",
+        "protection_repeats_equal": "1",
+        "normal_groups_3_4_unprotected": "1",
+        "flash_command_writes": "24",
+        "protection_probe_supported": "1",
+        "a1_final": "06,06,06,06",
+        "pci_config_data_writes": "12",
+        "final_safe": "1",
+        "confirmed": "1",
+    }
+    selected = {0: "00,00,00,00", 1: "02,02,02,02", 2: "04,04,04,04"}
+    writes = {0: "0xc0", 1: "0x02", 2: "0x04"}
+    for run in (1, 2):
+        for bank in range(3):
+            prefix = f"protect_run{run}_bank{bank}"
+            fields[f"{prefix}_write"] = writes[bank]
+            fields[f"a1_{prefix}_selected"] = selected[bank]
+            fields[f"{prefix}_manufacturer"] = "0x04"
+            fields[f"{prefix}_device"] = "0xad"
+            fields[f"{prefix}_array_restored"] = "1"
+            fields[f"a1_{prefix}_after_explicit_06"] = "06,06,06,06"
+            fields[f"{prefix}_after_explicit_06_register_exact"] = "1"
+            fields[f"{prefix}_after_explicit_06_bios_exact"] = "1"
+            for group in (bank * 2, bank * 2 + 1):
+                fields[f"{prefix}_group{group}_status"] = "0x00"
+    for group in range(6):
+        fields[f"flash_group{group}_protected"] = "0"
+    return ("\n".join(f"{key}={value}" for key, value in fields.items()) + "\n").encode()
 
 
 class CandidateSlotTests(unittest.TestCase):
@@ -88,6 +138,31 @@ class SectorManifestTests(unittest.TestCase):
         self.assertEqual(
             [entry["sector"] for entry in manifest if entry["changed"]], [1]
         )
+
+
+class ProtectionReportTests(unittest.TestCase):
+    def test_accepts_two_exact_safe_runs(self) -> None:
+        report = protection_report()
+        result = validate_protection_report(report, sha256(report))
+        self.assertTrue(result["normal_groups_unprotected"])
+        self.assertEqual(result["protection_groups"], [False] * 6)
+        self.assertEqual(result["erase_commands"], 0)
+        self.assertEqual(result["program_commands"], 0)
+
+    def test_rejects_a_protected_normal_group(self) -> None:
+        report = protection_report().replace(
+            b"flash_group3_protected=0", b"flash_group3_protected=1"
+        )
+        with self.assertRaisesRegex(PlanError, "flash_group3_protected"):
+            validate_protection_report(report, sha256(report))
+
+    def test_rejects_a_nonexact_restore(self) -> None:
+        report = protection_report().replace(
+            b"protect_run2_bank2_after_explicit_06_bios_exact=1",
+            b"protect_run2_bank2_after_explicit_06_bios_exact=0",
+        )
+        with self.assertRaisesRegex(PlanError, "bios_exact"):
+            validate_protection_report(report, sha256(report))
 
 
 class OemCycleDecoderTests(unittest.TestCase):

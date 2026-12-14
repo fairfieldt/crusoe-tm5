@@ -62,6 +62,9 @@ EXPECTED_OEM_SHA256 = (
 EXPECTED_WRITE_CYCLE_SHA256 = (
     "a4705f7f8e0308a3868c995631475ec7eb780a155f8c83f2780a968976082584"
 )
+EXPECTED_PROTECTION_REPORT_SHA256 = (
+    "8dc4fa5afded7bee09951f0e7d64dc2d5fa1fe71e7f8775da68feca2124e2b3a"
+)
 
 
 class PlanError(ValueError):
@@ -80,6 +83,93 @@ def read_exact(path: Path, expected_bytes: int, label: str) -> bytes:
         f"{label}: expected {expected_bytes} bytes, found {len(data)}",
     )
     return data
+
+
+def validate_protection_report(
+    data: bytes, expected_sha256: str = EXPECTED_PROTECTION_REPORT_SHA256
+) -> dict[str, Any]:
+    require(sha256(data) == expected_sha256, "protection report hash changed")
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise PlanError("protection report is not ASCII") from error
+
+    fields: dict[str, str] = {}
+    for line_number, line in enumerate(text.splitlines(), 1):
+        require("=" in line, f"protection report line {line_number} has no value")
+        key, value = line.split("=", 1)
+        require(key, f"protection report line {line_number} has an empty key")
+        require(
+            key not in fields or fields[key] == value,
+            f"conflicting duplicate protection report key: {key}",
+        )
+        fields[key] = value
+
+    exact = {
+        "transmeta_romctl": "1",
+        "operation": "protect-status",
+        "flash_commands": "autoselect-read-reset-only",
+        "rom_window_writes_nominal": "24",
+        "erase_commands": "0",
+        "program_commands": "0",
+        "restore_value": "0x06",
+        "host_vendor": "0x1279",
+        "host_device": "0x0395",
+        "isa_vendor": "0x10b9",
+        "isa_device": "0x1533",
+        "a1_initial": "06,06,06,06",
+        "identity_expected": "1",
+        "initial_exact": "1",
+        "isa_47_readbacks": "47,47,47,47",
+        "isa_identity_expected": "1",
+        "flash_write_decode_exact": "1",
+        "protection_repeats_equal": "1",
+        "normal_groups_3_4_unprotected": "1",
+        "flash_command_writes": "24",
+        "protection_probe_supported": "1",
+        "a1_final": "06,06,06,06",
+        "pci_config_data_writes": "12",
+        "final_safe": "1",
+        "confirmed": "1",
+    }
+    selected = {0: "00,00,00,00", 1: "02,02,02,02", 2: "04,04,04,04"}
+    writes = {0: "0xc0", 1: "0x02", 2: "0x04"}
+    for run in (1, 2):
+        for bank in range(3):
+            prefix = f"protect_run{run}_bank{bank}"
+            exact[f"{prefix}_write"] = writes[bank]
+            exact[f"a1_{prefix}_selected"] = selected[bank]
+            exact[f"{prefix}_manufacturer"] = "0x04"
+            exact[f"{prefix}_device"] = "0xad"
+            exact[f"{prefix}_array_restored"] = "1"
+            exact[f"a1_{prefix}_after_explicit_06"] = "06,06,06,06"
+            exact[f"{prefix}_after_explicit_06_register_exact"] = "1"
+            exact[f"{prefix}_after_explicit_06_bios_exact"] = "1"
+            for group in (bank * 2, bank * 2 + 1):
+                exact[f"{prefix}_group{group}_status"] = "0x00"
+    for group in range(6):
+        exact[f"flash_group{group}_protected"] = "0"
+
+    for key, expected in exact.items():
+        require(
+            fields.get(key) == expected,
+            f"protection report {key}: expected {expected}, found {fields.get(key)!r}",
+        )
+
+    return {
+        "sha256": sha256(data),
+        "part_identification": "0x04:0xad",
+        "protection_groups": [False] * 6,
+        "normal_groups": [3, 4],
+        "normal_groups_unprotected": True,
+        "runs": 2,
+        "command_writes": 24,
+        "erase_commands": 0,
+        "program_commands": 0,
+        "all_array_restores_exact": True,
+        "final_a1": "0x06",
+        "final_safe": True,
+    }
 
 
 def candidate_slot(baseline_normal: bytes, candidate: bytes) -> tuple[bytes, dict[str, Any]]:
@@ -184,7 +274,9 @@ def build_plan(
     repeat_paths: list[Path],
     bios_path: Path,
     candidate_path: Path,
+    protection_report_path: Path,
 ) -> dict[str, Any]:
+    protection_probe = validate_protection_report(protection_report_path.read_bytes())
     inspection = inspect_flash(bank_paths, repeat_paths)
     require(inspection["all_repeats_equal"] is True, "lower-bank repeat mismatch")
     require(
@@ -295,7 +387,6 @@ def build_plan(
         "hardware_write_authorized": False,
         "hardware_write_blockers": [
             "normal-to-recovery boot selection has not been demonstrated on this Sony",
-            "native 0x47c bit 14 is statically identified, but live assertion/readback and fail-safe deassertion are not yet proved",
             "the live writer and post-program readback path do not exist yet",
         ],
         "baseline": {
@@ -305,6 +396,7 @@ def build_plan(
             "repeat_verified": True,
             "normal_recovery_equal": True,
             "oem_copies_equal": True,
+            "protection_probe": protection_probe,
         },
         "geometry": {
             "part": "Fujitsu MBM29F016A",
@@ -366,10 +458,17 @@ def main() -> int:
     )
     parser.add_argument("--bios", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
+    parser.add_argument("--protection-report", required=True, type=Path)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        plan = build_plan(args.bank, args.repeat, args.bios, args.candidate)
+        plan = build_plan(
+            args.bank,
+            args.repeat,
+            args.bios,
+            args.candidate,
+            args.protection_report,
+        )
     except (FlashError, PlanError, OSError, struct.error, zlib.error) as error:
         print(error, file=sys.stderr)
         return 1
