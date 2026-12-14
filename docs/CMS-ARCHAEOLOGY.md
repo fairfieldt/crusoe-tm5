@@ -357,6 +357,22 @@ no `80`, `30`, `a0`, or `10` erase/program store. The candidate planner still re
 normal-to-recovery boot selection has not been demonstrated on this Sony, and no live writer or post-program readback
 path exists.
 
+The live preflight was then run as unconfirmed boot-slot trial `03987fd1c16b…-34`. Its retained report is
+`preflight-trial-20261214/transmeta-flash-preflight-20261214.txt`, SHA-256
+`f44104fd0f51ac8cf58a52ac3ef0019cbc2314e876d75a51cf86fd913b72a55b`. Every preflight predicate passed: both
+reads of banks 0 through 2 matched their retained hashes; normal and recovery reconstructed to the exact stock hash;
+the candidate had exactly 24 banner-only differences; the computed sector mask was `0x00001000`, only sector
+`0x0c`; all six protection groups again read unprotected; all six array restores and all 24 explicit A1/BIOS restore
+checks passed; and the final A1 value was `06,06,06,06` with `final_safe=1` and `confirmed=1`. The run reports
+`writer_present=0`, `hardware_write_authorized=0`, 24 autoselect/reset command writes, zero erase commands, and zero
+program commands.
+
+The trial was deliberately not confirmed. The M7101 watchdog restarted the machine, GRUB selected the preserved
+previous image, and boot-update restored that image as current. Its exact boot SHA-256 remained
+`aeab95a0ee0f429cc14a16bf9f6a88b531861fc55dc52e55c9315b073e935712`; the trial and rollback markers were clear
+afterward. This proves the preflight and Dross boot-slot rollback path, not the processor's separate CMS recovery
+selection path.
+
 ## Reproducing the offline analysis
 
 From the repository root, set the evidence directory to the primary checkout's retained results and run:
@@ -482,6 +498,8 @@ Primary retained evidence is under `results/vaio-cms-software-20261213/`:
 - `transmeta-romctl-c0-capture-20261214.txt` and its two images: the intermediate bank-0 proof;
 - `protection-trial-20261214/transmeta-flash-protection-20261214.txt`: repeated live Fujitsu identification,
   protection status, exact restoration, and zero erase/program proof;
+- `preflight-trial-20261214/transmeta-flash-preflight-20261214.txt`: live candidate, baseline, sector-plan,
+  protection, restore, and zero erase/program preflight proof, with the same directory's boot-slot rollback logs;
 - `software-avenues.md`, `sony-recovery.md`, `upgrade-protocol.md`, and `capsule-auth.md`: contemporaneous detailed
   avenue reports. Their interim conclusions are superseded where this later recovery record says otherwise.
 
