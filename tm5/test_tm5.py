@@ -9,8 +9,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from tm5 import CODE, RAM, ROM, CPU, Flags, Memory, MASK, NOP, Stop, decode, trace_line
-from tm5_boot import Board, baseline, probes
+from tm5 import CODE, LINK, RAM, ROM, CPU, Flags, Memory, MASK, NOP, Stop, decode, trace_line
+from tm5_boot import Board, baseline, compressor_case, probes
 
 
 def rr(op, d, a, b):
@@ -43,14 +43,16 @@ class TestTM5(unittest.TestCase):
                 decode(words)
 
     def test_integer(self):
-        for op, val in {0x100: 4, 0x120: 1, 0x130: 2, 0x138: 3, 0x170: 2}.items():
+        for op, val in {0x100: 4, 0x110: 2, 0x118: 2, 0x120: 1, 0x130: 2,
+                        0x138: 3, 0x170: 2}.items():
             c = cpu(alu(rr(op, 2, 0, 1)), regs={0: 3, 1: 1})
             c.step()
             self.assertEqual(c.read_reg(2), val)
         for op, x, v, expected in [(0x103, 0, -1, MASK), (0x123, 15, -8, 8),
                                    (0x13B, 15, 16, 31), (0x163, 7, 8, 0),
                                    (0x173, 5, -1, 6), (0x93, 3, 31, 1 << 31),
-                                   (0x9B, MASK, 31, 1)]:
+                                   (0x9B, MASK, 31, 1), (0xA3, 0x80000001, 1, 3),
+                                   (0xA3, 0xFFFFFFFF, 0, MASK)]:
             c = cpu(alu(ri(op, 2, 0, v)), regs={0: x})
             c.step()
             self.assertEqual(c.read_reg(2), expected)
@@ -109,7 +111,7 @@ class TestTM5(unittest.TestCase):
         for pc in (16, 8, 32, 8):
             c.step()
             self.assertEqual(c.pc, pc)
-        self.assertEqual(c.regs[58], 40)
+        self.assertEqual(c.read_link(), 40)
         c = cpu(alu(NOP, 0x46803A03), alu(NOP, 0x46007A03), regs={0: 24})
         c.run((16,), 2)
         self.assertEqual(c.read_reg(1), 24)
@@ -140,7 +142,8 @@ class TestTM5(unittest.TestCase):
             ((1, NOP, NOP, 0x83B00600), "unconsumed-literal"),
         ]:
             with self.subTest(words=words):
-                c = cpu(words, regs={0: 1, 2: 12, 58: 7})
+                c = cpu(words, regs={0: 1, 2: 12})
+                c.csrs[LINK] = 7
                 old = c.regs.copy()
                 with self.assertRaisesRegex(Stop, reason):
                     c.step()
@@ -167,10 +170,24 @@ class TestTM5(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("VAIO_CMS_EVIDENCE"), "requires local Sony evidence")
 class TestSonyBoot(unittest.TestCase):
+    def test_compressor(self):
+        board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
+        for msg in (b"", b"abc", bytes(range(55))):
+            c = board.cpu(0xAE420, {40: 0x60000, 41: 0x60020}, csrs={LINK: 0x71000})
+            c.mem.map(RAM, 0x60000, compressor_case(msg))
+            c.run((0x71000,))
+            words = struct.unpack("<5I", c.mem.read(RAM, 0x60000, 20))
+            self.assertEqual(struct.pack(">5I", *words), hashlib.sha1(msg).digest())
+            self.assertEqual(c.steps, 1173)
+            self.assertEqual(c.pcs[0xAE440], 64)
+            for pc in (0xAE4C0, 0xAE518, 0xAE580, 0xAE5E8):
+                self.assertEqual(c.pcs[pc], 20)
+            self.assertNotEqual(c.read_reg(58), c.read_link())
+
     def test_boot(self):
         x = probes(Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"]))))
         self.assertEqual(hashlib.sha256(trace_line(x).encode()).hexdigest(),
-                         "682d0b3b4411a8698f9331a026e0d21eea2ccf8813528e6cafe5994f9dba2814")
+                         "ef4679873ef76f29eb166ba5c8b3f4506cc743276db9ecc05d33c6ff83795003")
         cases = x["cases"]
         self.assertTrue(cases["footer"]["footer_equal"])
         for i in (0, 1):

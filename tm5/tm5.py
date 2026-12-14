@@ -15,6 +15,7 @@ import struct
 
 MASK = 0xFFFFFFFF
 SIGN = 1 << 31
+LINK = (0x460, 58)  # Separate special-register file, distinct from integer r58.
 NOP = 0x14B00000
 LSU_NOP = 0x03B00600
 ROM = "rom"
@@ -172,6 +173,11 @@ class CPU:
             raise Stop("uninitialized-register", index)
         return self.regs[index]
 
+    def read_link(self):
+        if LINK not in self.csrs:
+            raise Stop("uninitialized-link")
+        return self.csrs[LINK]
+
     def rollback(self):
         """Harness-level restart at the last commit, never an implicit fault handler."""
         self.pc, regs, self.flags, csrs = self.saved
@@ -216,21 +222,26 @@ class CPU:
                 raise Stop("destination", reg)
             writes[reg] = value & MASK
 
+        def set_link(value):
+            if LINK in csr_writes:
+                raise Stop("link-collision")
+            csr_writes[LINK] = value
+
         for slot, raw in b.alu:
             # ALU1 uses upper bits as opcode extensions, unlike ALU0.
             atom = raw if slot == "alu1" else raw & 0x1FFFFFFF
             op = atom >> 20
             d, x, y = (atom >> 14) & 63, (atom >> 8) & 63, (atom >> 2) & 63
             imm = signed(atom & 255, 8)
-            if atom == NOP:
+            if atom in (NOP, 0x14800003) or atom == 0x118FFFFF:
                 ops.append("nop")
                 continue
             if slot == "alu1" and atom & 0xFFF03FFF == 0x46003A03:
-                put(d, self.read_reg(58))
+                put(d, self.read_link())
                 ops.append("read-link")
                 continue
             if slot == "alu1" and atom & ~0xFC == 0x46803A03:
-                put(58, self.read_reg(y))
+                set_link(self.read_reg(y))
                 ops.append("write-link")
                 continue
             if slot == "alu1" and op in (0x4E0, 0x560, 0x5E0) and atom & 255 == 3:
@@ -247,11 +258,19 @@ class CPU:
                 csr_writes[key] = self.read_reg(y)
                 ops.append("write-csr")
                 continue
-            if op in (0x100, 0x120, 0x130, 0x138, 0x170) and atom & 3 == 3:
-                a, rhs = self.read_reg(x), self.read_reg(y)
+            if op in (0x100, 0x110, 0x118, 0x120, 0x130, 0x138, 0x170) and atom & 3 == 3:
+                a, rhs = ((0, 0) if op == 0x118 and x == y
+                          else (self.read_reg(x), self.read_reg(y)))
                 name, value = {0x100: ("add", a + rhs), 0x120: ("and", a & rhs),
+                               0x110: ("andn", a & ~rhs), 0x118: ("xor", a ^ rhs),
                                0x130: ("sub", a - rhs),
                                0x138: ("or", a | rhs), 0x170: ("sub.c", a - rhs)}[op]
+            elif op == 0x137 and d == 62:
+                a, rhs = self.read_reg(x), atom & 255
+                name, value = "cmpu.c", a - rhs
+            elif op == 0x0A3 and 0 <= imm < 32:
+                a = self.read_reg(x)
+                name, value = "roli", (a << imm) | (a >> (32 - imm))
             elif op in (0x103, 0x123, 0x13B, 0x163, 0x173):
                 a, rhs = self.read_reg(x), imm & MASK
                 name, value = {0x103: ("addi", a + rhs), 0x123: ("andi", a & rhs),
@@ -261,7 +280,7 @@ class CPU:
                 a = self.read_reg(x)
                 name, value = ("slli", a << imm) if op == 0x093 else ("srli", a >> imm)
             elif (op in (0x183, 0x1A3, 0x1BB, 0x1F3) and slot == "alu0"
-                  and b.literal is not None and atom & 255 == 0 and (op != 0x1BB or x == 63)):
+                  and b.literal is not None and atom & 255 == 0):
                 a, rhs = self.read_reg(x), b.literal
                 name, value = {0x183: ("addil", a + rhs), 0x1A3: ("andil", a & rhs),
                                0x1BB: ("oril", a | rhs), 0x1F3: ("subil.c", a - rhs)}[op]
@@ -310,21 +329,21 @@ class CPU:
             w = b.branch
             target = (w & 0x7FFFFF) << 3
             if w in (0, 0x02000000):
-                target = self.read_reg(58)
+                target = self.read_link()
                 if target & 7:
                     raise Stop("pc-alignment", target)
                 if w:
-                    put(58, next_pc)
+                    set_link(next_pc)
                 ops.append("call-link" if w else "jump-link")
                 next_pc = target
             elif w >> 23 in (0x100, 0x104):
                 if w & (1 << 25):
-                    put(58, next_pc)
+                    set_link(next_pc)
                     ops.append("bl")
                 else:
                     ops.append("br")
                 next_pc = target
-            elif w >> 29 == 5 and not w & 0x01800000:
+            elif (w >> 29 == 5 or w >> 23 == 0x1D8) and not w & 0x01800000:
                 if self.flags is None:
                     raise Stop("uninitialized-flags")
                 cc = (w >> 25) & 15

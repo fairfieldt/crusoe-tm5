@@ -10,7 +10,7 @@ A stable function for submitting arbitrary intermediate operations to the optimi
 
 **Offline execution now works for a recovered subset.** The native interpreter runs real
 boot fragments. The RV32I frontend runs a small guest on a reference backend and on native
-bundles. A separate QEMU target agrees with the interpreter on 34 cases. Full Sony
+bundles. A separate QEMU target agrees with the interpreter on 39 cases. Full Sony
 cold boot remains open. Neither the tools nor the QEMU test board access the VAIO.
 
 The eventual RISC-V target is a **guest ISA implemented by CMS on a real Crusoe**. The QEMU
@@ -450,8 +450,8 @@ whole-cache invalidation until it has a differential test for each finer-grained
 
 **Passed for this explicit subset.** [tm5.py](tm5.py) now executes a native bundle
 at a time. [tm5_boot.py](tm5_boot.py) runs independent, bounded entry probes. The
-CPU does **not** cold-boot Sony CMS. In particular the first raw ROM instruction
-and the first CMS instruction both encounter unmodeled opcode `118`. A whole-system
+CPU does **not** cold-boot Sony CMS. The `118` integer operation is now identified as XOR.
+The opening bundles have additional slots that still stop. A whole-system
 emulator still needs native privilege, device, pipeline and recovery semantics.
 
 ```sh
@@ -463,7 +463,7 @@ Add `--trace` for per-bundle JSON lines on standard error. Standard output
 contains deterministic per-probe hashes, operation counts, unique PCs, commit
 counts, final raw bundle, stop reason and operands. The test pins the canonical
 summary, including every trace hash, to SHA-256
-`682d0b3b4411a8698f9331a026e0d21eea2ccf8813528e6cafe5994f9dba2814`.
+`ef4679873ef76f29eb166ba5c8b3f4506cc743276db9ecc05d33c6ff83795003`.
 Across 31 probes the model executed 33,731 bundles, 33,693 modeled commits,
 and 28 distinct operation names. Seven probes reached designated exits. The
 remaining 24 stopped on a classified unknown. These counts include loops and
@@ -471,7 +471,7 @@ negative controls. They do not measure the percentage of the ISA recovered.
 
 | Entry or group | What executed | Remaining boundary |
 |---|---|---|
-| ROM `03ff0000`, CMS `11add0` | Decoded first bundle | ALU `118`, both stop before execution |
+| ROM `03ff0000`, CMS `11add0` | Decoded first bundle | LSU `47` at ROM start and ALU1 `4eb` at CMS start |
 | `50ba8` and `51fd8` | Both callers and copy loops. Each copied section and sum matches. Two changed inputs take mismatch arm | Success `506d8` LSU `2c`, failure `506c0` LSU `45` |
 | `52240` | Copied all 32 footer bytes and consumed the directory displacement | `52328` accesses unmapped RAM `20000` |
 | `52348,52520,525e0` | Decoded three independent envelope headers through `55818` | `55830` writes unmodeled special state |
@@ -479,7 +479,7 @@ negative controls. They do not measure the percentage of the ISA recovered.
 | `52520` with no seeded CSR | Stop before a bank-control read | `52530`, special register 54 |
 | `525a0` with simulated prior loader result, then `526f0` separately | Two selector paths and working OEM bits `0/4` | Diagnostic helper `500b8`, handoff LSU `2c` at `52730` |
 | `55a28` | All three real magic checks reach `55a98`. Each changed word reaches `55a80` | Explicit stop before next loader step |
-| `11add8,116220` | Partial setup and initialization | ALU `148` and `740` at `11ade0,116250` |
+| `11add8,116220` | Partial setup and initialization | LSU `47` and ALU `740` at `11ade0,116250` |
 | `a6920` | Read CPUID leaf 2 into the four output registers. Matches the machine report exactly | Explicit stop at `a68a8` |
 
 The three header probes produced the following register tuples, in order
@@ -490,6 +490,21 @@ boot       ffff916c  ffff919c  46000    7320   46000
 normal     fffc0000  fffc0070  8e000  11c821  11add0
 recovery   fff90000  fff90070  8e000  11c821  11add0
 ```
+
+**Independent arithmetic check.** The normal and recovery payloads share the
+compression function at `ae420`. Its schedule iterates 64 times through `ae440`,
+then four groups of 20 rounds visit `ae4c0`, `ae518`, `ae580` and `ae5e8`.
+The Python and QEMU tests supply the standard five initial words, a padded
+single block in numerical word order and space for the schedule. They execute
+the captured function, including its return. All five words match SHA-1 for
+the empty input, `abc` and the byte sequence 00 through 36 hex.
+
+These computations strongly support 32-bit register XOR for `118` with low
+bits 3, including the self-XOR at reset. They also exercise AND-NOT `110`,
+rotate left `0a3`, compare `137` and the `ec` loop branch. Integer r58
+changes during compression while the return target survives in separate
+special register s58. The SHA-1 result establishes a hash primitive only.
+It says nothing about encryption or acceptance of a changed image.
 
 **Explicit inputs.** The harness maps code, data and ROM separately, creates fresh
 private RAM on every probe, and selects the ROM bank before entry. It seeds stack,
@@ -502,7 +517,7 @@ Starting a new probe after an unknown is an explicit, independent experiment.
 
 **Supported CPU contract.** The decoder recognizes all four bundle length and
 slot forms below. Execution supports the observed forms of add, subtract, AND,
-OR, signed 8-bit and selected long immediates, immediate logical shifts, subtract
+AND-NOT, XOR, OR, rotate left, signed 8-bit and selected long immediates, immediate logical shifts, subtract
 and AND flags, selected conditional branches, direct and link transfers, aligned
 LE32 loads/stores and explicit special-register cells. A bundle samples prior
 registers and flags, including for its branch and memory address. It rejects
@@ -768,10 +783,11 @@ every byte in the declared RAM region, and stop reason.
 
 | Suite | Cases | Observed result |
 |---|---:|---|
-| Synthetic native | 15 | Arithmetic, parallel slots, old flags, link and return, memory forwarding and rejection of invalid inputs agree |
+| Synthetic native | 17 | Arithmetic, parallel slots, old flags, link and return, memory forwarding and rejection of invalid inputs agree |
 | Gate 2 RV32I example | 14 | Every native microprogram emitted by the sum and fault demonstration agrees, with the host retaining guest control flow and retirement |
 | Stored Sony loops | 4 | Valid inputs reach `506d8`. Changed inputs reach `506c0`. Both implementations run 1,573 or 15,133 bundles with byte-identical copies |
-| Stored CMS entry | 1 | Both stop on unknown ALU at `11add0` before publishing effects |
+| Stored CMS entry | 1 | Both stop on ALU1 `4eb` at `11add0` before publishing effects |
+| Sony SHA-1 | 3 | A native call, 1,173 captured bundles and a return produce the expected 160-bit digest |
 
 **Fixture ABI.** The 296-byte little-endian `TM5T` header holds four magic bytes,
 nine u32 fields, one u64 initial-register bitmap, and 62 u32 values for r0–r61.

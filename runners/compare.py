@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cms_frontend import baseline
-from tm5 import CODE, RAM, ROM, CPU, Memory, NOP, Stop
+from tm5 import CODE, LINK, RAM, ROM, CPU, Memory, NOP, Stop
 from rv32_frontend import State, run as run_guest
 from rv32_tm5 import Native, Program, imm, rr
 
@@ -46,7 +47,7 @@ def reference(start, code, entry, stop, regs, rom, ram, budget):
     bits = 0 if flags is None else (16 | int(flags.z) | (int(flags.s) << 1)
                                     | (int(flags.c) << 2) | (int(flags.o) << 3))
     return dict(stop=reason, pc=cpu.pc, bundles=cpu.steps, commits=cpu.commits,
-                pending=len(cpu.pending), flags=bits,
+                pending=len(cpu.pending), flags=bits, link=cpu.csrs.get(LINK),
                 regs={str(r): v for r, v in cpu.regs.items()},
                 ram=m.read(RAM, ram[0], len(ram[1])).hex() if ram[1] else "")
 
@@ -86,6 +87,8 @@ def run(qemu, scratch, evidence):
         return alu(imm(0x183, d, 63, 0), v)
 
     check("first", alu(imm(0x103, 0, 63, 7)))
+    check("xor-self", alu(rr(0x118, 40, 40, 40)))
+    check("xor-two", alu(rr(0x118, 0, 1, 2)), regs={1: 0xDEADBEEF, 2: 0x12345678})
     check("parallel", alu(imm(0x103, 1, 0, -8), imm(0x103, 0, 0, 4)), regs={0: 8})
     check("wide", long(0, 0x80000000) + long(1, 0xFFFFFFFF) +
           b"".join(alu(rr(op, 2, 0, 1)) for op in (0x100, 0x120, 0x130, 0x138, 0x170)) +
@@ -146,6 +149,18 @@ def run(qemu, scratch, evidence):
                 if result["stop"] != "boundary" or bytes.fromhex(result["ram"]) != source[:-4]:
                     raise AssertionError(name)
         check("sony-cms-entry", flash_payload(flash), start=0x11ADD0)
+        from tm5_boot import Board, compressor_case
+        cms = Board(flash).cms
+        for msg in (b"", b"abc", bytes(range(55))):
+            # Native caller in front of the captured function supplies s58.
+            code = pair(0x82000000 | (0xAE420 >> 3), 0xF4B00000)
+            code += bytes(8) + cms[0xAE420 - 0x8E000:0xAE690 - 0x8E000]
+            result = check(f"sony-sha1-{len(msg)}", code, start=0xAE410,
+                           stop=0xAE418, regs={40: 0x60000, 41: 0x60020},
+                           ram=(0x60000, compressor_case(msg)))
+            words = struct.unpack_from("<5I", bytes.fromhex(result["ram"]))
+            if struct.pack(">5I", *words) != hashlib.sha1(msg).digest():
+                raise AssertionError("native SHA-1 digest")
     print(f"{len(passed)} differential cases passed")
 
 

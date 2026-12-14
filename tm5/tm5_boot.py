@@ -6,12 +6,13 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
+import struct
 from pathlib import Path
 import sys
 
 from cms_flash_inspect import BOOT_START, NORMAL_START, envelope_at, reconstruct_recovery
 from cms_frontend import baseline, check, reset_checks
-from tm5 import CODE, RAM, ROM, CPU, Memory, Stop, trace_line
+from tm5 import CODE, LINK, RAM, ROM, CPU, Memory, Stop, trace_line
 
 
 class Board:
@@ -50,6 +51,15 @@ class Board:
         mem.map(RAM, 0x80000, self.flash[0x7BE00:0x7C600])
         mem.map(RAM, 0x8E000, self.cms)
         return CPU(mem, pc, regs, csrs, trace)
+
+
+def compressor_case(message):
+    """One SHA-1 block in the Sony routine's numeric word order."""
+    check(len(message) <= 55, "one-block SHA-1 test only")
+    padded = (message + b"\x80").ljust(56, b"\0") + struct.pack(">Q", len(message) * 8)
+    state = struct.pack("<5I", 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0)
+    block = struct.pack("<16I", *struct.unpack(">16I", padded))
+    return state.ljust(32, b"\0") + block.ljust(320, b"\0")
 
 
 def probes(board, trace=None):
@@ -102,11 +112,10 @@ def probes(board, trace=None):
     run("boot-vector", 0x523C0, common)
     run("boot-vector-cell", 0x524B8, common)
     run("boot-third", 0x52640, common)
-    callbacks = {**common, 40: 0, 41: 0x80000, 58: 0x52410}
-    run("boot-table-first", 0x463A8, callbacks)
-    run("boot-table-third", 0x46A08, callbacks)
-    run("boot-table-fourth", 0x47158, callbacks)
-    run("boot-table-fifth", 0x49F20, callbacks)
+    callbacks = {**common, 40: 0, 41: 0x80000}
+    for slot, pc in [("first", 0x463A8), ("third", 0x46A08),
+                     ("fourth", 0x47158), ("fifth", 0x49F20)]:
+        run("boot-table-" + slot, pc, callbacks, csrs={LINK: 0x52410})
     run("selector-unseeded", 0x52520, common, footer=True, bank=1)
     for fallback in (False, True):
         mode = "recovery" if fallback else "normal"
