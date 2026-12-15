@@ -56,7 +56,24 @@ def pci_reset(bios):
         *range(0x6B, 0x74), *range(0x75, 0x7A), 0x7B, 0x7F, 0x80, 0x81,
         0x84, 0xB1, 0xB3, 0xB4, 0xB7, 0xB8, 0xBB, 0xBF, 0xC0, 0xD1,
         0xE0, 0xE1, 0xE2, 0xE3, 0xF0)}
-    initial.update({0x80008004: 0, 0x80008050: 3})  # M5229 command and channel control.
+    # Configuration headers matching the i386 fixture. CMS supplies host
+    # bridge functions 0..2 itself. External IDSELs without a responder
+    # return all ones during enumeration.
+    ide, vga = 0x80008000, 0x80006000
+    devices = {isa: (0x153310B9, 0x02000000, 0x06010000, 0x00800000),
+               vga: (0x11111234, 0, 0x03000002, 0),
+               ide: (0x522910B9, 0x02800000, 0x0101A0C4, 0),
+               pmu: (0x710110B9, 0, 0, 0)}
+    for base, values in devices.items():
+        initial.update((base + i, byte) for i, byte in enumerate(struct.pack("<4I", *values)))
+    for base in (vga, ide):
+        initial.update((base + i, 0) for i in range(0x10, 0x40))
+    initial.update({vga + 0x10: 8, ide + 0x20: 1, ide + 0x21: 0x14, ide + 0x3D: 1,
+                    ide + 0x50: 3, 0x80004848: 255})
+    for fn in range(256):
+        base = 0x80000000 | fn << 8
+        if base not in devices:
+            initial.update((base + i, 255) for i in range(4))
     handlers = {(0x6E66, 0x6E69): pmu, (0x606D, 0x6073): isa}
     for read, write, index, _, _ in struct.iter_unpack("<HHBBB", bios[0x7500F:0x75119]):
         check((read, write) in handlers, "unknown Phoenix PCI handler")
@@ -600,8 +617,6 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
             if (key, index) in ((0x4E0, 30), (0x460, 30)):
                 field = "base" if key == 0x4E0 else "limit"
                 events.append(f'gdtr {e["pc"]:08x} {field} {value:08x}')
-            if key == 0x460 and 16 <= index <= 21:
-                events.append(f'segment {e["pc"]:08x} {index-16} {value:04x}')
             if key == PUBLISHED and index & 31 == 0:
                 events.append(f'publish {e["pc"]:08x} {index:08x}')
             if key == IO:
@@ -637,6 +652,10 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                                        (0xE54B0, 0xD780), (0x4F350, 0x7CB0)):
                         data = bytes(c.guest_data(i, 1) for i in range(base, base + size))
                         events.append(f'module {base:08x} {size:08x} {hashlib.sha256(data).hexdigest()}')
+        # Within a bundle the load observes the previous segment.
+        for (key, index), value in e["csr"]:
+            if key == 0x460 and 16 <= index <= 21:
+                events.append(f'segment {e["pc"]:08x} {index-16} {value:04x}')
 
     record = EventSink(observe)
     steps = commits = 0

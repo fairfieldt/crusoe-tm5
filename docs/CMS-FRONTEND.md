@@ -2045,6 +2045,67 @@ path SHA-256 `cd081e4c14de5287086b153e056a56af48ab0d3562b3455cb8595496c881c830`.
 The low profile takes 136,522,541 bundles with 66,516,685 commits,
 path SHA-256 `52033943f215d98d47bf723a977c036e4c1e86e32976a927c84f2ef8e69f5f6b`.
 
+### External PCI enumeration and the generated OUT path
+
+On the seeded board, 00:09.0 has no responder. Its byte at 48
+reads FF and the write has no effect. G `76962` uses `66 F7 F1`
+(DIV ECX). At N `98710..98960` the CMS uses an unrolled restoring
+division. At N `98720/28`, atoms `028` and `038` check for a zero
+divisor or quotient overflow before touching EAX or EDX. These cases
+stop before exception delivery. With EDX zero, the loop length is
+8, 16 or 32 bits according to EAX OR ECX. With nonzero EDX it is 32.
+ALU1 `068` shifts the previous remainder left with carry input,
+subtracting the divisor when the result is at least that large.
+ALU0 `0d5/6/7` appends that decision bit to the quotient and feeds
+the next dividend bit through carry. The final `0d1/2/3` writes
+the quotient. Tests compare the captured routine with `divmod`.
+G `4f896` runs REPNE SCASW (`F2 67 AF`) searching the heap at
+G `110000` for `c596`. Its N `103b70/103c90` loads use LSU
+`040`, x = 56. G `53d1b` uses a generated FS-relative load.
+
+G `51d46` and `520ff` participate in the bus-zero scan from
+slot 00 through 1f. N `a4850/a4a78` construct type-zero selectors.
+Both models check the selector against the CF8 value at N `2220a0`.
+Slots 0 through 20 decimal select bits 11 through 31. Slot 21
+selects bit 11 and slots 22 through 31 select no line. This describes
+the observed CMS computation, not a measured bus waveform.
+The CMS handles its integrated Transmeta functions itself.
+
+The native QEMU machine has a PCI root bus with separate 4 GiB
+memory space to keep device mappings away from the private TM5
+address space. The board uses QEMU's standard VGA at 00:0c.0
+(`1234:1111`) and PIIX3 IDE at 00:10.0 with the same M5229
+header as the i386 machine (`10b9:5229`, class/revision
+`0101a0c4`, BAR4 `1401`). Reads and writes use QEMU's PCI
+configuration handlers under the big QEMU lock. The ISA bridge
+at 00:07.0 (`10b9:1533`) and PMU at 00:11.0 (`10b9:7101`)
+use the existing register models. The configuration responders
+are a boot fixture. They do not establish physical VGA identity,
+complete PCI topology, DMA or interrupt delivery.
+
+G `fa31b..fa33c` exercises generated PCI writes. A call from
+N `eeced0` enters N `99490` (OUT DX,EAX), then N `a0f70` and
+`a2688`. Atom `0207a4ff` at N `a2760` raises event 30 decimal
+when r36, loaded from `460[59]`, holds the generated source PC.
+The model infers rollback to N `eece98` with saved registers,
+flags, link and bank-5 slots 84/85 hex. It requires mode `1ffd`
+and no pending stores. It enters N `11a8a0` with r48 = 30 and
+`4e0[59/56]` = `eece98/a2760`. The table at N `183d5c + 4×30`
+selects N `bc810`. The actual code runs through N `b5ae8`
+and `bbee0`, clears the generated origin and retries in the
+interpreter. The second execution of N `a2760` passes.
+Eight such exits precede the keyboard command EC and reply FE.
+There are 44 in total before the first ISA PnP write to port 0279.
+
+Both implementations match through G `52bd1` at N `8f6b0` (port
+`0279`), including all traced events, native path digest and final
+state. The high profile uses 145,338,115 bundles and 71,909,277
+commits, path SHA-256
+`9c7571ec70c8af7517cb1bbf6f8c2815681099a288a3391207d2f22bef96b353`.
+The low profile uses 145,337,348 bundles and 71,908,510 commits,
+path SHA-256
+`fc7602728f18d5a376796cb28d8e4ee97f87ea2f2bd9d8408bcde158b216f6a9`.
+
 ### Configuration evidence required for reset
 
 The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)
@@ -2130,7 +2191,7 @@ Only the x86 machine currently reaches the later devices.
 | QEMU executable | CPU and firmware path | Evidence |
 |---|---|---|
 | `qemu-system-i386` | Upstream x86 TCG, 512 KiB Phoenix system ROM, PC devices with VAIO configuration | POST, SMI, VGA ROM, BIOS disk service, guest code in two distinct sectors |
-| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, shadow RAM, EC, RTC, x87 initialization and POST 49. See section 8 |
+| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, shadow RAM, EC, RTC, x87 initialization, POST 49 and PCI enumeration. See section 8 |
 
 No handoff joins these executions. Feeding upstream x86 instructions to
 TCG skips the processor's private CMS translation step. Booting this way

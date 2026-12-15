@@ -253,6 +253,27 @@ class TestTM5(unittest.TestCase):
             c.csrs[0x4E0, 49] = 0
             c.execute(op)
 
+    def test_speculative_pci_output_rollback(self):
+        from tm5 import LOCAL
+        csrs = {(0x460, 0): 0x246, (0x460, 59): 0x1C0C40, (0x5E0, 55): 0x1FFD,
+                (0x4E0, 48): 0x1000000, (LOCAL + 5, 0xA4): 0x1000000}
+        c = CPU(Memory(), 0x302090, {8: 0xA31B}, csrs, sony=True)
+        c.pc = 0xA2760
+        c.regs.update({8: 0xA33C, 36: 0x3020D0})
+        c.csrs.update({(0x460, 0): 0x46, (0x460, 59): 0x3020D0, (LOCAL + 5, 0x85): 1})
+        b = decode((0x45000000, 0x4207A4FF))
+        c.pending[0] = 1
+        with self.assertRaisesRegex(Stop, "output-context"):
+            c.execute(b)
+        self.assertEqual((c.pc, c.regs[8]), (0xA2760, 0xA33C))
+        c.pending.clear()
+        c.execute(b)
+        self.assertEqual((c.pc, c.regs[48], c.regs[8]), (0x11A8A0, 30, 0xA31B))
+        self.assertEqual(c.csrs[0x460, 0], 0x246)
+        self.assertEqual(c.csrs[0x460, 59], 0x1C0C40)
+        self.assertNotIn((LOCAL + 5, 0x85), c.csrs)
+        self.assertEqual((c.csrs[0x4E0, 59], c.csrs[0x4E0, 56]), (0x302090, 0xA2760))
+
     def test_keyboard_version(self):
         c = CPU(Memory(), 0, {0: 0x12345600}, sony=True)
 
@@ -599,6 +620,22 @@ class TestTM5(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("VAIO_CMS_EVIDENCE"), "requires local Sony evidence")
 class TestSonyBoot(unittest.TestCase):
+    def test_div32(self):
+        board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
+        for hi, lo, divisor in ((0, 0, 1), (0, 255, 17), (0, 65535, 256),
+                                (1, 0xFF123456, 0xFFFFFFF0), (0, 0x10C90, 16),
+                                (0x80000001, 0xABC, 0xB0000001), (0, 1, 0), (5, 4, 5)):
+            c = board.cpu(0x98710, {0: lo, 2: hi, 40: divisor}, sony=True,
+                          csrs={LINK: 0x71000, (0x460, 0): 0x246})
+            if hi >= divisor:
+                with self.assertRaisesRegex(Stop, "guest-check|divide-range|guest-event"):
+                    c.run((0x71000,), budget=64)
+                self.assertEqual((c.regs[0], c.regs[2]), (lo, hi))
+            else:
+                c.run((0x71000,), budget=64)
+                self.assertEqual((c.regs[0], c.regs[2]), divmod(hi << 32 | lo, divisor))
+                self.assertEqual(c.csrs[0x460, 0], 0x246)
+
     def test_longrun_power_and_fninit(self):
         from tm5 import FP, LOCAL
         from tm5_sony import image, install, reset_interpreter, setup_longrun

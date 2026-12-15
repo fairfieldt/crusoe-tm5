@@ -164,8 +164,12 @@ def run(qemu, scratch, evidence):
         from tm5_sony import NATIVE_CONFIG, image, native_config, run as sony
         raw = image(evidence)
         binary.write_bytes(raw)
+        from boot_sony import VGABIOS_SHA256
+        bios_dir = qemu.resolve().parents[1] / "pc-bios"
+        if hashlib.sha256((bios_dir / "vgabios-stdvga.bin").read_bytes()).hexdigest() != VGABIOS_SHA256:
+            raise AssertionError("VGA option ROM")
         sony_cmd = [qemu, "-M", "vaio-c1msx", "-accel", "tcg", "-nodefaults",
-                    "-nographic", "-bios", str(binary)]
+                    "-nographic", "-L", str(bios_dir), "-bios", str(binary)]
         for profile in ("", "40190188:001d0000:02180b5e:002d0d6b:12345678:9abcdef0"):
             config = native_config(profile) if profile else NATIVE_CONFIG
             events, expected = sony(raw, config=config)
@@ -266,7 +270,19 @@ def run(qemu, scratch, evidence):
                           "out 0008f720 8003 00", "out 0008f720 8021 00",
                           "out 0008f720 0080 6b", "out 0008f720 0080 3c",
                           "fetch 0010b5b0 000f2c9e 1 000000db",
-                          *("out 0008f720 0080 " + code for code in ("3d", "42", "46", "45", "47", "49"))):
+                          *("out 0008f720 0080 " + code for code in ("3d", "42", "46", "45", "47", "49")),
+                          "pci-read 000a48e8 80004848 000000ff", "pci-write 000a4ad0 80004848 ff",
+                          "pci-read 000a48e8 80003808 06010000",
+                          "pci-read 000a48e8 80006008 03000002",
+                          "pci-read 000a48e8 80008008 0101a0c4",
+                          "pci-read 000a48e8 80008800 000010b9",
+                          "pci-read 000a48e8 8000f800 0000ffff",
+                          "trap 000a2760 00eece98 0011a8a0 30",
+                          "pci-read 000a48e8 80006000 11111234",
+                          "pci-write 000a4ad0 80006010 08",
+                          "pci-read 000a48e8 80008000 522910b9",
+                          "pci-write 000a4ad0 80008020 01", "pci-write 000a4ad0 80008021 14",
+                          "out 0008f5d0 0060 ec", "in 0008ea60 0060 fe"):
                 previous = events.index(event, previous + 1)
             if (events.count("fetch 0010b5b0 00070420 1 0000001e") != 4 or
                     events.count("fetch 0010b5b0 0001397c 1 000000c3") != 4):
