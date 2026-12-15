@@ -20,6 +20,7 @@ NOP = 0x14B00000
 LSU_NOP = 0x03B00600
 ROM = "rom"
 RAM = "ram"
+DRAM = "dram"
 CODE = "code"
 GUEST = "guest"
 LOCAL = 0x1000
@@ -36,6 +37,13 @@ POOL_PAGES = 64
 POOL_END = 0x304000
 POOL_BASE = POOL_END - 4096 * POOL_PAGES
 IRAM_BASE = 0x1C0000  # Model-only address, distinct from CMS data.
+IRAM_IMAGE = (0x100B, 0)  # Index of the last complete N11B700 load.
+IRAM_CURSOR = (0x100B, 1)
+IDLE_TICKS = (0x100B, 2)
+# (source, end) in the captured CMS. Local branch addresses use a
+# different 8 KiB slot for each image even though the loader reuses RAM.
+IRAM_IMAGES = ((0x1757E0, 0x177730), (0x177730, 0x177A10), (0x177A10, 0x177D10),
+               (0x177D10, 0x178040), (0x178040, 0x178850))
 
 
 class Stop(Exception):
@@ -114,7 +122,7 @@ class Memory:
     """Disjoint spaces. No implicit RAM, device defaults or wrap-around."""
 
     def __init__(self):
-        self.banks = {CODE: [], ROM: [], RAM: [], GUEST: []}
+        self.banks = {CODE: [], ROM: [], RAM: [], GUEST: [], DRAM: []}
 
     def map(self, space, base, data):
         if not data or base < 0 or base + len(data) > 1 << 32:
@@ -122,7 +130,7 @@ class Memory:
         for lo, region in self.banks[space]:
             if base < lo + len(region) and lo < base + len(data):
                 raise ValueError("overlapping regions")
-        self.banks[space].append((base, bytearray(data) if space == RAM else bytes(data)))
+        self.banks[space].append((base, bytearray(data) if space in (RAM, DRAM) else bytes(data)))
 
     def locate(self, space, addr, length):
         for lo, region in self.banks[space]:
@@ -257,10 +265,17 @@ class CPU:
                               or POOL_BASE <= self.pc < POOL_END):
                 if self.pc & 7:
                     raise Stop("pc-alignment", self.pc)
+                if self.pc < POOL_BASE:
+                    image = self.csrs.get(IRAM_IMAGE, 0)
+                    if not 0 <= image < len(IRAM_IMAGES):
+                        raise Stop("missing-overlay", image)
+                    base, end = IRAM_IMAGES[image]
                 bank, i = ((PUBLISHED, self.pc) if self.pc >= POOL_BASE
                            else (IRAM, (self.pc - IRAM_BASE) >> 3))
                 words = []
                 for k in (i, i + (8 if bank == PUBLISHED else 1)):
+                    if bank == IRAM and k * 8 >= end - base:
+                        raise Stop("missing-overlay", image, k)
                     if (bank, k) not in self.csrs:
                         raise Stop("uninstalled-code", k)
                     v = self.csrs[bank, k]
@@ -308,6 +323,7 @@ class CPU:
         writes, stores, csr_writes = {}, {}, {}
         ops, reads = [], []
         new_flags = None
+        dram_store = None
         generated = self.sony and POOL_BASE <= self.pc < POOL_END
 
         def put(reg, value):
@@ -369,6 +385,13 @@ class CPU:
                     raise Stop("extended-input")
                 csr_writes[WIDE, d] = extended_ratio(a, bdiv)
                 ops.append("div.extended")
+                continue
+            if (self.sony and slot == "alu1" and op == 0xAD0 and x == 0 and not atom & 3
+                    and self.csrs.get(IRAM_IMAGE) in (1, 2) and 8 <= d < 16 and 8 <= y < 16):
+                if (WIDE, y) not in self.csrs:
+                    raise Stop("wide-input", y)
+                csr_writes[WIDE, d] = self.csrs[WIDE, y]
+                ops.append("mov.wide")
                 continue
             if self.sony and slot == "alu1" and op == 0x350 and not atom & 3 and (
                     d < 32 and x == y and x < 32):
@@ -438,7 +461,7 @@ class CPU:
                 clock = self.csrs[key] + self.steps
                 if (self.pc in (IRAM_BASE + 0x520, IRAM_BASE + 0x660)
                         and atom == 0x4E0DBE03
-                        and self.csrs.get((IRAM, 0)) == 0x14B0000014B00000):
+                        and self.csrs.get(IRAM_IMAGE) == 4):
                     # With no asynchronous master, advance the idle clock
                     # in units of this four-bundle loop to its last poll.
                     delay = self.read_reg(52)
@@ -447,7 +470,7 @@ class CPU:
                         skip = ((delay - elapsed + 3) // 4) * 4
                         clock += skip
                         csr_writes[key] = (self.csrs[key] + skip) & MASK
-                        csr_writes[0x4E0, 64] = self.csrs.get((0x4E0, 64), 0) + skip
+                        csr_writes[IDLE_TICKS] = self.csrs.get(IDLE_TICKS, 0) + skip
                         reads.append(("idle", self.pc, skip))
                 put(d, clock)
                 ops.append("read-model-clock")
@@ -465,6 +488,20 @@ class CPU:
                 put(d, value)
                 ops.append("read-csr")
                 continue
+            if self.sony and atom == 0x4EB03C00 and self.pc == 0x11B7A0:
+                csr_writes[0x4E0, 60] = 0
+                ops.append("zero-tag-data")
+                continue
+            if (self.sony and slot == "alu1" and atom == 0x4E8033C7
+                    and self.pc in (0x11B7B0, 0x11B7D0)):
+                slot_base = 0x16000 if self.pc == 0x11B7B0 else 0x1E000
+                addr = self.read_reg(49)
+                if (addr & ~0x1F8 != slot_base or self.csrs.get((0x4E0, 60)) != 0
+                        or self.csrs.get((LOCAL + 6, 0x59)) != 0xBC):
+                    raise Stop("tag-address", addr)
+                csr_writes[0x4E0, 51] = addr
+                ops.append("clear-cache-tag")
+                continue
             if (slot == "alu1" and (op in (0x4E8, 0x568, 0x5E8)
                                     or self.sony and op == 0x468) and not d and atom & 3 == 3):
                 key = (op - 8, x)
@@ -480,7 +517,17 @@ class CPU:
                     if (0x4E0, 61) not in self.csrs or (0x4E0, 60) not in self.csrs:
                         raise Stop("iram-data")
                     pair = (self.csrs[0x4E0, 61] << 32) | self.csrs[0x4E0, 60]
-                    csr_writes[IRAM, bank * 512 + i] = pair
+                    pos = bank * 512 + i
+                    end = self.read_reg(49)
+                    addr = self.read_reg(48) - 8
+                    image = (addr - pos * 8, end)
+                    if (self.pc != 0x11B748 or image not in IRAM_IMAGES or addr >= end
+                            or self.csrs.get(IRAM_CURSOR, 0) != (addr if pos else 0)
+                            or self.mem.read(RAM, addr, 8) != struct.pack("<Q", pair)):
+                        raise Stop("iram-image", pos, addr, end)
+                    csr_writes[IRAM_CURSOR] = addr + 8 if addr + 8 < end else 0
+                    csr_writes[IRAM_IMAGE] = -1 if csr_writes[IRAM_CURSOR] else IRAM_IMAGES.index(image)
+                    csr_writes[IRAM, pos] = pair
                 ops.append("write-csr")
                 continue
             if self.sony and slot == "alu1" and atom == 0x5EB0306F:
@@ -702,7 +749,7 @@ class CPU:
             elif self.sony and op == 0x092 and imm == 4:
                 name = "sll16"
                 value = (self.read_reg(d) & 0xFFFF0000) | (self.read_reg(x) << imm & 65535)
-            elif self.sony and op in (0x160, 0x178) and d == 62 and atom & 3 == 3:
+            elif self.sony and op in (0x160, 0x178) and atom & 3 == 3:
                 a, rhs = self.read_reg(x), self.read_reg(y)
                 name, value = ("or.c", a | rhs) if op == 0x178 else ("and.c", a & rhs)
                 a, rhs = value, 0
@@ -1173,7 +1220,7 @@ class CPU:
             elif (self.sony and op == 0x040 and x == 6 and atom & 3 == 3
                   and self.read_reg(y) in (0x4DC, 0x4FC)):
                 addr = self.read_reg(y)
-                value = self.steps + self.csrs.get((0x4E0, 64), 0)
+                value = self.steps + self.csrs.get(IDLE_TICKS, 0)
                 value = (value >> (32 if addr == 0x4FC else 0)) & MASK
                 reads.append(("native-config", addr, value))
                 put(d, value)
@@ -1187,13 +1234,15 @@ class CPU:
                 reads.append(("native-config", addr, value))
                 put(d, value)
                 ops.append("read-native-config")
-            elif self.sony and (atom, self.pc) in ((0x04000607, 0x129B60), (0x040EC6EF, 0x128068)):
+            elif self.sony and ((atom, self.pc) in ((0x04000607, 0x129B60), (0x040EC6EF, 0x128068))
+                               or op == 0x040 and x == 6 and atom & 3 == 3
+                               and self.csrs.get(IRAM_IMAGE) == 1):
                 addr = self.read_reg(y)
                 if addr != 0x814 or (LOCAL + 6, addr) not in self.csrs:
                     raise Stop("config-read", addr)
                 put(d, self.csrs[LOCAL + 6, addr])
                 ops.append("read-copy-policy")
-            elif self.sony and atom == 0x043F06B2 and self.pc == 0x127FF8:
+            elif self.sony and (atom & 0xFFF03FFF) == 0x043006B2:
                 # Functional, write-through memory. There are no dirty lines.
                 index = self.csrs.get((LOCAL + 6, 0x92), 0)
                 if (index & ~0x1FFE != 0x4000 or self.csrs.get((LOCAL + 6, 0x59)) != 0xDC
@@ -1204,7 +1253,7 @@ class CPU:
                 ops.append("cache-query")
             elif (self.sony and op == 0x44 and d == 14 and atom & 3 == 3
                   and IRAM_BASE <= self.pc < IRAM_BASE + 0x810
-                  and self.csrs.get((IRAM, 0)) == 0x14B0000014B00000):
+                  and self.csrs.get(IRAM_IMAGE) == 4):
                 addr, value = self.read_reg(y), self.read_reg(x)
                 if addr not in (0x47C, 0x4BC) or (LOCAL + 6, addr) not in self.csrs:
                     raise Stop("config-change", addr, value)
@@ -1244,6 +1293,22 @@ class CPU:
                     old = self.pending.get(addr, int.from_bytes(self.mem.read(RAM, addr, 4), "little"))
                     stores[addr] = old & 0xFFFF0000 | value >> 64
                 ops.append("st.extended")
+            elif (self.sony and self.csrs.get(IRAM_IMAGE) in (1, 2)
+                  and atom & 3 == 3 and (op == 0x098 and x == 16 or op == 0x09C and d == 24)):
+                addr = self.read_reg(y)
+                if not b.commit or self.pending or addr & 7:
+                    raise Stop("dram-access", addr)
+                data, off = self.mem.locate(DRAM, addr, 8)
+                if op == 0x098:
+                    value = struct.unpack_from("<Q", data, off)[0]
+                    reads.append((DRAM, addr, value))
+                    csr_writes[WIDE, d] = value
+                    ops.append("ld64.dram")
+                else:
+                    if (WIDE, x) not in self.csrs or self.csrs[WIDE, x] >> 64:
+                        raise Stop("wide-input", x)
+                    dram_store = (data, off, self.csrs[WIDE, x])
+                    ops.append("st64.dram")
             elif self.sony and op == 0x098 and x in (4, 20) and atom & 3 == 3:
                 addr = self.read_reg(y)
                 if addr & 7:
@@ -1445,13 +1510,11 @@ class CPU:
             if self.sony and w & 0x800000 and w >> 24 in (
                     0x80, 0x82, 0xA4, 0xA8, 0xAA, 0xB2, 0xB8, 0xBA, 0xBC, 0xBE,
                     0xE8, 0xEA, 0xEC, 0xEE, 0xF8, 0xFC, 0xFE):
-                # The LongRun overlay is linked at offset 8000. N11B700
-                # installs it into the same physical pairs as the reset code.
-                if 0x8000 <= target < 0x8810:
-                    target -= 0x8000
-                    if self.csrs.get((IRAM, 0)) != 0x14B0000014B00000:
-                        raise Stop("missing-overlay", target)
-                if (IRAM, target >> 3) not in self.csrs:
+                image, target = divmod(target, 0x2000)
+                if image >= len(IRAM_IMAGES) or image != self.csrs.get(IRAM_IMAGE, 0):
+                    raise Stop("missing-overlay", image, target)
+                start, end = IRAM_IMAGES[image]
+                if target >= end - start or (IRAM, target >> 3) not in self.csrs:
                     raise Stop("uninstalled-code", target >> 3)
                 if w >> 24 == 0x82:
                     set_link(next_pc)
@@ -1535,6 +1598,9 @@ class CPU:
         if new_flags is not None:
             self.flags = new_flags
         self.pending.update(stores)
+        if dram_store:
+            data, off, value = dram_store
+            struct.pack_into("<Q", data, off, value)
         if b.commit:
             for addr, value in self.pending.items():
                 data, i = self.mem.locate(RAM, addr, 4)
@@ -1553,6 +1619,7 @@ class CPU:
         self.pcs[pc] += 1
         self.event({"pc": pc, "raw": b.words, "ops": ops, "reads": reads, "writes": writes,
                     "stores": stores, "csr": list(csr_writes.items()),
+                    **({"dram": (addr, value)} if dram_store else {}),
                     "commit": b.commit, "next": self.pc,
                     "flags": list(vars(new_flags).values()) if new_flags else None})
 

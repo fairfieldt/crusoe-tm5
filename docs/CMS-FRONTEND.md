@@ -203,6 +203,7 @@ The marker also corresponds to the directory’s `ffffea00` field for both OEM r
 
 | OEM offset | Observed contents and role |
 |---|---|
+| `+1c` | `01000000` bytes. N `51f60..51f70` subtracts `101000` to locate the working OEM page at `eff000` |
 | `+40–88`, `+88–d0` | Identical `48`-byte arrays, precise field meanings unknown |
 | `+1be`, `+1ee` | TM5800 processor string and `Transmeta` |
 | `+220–420` | 32 initialization records of 16 bytes, eight populated, involving ports 80/90 and ALi PCI function 7.0 registers 47/7f |
@@ -827,6 +828,8 @@ executes generated native code, completes the first 38-record chipset
 table, links generated exits, switches into and out of protected mode,
 programs the PIT, walks a Super I/O table, handles a profiling check,
 checksums the top of the BIOS and enters the Phoenix E segment after POST `28`.
+It then services the BIOS DRAM probe, moves the CMS reservation and
+re-enters N `11add0` with new memory bounds.
 The harness provides startup entry points and working RAM. Full
 hardware reset and Phoenix POST under the native CPU remain open.
 
@@ -839,7 +842,7 @@ The second command creates the 2 MiB image in a temporary build directory from
 banks 0, 1, 2 and the system ROM in that order. It launches
 `-M vaio-c1msx -accel tcg -nodefaults -nographic -bios FILE`. QEMU checks SHA-256
 `17b19a5ec90c75675c1a6fa3cf39b91c160acf1fd1ee91c20a010227b5d85a73`,
-inflates the normal gzip member in C, and rejects a changed input. The test
+inflates the boot and normal gzip members in C, and rejects a changed input. The test
 checks every reported BIOS read and port transaction, the SHA-256 over little-endian
 `pc, next_pc, raw words` for every successful bundle, the live register file,
 saved guest registers and flags, one profile byte, the first block and two
@@ -1542,6 +1545,81 @@ commits with path hash
 `981d6ae8319bb40f1a1fa328df9e6cbfa7c41052d035c9c14b64901a2bff652a`.
 The low profile takes 2,464,575 bundles and 1,746,092 commits with
 `4d44abb778fc3db582a0daefcfb2d6057714567ecc874b83db62eb3e5dcd463a`.
+
+### Moving the private reservation during BIOS memory sizing
+
+The [TM5800 BIOS guide, pp. 57–58](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_BIOSGuide_6-14-02.pdf#page=57)
+explains G `e0055`. Phoenix clears both VALID bits and sets both COMMIT
+bits in SD_CTRL. This temporarily presents empty banks to the BIOS.
+The software must preserve its own execution context across that change.
+
+**Working copy and memory bounds.** N `51f48..51f70` reads the OEM
+dword at +1c and adds `ffeff000` modulo 32 bits. Both ROM copies
+give `eff000`. N `51f78..51fc8` copies 256 pairs and clears the rest
+of the page, including the original footer. N `521a0` passes that
+address in r41 and reads local 6[1] into r40. N `52240..52250`
+keeps these values in r26/r28 and r29. N `52730` hands them to the
+CMS in r42/r41. The interpreter now seeds the OEM page at `eff000`
+and uses that address as local 4[22], the allocator ceiling passed
+through N `b3b38..b3ba0` to `ed640`. The test page pool inside that
+ceiling still uses its earlier bounds. The isolated ROM probes keep
+their original scratch address. The interpreter fixture clears the footer
+and sets OEM+430 and +434 to the assumed s54 value 6 and the captured
+directory displacement, respectively. The full boot loader has not run.
+
+**Native control flow.** N `a3500..a3558` reads the two sizes in
+`24beb0..24beb8` and passes zero as their sum to `a4af0`. The handler
+writes these nine dwords to `1bc684` in the default fixture.
+
+```text
+08000000 01000000 01000000 00000000 01000000
+00f00000 00f00000 01000000 00eff000
+```
+
+* N `a5740` installs the 92 pairs at `177730..177a10`. Branches
+  now refer to instruction RAM offsets starting at `2000`. The loader
+  puts all five images at physical pair zero. The model checks the
+  entire source range, the cursor and each word before committing a
+  pair. The other two ranges at `177a10` and `177d10` have statically
+  observed links at `4000` and `6000`. Neither executes here.
+* The first local call to `2180` scans 4,096 tags, using the same
+  write-through assumption as WBINVD. N `a57a8` enters local `2000`.
+  This run uses the zero fixture at `0814`, so it takes the branch
+  around `2250`. The routine then changes bank 6 slots `29,01,09`
+  to `00100000,08100000,08100000` respectively.
+* Local `2070..2130` reads and writes 16,777,216 eight-byte values
+  using LSU `098` with x=16 and `09c` with d=24. The `ad0` ALU1
+  operations move the next four wide registers while the parallel
+  stores still use their old values. Each 64-bundle iteration rotates
+  eight 32-byte lines by one position with wraparound. Over 524,288
+  iterations this moves the final 16 MiB into the first position.
+* After a second tag scan, N `177868..177888` writes bank 6 slots
+  `29,01,09,53` to `0,01000000,00f00000,00f00000`. N `11b780`
+  clears 64 entries in each of the two tag ranges at `16000` and
+  `1e000`. N `a4eb0..a5048` transfers to `11add0` with
+  r40=`11`, r41=`01000000`, r42=`00eff000`. It reinstalls the
+  original 1,002 pairs. No seed is used on this second entry.
+
+**Checks.** The model supplies a 128 MiB aperture starting at 1 MiB.
+Its last 16 MiB are the native RAM fixture including boot code, CMS,
+tables, stack, translations and OEM. All other bytes start at zero.
+This assumption does not describe the contents of RAM on the laptop.
+The high fixture has SHA-256
+`fac16389dad6b5a9240eb3c397e8dbde02f10da9635e7fe42375d8bb546476a4`
+before and `3241e1b6bb1639b0a24742fdd974ace9e346bdb64f5993c5ad7f3624943871bb`
+after the rotation. Each implementation verifies the recovered CMS region
+before releasing the temporary aperture. QEMU executes all 33,554,432
+bundles. Python checks the loop image, runs the first and last iterations,
+rotates the intervening bytes in bulk and feeds the repeated bundle trace
+into SHA-256. Python `--trace` uses scalar execution throughout. A separate
+test uses 256 distinct bytes to expose reversed lanes or wrong carry
+registers. The Sony budget is 40 million bundles per run.
+
+At the second visit to N `11ae10`, the high profile totals 36,115,490
+bundles and 35,396,969 commits with path hash
+`8bf1e76c3ca383602b8ac3b9bb98618c4d9772390ade3a0a0115604e797cfcf0`.
+The low profile totals 36,115,071 bundles with path hash
+`b236b2b5c5530b53ca833169d4a55dde7644c42cee087ebc892ce062708a43a9`.
 
 ### Configuration evidence required for reset
 

@@ -172,7 +172,7 @@ def run(qemu, scratch, evidence):
             cmd = sony_cmd.copy()
             if profile:
                 cmd[2] += ",native-config=" + profile
-            proc = subprocess.run(cmd, capture_output=True, timeout=10, text=True)
+            proc = subprocess.run(cmd, capture_output=True, timeout=60, text=True)
             actual = json.loads(proc.stdout) if proc.stdout else {}
             observed = proc.stderr.splitlines()
             if proc.returncode != 2 or observed != events or actual != expected:

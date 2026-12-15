@@ -15,7 +15,8 @@ import re
 import struct
 
 from cms_frontend import baseline, check
-from tm5 import (CMOS, CODE, CPU, GUEST, IO, IRAM, ISA, LINK, LOCAL, PCI, POOL_BASE, POOL_END,
+from tm5 import (CMOS, CODE, CPU, DRAM, GUEST, IO, IRAM, IRAM_BASE, IRAM_IMAGE, ISA, LINK,
+                 LOCAL, PCI, POOL_BASE, POOL_END,
                  POOL_PAGES, PUBLISHED, RAM, EventSink, Stop, trace_line)
 from tm5_boot import Board
 
@@ -86,6 +87,9 @@ def host_reset():
 
 # Post-setup fixtures, not silicon reset defaults. See CMS-FRONTEND.md.
 NATIVE_CONFIG = (0x00080000, 0x000E0000, 0x04381AD6)
+# N51F60..51F70. The ROM bootstrap probes keep their original scratch
+# address. The interpreter needs the relocated copy for the DRAM remap.
+OEM = 0xEFF000
 
 
 def native_config(text):
@@ -135,6 +139,8 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     csrs[0x4E0, 30] = csrs[0x4E0, 31] = 0
     csrs[LOCAL + 5, 0x53] = 0x9B
     csrs.update(pci_reset(bios))
+    # B3B38, B3BA0 and ED640..ED698 use this allocator upper bound.
+    csrs[LOCAL + 4, 0x22] = OEM
     csrs[LOCAL + 4, 0x23] = 112 << 20
     csrs[LOCAL + 5, 0xAB] = 0x219BD0
     csrs[LOCAL + 5, 0xAC] = 0x221BC8
@@ -164,7 +170,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c = board.cpu(0x109B20, {1: 0, 2: 0x543, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
                              8: 0xFFF0, 9: 0, 10: 0, 11: 0xFFFF0000, 12: 0,
                              13: 0, 14: 0, 15: 0, 17: 0, 22: 1, 23: 0},
-                  csrs=csrs, trace=trace, sony=True)
+                  csrs=csrs, trace=trace, sony=True, oem=OEM)
     c.mem.map(GUEST, 0xFFF80000, bios)
     c.mem.map(GUEST, 0xE0000, bios[-0x20000:])
     c.mem.map(RAM, 0, bytes(0x80))
@@ -183,11 +189,20 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x221DA0, host_reset())
     c.mem.map(RAM, 0x219BD0, bytes(0x8000))
     # A1A80..A1B10. OEM+D4 supplies installed memory. Assume 16 MiB reserved.
-    dram, = struct.unpack("<I", c.mem.read(RAM, 0x800D4, 4))
+    oem = board.flash[0x7E200:0x7EA00]
+    check(struct.unpack_from("<I", oem, 0x1C)[0] - 0x101000 == OEM, "OEM placement")
+    # N51FB0 and N522D0..52320. Both ROM copies contain the same
+    # table. Seed the normal path with its pre-bank-switch value of s54.
+    page, off = c.mem.locate(RAM, OEM, 0x800)
+    page[off + 0x7F0:off + 0x800] = bytes(16)
+    page[off + 0x430:off + 0x434] = struct.pack("<I", csrs[0x560, 54])
+    page[off + 0x434:off + 0x438] = board.flash[0x7FFE0:0x7FFE4]
+    c.mem.map(RAM, OEM + 0x800, bytes(0x800))
+    dram, = struct.unpack_from("<I", oem, 0xD4)
     check(dram == 128 << 20, "unexpected OEM memory")
     c.csrs[LOCAL + 6, 1], c.csrs[LOCAL + 6, 0x29] = dram, dram - (16 << 20)
     c.mem.map(RAM, 0x2220B8, struct.pack("<III", dram, dram - (15 << 20), dram))
-    c.mem.map(RAM, 0x24BE24, struct.pack("<I", 0x80000))
+    c.mem.map(RAM, 0x24BE24, struct.pack("<I", OEM))
     c.mem.map(RAM, 0x24BE28, bytes(0x24BEBC - 0x24BE28))
     c.mem.map(RAM, 0x4000, bytes(0x4000))
     c.mem.map(RAM, 0x8000, bytes(0x8000))
@@ -217,6 +232,8 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
+    c.mem.map(RAM, 0x2220a8, bytes(0x10))
+    c.mem.map(RAM, 0x1bc684, bytes(0x24))
     c.mem.map(RAM, 0x221c74, bytes(0x4))
     c.mem.map(RAM, 0x222230, bytes(0x4))
     c.mem.map(RAM, 0x22220c, bytes(0x4))
@@ -320,6 +337,71 @@ def setup_longrun(c, trace=None):
     return clock
 
 
+def dram_window(c, events):
+    """Expose the fixture's reserved CMS region in the temporary flat aperture."""
+    if (c.csrs.get(IRAM_IMAGE) != 1 or c.mem.banks[DRAM] or c.pending
+            or [c.read_reg(i) for i in (25, 26, 31, 32, 33, 34, 49)] != [
+                0x8000000, 0x1000000, 0x1100000, 0x100008, 0x8100000, 0x100000, 0x100010]):
+        raise Stop("dram-profile")
+    data = bytearray(128 << 20)
+    for addr, region in c.mem.banks[RAM]:
+        if addr + len(region) > 16 << 20:
+            raise Stop("dram-range", addr)
+        start = (112 << 20) + addr
+        data[start:start + len(region)] = region
+    c.mem.banks[DRAM].append((0x100000, data))
+    events.append("dram-in " + hashlib.sha256(data).hexdigest())
+    return data
+
+
+def rotate_middle(c, data, path):
+    """Compress identical intervening traces. QEMU runs each individual bundle."""
+    code = b"".join(struct.pack("<Q", c.csrs[IRAM, i]) for i in range(0x70 // 8, 0x130 // 8))
+    if hashlib.sha256(code).hexdigest() != (
+            "973cebbf2a8721a3a3b2cfaf75d7e1f7b64db1295ae2f5efce49ca1759ede599"):
+        raise Stop("dram-loop-image")
+    steps, commits = c.steps, c.commits
+    counts, pcs = c.counts.copy(), c.pcs.copy()
+    sink = c.trace
+    pattern = bytearray()
+
+    def sample(e):
+        sink.record(e)
+        if "stop" not in e:
+            pattern.extend(struct.pack("<2I", e["pc"], e["next"]))
+            pattern.extend(struct.pack(f"<{len(e['raw'])}I", *e["raw"]))
+
+    c.trace = EventSink(sample)
+    try:
+        for _ in range(64):
+            c.step()
+    finally:
+        c.trace = sink
+    if (c.pc != IRAM_BASE + 0x70 or c.steps - steps != 64 or c.commits - commits != 64
+            or c.pending or c.read_reg(34) != 0x100020):
+        raise Stop("dram-loop-shape")
+    span = 16 << 20
+    repeat = span // 32 - 2
+    # In-place cyclic rotation, excluding the first and final scalar lines.
+    tail = data[7 * span + 32:8 * span - 32]
+    for i in range(7, 0, -1):
+        data[i * span + 32:(i + 1) * span - 32] = data[(i - 1) * span + 32:i * span - 32]
+    data[32:span - 32] = tail
+    block = pattern * 1024
+    for _ in range(repeat // 1024):
+        path.update(block)
+    path.update(pattern * (repeat % 1024))
+    for before, current in ((counts, c.counts), (pcs, c.pcs)):
+        for k, value in (current - before).items():
+            current[k] += value * repeat
+    c.steps += repeat * 64
+    c.commits += repeat * 64
+    for i in (32, 34, 49):
+        c.regs[i] += repeat * 32
+    # The final iteration executes via the same scalar engine as the first.
+    c.run((IRAM_BASE + 0x130,), budget=64)
+
+
 def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, config=NATIVE_CONFIG):
     board = Board(flash[:0x180000])
     path = hashlib.sha256()
@@ -393,7 +475,28 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
     commits += clock.commits
     events.append(f"seed {clock.pc:08x} {c.pc:08x} {steps} {commits}")
     try:
-        c.run(end=until, budget=4000000 - steps)
+        limit = 40000000 - steps
+        # 1c0070 is also an address in other overlays. Enter via the
+        # specific call site, after the BIOS asks to empty both banks.
+        c.run(end=(*until, 0xA57A8), budget=limit)
+        if c.pc not in until:
+            c.run(end=(*until, IRAM_BASE + 0x70), budget=limit - c.steps)
+        if c.pc == IRAM_BASE + 0x70 and c.csrs.get(IRAM_IMAGE) == 1:
+            data = dram_window(c, events)
+            if c.pc not in until:
+                if trace or any(IRAM_BASE + 0x70 <= pc < IRAM_BASE + 0x130 for pc in until):
+                    c.run(end=(*until, IRAM_BASE + 0x130), budget=limit - c.steps)
+                else:
+                    rotate_middle(c, data, path)
+                if c.pc == IRAM_BASE + 0x130:
+                    events.append(f'dram-out {c.counts["ld64.dram"]} {c.counts["st64.dram"]} '
+                                  + hashlib.sha256(data).hexdigest())
+                    for addr, region in c.mem.banks[RAM]:
+                        if data[addr:addr + len(region)] != region:
+                            raise Stop("dram-mismatch", addr)
+                    c.mem.banks[DRAM].clear()
+                    del data
+                    c.run(end=until, budget=limit - c.steps)
     except Stop as exc:
         reason = exc.reason
     else:

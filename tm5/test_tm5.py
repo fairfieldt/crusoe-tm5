@@ -631,6 +631,57 @@ class TestSonyBoot(unittest.TestCase):
             "config-read 001c1d80 04fc 00000000",
         ])
 
+    def test_dram_overlay(self):
+        from tm5 import DRAM, IRAM, IRAM_BASE, IRAM_IMAGE, LOCAL, WIDE
+        from tm5_sony import image, install
+        raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        board = Board(raw[:0x180000])
+        c = install(board)
+        # The DRAM routine calls offset 2180. The default image cannot
+        # satisfy this, even if the physical slot contains programmed data.
+        c.pc = 0xA57A0
+        with self.assertRaisesRegex(Stop, "missing-overlay"):
+            c.step()
+        c.pc = 0x11B700
+        c.regs.update({48: 0x177730, 49: 0x177A10})
+        c.csrs[LINK] = 0xA57A0
+        c.run((0xA57A0,))
+        self.assertEqual(c.csrs[IRAM_IMAGE], 1)
+        c.step()
+        self.assertEqual(c.pc, IRAM_BASE + 0x180)
+        self.assertEqual(c.csrs[LINK], 0xA57A8)
+
+        # One complete cycle of 8 distinct 32-byte lines. Deliberately
+        # scale down the geometry, using the original native loop.
+        c.pc = IRAM_BASE + 0x70
+        c.regs.update({25: 256, 26: 32, 31: 0x100020, 32: 0x100008,
+                       33: 0x100100, 34: 0x100000, 49: 0x100010})
+        data = bytes(range(256))
+        c.mem.map(DRAM, 0x100000, data)
+        before = c.steps
+        c.run((IRAM_BASE + 0x130,), budget=64)
+        self.assertEqual(c.steps - before, 64)
+        self.assertEqual(c.mem.read(DRAM, 0x100000, 256), data[-32:] + data[:-32])
+        self.assertEqual((c.counts["ld64.dram"], c.counts["st64.dram"]), (32, 32))
+        self.assertEqual(c.csrs[WIDE, 8], int.from_bytes(data[-32:-24], "little"))
+        self.assertEqual(c.csrs[LOCAL + 6, 0x59], 0xFC)
+
+        # A partial overlay cannot execute and a bad source pair cannot commit.
+        c.pc = 0x11B700
+        c.regs.update({48: 0x1757E0, 49: 0x177730})
+        c.run((0x11B748,))
+        c.step()
+        c.pc = IRAM_BASE
+        with self.assertRaisesRegex(Stop, "missing-overlay"):
+            c.step()
+        c.pc = 0x11B750
+        c.run((0x11B748,))
+        c.csrs[0x4E0, 60] ^= 1
+        old = c.csrs[IRAM, 1]
+        with self.assertRaisesRegex(Stop, "iram-image"):
+            c.step()
+        self.assertEqual(c.csrs[IRAM, 1], old)
+
     def test_native_clock_table(self):
         from argparse import ArgumentTypeError
         from tm5 import LOCAL

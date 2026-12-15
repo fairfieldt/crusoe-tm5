@@ -34,7 +34,7 @@ class Board:
             0x46000: self.boot, 0x8E000: self.cms,
         }
 
-    def cpu(self, pc, regs, *, bank=0, trace=None, csrs=None, corrupt=False, sony=False):
+    def cpu(self, pc, regs, *, bank=0, trace=None, csrs=None, corrupt=False, sony=False, oem=0x80000):
         mem = Memory()
         for base, data in self.code.items():
             mem.map(CODE, base, data)
@@ -48,7 +48,7 @@ class Board:
         mem.map(RAM, 0x45000, bytes(0x1000))
         mem.map(RAM, 0x46000, self.boot)
         mem.map(RAM, 0x50000, bytes(0x7400))
-        mem.map(RAM, 0x80000, self.flash[0x7BE00:0x7C600])
+        mem.map(RAM, oem, self.flash[0x7BE00:0x7C600])
         mem.map(RAM, 0x8E000, self.cms)
         return CPU(mem, pc, regs, csrs, trace, sony=sony)
 
