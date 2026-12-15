@@ -62,6 +62,22 @@ class Bundle:
         return bool(self.words[-1] & SIGN)
 
 
+def extended_ratio(numerator, denominator):
+    """Positive 32-bit inputs only, rounded to nearest/even extended precision."""
+    if not 0 < numerator < 1 << 31 or not 0 < denominator < 1 << 31:
+        raise Stop("extended-input", numerator, denominator)
+    exponent = numerator.bit_length() - denominator.bit_length()
+    if numerator << max(0, -exponent) < denominator << max(0, exponent):
+        exponent -= 1
+    fraction, remainder = divmod(numerator << (63 - exponent), denominator)
+    if 2 * remainder > denominator or (2 * remainder == denominator and fraction & 1):
+        fraction += 1
+    if fraction == 1 << 64:
+        fraction >>= 1
+        exponent += 1
+    return fraction | (exponent + 16383) << 64
+
+
 def decode(words):
     """Structural decoding does not imply the individual atoms are known."""
     if len(words) not in (2, 4):
@@ -337,6 +353,30 @@ class CPU:
                     0x174988, 0x174AD8, 0x174DF8, 0x174E68):
                 ops.append("divide-end")
                 continue
+            if self.sony and slot == "alu1" and op == 0x3A8 and atom in (0x3A824030, 0x3A82802C):
+                if (WIDE, y) not in self.csrs:
+                    raise Stop("wide-input")
+                csr_writes[WIDE, d] = extended_ratio(self.csrs[WIDE, y], 1)
+                ops.append("int-to-ext")
+                continue
+            if self.sony and slot == "alu1" and atom == 0x32820928 and self.pc == 0x126600:
+                # Only the two exact positive integer operands at 1265D8/E0.
+                if any((WIDE, i) not in self.csrs for i in (9, 10, 11, 12)):
+                    raise Stop("wide-input")
+                a, bdiv = self.csrs[WIDE, 12], self.csrs[WIDE, 11]
+                if (self.csrs[WIDE, x], self.csrs[WIDE, y]) != (
+                        extended_ratio(a, 1), extended_ratio(bdiv, 1)):
+                    raise Stop("extended-input")
+                csr_writes[WIDE, d] = extended_ratio(a, bdiv)
+                ops.append("div.extended")
+                continue
+            if self.sony and slot == "alu1" and op == 0x350 and not atom & 3 and (
+                    d < 32 and x == y and x < 32):
+                if (WIDE, x) not in self.csrs:
+                    raise Stop("wide-input")
+                csr_writes[WIDE, d] = self.csrs[WIDE, x]
+                ops.append("mov.wide")
+                continue
             if self.sony and slot == "alu1" and op == 0x860 and atom & 3 == 3 and (
                     d < 32 and x < 32 and y < 32):
                 if (WIDE, x) not in self.csrs or (WIDE, y) not in self.csrs:
@@ -421,6 +461,10 @@ class CPU:
                     pair = (self.csrs[0x4E0, 61] << 32) | self.csrs[0x4E0, 60]
                     csr_writes[IRAM, bank * 512 + i] = pair
                 ops.append("write-csr")
+                continue
+            if self.sony and slot == "alu1" and atom == 0x56B0350E:
+                csr_writes[0x560, 53] = 14
+                ops.append("write-s53")
                 continue
             if self.sony and slot == "alu1" and atom in (0x4EB03100, 0x4EB03102, 0x4EB03103):
                 csr_writes[0x4E0, 49] = atom & 255
@@ -1121,12 +1165,40 @@ class CPU:
                 put(d, 0)
                 reads.append(("clean-tag", index, 0))
                 ops.append("cache-query")
+            elif self.sony and self.pc == 0x125FE0 and atom == 0x0443A393:
+                addr, value = self.read_reg(y), self.read_reg(x)
+                if addr != 0x47C or ((value ^ self.csrs[LOCAL + 6, addr]) & ~0x3E02000):
+                    raise Stop("config-change", addr, value)
+                csr_writes[LOCAL + 6, addr] = value
+                ops.append("mode-init")
             elif self.sony and atom == 0x0443AAA7 and self.pc in (0x122DD0, 0x122E48):
                 addr, value = self.read_reg(y), self.read_reg(x)
                 if addr != 0x47C or value ^ self.csrs.get((LOCAL + 6, addr), 0) != 8:
                     raise Stop("config-change", addr, value)
                 csr_writes[LOCAL + 6, addr] = value
                 ops.append("mode-switch")
+            elif (self.sony and op == 0x090 and x == 20 and d == 27 and
+                  (self.pc, atom & 3) in ((0x125850, 3), (0x125860, 1))):
+                addr = self.read_reg(y)
+                low = atom & 3 == 3
+                if addr != (0x17FC10 if low else 0x17FC18):
+                    raise Stop("wide-table", addr)
+                value = int.from_bytes(self.mem.read(RAM, addr, 8 if low else 2), "little")
+                reads.append((RAM, addr, value))
+                csr_writes[WIDE, d] = value if low else self.csrs[WIDE, d] | (value << 64)
+                ops.append("ld.extended")
+            elif self.sony and op == 0x094 and d == 28 and x == 8 and atom & 3 in (1, 3):
+                addr = self.read_reg(y)
+                if (WIDE, x) not in self.csrs or not 0x222260 <= addr < 0x2228E0 or addr & 3:
+                    raise Stop("extended-output", addr)
+                value = self.csrs[WIDE, x]
+                if atom & 3 == 3:
+                    self.mem.locate(RAM, addr, 8)
+                    stores[addr], stores[addr + 4] = value & MASK, (value >> 32) & MASK
+                else:
+                    old = self.pending.get(addr, int.from_bytes(self.mem.read(RAM, addr, 4), "little"))
+                    stores[addr] = old & 0xFFFF0000 | value >> 64
+                ops.append("st.extended")
             elif self.sony and op == 0x098 and x in (4, 20) and atom & 3 == 3:
                 addr = self.read_reg(y)
                 if addr & 7:
@@ -1152,12 +1224,19 @@ class CPU:
                     raise Stop("translation-invalidate", addr)
                 csr_writes[LOCAL + 5, addr] = 0
                 ops.append("translation-invalidate")
-            elif self.sony and op == 0x46 and d == 28:
-                key = (LOCAL + 4, atom & 255)
+            elif self.sony and op == 0x46 and d in (13, 28):
+                key = (LOCAL + (d & 7), atom & 255)
                 if key not in self.csrs:
                     raise Stop("local-read", *key)
                 csr_writes[key] = (self.csrs[key] & ~65535) | (self.read_reg(x) & 65535)
                 ops.append("st.local16")
+            elif self.sony and op == 0x44 and d == 13 and atom & 3 == 2:
+                addr = self.read_reg(y)
+                if addr != 0x2D2 or (LOCAL + 5, 0xB4) not in self.csrs:
+                    raise Stop("local-address", addr)
+                csr_writes[LOCAL + 5, 0xB4] = ((self.csrs[LOCAL + 5, 0xB4] & 65535)
+                                              | (self.read_reg(x) & 65535) << 16)
+                ops.append("st.local-hi16")
             elif self.sony and op == 0x47 and d in (12, 13, 14, 28, 29):
                 csr_writes[LOCAL + (d & 7), atom & 255] = self.read_reg(x)
                 if d == 14 and atom & 255 == 27 and self.pc == 0xA4AD0:
@@ -1234,7 +1313,7 @@ class CPU:
                 ops.append("ld.ram")
             elif self.sony and op == 0x088 and x == 20 and atom & 3 == 2:
                 addr = self.read_reg(y)
-                if addr & 3 or not 0x183AB0 <= addr < 0x183AC0:
+                if addr & 3 or not (0x183AB0 <= addr < 0x183AC0 or addr in (0x183BEC, 0x222308)):
                     raise Stop("wide-table", addr)
                 value = int.from_bytes(self.mem.read(RAM, addr, 4), "little")
                 reads.append((RAM, addr, value))
@@ -1249,7 +1328,7 @@ class CPU:
                 if (WIDE, x) not in self.csrs:
                     raise Stop("wide-input")
                 csr_writes[LOCAL + 5, 8] = self.csrs[WIDE, x] & MASK
-                csr_writes[LOCAL + 5, 9] = self.csrs[WIDE, x] >> 32
+                csr_writes[LOCAL + 5, 9] = (self.csrs[WIDE, x] >> 32) & MASK
                 ops.append("st.wide")
             elif self.sony and op == 0x5C and d == 28 and atom & 3 == 3:
                 # Partner to 054. The last byte of the unaligned 32-bit

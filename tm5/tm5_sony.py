@@ -188,14 +188,9 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x222A58, bytes(4))
     c.mem.map(RAM, 0x222A80, bytes(4))
     c.mem.map(RAM, 0x2229D8, bytes(4))
-    # N116260 caches the clock word. N1261B0 looks up the voltage
-    # selector in the OEM table and caches the index, not the code.
+    # N116260 caches the clock word. The separate LongRun entry
+    # derives the voltage selector and state tables from the OEM bytes.
     c.mem.map(RAM, 0x242A98, struct.pack("<I", config[2]) + bytes(16))
-    vid = (config[1] >> 16) & 31
-    table = c.mem.read(RAM, 0x8057C, 64)[::2]
-    check(vid in table, "unknown OEM voltage selector")
-    data, off = c.mem.locate(RAM, 0x1A0C64, 4)
-    struct.pack_into("<I", data, off, table.index(vid))
     c.mem.map(RAM, 0x221D3C, bytes(4))
     c.mem.map(RAM, 0x221D80, bytes(28))
     c.mem.map(RAM, 0x1BD074, bytes(0x1C81FC - 0x1BD074))
@@ -214,6 +209,13 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
+    c.mem.map(RAM, 0x22220c, bytes(0x4))
+    c.mem.map(RAM, 0x258b60, bytes(0x14))
+    c.mem.map(RAM, 0x221c30, bytes(0x44))
+    c.mem.map(RAM, 0x243dac, bytes(0x4))
+    c.mem.map(RAM, 0x221ca8, bytes(0x20))
+    c.mem.map(RAM, 0x222260, bytes(0x680))
+    c.mem.map(RAM, 0x221c28, bytes(0x4))
     c.mem.map(RAM, 0x24e210, bytes(0x30))
     c.mem.map(RAM, 0x243dcc, bytes(0x4))
     c.mem.map(RAM, 0x20000, bytes(0x4))
@@ -291,6 +293,20 @@ def setup_optimizer(c, trace=None, *, copy_policy=0):
     return opt
 
 
+def setup_longrun(c, trace=None):
+    """Run N116B58's callee through table generation, before the clock transition."""
+    cfg = {(LOCAL + 6, a): c.csrs[LOCAL + 6, a] for a in (0x45C, 0x47C, 0x49C)}
+    clock = CPU(c.mem, 0x125560, {**dict.fromkeys(range(25, 31), 0), 47: 0x1CC360},
+                {LINK: 0x116B60, (0x460, 0): 2, (LOCAL + 5, 0xB4): 0, **cfg},
+                trace, sony=True)
+    clock.csrs.update((k, v) for k, v in c.csrs.items() if k[0] == IRAM)
+    clock.run((0x1258C0,))
+    check(not clock.pending, "LongRun pending stores")
+    for key in ((LOCAL + 5, 0xB4), (LOCAL + 6, 0x47C), (0x560, 53)):
+        c.csrs[key] = clock.csrs[key]
+    return clock
+
+
 def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, config=NATIVE_CONFIG):
     board = Board(flash[:0x180000])
     path = hashlib.sha256()
@@ -351,10 +367,14 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
     opt = setup_optimizer(c, record)
     steps = commits = 0
     for phase, target in ((installed, 0x1164E0), (stubs, 0xED300), (classes, 0xED900),
-                          (pages, 0x129E28), (opt, c.pc)):
+                          (pages, 0x129E28), (opt, 0x125560)):
         steps += phase.steps
         commits += phase.commits
         events.append(f"seed {phase.pc:08x} {target:08x} {steps} {commits}")
+    clock = setup_longrun(c, record)
+    steps += clock.steps
+    commits += clock.commits
+    events.append(f"seed {clock.pc:08x} {c.pc:08x} {steps} {commits}")
     try:
         c.run(end=until, budget=4000000 - steps)
     except Stop as exc:
@@ -368,6 +388,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                   commits=commits + c.commits, pending=len(c.pending),
                   flags=bits, link=c.csrs.get(LINK), regs={str(r): v for r, v in c.regs.items()},
                   path=path.hexdigest(), pairs=1002, seeded=True, cs=c.csrs[0x460, 17],
+                  longrun=c.mem.read(RAM, 0x222260, 5 * 0xD0).hex(),
                   eflags=c.csrs[0x460, 0], cr0=c.csrs[LOCAL + 5, 0x23],
                   pit=[c.csrs.get((ISA, 4 + i), 0) for i in range(3)],
                   profile_remaining=c.csrs[LOCAL + 5, 0x65],

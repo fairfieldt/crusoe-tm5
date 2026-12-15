@@ -280,21 +280,28 @@ class TestSonyBoot(unittest.TestCase):
     def test_reset_interpreter(self):
         from tm5_sony import CONFIG, image, run
         events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), page_count=4, until=(0xD8D98,))
-        self.assertEqual(events[:5], [
+        self.assertEqual(events[:12], [
             "seed 0011ae10 001164e0 5030 5030",
             "seed 001167e0 000ed300 17999 17999",
             "seed 000b3c48 000ed900 52847 31211",
             "seed 000ed940 00129e28 52938 31302",
-            "seed 000b3d30 00109b20 105956 80047",
+            "seed 000b3d30 00125560 105956 80047",
+            "config-read 00125580 045c 00080000",
+            "config-read 00125628 049c 04381ad6",
+            "config-read 00124e60 045c 00080000",
+            "config-read 001259c0 049c 04381ad6",
+            "config-read 00125f90 047c 000e0000",
+            "config-write 00125fe0 047c 00ae2000",
+            "seed 001258c0 00109b20 109349 82427",
         ])
         self.assertEqual(result["pairs"], 1002)
         self.assertEqual(result["path"],
-                         "0652ef57cab8124fa4d2fd9d0aeaf36280971cfea7632d54624ecb4d9e75a0f0")
+                         "297c0db3d0946cee73eac4d11fe56db7b470e41b9f94e2a7b01cbf5e55b3bdb8")
         self.assertEqual((result["stop"], result["pc"]), ("boundary", 0xD8D98))
-        self.assertEqual((result["bundles"], result["commits"]), (116177, 80615))
+        self.assertEqual((result["bundles"], result["commits"]), (119570, 82995))
         fetched = []
         ports = []
-        for line in events[5:]:
+        for line in events[12:]:
             if line.startswith(("cr0 ", "segment ")):
                 continue
             if not line.startswith("fetch"):
@@ -328,8 +335,8 @@ class TestSonyBoot(unittest.TestCase):
         from tm5_sony import image, run
         events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), page_count=4, until=(0xD87A0,))
         self.assertEqual(result["path"],
-                         "6ec18ab05d71122bde9d9c854c4c92762f584dee0bd2cb7e0ff0ece9c7c5e209")
-        self.assertEqual((result["bundles"], result["commits"]), (123468, 87906))
+                         "f1a8a02ef7f94003c1dd17ce4c1c66bc5d3cf13cea70b8ad285e81c98ce5d69d")
+        self.assertEqual((result["bundles"], result["commits"]), (126861, 90286))
         self.assertEqual((result["pending"], result["saved_flags"]), (0, 0x83))
         self.assertEqual(events[-6:], [
             "fetch 000bcb08 000f361b 1 0000000c",
@@ -394,9 +401,9 @@ class TestSonyBoot(unittest.TestCase):
     def test_lowering(self):
         from tm5_sony import image, run
         events, r = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), page_count=4, until=(0xC9600,))
-        self.assertEqual((r["pc"], r["bundles"], r["commits"]), (0xC9600, 126064, 90502))
+        self.assertEqual((r["pc"], r["bundles"], r["commits"]), (0xC9600, 129457, 92882))
         self.assertEqual(r["path"],
-                         "58eb6d9c2ff57c7f3362213a761c08636ce784a56024795da7fde7bad66bd45d")
+                         "a292a01dcac3711e74f293c00e8b85e4da7dde51fcd483499559d50bc43c9d45")
         self.assertEqual(sum(line.startswith("out ") for line in events), 15)
         pool = bytes.fromhex(r["pool"])
         self.assertEqual(struct.unpack_from("<4I", pool, 80), (0, 0x361B, 0xF361B, 1))
@@ -415,12 +422,12 @@ class TestSonyBoot(unittest.TestCase):
         from tm5_sony import CONFIG, image, run
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         for selector, path in enumerate((
-                "3367a05255621e1b59550baf1ad8eb6ded4b60622f736c8bbb36ee69c61a4ba2",
-                "0649317d61741c8b139528ae4751473480335a67ba8f31c1a4994b838e5ab875")):
+                "1dc40de80aa4d59c4631aebfd3f0a182c01810738f27c3c843577e7c196623ca",
+                "2196233236c2695a096603332db92fbd70fa6c6839b9db3a1302684aca0f8856")):
             events, r = run(raw, page_count=4, until=(0x1C0B70,), selector=selector)
             self.assertEqual((r["stop"], r["pc"]), ("boundary", 0x1C0B70))
             self.assertEqual((r["bundles"], r["commits"], r["path"]),
-                             (133838 + selector * 6, 97756 + selector * 6, path))
+                             (137231 + selector * 6, 100136 + selector * 6, path))
             self.assertEqual(events[-21:-14], [
                 "publish 000e8410 00302000", "publish 000e8420 00302020",
                 "native 00302000 00302010", "native 00302010 0008f440",
@@ -440,8 +447,8 @@ class TestSonyBoot(unittest.TestCase):
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         events, r = run(raw, page_count=4, until=(0x109C10,))
         self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
-                         ("boundary", 0x109C10, 165358, 112360))
-        self.assertEqual(r["path"], "3918dcfe571e892990736192e99e06a91a376d74a364b7ba755fd6b3e654f7ff")
+                         ("boundary", 0x109C10, 168751, 114740))
+        self.assertEqual(r["path"], "c25d1b8050508ab47cdcc70eccf8eb2f9553a097b9c99d44ff63dc0fb5103961")
         self.assertEqual(r["compiled2"], "21360000003f3218000080450006b083"
                                         "0b1d0183713f1a900800a00a0006b0032e6a01810000b074")
         self.assertEqual(events.count("native 00302000 00302010"), 15)
@@ -469,8 +476,8 @@ class TestSonyBoot(unittest.TestCase):
         bios = raw[0x180000:]
         events, r = run(raw, page_count=4, until=(0xDCE58,))
         self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
-                         ("boundary", 0xDCE58, 307548, 209324))
-        self.assertEqual(r["path"], "b591bd92723e2cf0dea7a4a361b9c51f5a93c4be14b63692e53255b3d3f918dd")
+                         ("boundary", 0xDCE58, 310941, 211704))
+        self.assertEqual(r["path"], "7fb694e13acc303acd63b486501eec39f533c9e2f48b0a93d9520cd6d9fd57ae")
         self.assertEqual(hashlib.sha256(bytes.fromhex(r["compiled3"])).hexdigest(),
                          "5dcd073952490d84563f4788e4376a4a4ce8c056fbe4181d8c12c03fadc50fd8")
         self.assertEqual([e for e in events if e.startswith("fetch 00302")], [
@@ -498,8 +505,8 @@ class TestSonyBoot(unittest.TestCase):
         bios = raw[0x180000:]
         events, r = run(raw, until=(0xFC540,))
         self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
-                         ("boundary", 0xFC540, 471996, 325958))
-        self.assertEqual(r["path"], "d47f973f8a1295cb76b1e2a286101d5b70f487c26d9378fc1482af69a2c5534c")
+                         ("boundary", 0xFC540, 475389, 328338))
+        self.assertEqual(r["path"], "5fbd341f006d543ee657db00509a074398d3db1e5e1d2c38072859aebc9a06b5")
         self.assertEqual(r["regs"]["5"], 0x5119)
         self.assertEqual(r["regs"]["3"], 0x518A51D3)
         code = bytes.fromhex(r["compiled3"])
@@ -528,8 +535,8 @@ class TestSonyBoot(unittest.TestCase):
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         events, r = run(raw, until=(0xD1940,))
         self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
-                         ("boundary", 0xD1940, 793744, 498345))
-        self.assertEqual(r["path"], "c9d628990838d937ca319b08eca164c50483c6c6b800360ccb694992917c910c")
+                         ("boundary", 0xD1940, 797137, 500725))
+        self.assertEqual(r["path"], "4f7873f4b9ff321232cb15c6c86b3e1690a7bf1a0a7ffe93fbae5e36211e3293")
         limit, base = struct.unpack_from("<HI", raw, 0x180000 + 0x75754)
         self.assertEqual((limit, base & 0xFFFFFF), (0x17, 0xF573C))
         modes = [e for e in events if e.startswith(("cr0 ", "segment ", "gdtr "))]
@@ -558,8 +565,8 @@ class TestSonyBoot(unittest.TestCase):
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         events, r = run(raw, until=(0x302998,))
         self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
-                         ("boundary", 0x302998, 1701464, 1245114))
-        self.assertEqual(r["path"], "16106ea069fed3ccc0b2a87319dbf66975404e59546a162a6f0a0a806d61a3bd")
+                         ("boundary", 0x302998, 1704857, 1247494))
+        self.assertEqual(r["path"], "27975b67a674a75180f0ef63b98c24ca0fb6abe9d11ddeef56ba9a69d43c8e03")
         self.assertEqual([e[-2:] for e in events if e.startswith("out 0008f720 0080 ")],
                          "c3 c2 02 c8 c9 24 04 06 18 07 08 c4 11".split())
         self.assertEqual(r["pit"], [65536, raw[0x1F7FE7], 65536])
@@ -590,8 +597,8 @@ class TestSonyBoot(unittest.TestCase):
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         events, r = run(raw, until=(0xA3FF0,))
         self.assertEqual((r["stop"], r["bundles"], r["commits"], r["cs"]),
-                         ("boundary", 2440364, 1731666, 0xE002))
-        self.assertEqual(r["path"], "5a5d8e24353517aa456b9a70f9bd61060a011d00d1eae129f6be6dd12b77d469")
+                         ("boundary", 2443757, 1734046, 0xE002))
+        self.assertEqual(r["path"], "dc03813eeaa38841cb9ef582bcaddd9d72dc725640b5aa02c4804fb0b04a9f33")
         self.assertEqual([e for e in events if e.startswith("trap ")],
                          ["trap 001c0940 001c08b8 0011a8a0 23"])
         self.assertEqual(r["profile_remaining"], 3997)
@@ -613,7 +620,7 @@ class TestSonyBoot(unittest.TestCase):
     def test_native_clock_table(self):
         from argparse import ArgumentTypeError
         from tm5 import LOCAL
-        from tm5_sony import NATIVE_CONFIG, image, install, native_config, reset_interpreter
+        from tm5_sony import NATIVE_CONFIG, image, install, native_config, reset_interpreter, setup_longrun
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         board = Board(raw[:0x180000])
         installer = install(board)
@@ -628,6 +635,18 @@ class TestSonyBoot(unittest.TestCase):
                 with self.subTest(config=config, selector=selector):
                     c = reset_interpreter(board, raw[0x180000:], installer,
                                           config=config, selector=selector)
+                    clock = setup_longrun(c)
+                    self.assertEqual(clock.steps, 3393 if config == NATIVE_CONFIG else 3254)
+                    self.assertEqual(c.mem.read(RAM, 0x219BCC, 4), struct.pack("<I", 5))
+                    table = c.mem.read(RAM, 0x222260, 5 * 0xD0)
+                    self.assertEqual(hashlib.sha256(table).hexdigest(),
+                                     "389c8a704e0be13486afd7b61e66473a2cf7218eedcdcc1907745abab5773a96")
+                    # Independent on-machine kernel log, desktop-1-kernel.log line 11.
+                    self.assertEqual([(struct.unpack_from("<H", table, i + 0xBC)[0],
+                                       struct.unpack_from("<I", table, i + 0xA8)[0],
+                                       table[i + 0xC1]) for i in range(0, len(table), 0xD0)],
+                                     [(867, 1300, 100), (800, 1250, 86), (667, 1200, 60),
+                                      (533, 1100, 33), (367, 950, 0)])
                     c.pc = 0x122E80
                     c.csrs[LINK] = 0x71000
                     c.regs.update(dict.fromkeys(range(25, 48), 0))
@@ -640,6 +659,15 @@ class TestSonyBoot(unittest.TestCase):
                     c.run((0x120788,))
                     self.assertEqual((c.csrs[LOCAL + 5, 9] << 32) | c.csrs[LOCAL + 5, 8],
                                      mv * 0x66666667)
+
+    def test_positive_extended_ratio(self):
+        from tm5 import extended_ratio
+        self.assertEqual(extended_ratio(1, 1), 0x3FFF8000000000000000)
+        self.assertEqual(extended_ratio(26, 24), 0x3FFF8AAAAAAAAAAAAAAB)
+        self.assertEqual(extended_ratio(26, 11), 0x40009745D1745D1745D1)
+        self.assertEqual(extended_ratio(1, 3), 0x3FFDAAAAAAAAAAAAAAAB)
+        with self.assertRaises(Stop):
+            extended_ratio(0, 0)
 
     def test_compressor(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))

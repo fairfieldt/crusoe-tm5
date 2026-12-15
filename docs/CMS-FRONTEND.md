@@ -778,7 +778,7 @@ python3 -B dross/vaio/tm5-qemu/compare.py "$qemu" --evidence "$VAIO_CMS_EVIDENCE
 Verified from a fresh extraction on macOS arm64 using Clang, Python 3.14.7,
 Homebrew GLib 2.90.1, pkg-config and Ninja 1.13.0. The QEMU build creates a
 Python environment and may fetch dependencies. Without the evidence directory,
-31 generated tests are available. Nine additional real-image tests use the Sony
+31 generated tests are available. Ten additional real-image tests use the Sony
 captures. No CMS binaries are included in the patch.
 
 The translator fetches little-endian native words using QEMU’s instruction
@@ -798,7 +798,7 @@ every byte in the declared RAM region, and stop reason.
 | Stored Sony loops | 4 | Valid inputs reach `506d8`. Changed inputs reach `506c0`. Both implementations run 1,573 or 15,133 bundles with byte-identical copies |
 | Stored CMS entry | 1 | Both stop on ALU1 `4eb` at `11add0` before publishing effects |
 | Sony SHA-1 | 3 | A native call, 1,173 captured bundles and a return produce the expected 160-bit digest |
-| Sony machine | 1 | The two native execution intervals, guest fetches, port events, state and path digest in section 8 match |
+| Sony machine | 2 | High and low clock fixtures match across all intervals, guest fetches, port events, LongRun records, state and path digest in section 8 |
 
 **Fixture ABI.** The 296-byte little-endian `TM5T` header holds four magic bytes,
 nine u32 fields, one u64 initial-register bitmap, and 62 u32 values for r0–r61.
@@ -857,7 +857,7 @@ the same controlled stop in both models.
 
 The counts below use the original four-page test pool. The normal run
 now sets r26 to `2c4000` and r29 to 64 at step 4. Its extra 60 pages
-take 1,500 additional committed bundles before steps 5 and 6. The upper
+take 1,500 additional committed bundles before steps 5 through 7. The upper
 bound remains `304000`, so initial allocation addresses do not move.
 Python regression tests can still select `page_count=4` for exact
 comparison with earlier traces.
@@ -895,7 +895,13 @@ comparison with earlier traces.
    `1a91a0..1a9900` to contiguous backups starting at `1a9900`.
    It sets local 4[89] to `1cca00`, 4[9c] to `1dca00` and bit 16 of
    4[8b], later consumed at `12a090`. These outputs survive the seed.
-6. `seed 000b3d30 00109b20 105956 80047` starts a fresh
+6. `seed 000b3d30 00125560 105956 80047` enters the LongRun
+   constructor called from N `116b58`. The run preserves the installed
+   instruction store and OEM data and supplies a fresh stack, r25–30
+   placeholders and the native configuration words. The entry is an
+   independent startup interval, ordered here for regression tests.
+   It does not imply that the optimizer precedes LongRun on silicon.
+7. `seed 001258c0 00109b20 109349 82427` starts a fresh
    interpreter context with the installed code. This **does not execute**
    the intervening CMS initialization. The model supplies real-mode x86 reset
    state, empty translation tables, no pending events, selected special and
@@ -932,9 +938,9 @@ The configuration bytes sum to `0be6`, equal to the big-endian checksum at
 EAX is `d69f`, EDX is `05430000`, EBX is `685100b4` and EFLAGS is `83`,
 consistent with the BIOS instructions and the 15 observed input bytes.
 At `b6910`, CMS calls `d8d30` with r40 = 4, r41 = 100 and r42 = 15.
-The first interpreter checkpoint at `d8d98` follows 116,177 cumulative bundles
+The first interpreter checkpoint at `d8d98` follows 119,570 cumulative bundles
 with trace SHA-256
-`0652ef57cab8124fa4d2fd9d0aeaf36280971cfea7632d54624ecb4d9e75a0f0`.
+`297c0db3d0946cee73eac4d11fe56db7b470e41b9f94e2a7b01cbf5e55b3bdb8`.
 
 **Model assumptions.** The Sony profile is experimental. It models alignment
 and segment checks only for the observed real-mode accesses. It assumes a flat
@@ -983,8 +989,8 @@ reads the opcode again. N `d9668` fetches the immediate.
 
 The 36-byte record at `1bd078` begins with pointers to both instructions
 and holds `361b`, `f361b` at +0c, +10. Its +20 word is 2. At N `d87a0`
-the cumulative trace is 123,468 bundles, 87,906 commits, no pending stores,
-SHA-256 `6ec18ab05d71122bde9d9c854c4c92762f584dee0bd2cb7e0ff0ece9c7c5e209`.
+the cumulative trace is 126,861 bundles, 90,286 commits, no pending stores,
+SHA-256 `f1a8a02ef7f94003c1dd17ce4c1c66bc5d3cf13cea70b8ad285e81c98ce5d69d`.
 The optimization decoder has **not** issued another port write. Its output
 is a pair of linked instruction descriptions, not yet executable code.
 
@@ -1050,8 +1056,8 @@ and limit at `182188`, spanning `2101c0..2199c0` (512 entries).
 
 The final allocated entry precedes the earlier five in list order.
 N `14d620` changes the insertion point before the call to `14e7c0`.
-The checkpoint has 126,064 bundles, 90,502 commits and trace SHA-256
-`58eb6d9c2ff57c7f3362213a761c08636ce784a56024795da7fde7bad66bd45d`.
+The checkpoint has 129,457 bundles, 92,882 commits and trace SHA-256
+`a292a01dcac3711e74f293c00e8b85e4da7dde51fcd483499559d50bc43c9d45`.
 These are intermediate records. The handlers have yet to run generated
 code or produce any additional RTC transactions at this checkpoint.
 
@@ -1135,8 +1141,8 @@ at `ce5c0` models the initial miss only.
 ALU1 `740ec08f` at N `e8670` takes input `7f8`. The backing mechanism
 remains unknown. This differs from the native space 6 LSU reads below.
 Both selector fixtures reach local `b70` after the first generated
-execution. The default reaches 133,838 bundles, 97,756 commits,
-SHA-256 `3367a05255621e1b59550baf1ad8eb6ded4b60622f736c8bbb36ee69c61a4ba2`.
+execution. The default reaches 137,231 bundles, 100,136 commits,
+SHA-256 `1dc40de80aa4d59c4631aebfd3f0a182c01810738f27c3c843577e7c196623ca`.
 The alternate takes six extra committed bundles with identical generated
 code and port sequence. See `test_first_translation` for both results.
 
@@ -1179,7 +1185,7 @@ firmware writes `80=00 e1=80 e0=00 e3=80 e2=40 d1=06`. The resulting
 bases `8000` and `8040` and byte `d1` agree with the later XP
 captures at PCI record offset `c68`. Offset `80` is `76` at XP.
 The captures establish runtime values only. See
-`test_second_translation_and_pmu_setup` for the 165,358-bundle
+`test_second_translation_and_pmu_setup` for the 168,751-bundle
 checkpoint before N `109c10` and its independent trace digest.
 
 The next guest instruction uses the CS override prefix. N `109c10`
@@ -1228,7 +1234,8 @@ same PMU/bridge result and same 201,592 interpreter-phase bundles
 through N `dce58`. This is evidence for a discarded speculative
 load, with no implication for arbitrary memory faults.
 
-With the original four-page pool, the next allocation runs out of
+In the original four-page run before the LongRun interval was added,
+the next allocation ran out of
 pages. Both emulators reach the non-null assertion at N `ea5a0`
 after 364,674 bundles, 266,450 commits and path SHA-256
 `ee73b7c7d89d6300c56697fcbdbe9f2b116c49b3d65404a39734f248e34b86d8`.
@@ -1236,8 +1243,8 @@ after 364,674 bundles, 266,450 commits and path SHA-256
 ### Chaining live native translations
 
 With 64 fixture pages the guest reaches G `f51d8` after all 38 table
-entries. Both engines agree at 471,996 bundles, 325,958 commits, path
-`d47f973f8a1295cb76b1e2a286101d5b70f487c26d9378fc1482af69a2c5534c`.
+entries. Both engines agree at 475,389 bundles, 328,338 commits, path
+`5fbd341f006d543ee657db00509a074398d3db1e5e1d2c38072859aebc9a06b5`.
 For each record `test_patched_native_chaining_and_all_pci_records`
 derives the expected write from the handler, prior value and mask.
 The skipped second table at `f5119` follows a literal zero at
@@ -1268,9 +1275,9 @@ This gives a local check on both the packing and the width.
 
 ### The first protected-mode interval and POST
 
-At N `d1940` the seeded native run has executed **793,744 bundles**
-with 498,345 commits. The path hash at this checkpoint is
-`c9d628990838d937ca319b08eca164c50483c6c6b800360ccb694992917c910c`.
+At N `d1940` the seeded native run has executed **797,137 bundles**
+with 500,725 commits. The path hash at this checkpoint is
+`4f7873f4b9ff321232cb15c6c86b3e1690a7bf1a0a7ffe93fbae5e36211e3293`.
 `test_phoenix_protected_mode_and_post` checks the following sequence.
 
 * N `b3ed0..b40b0` provides evidence for selector bank
@@ -1306,9 +1313,9 @@ is `8d`. No clock or keyboard traffic is inferred from these samples.
 
 ### ISA setup, host bridge and regenerated code
 
-The checkpoint immediately before N `302998` executes has 1,701,464
-bundles, 1,245,114 commits and path SHA-256
-`16106ea069fed3ccc0b2a87319dbf66975404e59546a162a6f0a0a806d61a3bd`.
+The checkpoint immediately before N `302998` executes has 1,704,857
+bundles, 1,247,494 commits and path SHA-256
+`27975b67a674a75180f0ef63b98c24ca0fb6abe9d11ddeef56ba9a69d43c8e03`.
 The POST bytes after `04` are `06 18 07 08 c4 11`.
 `test_isa_setup_and_recompiled_exit` checks the following effects.
 
@@ -1350,9 +1357,9 @@ The POST bytes after `04` are `06 18 07 08 c4 11`.
 
 ### Profiling check, cache scan and BIOS checksum
 
-The next checkpoint is N `a3ff0`, at 2,440,364 bundles and 1,731,666
+The next checkpoint is N `a3ff0`, at 2,443,757 bundles and 1,734,046
 commits. The path hash is
-`5a5d8e24353517aa456b9a70f9bd61060a011d00d1eae129f6be6dd12b77d469`.
+`dc03813eeaa38841cb9ef582bcaddd9d72dc725640b5aa02c4804fb0b04a9f33`.
 Python and QEMU agree on events and final state.
 `test_phoenix_checksum_and_far_jump` compares every byte consumed by
 the checksum routine with the independently reconstructed bank data.
@@ -1437,7 +1444,7 @@ digits per word. Neither tuple has been read directly from the machine.
   200 and 100 at `183ab0` and multiplies by 26 or 11. Dividing
   by three and rounding gives the measured MHz.
 * N `122f70..122fb0` uses a cached index in `1a0c64` into the
-  OEM voltage table. The fixture mirrors the search at N
+  OEM voltage table. The constructor performs the search at N
   `125ff0..126210`. Code 14 selects index 16, code 29 selects 2.
   The corresponding magnitudes 52 and 38 scale by 1000 divided
   by OEM+5bc (40). The alternate N `123110` path scans the table
@@ -1447,6 +1454,53 @@ digits per word. Neither tuple has been read directly from the machine.
   `11cd18`, `122fe0`, `1206a8` and `121908` and the change to
   `047c` bit 3 at N `122dd0`. These observations show why a
   single resident snapshot cannot establish cold-reset inputs.
+
+### LongRun table construction
+
+N `125560..1258c0` runs for 3,393 bundles and 2,380 commits in the
+high profile or 3,254 and 2,241 in the low profile. The interval
+includes the out-of-line body starting at `125930` and local calls
+into the installed instruction store. Both profiles construct the
+same five 208-byte records at `222260 + d0*i`. The count at
+`219bcc` is five. The SHA-256 of those 1,040 bytes **at constructor
+exit** is `389c8a704e0be13486afd7b61e66473a2cf7218eedcdcc1907745abab5773a96`.
+The BIOS-triggered DRAM update later modifies those records.
+
+| i | +bc u16 MHz | +be u16 MHz × 3 before rounding | +a8 u32 mV | +c1 u8 performance % | +c2 u8 OEM voltage index |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 867 | 2600 | 1300 | 100 | 16 |
+| 1 | 800 | 2400 | 1250 | 86 | 14 |
+| 2 | 667 | 2000 | 1200 | 60 | 12 |
+| 3 | 533 | 1600 | 1100 | 33 | 8 |
+| 4 | 367 | 1100 | 950 | 0 | 2 |
+
+* N `125930` scans the set bits in OEM+5c4, `00015104`, to
+  write indices 16, 14, 12, 8, 2. The second mask at OEM+5c8,
+  `00144420`, selects 26, 24, 20, 16 and 11. At N `125b28`
+  each is multiplied by 100 from the table at `1a0ca0`. N
+  `125b80` and `125be8` use high product words to implement
+  division by 3 and 100. The native path rounds the MHz field.
+  N `1266b0` computes mV. The observed MHz, mV and performance
+  values all agree with the independent desktop kernel log.
+* **Inferred.** The first ten bytes hold the extended-precision
+  ratio of the largest multiplier to the current one. The two
+  `3a8` atoms at N `1265d8/e0` convert integers to extended
+  values. N `126600` uses `328`, interpreted as division, then
+  `094` stores the significand and exponent separately. The
+  first record encodes 1.0, the last 26/11. The inactive path
+  at `1258a0` stores the 1.0 constant loaded from `17fc10`.
+  Python uses exact integer division with ties to even. QEMU
+  uses SoftFloat. Agreement tests this interpretation, with
+  no independent silicon readout of the extended values yet.
+* N `125fe0` sets bit 13 of `047c` and inserts the low five
+  bits of OEM+5be into bits 21–25. The high fixture becomes
+  `00ae2000` before the interpreter changes it to `00ae2008`.
+  The next startup call at `1258c0` goes to `124fa0` for an
+  additional clock transition. This is still a discontinuity.
+  N `125098` reads aligned dword `04bc` in native space 6,
+  between the reads of `045c` and `047c` at N `125070/1250a0`.
+  Preserve this fourth word and the contemporaneous CPUID
+  `80860007` and PCI FC..FF in any resident capture.
 
 ### Configuration evidence required for reset
 
