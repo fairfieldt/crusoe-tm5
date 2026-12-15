@@ -337,11 +337,12 @@ class CPU:
                     0x174988, 0x174AD8, 0x174DF8, 0x174E68):
                 ops.append("divide-end")
                 continue
-            if self.sony and slot == "alu1" and atom in (0x8604D457, 0x8604114B):
+            if self.sony and slot == "alu1" and op == 0x860 and atom & 3 == 3 and (
+                    d < 32 and x < 32 and y < 32):
                 if (WIDE, x) not in self.csrs or (WIDE, y) not in self.csrs:
                     raise Stop("wide-input")
-                csr_writes[WIDE, d] = self.csrs[WIDE, x] * self.csrs[WIDE, y] & MASK
-                ops.append("mul.low")
+                csr_writes[WIDE, d] = (self.csrs[WIDE, x] & MASK) * (self.csrs[WIDE, y] & MASK)
+                ops.append("mul.wide")
                 continue
             if self.sony and slot == "alu1" and op == 0x068 and "div.quotient" in ops:
                 # This pair is coupled. The quotient and remainder are outputs of one step.
@@ -396,7 +397,12 @@ class CPU:
                 key = (op, x)
                 if key not in self.csrs:
                     raise Stop("unmodeled-csr", *key)
-                put(d, self.csrs[key])
+                value = self.csrs[key]
+                if self.sony and key == (0x460, 8) and (LOCAL + 6, 0x3B) in self.csrs:
+                    # AA258..AA348 waits for PCI quiescence. Acknowledge the
+                    # request synchronously in the absence of a bus master.
+                    value |= (self.csrs[LOCAL + 6, 0x3B] & 0x02000000) << 2
+                put(d, value)
                 ops.append("read-csr")
                 continue
             if (slot == "alu1" and (op in (0x4E8, 0x568, 0x5E8)
@@ -938,6 +944,9 @@ class CPU:
             elif op == 0x0A3 and 0 <= imm < 32:
                 a = self.read_reg(x)
                 name, value = "roli", (a << imm) | (a >> (32 - imm))
+            elif self.sony and op == 0x150 and atom & 3 == 3:
+                a, rhs = self.read_reg(x) & ~self.read_reg(y), 0
+                name, value = "andn.c", a
             elif self.sony and op == 0x17B:
                 a, rhs = self.read_reg(x) | (imm & MASK), 0
                 name, value = "ori.c", a
@@ -1020,9 +1029,14 @@ class CPU:
                 addr = self.read_reg(y)
                 self.mem.locate(GUEST, addr, 1)
                 ops.append("guest-check-fetch")
+            elif self.sony and op in (0x0D0, 0x0D8) and x == 18 and d == 0 and atom & 3 in (2, 3):
+                addr = self.read_reg(y) - (4 if op & 8 else 0)
+                if not 0xCFC <= addr or addr + (1 << ((atom & 3) - 1)) > 0xD00:
+                    raise Stop("unmodeled-port", addr)
+                ops.append("port-check-in")
             elif self.sony and op in (0x0D4, 0x0DC) and x == 0 and d == 26 and atom & 3 == 3:
                 addr = self.read_reg(y)
-                if addr != (0xCFC if op & 8 else 0xCF8):
+                if addr - (4 if op & 8 else 0) not in (0xCF8, 0xCFC):
                     raise Stop("unmodeled-port", addr)
                 ops.append("port-check")
             elif self.sony and atom in (0x0C4680A1, 0x0C0F92A1, 0x0C0012A1):
@@ -1083,6 +1097,15 @@ class CPU:
                     raise Stop("unmodeled-port", addr)
                 put(d, self.read_reg(d) & ~255 | value)
                 ops.append("in8")
+            elif (self.sony and op == 0x040 and x == 6 and atom & 3 == 3
+                  and self.read_reg(y) in (0x45C, 0x47C, 0x49C)):
+                addr = self.read_reg(y)
+                if (LOCAL + 6, addr) not in self.csrs:
+                    raise Stop("config-read", addr)
+                value = self.csrs[LOCAL + 6, addr]
+                reads.append(("native-config", addr, value))
+                put(d, value)
+                ops.append("read-native-config")
             elif self.sony and (atom, self.pc) in ((0x04000607, 0x129B60), (0x040EC6EF, 0x128068)):
                 addr = self.read_reg(y)
                 if addr != 0x814 or (LOCAL + 6, addr) not in self.csrs:
@@ -1098,6 +1121,12 @@ class CPU:
                 put(d, 0)
                 reads.append(("clean-tag", index, 0))
                 ops.append("cache-query")
+            elif self.sony and atom == 0x0443AAA7 and self.pc in (0x122DD0, 0x122E48):
+                addr, value = self.read_reg(y), self.read_reg(x)
+                if addr != 0x47C or value ^ self.csrs.get((LOCAL + 6, addr), 0) != 8:
+                    raise Stop("config-change", addr, value)
+                csr_writes[LOCAL + 6, addr] = value
+                ops.append("mode-switch")
             elif self.sony and op == 0x098 and x in (4, 20) and atom & 3 == 3:
                 addr = self.read_reg(y)
                 if addr & 7:
@@ -1203,6 +1232,14 @@ class CPU:
                     value |= self.read_reg(d) & ~((1 << (width * 8)) - 1)
                 put(d, value)
                 ops.append("ld.ram")
+            elif self.sony and op == 0x088 and x == 20 and atom & 3 == 2:
+                addr = self.read_reg(y)
+                if addr & 3 or not 0x183AB0 <= addr < 0x183AC0:
+                    raise Stop("wide-table", addr)
+                value = int.from_bytes(self.mem.read(RAM, addr, 4), "little")
+                reads.append((RAM, addr, value))
+                csr_writes[WIDE, d] = value
+                ops.append("ld.wide-table")
             elif self.sony and op == 0x08A and x == 21 and atom & 255 == 8:
                 if (LOCAL + 5, 8) not in self.csrs:
                     raise Stop("wide-input")
@@ -1211,7 +1248,8 @@ class CPU:
             elif self.sony and op == 0x08F and d == 29 and atom & 255 == 8:
                 if (WIDE, x) not in self.csrs:
                     raise Stop("wide-input")
-                csr_writes[LOCAL + 5, 8] = self.csrs[WIDE, x]
+                csr_writes[LOCAL + 5, 8] = self.csrs[WIDE, x] & MASK
+                csr_writes[LOCAL + 5, 9] = self.csrs[WIDE, x] >> 32
                 ops.append("st.wide")
             elif self.sony and op == 0x5C and d == 28 and atom & 3 == 3:
                 # Partner to 054. The last byte of the unaligned 32-bit

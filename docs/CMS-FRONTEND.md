@@ -1397,6 +1397,57 @@ the checksum routine with the independently reconstructed bank data.
   jump at G `f2c82` changes CS to `e002`. N `10b5b0` fetches
   opcode `8e` at G `e0020`, also observed in the i386 trace.
 
+### The host bridge and LongRun inputs
+
+**Observed.** G `e0030` compares BP with `0395`. Phoenix takes the
+Transmeta path. It accesses function 1 register `40` and writes
+`0404` at G `e0055`. CMS processes the update through N `a3950`,
+then calls `122e80` from `a34e8..a34f8`. The model seeds the bridge
+from the paths at N `112f18..113180`, `116a38` and `a1ac0..a1b00`.
+In particular OEM+20a gives latency `20`. The fixture takes PCI
+quiescence to occur synchronously when bank 6 slot `3b` bit 25
+is asserted. N `aa258..aa348` reads `460[8]` bit 27. Bit 14 high,
+slot `67` bit 10 high and the exact initial command/status bits
+are model inputs. Bus arbitration and DMA are outside this test.
+
+**Clock fixtures.** These are post-setup values for the seeded
+interpreter. They are in native address order `045c:047c:049c`.
+Pass one string to Python as `--native-config WORDS`, or to QEMU as
+`-M vaio-c1msx,native-config=WORDS`. Both accept exactly eight hex
+digits per word. Neither tuple has been read directly from the machine.
+
+| State | Native words | PCI function 0 FC..FF | CMS r41, r42, r43, r44 at N `120640` |
+|---|---|---|---|
+| High, default | `00080000:000e0000:04381ad6` | `63 03 78 1a` | 2600, 1300, 1300, 8 |
+| Low | `00080000:001d0000:02180b5e` | `63 03 34 0b` | 1100, 950, 950, 4 |
+
+* `results/vaio-cms-software-20261213/transmeta-observe-20261213.txt`
+  gives the first PCI value and CPUID `80860007` EAX/EBX = 867/1300.
+  `results/vaio-c1msx-unattended-20261212/probe-1-xp/Pci.bin` at
+  file offset `104` hex gives the second PCI value. The independent
+  `results/vaio-c1msx-desktop-20261212/desktop-1-kernel.log` line 11
+  lists five operating points from 367 MHz at 950 mV through 867 MHz
+  at 1300 mV. The XP PCI bytes alone do not measure voltage.
+* N `a42b8..a4370` formats the nominal frequency and clock fields.
+  PCI FE agrees with `049c[22:19]` in its high nibble and
+  `049c[26:23]` in its low nibble. PCI FF agrees with
+  `049c[12:8]`. The fixture assumes `049c[7:3]` also holds
+  the multiplier, `049c[2:1]` = 3 and `045c[19:17]` = 4.
+  N `122fe0..1230a8` indexes the four 32-bit values 90, 180,
+  200 and 100 at `183ab0` and multiplies by 26 or 11. Dividing
+  by three and rounding gives the measured MHz.
+* N `122f70..122fb0` uses a cached index in `1a0c64` into the
+  OEM voltage table. The fixture mirrors the search at N
+  `125ff0..126210`. Code 14 selects index 16, code 29 selects 2.
+  The corresponding magnitudes 52 and 38 scale by 1000 divided
+  by OEM+5bc (40). The alternate N `123110` path scans the table
+  directly. `test_native_clock_table` executes both for both profiles,
+  including the full product of mV and `66666667` at N `120758`.
+* The emulators log native dword reads at N `122f18`, `122f20`,
+  `11cd18`, `122fe0`, `1206a8` and `121908` and the change to
+  `047c` bit 3 at N `122dd0`. These observations show why a
+  single resident snapshot cannot establish cold-reset inputs.
+
 ### Configuration evidence required for reset
 
 The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)
@@ -1423,8 +1474,9 @@ The comparison at +5d2 combines bit 5 of `049c >> 9` with the low five
 bits of `049c >> 3`. The next three comparisons use two bits at shift 1,
 four at shift 19 and four at shift 23. Zero expected bytes skip these
 checks, so the image cannot determine the input values. The +57c table
-contains 32 pairs with first members counting down from 31 to 0, followed
-by `ff 00`. Inspect `047c` bits 16–20 against the first members. F `70330`
+contains 31 pairs with first members counting down from 31 to 0
+**skipping 15**, followed by `ff 00`. Inspect `047c` bits 16–20
+against the first members. F `70330`
 also reads special bank `560`, index 54, and tests bit 5. This is a
 separate register class. The branches determine which later reads occur.
 

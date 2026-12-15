@@ -610,6 +610,37 @@ class TestSonyBoot(unittest.TestCase):
         self.assertEqual(sum(data) & 255, 0)
         self.assertIn("fetch 0010b5b0 000e0020 1 0000008e", events)
 
+    def test_native_clock_table(self):
+        from argparse import ArgumentTypeError
+        from tm5 import LOCAL
+        from tm5_sony import NATIVE_CONFIG, image, install, native_config, reset_interpreter
+        raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        board = Board(raw[:0x180000])
+        installer = install(board)
+        self.assertEqual(native_config("00080000:000e0000:04381AD6"), NATIVE_CONFIG)
+        for text in ("", "00080000:000e0000", "00080000:000e0000:04381adx",
+                     "00080000:000e0000:04381ad60"):
+            with self.assertRaises(ArgumentTypeError):
+                native_config(text)
+        low = native_config("00080000:001d0000:02180b5e")
+        for config, mhz3, mv, divisor in ((NATIVE_CONFIG, 2600, 1300, 8), (low, 1100, 950, 4)):
+            for selector in (0, 1):
+                with self.subTest(config=config, selector=selector):
+                    c = reset_interpreter(board, raw[0x180000:], installer,
+                                          config=config, selector=selector)
+                    c.pc = 0x122E80
+                    c.csrs[LINK] = 0x71000
+                    c.regs.update(dict.fromkeys(range(25, 48), 0))
+                    c.regs.update({40: 1, 47: 0x1CC360})
+                    c.run((0x120640,))
+                    self.assertEqual([c.regs[i] for i in range(41, 45)],
+                                     [mhz3, mv, mv, divisor])
+                    self.assertEqual(c.pcs[0x122F70], 1 - selector)
+                    self.assertEqual(c.pcs[0x123110], selector)
+                    c.run((0x120788,))
+                    self.assertEqual((c.csrs[LOCAL + 5, 9] << 32) | c.csrs[LOCAL + 5, 8],
+                                     mv * 0x66666667)
+
     def test_compressor(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
         for msg in (b"", b"abc", bytes(range(55))):

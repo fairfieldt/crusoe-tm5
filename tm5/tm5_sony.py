@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import struct
 
 from cms_frontend import baseline, check
@@ -83,7 +84,17 @@ def host_reset():
     return data
 
 
-def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
+# Post-setup fixtures, not silicon reset defaults. See CMS-FRONTEND.md.
+NATIVE_CONFIG = (0x00080000, 0x000E0000, 0x04381AD6)
+
+
+def native_config(text):
+    if not re.fullmatch(r"[0-9A-Fa-f]{8}(:[0-9A-Fa-f]{8}){2}", text):
+        raise argparse.ArgumentTypeError("expected 8 hexadecimal digits each for 045c:047c:049c")
+    return tuple(int(word, 16) for word in text.split(":"))
+
+
+def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=NATIVE_CONFIG):
     """Inputs from b36f8, b3d68..b3f78, plus reset and empty-cache assumptions."""
     csrs = {(0x740, 0x7F8): selector, (0x460, 0): 2, (0x460, 17): 0xF000, (0x460, 25): 0xFFFF,
             (0x460, 33): 1, (0x460, 59): 0,
@@ -106,7 +117,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
             (LOCAL + 5, 0x65): 0, (LOCAL + 5, 0x1E): 0x1078, (LOCAL + 5, 0x26): 0,
             (LOCAL + 5, 0x28): 0, (LOCAL + 5, 0x3A): 0, (LOCAL + 5, 0x99): 0,
             (LOCAL + 5, 0xDE): 1, (LOCAL + 5, 0xDF): 1,
-            (LOCAL + 5, 0xE0): 1, (LOCAL + 5, 0xE1): 1, (0x460, 8): 0x0A}
+            (LOCAL + 5, 0xE0): 1, (LOCAL + 5, 0xE1): 1, (0x460, 8): 0x400A}
     csrs.update((key, v) for key, v in installer.csrs.items() if key[0] == IRAM)
     csrs.update({(CMOS, i): v for i, v in enumerate(CONFIG, 0x10)})
     csrs[CMOS, 0x0B] = 2  # MC146818 24-hour format, no enabled interrupts.
@@ -132,6 +143,17 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     csrs[LOCAL + 5, 0xA4] = csrs[0x4E0, 48] = 0x04000000 >> 2
     csrs[LOCAL + 6, 8] = 0  # Unobserved fault information on this software trap.
     csrs[LOCAL + 6, 0x59] = installer.csrs[LOCAL + 6, 0x59]
+    # N 112F18..113180, N 116A38. Only observed fields. Command bit
+    # 1 set matches the bridge profile initialized by CMS.
+    latency = board.flash[0x7BE00 + 0x20A]
+    csrs[LOCAL + 6, 3] = latency << 24 | 0x880000
+    csrs[LOCAL + 6, 0x2B] = 0x200
+    csrs[LOCAL + 6, 0x3B] = 0x092266A6
+    csrs[LOCAL + 6, 0x67] = 0x400  # PCI idle at 122DB0.
+    csrs[LOCAL + 6, 0x45C], csrs[LOCAL + 6, 0x47C], csrs[LOCAL + 6, 0x49C] = config
+    csrs[LOCAL + 5, 0xA2] = csrs[LOCAL + 4, 0x57] = 0
+    csrs[0x560, 12] = 0x2A00 & 0xFFFFF5FF
+    csrs[0x560, 54] = 6  # Same fixture as the reset probe.
     c = board.cpu(0x109B20, {1: 0, 2: 0x543, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
                              8: 0xFFF0, 9: 0, 10: 0, 11: 0xFFFF0000, 12: 0,
                              13: 0, 14: 0, 15: 0, 17: 0, 22: 1, 23: 0},
@@ -158,7 +180,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     check(dram == 128 << 20, "unexpected OEM memory")
     c.mem.map(RAM, 0x2220B8, struct.pack("<III", dram, dram - (15 << 20), dram))
     c.mem.map(RAM, 0x24BE24, struct.pack("<I", 0x80000))
-    c.mem.map(RAM, 0x24BE28, bytes(26 * 4))
+    c.mem.map(RAM, 0x24BE28, bytes(0x24BEBC - 0x24BE28))
     c.mem.map(RAM, 0x4000, bytes(0x4000))
     c.mem.map(RAM, 0x8000, bytes(0x8000))
     c.mem.map(RAM, 0x10000, bytes(0x10000))
@@ -166,7 +188,14 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     c.mem.map(RAM, 0x222A58, bytes(4))
     c.mem.map(RAM, 0x222A80, bytes(4))
     c.mem.map(RAM, 0x2229D8, bytes(4))
-    c.mem.map(RAM, 0x242A9C, bytes(16))
+    # N116260 caches the clock word. N1261B0 looks up the voltage
+    # selector in the OEM table and caches the index, not the code.
+    c.mem.map(RAM, 0x242A98, struct.pack("<I", config[2]) + bytes(16))
+    vid = (config[1] >> 16) & 31
+    table = c.mem.read(RAM, 0x8057C, 64)[::2]
+    check(vid in table, "unknown OEM voltage selector")
+    data, off = c.mem.locate(RAM, 0x1A0C64, 4)
+    struct.pack_into("<I", data, off, table.index(vid))
     c.mem.map(RAM, 0x221D3C, bytes(4))
     c.mem.map(RAM, 0x221D80, bytes(28))
     c.mem.map(RAM, 0x1BD074, bytes(0x1C81FC - 0x1BD074))
@@ -185,6 +214,12 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
+    c.mem.map(RAM, 0x24e210, bytes(0x30))
+    c.mem.map(RAM, 0x243dcc, bytes(0x4))
+    c.mem.map(RAM, 0x20000, bytes(0x4))
+    c.mem.map(RAM, 0x219bcc, bytes(0x4))
+    c.mem.map(RAM, 0x222148, bytes(0x94))
+    c.mem.map(RAM, 0x222144, struct.pack("<I", 4))
     c.mem.map(RAM, 0x222998, bytes(0x4))
     c.mem.map(RAM, 0x2229a8, bytes(0x4))
     c.mem.map(RAM, 0x2220a0, bytes(0x4))
@@ -256,7 +291,7 @@ def setup_optimizer(c, trace=None, *, copy_policy=0):
     return opt
 
 
-def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
+def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, config=NATIVE_CONFIG):
     board = Board(flash[:0x180000])
     path = hashlib.sha256()
     events = []
@@ -273,6 +308,8 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
         if POOL_BASE <= e["pc"] < POOL_END:
             events.append(f'native {e["pc"]:08x} {e["next"]:08x}')
         for (key, index), value in e["csr"]:
+            if (key, index) == (LOCAL + 6, 0x47C):
+                events.append(f'config-write {e["pc"]:08x} {index:04x} {value:08x}')
             if (key, index) == (LOCAL + 5, 0x23):
                 events.append(f'cr0 {e["pc"]:08x} {value:08x}')
             if (key, index) in ((0x4E0, 30), (0x460, 30)):
@@ -287,6 +324,8 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
             if key == PCI:
                 events.append(f'pci-write {e["pc"]:08x} {index:08x} {value:02x}')
         for space, address, value in e["reads"]:
+            if space == "native-config":
+                events.append(f'config-read {e["pc"]:08x} {address:04x} {value:08x}')
             if space == "pci":
                 events.append(f'pci-read {e["pc"]:08x} {address:08x} {value:08x}')
             if space == "cmos":
@@ -305,7 +344,8 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
 
     record = EventSink(observe)
     installed = install(board, record)
-    c = reset_interpreter(board, flash[0x180000:], installed, record, selector=selector)
+    c = reset_interpreter(board, flash[0x180000:], installed, record,
+                          selector=selector, config=config)
     stubs = fill_return_stubs(c, record)
     classes, pages = setup_allocator(c, record, page_count=page_count)
     opt = setup_optimizer(c, record)
@@ -358,7 +398,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--native-config", type=native_config, default=NATIVE_CONFIG,
+                        help="post-setup 045c:047c:049c dwords, eight hex digits per word")
     args = parser.parse_args()
-    lines, result = run(image(args.directory), print if args.trace else None)
+    lines, result = run(image(args.directory), print if args.trace else None, config=args.native_config)
     print(*lines, sep="\n")
     print(json.dumps(result, sort_keys=True))

@@ -161,26 +161,37 @@ def run(qemu, scratch, evidence):
             words = struct.unpack_from("<5I", bytes.fromhex(result["ram"]))
             if struct.pack(">5I", *words) != hashlib.sha1(msg).digest():
                 raise AssertionError("native SHA-1 digest")
-        from tm5_sony import image, run as sony
+        from tm5_sony import NATIVE_CONFIG, image, native_config, run as sony
         raw = image(evidence)
-        events, expected = sony(raw)
         binary.write_bytes(raw)
         sony_cmd = [qemu, "-M", "vaio-c1msx", "-accel", "tcg", "-nodefaults",
                     "-nographic", "-bios", str(binary)]
-        proc = subprocess.run(sony_cmd, capture_output=True, timeout=10, text=True)
-        actual = json.loads(proc.stdout) if proc.stdout else {}
-        observed = proc.stderr.splitlines()
-        if proc.returncode != 2 or observed != events or actual != expected:
-            mismatch = next((i for i, (a, b) in enumerate(zip(observed, events)) if a != b),
-                            min(len(observed), len(events)))
-            diffs = {k: (str(actual.get(k))[:100], str(expected.get(k))[:100])
-                     for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k)}
-            raise AssertionError(("vaio-c1msx", proc.returncode, mismatch,
-                                  observed[mismatch:mismatch + 3], events[mismatch:mismatch + 3], diffs))
-        print(*events, sep="\n")
-        print(f'vaio-c1msx {expected["bundles"]} bundles {expected["stop"]} '
-              f'pc={expected["pc"]:#x} path={expected["path"]}')
-        passed.append("vaio-c1msx")
+        for profile in ("", "00080000:001d0000:02180b5e"):
+            config = native_config(profile) if profile else NATIVE_CONFIG
+            events, expected = sony(raw, config=config)
+            cmd = sony_cmd.copy()
+            if profile:
+                cmd[2] += ",native-config=" + profile
+            proc = subprocess.run(cmd, capture_output=True, timeout=10, text=True)
+            actual = json.loads(proc.stdout) if proc.stdout else {}
+            observed = proc.stderr.splitlines()
+            if proc.returncode != 2 or observed != events or actual != expected:
+                mismatch = next((i for i, (a, b) in enumerate(zip(observed, events)) if a != b),
+                                min(len(observed), len(events)))
+                diffs = {k: (str(actual.get(k))[:100], str(expected.get(k))[:100])
+                         for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k)}
+                raise AssertionError((cmd[2], proc.returncode, mismatch,
+                                      observed[mismatch:mismatch + 3], events[mismatch:mismatch + 3], diffs))
+            if not profile:
+                print(*events, sep="\n")
+            print(f'{cmd[2]} {expected["bundles"]} bundles {expected["stop"]} '
+                  f'pc={expected["pc"]:#x} path={expected["path"]}')
+            passed.append(cmd[2])
+        cmd = sony_cmd.copy()
+        cmd[2] += ",native-config=00080000:000e0000:04381adx"
+        proc = subprocess.run(cmd, capture_output=True, timeout=10, text=True)
+        if proc.returncode != 1 or "expects eight hex digits" not in proc.stderr:
+            raise AssertionError("invalid mode word accepted")
         binary.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
         proc = subprocess.run(sony_cmd, capture_output=True, timeout=10, text=True)
         if proc.returncode != 1 or "unrecognized Sony flash image" not in proc.stderr:
