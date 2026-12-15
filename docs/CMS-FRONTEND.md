@@ -825,7 +825,8 @@ selects handlers and executes native atoms, including atoms it constructs at
 runtime. The CMS profiles the Phoenix checksum loop, publishes and
 executes generated native code, completes the first 38-record chipset
 table, links generated exits, switches into and out of protected mode,
-programs the PIT, walks a Super I/O table and reaches POST byte `11`.
+programs the PIT, walks a Super I/O table, handles a profiling check,
+checksums the top of the BIOS and enters the Phoenix E segment after POST `28`.
 The harness provides startup entry points and working RAM. Full
 hardware reset and Phoenix POST under the native CPU remain open.
 
@@ -1346,6 +1347,55 @@ The POST bytes after `04` are `06 18 07 08 c4 11`.
   for G `f585d` with a path to N `302998`. Atom `578026a3` at
   N `1c0ab0` removes the matching translation tag. The model treats
   `578025ff` at N `eb0f0` as synchronization on this path only.
+
+### Profiling check, cache scan and BIOS checksum
+
+The next checkpoint is N `a3ff0`, at 2,440,364 bundles and 1,731,666
+commits. The path hash is
+`5a5d8e24353517aa456b9a70f9bd61060a011d00d1eae129f6be6dd12b77d469`.
+Python and QEMU agree on events and final state.
+`test_phoenix_checksum_and_far_jump` compares every byte consumed by
+the checksum routine with the independently reconstructed bank data.
+
+* The installed lookup decrements local bank 5 slot `65` at
+  N `1c08b8..1c0930`. The lookup's signed select puts one in r29.
+  The exact bundle at N `1c0940` includes `0235dd00`, a check
+  with reason 23 decimal. The model rolls back the register, flag,
+  link and counter changes since the commit at N `1c08b0`. It
+  rejects a pending store here. The trace records the checked PC,
+  resume PC, dispatcher and reason.
+* **Inferred entry protocol.** The harness supplies reason 23 in r48,
+  IRAM addresses `040008b8` and `04000940` in `4e0[59/56]`, and
+  starts the actual dispatcher at N `11a8a0`. N `b5050` provides
+  the IRAM base evidence. N `116380..116410` and `116598` supply a
+  matching vector-base fixture in `4e0[48]` and local bank 5 slot
+  `a4`. Slots `7e/82`, diagnostic mask at `222a08` and the
+  unused fault metadata read from bank 6 slot 8 start at zero.
+  The low-level vector preceding the dispatcher is unverified.
+  Atom `44000000` is treated as ordering only on this path.
+* The firmware itself indexes `183d5c + 23*4` and branches through
+  the link to N `bc1b0`. The code at N `bc230` saves the originating
+  generated PC `302708` from `460[59]`. N `ba748..ba780` reloads
+  slot `65` from the image word `183bd4`, decimal 4,000. CMS
+  inspects the generated block and resumes the guest. The checkpoint
+  counter is 3,997. The handler is consistent with translation sampling.
+* POST `0e 0c` precedes G `f4560` (WBINVD). N `127f80..128040`
+  saves `4e0[49]` = 3 and bank 6 slot `59` = `fc` (set at
+  N `11b758`), writes 0 and `dc`, scans 4,096 even indices from
+  `4000` through `5ffe` via slots `92/b2`, then restores both.
+  The functional model returns clean tags. It has no dirty cache lines
+  and cannot test the writeback arm. The separate `0814` read at N
+  `128068` uses the same clear-bit fixture as N `129b60`.
+* After POST `16`, G `f3d55..f3d7f` sums bytes from the segment
+  specified by the word at G `f7f4d` up to the wrap to zero.
+  This is the entire range `f2c30..fffff`, 54,224 bytes. N `101ec0`
+  interprets 29 LODSDs, N `302c08` loads another 31 dwords and
+  N `302cd8` loads the remaining 13,496. The three loops read each
+  dword exactly once in order. Generated `172` decrements CX and
+  sets native flags while retaining the outer loop count in ECX.
+  The low checksum byte is zero. POST `17 28` follows, then the far
+  jump at G `f2c82` changes CS to `e002`. N `10b5b0` fetches
+  opcode `8e` at G `e0020`, also observed in the i386 trace.
 
 ### Configuration evidence required for reset
 

@@ -128,6 +128,10 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     csrs[LOCAL + 5, 0xAB] = 0x219BD0
     csrs[LOCAL + 5, 0xAC] = 0x221BC8
     csrs[LOCAL + 6, 0x31] = csrs[LOCAL + 6, 0x39] = 0
+    csrs[LOCAL + 5, 0x7E] = csrs[LOCAL + 5, 0x82] = 0
+    csrs[LOCAL + 5, 0xA4] = csrs[0x4E0, 48] = 0x04000000 >> 2
+    csrs[LOCAL + 6, 8] = 0  # Unobserved fault information on this software trap.
+    csrs[LOCAL + 6, 0x59] = installer.csrs[LOCAL + 6, 0x59]
     c = board.cpu(0x109B20, {1: 0, 2: 0x543, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
                              8: 0xFFF0, 9: 0, 10: 0, 11: 0xFFFF0000, 12: 0,
                              13: 0, 14: 0, 15: 0, 17: 0, 22: 1, 23: 0},
@@ -137,6 +141,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     c.mem.map(RAM, 0, bytes(0x80))
     c.mem.map(RAM, 0xFFC, bytes(4))  # F13E0 when the list at 256418 is empty.
     c.mem.map(RAM, 0x2229F8, bytes(4))
+    c.mem.map(RAM, 0x222A08, bytes(4))
     c.mem.map(RAM, 0x1CA360, bytes(0x2000))
     c.mem.map(RAM, 0x1AA830, bytes(0x1B0D70 - 0x1AA830))
     c.mem.map(RAM, 0x1CC360, bytes(0x20A614 - 0x1CC360))
@@ -263,6 +268,8 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
             return
         path.update(struct.pack("<2I", e["pc"], e["next"]))
         path.update(struct.pack(f"<{len(e['raw'])}I", *e["raw"]))
+        if "rollback" in e:
+            events.append(f'trap {e["pc"]:08x} {e["rollback"]:08x} {e["next"]:08x} {e["writes"][48]}')
         if POOL_BASE <= e["pc"] < POOL_END:
             events.append(f'native {e["pc"]:08x} {e["next"]:08x}')
         for (key, index), value in e["csr"]:
@@ -309,7 +316,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
         commits += phase.commits
         events.append(f"seed {phase.pc:08x} {target:08x} {steps} {commits}")
     try:
-        c.run(end=until, budget=2000000 - steps)
+        c.run(end=until, budget=4000000 - steps)
     except Stop as exc:
         reason = exc.reason
     else:
@@ -323,6 +330,9 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
                   path=path.hexdigest(), pairs=1002, seeded=True, cs=c.csrs[0x460, 17],
                   eflags=c.csrs[0x460, 0], cr0=c.csrs[LOCAL + 5, 0x23],
                   pit=[c.csrs.get((ISA, 4 + i), 0) for i in range(3)],
+                  profile_remaining=c.csrs[LOCAL + 5, 0x65],
+                  cache_state=[c.csrs.get((0x4E0, 49), 0), c.csrs[LOCAL + 6, 0x59],
+                               c.csrs.get((LOCAL + 6, 0x92), 0), c.pcs[0x127FF8]],
                   host=c.mem.read(RAM, 0x221DF8, 8).hex(),
                   attributes=[c.csrs[LOCAL + 6, i] for i in (0x31, 0x39)],
                   page_flags=c.mem.read(RAM, 0x27C080, 128).hex(),

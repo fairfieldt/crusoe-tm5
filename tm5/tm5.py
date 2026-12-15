@@ -174,6 +174,7 @@ class CPU:
         self.flags = None
         self.pending = {}
         self.saved = (pc, self.regs.copy(), self.flags, self.csrs.copy())
+        self.dirty_csrs = {}
         self.steps = self.commits = 0
         self.counts = Counter()
         self.pcs = Counter()
@@ -214,6 +215,7 @@ class CPU:
         """Harness-level restart at the last commit, never an implicit fault handler."""
         self.pc, regs, self.flags, csrs = self.saved
         self.regs, self.csrs = regs.copy(), csrs.copy()
+        self.dirty_csrs.clear()
         self.pending.clear()
         self.event({"rollback": self.pc})
 
@@ -257,7 +259,35 @@ class CPU:
         except Stop as err:
             self.stop(err, raw)
 
+    def profile_trap(self, b):
+        """The check in the installed tag lookup enters the CMS dispatcher."""
+        pc = self.pc
+        resume, regs, flags, csrs = self.saved
+        if (resume != IRAM_BASE + 0x8B8 or self.pending
+                or csrs.get((0x5E0, 55)) != 0x1078 or not self.csrs.get((0x460, 59))
+                or csrs.get((LOCAL + 5, 0xA4)) != csrs.get((0x4E0, 48))):
+            raise Stop("profile-context")
+        # The pre-vector CPU entry protocol is inferred. Execute the actual
+        # table lookup and handlers. The firmware sees IRAM at 04000000.
+        writes = {48: 23}
+        special = {(0x4E0, 59): 0x04000000 + resume - IRAM_BASE,
+                   (0x4E0, 56): 0x04000000 + pc - IRAM_BASE}
+        self.pc, self.regs, self.flags, self.csrs = 0x11A8A0, regs.copy(), flags, csrs.copy()
+        self.regs.update(writes)
+        self.csrs.update(special)
+        self.dirty_csrs = special
+        self.steps += 1
+        self.counts["profile-trap"] += 1
+        self.pcs[pc] += 1
+        self.event({"pc": pc, "raw": b.words, "ops": ["profile-trap"],
+                    "reads": [], "writes": writes, "stores": {}, "csr": list(special.items()),
+                    "commit": False, "next": self.pc, "flags": None, "rollback": resume})
+
     def execute(self, b):
+        if (self.sony and self.pc == IRAM_BASE + 0x940
+                and b.words == (0xAA80012E, 0x8235DD00, 0x4680248B, 0x03B00600)
+                and self.read_reg(29) == 1):
+            return self.profile_trap(b)
         next_pc = self.pc + len(b.words) * 4
         writes, stores, csr_writes = {}, {}, {}
         ops, reads = [], []
@@ -288,10 +318,11 @@ class CPU:
                     raise Stop("page-check", self.read_reg(32))
                 ops.append("check-rom-page")
                 continue
-            if generated and op == 0x043 and d == 1 and atom & 255 <= 3:
-                if (0x460, 25) not in self.csrs or self.read_reg(x) + (atom & 255) > self.csrs[0x460, 25]:
+            if generated and op == 0x043 and d < 6 and atom & 255 <= 3:
+                if ((0x460, 24 + d) not in self.csrs
+                        or self.read_reg(x) + (atom & 255) > self.csrs[0x460, 24 + d]):
                     raise Stop("guest-limit", d)
-                ops.append("check-cs")
+                ops.append("check-segment")
                 continue
             if (self.sony and slot == "alu1" and op == 0x740 and not x and atom & 3 == 3
                     and self.read_reg(y) == 0x7F8 and self.read_reg(d) == 0):
@@ -394,7 +425,7 @@ class CPU:
                 ops.append("clear-special")
                 continue
             if self.sony and slot == "alu1" and atom in (0x72800003, 0x45800000, 0x70B00001,
-                                                          0x44800000, 0x70000003,
+                                                          0x44000000, 0x44800000, 0x70000003,
                                                           0x57B0220C, 0x45000000):
                 if atom in (0x45000000, 0x45800000):
                     mode = self.csrs.get((0x5E0, 55))
@@ -422,7 +453,7 @@ class CPU:
                 csr_writes[key] = (self.csrs[key] & ~1) | (self.read_reg(x) & 1)
                 ops.append("write-cf")
                 continue
-            if self.sony and atom == 0x1C002100:
+            if self.sony and atom in (0x1C002100, 0x1C002600):
                 spec = self.csrs.get((0x5E0, 0))
                 if spec is None or spec & ~0x1C003 != 0x04300000 or (spec & 3) == 2:
                     raise Stop("dynamic-atom", spec)
@@ -600,7 +631,7 @@ class CPU:
                 a, rhs = self.read_reg(x), self.read_reg(y)
                 name, value = ("or.c", a | rhs) if op == 0x178 else ("and.c", a & rhs)
                 a, rhs = value, 0
-            elif self.sony and op == 0x0AB and imm in (8, 16, 24):
+            elif self.sony and op == 0x0AB and 0 < imm < 32:
                 a = self.read_reg(x)
                 name, value = "ror", (a >> imm) | (a << (32 - imm))
             elif self.sony and op == 0x0AA and imm == 8:
@@ -701,6 +732,8 @@ class CPU:
                 a, rhs = self.read_reg(x), self.read_reg(y)
                 name = "sub8" if op == 0x130 else "add8"
                 value = (a - rhs if op == 0x130 else a + rhs) & 255
+                if generated and d != 62:
+                    value |= self.read_reg(d) & ~255
             elif self.sony and op in (0x193, 0x1A3, 0x1B3, 0x1E3) and slot == "alu1":
                 test = self.x86cc((op >> 3) & 14)
                 name, value = "select.x86", self.read_reg(x) if test else imm
@@ -784,15 +817,18 @@ class CPU:
                 csr_writes[key] = ((self.csrs[key] & ~0x8D5) | carry | (parity << 2)
                                    | ((value ^ a ^ rhs) & 16) | (int(value == 0) << 6)
                                    | (value & 128) | (overflow << 11))
+                if generated and d != 62:
+                    value |= self.read_reg(d) & ~255
             elif self.sony and (op in (0x124, 0x11C, 0x094, 0x13C) and atom & 3
                                 or op == 0x09C and atom & 3
-                                or op in (0x096, 0x13D, 0x13E, 0x13F)):
+                                or op in (0x096, 0x13D, 0x13E, 0x13F)
+                                or op == 0x1BF and slot == "alu0" and b.literal is not None):
                 key = 0x460, 0
                 if key not in self.csrs:
                     raise Stop("unmodeled-csr", *key)
                 a = self.read_reg(x)
-                immediate = op in (0x096, 0x13D, 0x13E, 0x13F)
-                rhs = imm if immediate else self.read_reg(y)
+                immediate = op in (0x096, 0x13D, 0x13E, 0x13F, 0x1BF)
+                rhs = b.literal if op == 0x1BF else imm if immediate else self.read_reg(y)
                 bits = 8 << (((op if immediate else atom) & 3) - 1)
                 mask = (1 << bits) - 1
                 a, rhs = a & mask, rhs & mask
@@ -808,8 +844,8 @@ class CPU:
                         carry = a >> (bits - rhs) & 1 if rhs <= bits else 0
                     if rhs == 1:
                         overflow = (a ^ value) >> (bits - 1)
-                elif op in (0x13C, 0x13D, 0x13E, 0x13F):
-                    name, value = "or.x86", a | rhs
+                elif op in (0x13C, 0x13D, 0x13E, 0x13F, 0x1BF):
+                    name, value = "oril.x86" if op == 0x1BF else "or.x86", a | rhs
                 else:
                     name, value = ("and.x86", a & rhs) if op == 0x124 else ("xor.x86", a ^ rhs)
                 parity = int(bin(value & 255).count("1") % 2 == 0)
@@ -863,6 +899,10 @@ class CPU:
                                    | ((a ^ r) & 16) | ((1 - ((r & 255).bit_count() % 2)) << 2))
                 name = "dec.x86" if dec else "inc.x86"
                 value = self.read_reg(d) & ~mask | r
+            elif self.sony and op in (0x048, 0x050, 0x058) and atom & 3 == 2 and d == y:
+                shift = (op - 0x40) >> 3
+                value = self.read_reg(y)
+                name, value = f"sh{shift}add16", value & ~65535 | ((self.read_reg(x) << shift) + value) & 65535
             elif self.sony and op in (0x048, 0x050, 0x058) and atom & 3 == 3:
                 shift = (op - 0x40) >> 3
                 name, value = f"sh{shift}add", (self.read_reg(x) << shift) + self.read_reg(y)
@@ -885,17 +925,22 @@ class CPU:
                 if d < 8 or x == d or (d == 46 and x < 4 and width == 255 and
                                        0xF5BB0 <= self.pc <= 0xF5E00):
                     value |= self.read_reg(d) & ~width
-            elif self.sony and d == 62 and (op == 0x170 and atom & 3 in (1, 2) or op == 0x172):
+            elif self.sony and (op == 0x170 and d == 62 and atom & 3 in (1, 2) or op == 0x172):
                 width = 8 if op == 0x170 and atom & 3 == 1 else 16
                 a = self.read_reg(x) << (32 - width) & MASK
                 rhs = (imm if op == 0x172 else self.read_reg(y)) << (32 - width) & MASK
                 name, value = f"sub{width}.c", a - rhs
+                if d != 62:
+                    value = self.read_reg(d) & ~65535 | (value & MASK) >> 16
             elif op == 0x137 and d == 62:
                 a, rhs = self.read_reg(x), atom & 255
                 name, value = "cmpu.c", a - rhs
             elif op == 0x0A3 and 0 <= imm < 32:
                 a = self.read_reg(x)
                 name, value = "roli", (a << imm) | (a >> (32 - imm))
+            elif self.sony and op == 0x17B:
+                a, rhs = self.read_reg(x) | (imm & MASK), 0
+                name, value = "ori.c", a
             elif op in (0x103, 0x123, 0x13B, 0x163, 0x173):
                 a, rhs = self.read_reg(x), imm & MASK
                 name, value = {0x103: ("addi", a + rhs), 0x123: ("andi", a & rhs),
@@ -935,7 +980,8 @@ class CPU:
         if (b.literal is not None and b.literal != NOP and not (self.sony and b.literal == 0)
                 and not (generated and b.literal == 0xDEADBABE)
                 and not any(name in ops for name in ("addil", "andil", "oril", "subil.c",
-                                                      "andil.c", "andil.x86", "cmpil.x86", "subl", "xorl"))):
+                                                      "andil.c", "andil.x86", "oril.x86", "cmpil.x86",
+                                                      "subl", "xorl"))):
             raise Stop("unconsumed-literal", hex(b.literal))
         if b.memory is not None:
             if len(b.words) == 4 and b.memory & 0x60000000:
@@ -1037,12 +1083,21 @@ class CPU:
                     raise Stop("unmodeled-port", addr)
                 put(d, self.read_reg(d) & ~255 | value)
                 ops.append("in8")
-            elif self.sony and atom == 0x04000607 and self.pc == 0x129B60:
+            elif self.sony and (atom, self.pc) in ((0x04000607, 0x129B60), (0x040EC6EF, 0x128068)):
                 addr = self.read_reg(y)
                 if addr != 0x814 or (LOCAL + 6, addr) not in self.csrs:
                     raise Stop("config-read", addr)
                 put(d, self.csrs[LOCAL + 6, addr])
                 ops.append("read-copy-policy")
+            elif self.sony and atom == 0x043F06B2 and self.pc == 0x127FF8:
+                # Functional, write-through memory. There are no dirty lines.
+                index = self.csrs.get((LOCAL + 6, 0x92), 0)
+                if (index & ~0x1FFE != 0x4000 or self.csrs.get((LOCAL + 6, 0x59)) != 0xDC
+                        or self.csrs.get((0x4E0, 49)) != 0):
+                    raise Stop("cache-query", index)
+                put(d, 0)
+                reads.append(("clean-tag", index, 0))
+                ops.append("cache-query")
             elif self.sony and op == 0x098 and x in (4, 20) and atom & 3 == 3:
                 addr = self.read_reg(y)
                 if addr & 7:
@@ -1103,11 +1158,11 @@ class CPU:
                 self.mem.locate(GUEST, addr, 4)
                 put(d, addr)
                 ops.append("guest-code-page")
-            elif generated and op == 0x140 and not x and atom & 3 in (1, 2):
+            elif generated and op == 0x140 and not x and atom & 3:
                 addr, width = self.read_reg(y), 1 << ((atom & 3) - 1)
                 value = int.from_bytes(self.mem.read(GUEST, addr, width), "little")
                 reads.append((GUEST, addr, value))
-                put(d, self.read_reg(d) & ~((1 << (8 * width)) - 1) | value)
+                put(d, value if width == 4 else self.read_reg(d) & ~((1 << (8 * width)) - 1) | value)
                 ops.append("translated-read")
             elif self.sony and op in (0x40, 0x50, 0x58) and x in (48, 49) and atom & 3:
                 addr, width = self.read_reg(y), 1 << ((atom & 3) - 1)
@@ -1264,11 +1319,13 @@ class CPU:
                 else:
                     ops.append("br")
                 next_pc = target
-            elif generated and w >> 24 in (0xA9, 0xE5, 0xE7, 0xE9, 0xEB) and not w & 0x800000:
-                if w >> 24 == 0xA9 and self.flags is None:
+            elif generated and w >> 24 in (0xA9, 0xAB, 0xE5, 0xE7, 0xE9, 0xEB) and not w & 0x800000:
+                native = w >> 29 == 5
+                if native and self.flags is None:
                     raise Stop("uninitialized-flags")
-                taken = self.flags.z if w >> 24 == 0xA9 else self.x86cc((w >> 25) & 15)
-                if taken or w >> 24 == 0xA9:
+                cc = (w >> 25) & 15
+                taken = self.flags.condition(cc) if native else self.x86cc(cc)
+                if taken or native:
                     csr_writes[0x460, 59] = self.pc
                 if taken:
                     next_pc = target
@@ -1290,6 +1347,7 @@ class CPU:
         self.pc = next_pc
         self.regs.update(writes)
         self.csrs.update(csr_writes)
+        self.dirty_csrs.update(csr_writes)
         if new_flags is not None:
             self.flags = new_flags
         self.pending.update(stores)
@@ -1298,7 +1356,13 @@ class CPU:
                 data, i = self.mem.locate(RAM, addr, 4)
                 struct.pack_into("<I", data, i, value)
             self.pending.clear()
-            self.saved = (self.pc, self.regs.copy(), self.flags, self.csrs.copy())
+            # The installed IRAM and published pages can dwarf the set of
+            # special registers touched between commits. Reuse the checkpoint
+            # after the first commit, which also records harness initialization.
+            previous = self.saved[3] if self.commits else self.csrs.copy()
+            previous.update(self.dirty_csrs)
+            self.dirty_csrs.clear()
+            self.saved = (self.pc, self.regs.copy(), self.flags, previous)
             self.commits += 1
         self.steps += 1
         self.counts.update(ops)

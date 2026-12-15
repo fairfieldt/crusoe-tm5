@@ -194,6 +194,38 @@ class TestTM5(unittest.TestCase):
             c.regs[0] = lower
             c.step()
 
+    def test_software_check_and_restore(self):
+        from tm5 import IRAM_BASE, LOCAL
+        raw = (0xAA80012E, 0x8235DD00, 0x4680248B, 0x03B00600)
+        seed = {(0x460, 59): 0x302708, (0x5E0, 55): 0x1078, (LOCAL + 5, 0x65): MASK,
+                (LOCAL + 5, 0xA4): 0x1000000, (0x4E0, 48): 0x1000000, LINK: 0x302998}
+        c = CPU(Memory(), IRAM_BASE + 0x8B8, {29: 5}, seed, sony=True)
+        c.pc, c.regs[29] = IRAM_BASE + 0x940, 1
+        c.csrs[LINK], c.csrs[LOCAL + 5, 0x65] = 0, MASK - 1
+        c.pending[8] = 99
+        with self.assertRaisesRegex(Stop, "profile-context"):
+            c.execute(decode(raw))
+        self.assertEqual((c.steps, c.pc, c.pending), (0, IRAM_BASE + 0x940, {8: 99}))
+        c.pending.clear()
+        c.execute(decode(raw))
+        self.assertEqual((c.steps, c.commits, c.pc, c.regs), (1, 0, 0x11A8A0, {29: 5, 48: 23}))
+        self.assertEqual(c.csrs, seed | {(0x4E0, 59): 0x40008B8, (0x4E0, 56): 0x4000940})
+        self.assertEqual(c.last["rollback"], IRAM_BASE + 0x8B8)
+
+    def test_dirty_csr_rollback(self):
+        # An uncommitted write must neither leak nor disappear across a
+        # later commit. Verify the fast path with two committed changes.
+        c = cpu(alu(NOP), alu(NOP, 0x4EB03102, False), alu(NOP),
+                alu(NOP, 0x4EB03103, False))
+        c.sony = True
+        c.csrs[0x4E0, 49] = 0
+        c.run((16,))
+        c.rollback()
+        self.assertEqual(c.csrs[0x4E0, 49], 0)
+        c.run((32,))
+        c.rollback()
+        self.assertEqual(c.csrs[0x4E0, 49], 2)
+
     def test_code_publication(self):
         from tm5 import PUBLISHED
         address = 0x302000
@@ -552,6 +584,31 @@ class TestSonyBoot(unittest.TestCase):
                    and e.split()[2] in ("0370", "0371"))]
         self.assertEqual(actual, expected)
         self.assertEqual(sum(e.startswith("native 003027e0 ") for e in events), 17)
+
+    def test_phoenix_checksum_and_far_jump(self):
+        from tm5_sony import image, run
+        raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        events, r = run(raw, until=(0xA3FF0,))
+        self.assertEqual((r["stop"], r["bundles"], r["commits"], r["cs"]),
+                         ("boundary", 2440364, 1731666, 0xE002))
+        self.assertEqual(r["path"], "5a5d8e24353517aa456b9a70f9bd61060a011d00d1eae129f6be6dd12b77d469")
+        self.assertEqual([e for e in events if e.startswith("trap ")],
+                         ["trap 001c0940 001c08b8 0011a8a0 23"])
+        self.assertEqual(r["profile_remaining"], 3997)
+        self.assertEqual(r["cache_state"], [3, 0xFC, 0x5FFE, 4096])
+        self.assertEqual([e[-2:] for e in events if e.startswith("out 0008f720 0080 ")][-5:],
+                         ["0e", "0c", "16", "17", "28"])
+        # The three data loads are interpreter, compiled and optimized.
+        reads = [e.split() for e in events if e.startswith(
+            ("fetch 00101ec0 ", "fetch 00302c08 ", "fetch 00302cd8 "))]
+        start = struct.unpack_from("<H", raw, 0x1F7F4D)[0] << 4
+        self.assertEqual([int(e[2], 16) for e in reads], list(range(start, 0x100000, 4)))
+        self.assertEqual([sum(e[1] == p for e in reads)
+                          for p in ("00101ec0", "00302c08", "00302cd8")], [29, 31, 13496])
+        data = b"".join(struct.pack("<I", int(e[4], 16)) for e in reads)
+        self.assertEqual(data, raw[start + 0x100000:])
+        self.assertEqual(sum(data) & 255, 0)
+        self.assertIn("fetch 0010b5b0 000e0020 1 0000008e", events)
 
     def test_compressor(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
