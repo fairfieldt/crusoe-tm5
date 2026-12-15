@@ -52,7 +52,7 @@ def pci_reset(bios):
     pmu, isa = 0x80008800, 0x80003800
     # M7101 register set accessed through Phoenix's POST 0F table.
     initial = {pmu + i: 0 for i in (
-        *range(0x40, 0x50), *range(0x51, 0x55), 0x63, 0x66, 0x67,
+        *range(0x40, 0x55), 0x63, 0x66, 0x67,
         *range(0x6B, 0x74), *range(0x75, 0x7A), 0x7B, 0x7F, 0x80, 0x81,
         0x84, 0x99, 0xB1, 0xB3, 0xB4, 0xB7, 0xB8, 0xBB, 0xBF, 0xC0, 0xD1,
         0xE0, 0xE1, 0xE2, 0xE3, 0xF0)}
@@ -69,7 +69,7 @@ def pci_reset(bios):
     for base in (vga, ide):
         initial.update((base + i, 0) for i in range(0x10, 0x40))
     initial.update({vga + 0x10: 8, ide + 0x20: 1, ide + 0x21: 0x14, ide + 0x3D: 1,
-                    ide + 0x50: 3, 0x80004848: 255})
+                    ide + 0x50: 3, ide + 0x53: 0x8B})
     for fn in range(256):
         base = 0x80000000 | fn << 8
         if base not in devices:
@@ -92,6 +92,11 @@ def pci_reset(bios):
     check(pos == 0x7378C, "ISA table end")
     initial[pmu + 0xB5] = 0x0E  # Same as vaio_pmu_reset in the shared QEMU header.
     initial[pmu + 0x41] = 0x40
+    initial.update({isa + 0x74: 0, pmu + 0xDC: 0, pmu + 0xDD: 0})
+    for base in (isa, ide):
+        initial.update((base + 0x2C + i, byte) for i, byte in enumerate(bytes.fromhex("4d10ec80")))
+    for base in (pmu + 0x2C, vga + 0x4C):
+        initial.update((base + i, 0) for i in range(4))
     return {(PCI, key): value for key, value in initial.items()}
 
 
@@ -166,10 +171,18 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
         csrs[0x4E0, i] = 0x93
     csrs[0x460, 30] = csrs[0x460, 31] = csrs[0x460, 34] = 0xFFFF
     csrs[0x4E0, 30] = csrs[0x4E0, 31] = 0
+    # N 99450..99480 LIDT writes the real-mode interrupt table pair.
+    csrs[LOCAL + 5, 0x44] = 0
+    csrs[LOCAL + 5, 0x45] = 0xFFFF
     csrs[LOCAL + 5, 0x53] = 0x9B
     # N B3ED0..B4010. r7 = 0x93 - 17.
     csrs[0x4E0, 22] = csrs[0x4E0, 23] = 0x82
     csrs[LOCAL + 5, 0x3E] = 0xFFFF
+    csrs[0x460, 23] = csrs[LOCAL + 5, 0x9E] = 0
+    csrs[LOCAL + 5, 0x3F] = csrs[LOCAL + 5, 0x40] = 0
+    csrs[LOCAL + 5, 0x41] = 0xFFFF
+    csrs[LOCAL + 5, 0x42] = 0x8B
+    csrs.update(((LOCAL + 4, i), 0) for i in range(0x4D, 0x51))
     csrs.update(pci_reset(bios))
     # B3B38, B3BA0 and ED640..ED698 use this allocator upper bound.
     csrs[LOCAL + 4, 0x22] = OEM
@@ -303,7 +316,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x243dcc, bytes(0x4))
     c.mem.map(RAM, 0x20000, bytes(0x4))
     c.mem.map(RAM, 0x219bcc, bytes(0x4))
-    c.mem.map(RAM, 0x222148, bytes(0x94))
+    c.mem.map(RAM, 0x222148, bytes(0xB4))
     c.mem.map(RAM, 0x222144, struct.pack("<I", 4))
     c.mem.map(RAM, 0x2220a0, bytes(0x4))
     c.mem.map(RAM, 0x24bebc, bytes(0x2c))
@@ -547,6 +560,7 @@ def clear_guest(c, path, events):
     start, count, value = c.read_reg(7), c.read_reg(1), c.read_reg(0)
     if (c.pc != 0x105D08 or c.pending or
             (start, count, value) not in ((0, 0x28000, 0), (0x100000, 0xC0000, 0),
+                                           (0x6E00000, 0x40000, 0),
                                            (0xC0000, 0xC000, 0xFFFFFFFF)) or
             (start == 0xC0000 and any(c.shadow(a) != 3 for a in range(start, 0xF0000, 16384))) or
             c.read_reg(10) or c.read_reg(22) != 1 or
@@ -622,9 +636,15 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                 events.append(f'publish {e["pc"]:08x} {index:08x}')
             if key == IO:
                 events.append(f'out {e["pc"]:08x} {index:04x} {value:02x}')
-            if key == PCI:
+            if key == PCI and not (index == 0x80008843 and any(k == (IO, 0xB1) for k, _ in e["csr"])):
                 events.append(f'pci-write {e["pc"]:08x} {index:08x} {value:02x}')
         for space, address, value in e["reads"]:
+            if space in ("intr", "smi"):
+                events.append(f'{space} {e["pc"]:08x} {address:08x} {value:08x}')
+            if space == "inta":
+                events.append(f'inta {e["pc"]:08x} {value:02x}')
+            if space == "tom":
+                events.append(f'fixture tom {address:08x} 08f0 {value:04x}')
             if space == "idle":
                 events.append(f'idle {address:08x} {value}')
             if space == "native-config":
@@ -679,7 +699,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
     commits += clock.commits
     events.append(f"seed {clock.pc:08x} {c.pc:08x} {steps} {commits}")
     try:
-        limit = 240000000 - steps
+        limit = 400000000 - steps
         # 1c0070 is also an address in other overlays. Enter via the
         # specific call site, after the BIOS asks to empty both banks.
         c.run(end=(*until, 0xA57A8), budget=limit)

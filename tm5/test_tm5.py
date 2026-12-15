@@ -497,6 +497,185 @@ class TestTM5(unittest.TestCase):
         c.execute(decode(alu(0x0E106300)))
         self.assertEqual(c.regs[1], 0x123403FC)
 
+    def test_iram_tagged_return(self):
+        from tm5 import IRAM_BASE, PUBLISHED, TAG_PC, POOL_BASE
+        c = CPU(Memory(), IRAM_BASE + 0x780, {8: 0x5633, 11: 0xC0000},
+                {(0x4B0, 0): 0, (0x460, 35): 23, (0x4B8, 23): 0xC5633,
+                 (TAG_PC, 23): POOL_BASE}, sony=True)
+        read = decode(alu(NOP, rr(0x4B0, 40, 0, 0)))
+        with self.assertRaisesRegex(Stop, "return-tag"):
+            c.execute(read)
+        c.csrs[PUBLISHED, POOL_BASE] = True
+        c.execute(read)
+        self.assertEqual((c.csrs[LINK], c.regs[40]), (POOL_BASE, 0xC5633))
+
+    def test_vbe_sbb_and_post_xor(self):
+        from tm5 import POOL_BASE
+        for carry in (0, 1):
+            c = CPU(Memory(), 0xFDEC0, {18: 0, 36: 255},
+                    {(0x460, 0): 0x202 | carry}, sony=True)
+            c.execute(decode(alu(rr(0x12C, 40, 18, 36) & ~2)))
+            self.assertEqual(c.regs[40], 1 - carry)
+            self.assertEqual(c.csrs[0x460, 0] & 65, 1 | (carry << 6))
+        c.pc = POOL_BASE
+        c.regs.update({8: 0x12340000, 18: 0x10})
+        c.execute(decode(alu(NOP, 0x11D21210)))
+        self.assertEqual(c.regs[8], 0x12340000)
+        self.assertEqual(c.csrs[0x460, 0] & 65, 64)
+
+    def test_mov_ss_retirement(self):
+        # N f8b98 after MOV SS at G c569b, then N 10b578.
+        c = CPU(Memory(), 0xF8B98, {60: 0x10000D}, {(0x460, 33): 0x100001}, sony=True)
+        c.execute(decode((0x468021F3, 0x54B00000)))
+        self.assertEqual(c.csrs[0x460, 33], 0x10000D)
+        c.pc = 0x10B578
+        c.execute(decode((0x57B0220C, 0x54800003)))
+        self.assertEqual(c.csrs[0x460, 33], 0x100001)
+
+    def test_cmos_field_rotate(self):
+        from tm5 import POOL_BASE
+        # G f5ae5 ROR AL,CL then AND AL,AH. AL=97 and AH=ff must
+        # leave 97 for the SMM configuration lookup at G f6637.
+        for count in (0, 1, 4, 8):
+            c = CPU(Memory(), POOL_BASE, {0: 0x1234FF97, 19: count},
+                    {(0x460, 0): 0x246}, sony=True)
+            c.execute(decode(alu(NOP, rr(0x0AC, 0, 0, 19) & ~2)))
+            rotated = (0x97 >> count | 0x97 << (8 - count)) & 255
+            self.assertEqual(c.regs[0], 0x1234FF00 | rotated)
+
+    def test_smi_delivery_and_parity(self):
+        from tm5 import LOCAL, IO, IRAM_BASE, IRAM_IMAGE, PCI, SMI
+        c = CPU(Memory(), 0x8F5D0, {0: 0x6501, 25: 0xB1, 8: 0x70C5, 11: 0xF0000, 30: 1, 38: 2},
+                {(PCI, 0x80008843): 0, (0x460, 0): 0x46, (0x460, 59): 0, (0x4E0, 49): 3,
+                 IRAM_IMAGE: 0, (LOCAL + 5, 0x23): 0x10}, sony=True)
+        c.execute(decode((NOP, 0xA0000000 | (rr(0x44, 10, 0, 25) & ~2))))
+        self.assertEqual((c.csrs[IO, 0xB1], c.csrs[PCI, 0x80008843], c.csrs[SMI]), (1, 64, 1))
+        c.flags = Flags(True, False, False, False)
+        c.pc = 0x109B50
+        c.execute(decode((0x800216B2, 0x9387FFFF, 0x1A879E9B, 0x03B00600)))
+        self.assertEqual((c.pc, c.csrs[SMI], c.csrs[0x4E0, 49]), (IRAM_BASE + 0x38, 0, 0x43))
+        self.assertEqual((c.csrs[0x4E0, 59], c.csrs[0x4E0, 56]), (0x10B590, 0x109B50))
+        c.pc = 0xB6068
+        c.execute(decode(alu(NOP, 0x73300001)))
+        self.assertTrue(c.x86cc(10))
+        c.csrs[0x460, 0] = 0x42
+        self.assertFalse(c.x86cc(10))
+        self.assertTrue(c.x86cc(11))
+
+    def test_smi_aperture_and_page_check(self):
+        from tm5 import LOCAL, POOL_BASE
+        for ctrl, active, visible in ((0x48, 0, True), (8, 1, True), (8, 0, False), (0, 1, False)):
+            c = CPU(Memory(), POOL_BASE, {32: 0x8FE0764},
+                    {(LOCAL + 6, 0x29): 0x08000000, (LOCAL + 5, 0x23): 0x10,
+                     (LOCAL + 5, 0x28): active, (LOCAL + 4, 0x4D): 0xFF00,
+                     (LOCAL + 4, 0x4E): 0x8F40000, (LOCAL + 4, 0x4F): 0, (LOCAL + 4, 0x50): 0},
+                    sony=True)
+            c.mem.map(RAM, 0x221E12, bytes([ctrl]))
+            self.assertEqual(c.page_address(0xA0764), 0x8FE0764 if visible else 0xA0764)
+            if visible:
+                self.assertEqual(c.guest_data(0xA8000, 4), 0)
+                with self.assertRaisesRegex(Stop, "guest-uninitialized"):
+                    c.guest_data(0xA8010, 1)
+                c.csrs[LOCAL + 4, 0x4E] ^= 0x4000
+                with self.assertRaisesRegex(Stop, "smram-window"):
+                    c.page_address(0xA0764)
+            else:
+                with self.assertRaisesRegex(Stop, "guest-ram"):
+                    c.guest_data(0xA8000, 4)
+            c.execute(decode(alu(0x06B08FE0)))
+            c.regs[32] = 0xE0000
+            with self.assertRaisesRegex(Stop, "page-check"):
+                c.execute(decode(alu(0x06B08FE0)))
+
+    def test_iram_patch_requires_paired_stores(self):
+        from tm5 import LOCAL, IRAM, IRAM_IMAGE
+        pair = 0x73BC7F2180022DEC
+        c = CPU(Memory(), 0x127CF0, {42: 0x11013},
+                {IRAM_IMAGE: 0, (LOCAL + 6, 0x59): 0xBC, (0x4E0, 60): pair & MASK,
+                 (0x4E0, 61): pair >> 32}, sony=True)
+        c.mem.map(RAM, 0x17587C, struct.pack("<I", pair >> 32))
+        c.pending.update({0x20A65C: 2, 0x175878: pair & MASK, 0x179AA8: 0x80022DC4})
+        b = decode((0x4E8033AB, 0x54800003))
+        with self.assertRaisesRegex(Stop, "iram-image"):
+            c.execute(b)
+        self.assertNotIn((IRAM, 19), c.csrs)
+        c.pending[0x179AA8] = pair & MASK
+        c.execute(b)
+        self.assertEqual(c.csrs[IRAM, 19], pair)
+        self.assertEqual(c.csrs[IRAM_IMAGE], 0)
+
+    def test_generated_planar_rotate(self):
+        from tm5 import POOL_BASE
+        for value in (0x00, 0x7F, 0x80, 0xFF):
+            for carry in (0, 1):
+                flags = 0x246 | carry
+                c = CPU(Memory(), POOL_BASE, {38: value, 36: 0x12340000, 8: 0x11223300, 18: value},
+                        {(0x460, 0): flags}, sony=True)
+                c.execute(decode(alu(NOP, 0x0B192601)))
+                byte = (value << 1 | carry) & 255
+                self.assertEqual((c.regs[36], c.csrs[0x460, 0]), (0x12340000 | byte, flags))
+                c.execute(decode(alu(NOP, 0x0B521201)))
+                self.assertEqual(c.regs[8], 0x11223300 | byte)
+                self.assertEqual(c.csrs[0x460, 0] & 0x801,
+                                 (value >> 7) | (((value ^ byte) >> 7) << 11))
+
+    def test_vga_store_commit(self):
+        from tm5 import LOCAL, PCI, VGA
+        c = CPU(Memory(), 0x100AC0, {33: 0xA0000, 0: 0x1122},
+                {(LOCAL + 6, 0x29): 0x08000000, (LOCAL + 5, 0x23): 0x10, (PCI, 0x80006004): 3,
+                 (VGA, 0x3C402): 15, (VGA, 0x3C404): 6, (VGA, 0x3D414): 0,
+                 (VGA, 0x3CE01): 0, (VGA, 0x3CE03): 0, (VGA, 0x3CE05): 0,
+                 (VGA, 0x3CE06): 5, (VGA, 0x3CE08): 255}, sony=True)
+        c.mem.map(RAM, 0x221E12, bytes(1))
+        store = decode((NOP, 0x20000000 | (rr(0x44, 56, 0, 33) & ~1)))
+        c.execute(store)
+        self.assertFalse(c.guest_words)
+        c.rollback()
+        self.assertFalse(c.pending)
+        c.execute(store)
+        c.execute(decode(alu(NOP)))
+        self.assertEqual(c.guest_words, {0x40000000: 0x22222222, 0x40000004: 0x11111111})
+        c.csrs[VGA, 0x3C402] = 4
+        c.regs[0] = 0xABCD
+        c.execute(store)
+        c.execute(decode(alu(NOP)))
+        self.assertEqual(c.guest_words, {0x40000000: 0x22CD2222, 0x40000004: 0x11AB1111})
+        c.csrs[VGA, 0x3CE05] = 1
+        with self.assertRaisesRegex(Stop, "vga-mode"):
+            c.execute(store)
+        from tm5 import VBE
+        c.csrs.update({(VBE, 4): 1, (VGA, 0x3C404): 14,
+                       (VGA, 0x3CE05): 0x40, (VGA, 0x3D414): 0x40})
+        for bank in (0, 9):
+            c.csrs[VBE, 5] = bank
+            c.regs[0] = 0x4100 + bank
+            c.execute(store)
+            c.execute(decode(alu(NOP)))
+        self.assertEqual(c.guest_words[0x40000000], 0x22CD4100)
+        self.assertEqual(c.guest_words[0x40090000] & 0xFFFF, 0x4109)
+        c.csrs[VBE, 5] = 10
+        with self.assertRaisesRegex(Stop, "vga-mode"):
+            c.execute(store)
+
+    def test_vbe_ports_and_edid(self):
+        from tm5 import PCI, VAIO_EDID
+        c = CPU(Memory(), 0x97EF0, {25: 0x1CE, 0: 4}, {(PCI, 0x80006004): 2,
+                (PCI, 0x8000601A): 0x10, (PCI, 0x8000601B): 0xFC}, sony=True)
+        for addr, value in ((0x1CE, 4), (0x1CF, 2), (0x1CE, 1)):
+            c.pc = 0x97EF0
+            c.regs.update({25: addr, 0: value})
+            c.execute(decode((NOP, 0xA5428066)))
+        c.pc = 0x97960
+        c.regs.update({25: 0x1CF, 0: 0x12340000})
+        c.execute(decode((NOP, 0xA5001266)))
+        self.assertEqual(c.regs[0], 0x12343E80)
+        self.assertEqual(bytes(c.guest_data(0xFC100000 + i, 1) for i in range(256)), VAIO_EDID)
+        self.assertEqual(hashlib.sha256(VAIO_EDID).hexdigest(),
+                         "e2020bcce3f0c2edfbd7be364150dd7d45e737f75df86433308bcba84f9079c1")
+        c.csrs[PCI, 0x80006004] = 0
+        with self.assertRaisesRegex(Stop, "pci-edid"):
+            c.guest_data(0xFC100000, 1)
+
     def test_generated_isapnp_loop(self):
         from tm5 import POOL_BASE
         # G 52bd9..52be4. The CMS rotates the byte into bits 24..31 of
@@ -647,6 +826,18 @@ class TestTM5(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("VAIO_CMS_EVIDENCE"), "requires local Sony evidence")
 class TestSonyBoot(unittest.TestCase):
+    def test_aam(self):
+        board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
+        for divisor in (2, 10, 16):
+            for value in range(256):
+                c = board.cpu(0x8E468, {0: 0x1234AB00 | value, 40: divisor}, sony=True,
+                              csrs={LINK: 0x71000, (0x460, 0): 0x246})
+                c.run((0x71000,), budget=16)
+                q, rem = divmod(value, divisor)
+                self.assertEqual(c.regs[0], 0x12340000 | q << 8 | rem)
+                self.assertEqual(c.csrs[0x460, 0] & 0xC4,
+                                 int(rem == 0) << 6 | (rem.bit_count() % 2 == 0) << 2 | rem & 128)
+
     def test_mul8_div16(self):
         from tm5 import LOCAL
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))

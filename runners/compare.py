@@ -274,6 +274,16 @@ def run(qemu, scratch, evidence):
                           "out 0008f5d0 0064 ff", "in 0008ea60 0060 55",
                           "out 0008f5d0 0064 b2",
                           "out 0008f720 8003 00", "out 0008f720 8021 00",
+                          "out 0008f5d0 00b1 00", "smi 00109b50 000f70c5 001c0038",
+                          "guest-store 000a8b00 0003fff0 4 000070c5",
+                          "guest-store 000a8b40 0003fff4 4 00000046",
+                          "fetch 0010b5b0 00038000 1 000000ea",
+                          "guest-store 000f63f0 0003fef8 4 000a0000",
+                          "guest-store 000f5d60 0003fff4 1 00000042",
+                          "fetch 0010b5b0 000f70c5 1 0000007a",
+                          "out 0008f5d0 00b1 01", "smi 00109b50 000f70c5 001c0038",
+                          "fetch 0010b5b0 000a8000 1 000000ea",
+                          "fetch 0010b5b0 000f70c5 1 0000007a",
                           "out 0008f720 0080 6b", "out 0008f720 0080 3c",
                           "fetch 0010b5b0 000f2c9e 1 000000db",
                           *("out 0008f720 0080 " + code for code in ("3d", "42", "46", "45", "47", "49")),
@@ -283,7 +293,7 @@ def run(qemu, scratch, evidence):
                           "pci-read 000a48e8 80008008 0101a0c4",
                           "pci-read 000a48e8 80008800 000010b9",
                           "pci-read 000a48e8 8000f800 0000ffff",
-                          "trap 000a2760 00eece98 0011a8a0 30",
+                          "trap 000a2760 00eea098 0011a8a0 30",
                           "pci-read 000a48e8 80006000 11111234",
                           "pci-write 000a4ad0 80006010 08",
                           "pci-read 000a48e8 80008000 522910b9",
@@ -312,6 +322,30 @@ def run(qemu, scratch, evidence):
                               for e in events if e.startswith("fetch 00105920 fea0"))
             if copied != vga_rom:
                 raise AssertionError("VGA ROM readback")
+            for event in ("out 00097ef0 01cf b0c0", "in 00097960 01cf b0c0", "out 0008f720 0080 d3",
+                          "out 00097ef0 01cf 10", "out 00097ef0 01cf 280", "out 00097ef0 01cf 1e0",
+                          "out 00097ef0 01cf 01"):
+                previous = events.index(event, previous + 1)
+            for bank in range(10):
+                for event in ("out 00097ef0 01ce 05", f"out 00097ef0 01cf {bank:02x}",
+                              "out 00097ef0 01ce 05", f"in 00097960 01cf {bank:02x}"):
+                    previous = events.index(event, previous + 1)
+            for event in ("out 0008f720 0080 52", "out 0008f5d0 0060 ff", "in 0008ea60 0060 fa",
+                          "out 0008f5d0 0021 fd", "fetch 0010b5b0 00073ce2 1 00000051",
+                          "intr 0010b580 00073ce3 001c0038", "inta 000b6370 09",
+                          "fetch 0008f1c8 00000024 2 00002d5c", "fetch 0008f1d0 00000026 2 0000f000",
+                          "out 0008f5d0 0080 d2", "in 0008ecb0 0020 02", "out 0008f5d0 0020 20",
+                          "guest-store 000f5e60 0000046b 1 00000002", "fetch 0010b5b0 00073ce3 1 000000b7",
+                          "in 0008ea60 0060 aa", "out 0008f720 0080 54", "out 0008f720 0080 9d",
+                          "smi 00109b50 000f70c5 001c0038",
+                          "guest-store 000a8ac0 000affd0 4 33f50001",
+                          "guest-store 000a8b00 000afff0 4 000070c5",
+                          "guest-store 000a8b40 000afff4 4 00000046",
+                          "fetch 0010b5b0 000a8000 1 000000ea", "out 0008f720 0080 60"):
+                previous = events.index(event, previous + 1)
+            if [e for e in events if e.startswith("fixture tom ")] != [
+                    f"fixture tom {a:08x} 08f0 0700" for a in (0x221DEA, 0x221DEB) * 2]:
+                raise AssertionError("PCI top-of-memory fixture")
             # Later option-ROM initialization uses the decompressor again.
             # Scope these exact counts and byte copies to the boot modules.
             boot = events[:events.index("fetch 0010b5b0 00017e4f 1 000000b0")]
@@ -335,7 +369,7 @@ def run(qemu, scratch, evidence):
             cmd = sony_cmd.copy()
             if profile:
                 cmd[2] += ",native-config=" + profile
-            proc = subprocess.run(cmd, capture_output=True, timeout=240, text=True)
+            proc = subprocess.run(cmd, capture_output=True, timeout=480, text=True)
             actual = json.loads(proc.stdout) if proc.stdout else {}
             observed = proc.stderr.splitlines()
             if proc.returncode != 2 or observed != events or actual != expected:

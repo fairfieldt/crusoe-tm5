@@ -13,7 +13,10 @@ boot fragments. The RV32I frontend runs a small guest on a reference backend and
 bundles. The QEMU TM5 target agrees with the interpreter in 39 shared cases
 and two Sony configurations. The captured CMS interprets and recompiles Phoenix,
 which unpacks four modules and begins executing the decompressed code. All
-four SHA-256s match the independent upstream i386 run.
+four SHA-256s match the independent upstream i386 run. QEMU also runs
+the recovered CMS through Phoenix's SMI setup, VGA mode changes, the
+keyboard interrupt and POST 60. Section 8 separates these observations
+from the earlier differential checkpoints.
 **The native TM5 run seeds startup state and
 has not cold-booted or reached a disk.** See section 8.
 
@@ -2148,7 +2151,7 @@ After POST `c6 c5 48 4a`, G `5280d` writes CRTC index `0f` and
 data `55`. Reading back the data gives `ff` at `03d5` and `55`
 at `03b5`, consistent with the initial monochrome I/O setting.
 
-Both profiles agree between backends through the next INT 10h
+At commit `d4461a666`, both profiles agreed between backends through the next INT 10h
 (G `52777`, N `8ee90`). High profile 211,317,170 bundles,
 108,409,597 commits and path SHA-256
 `d4c48689d04b6f1d6bb927c1aa62f567f7f15bfce96a01cb7a21e1f852ee3ef9`.
@@ -2157,6 +2160,143 @@ Low profile 211,316,403 bundles, 108,408,830 commits and path SHA-256
 G `70420` runs a fifth time after the four verified module returns.
 The four-call assertion ends at G `17e4f` to exclude later users of
 the same decompressor.
+
+### Phoenix SMI installation and native page remapping
+
+**Correction to the earlier path.** The former implementation zeroed
+AH when rotating AL. At G `f5ae5`, `ROR AL,CL` must preserve AH. The
+subsequent `AND AL,AH` then preserves the byte `97` read from CMOS
+index `34`. G `f6634` compares it with the byte at G `f6eae`. The
+corrected path goes through G `72535`. It executes **two** software
+SMIs between POST `69` and `6b`. This changes the generated-code
+layout, including the event-30 rollback address from N `eece98` to
+`eea098`. Counts and path digests for older checkpoints after POST
+`69` describe the earlier model.
+
+**Observed install sequence.** Phoenix writes `48` to host bridge
+byte `72`. N `a5580..a56d0` and N `11c920` update the two remap
+windows in local bank 4, indices `4d..50`. N `11c860` changes
+the low word at N `175878` and `179aa8` from `80022dc4` to
+`80022dec`. The high word stays `73bc7f21`. N `11c8e0/11c8f0`
+synchronize both lines. N `127cf0` issues the actual instruction
+store at index `11013`. Thus IRAM offset `98` now branches to
+N `116f60` in place of `116e20`. The models require both pending
+writes to agree before replacing the pair. No replacement overlay
+is loaded.
+
+The first mapping is `ff00,08f40000`. N `116fa0..116fc8` shifts
+the address right by 14, extracts the slot, tests the mask and adds
+the displacement. The modeled A/B window maps G `a0000..bffff`
+onto `8fe0000..8ffffff` for the compiler and its lookup tags. The
+data model retains a distinct backing store keyed by the guest
+address. A later configuration also has `ff00,fc000000` in the
+second pair. Its full semantics remain unresolved. The model accepts
+only these observed pairs. With bit 3 of host byte `72` set, bit 6
+or active SMM permits the CPU to see this RAM. Otherwise stores go
+to the VGA device. The first 16 bytes at G `a8000` start at zero
+in the fixture. The inactive PCI aperture at `d0000..d3fff` reads
+zero and ignores writes, consistent with the i386 SMM KBC path
+through G `e7978`.
+
+**Delivery.** G `f70c3` writes the command to port `b1`. Both
+machines latch it and set bit 6 in M7101 PCI byte `43`. On the
+native machine, at the interpreter boundary N `109b50 → 10b590`
+the model delivers an event at IRAM+`38` with `4e0[49] = 43`
+(hex). The recovered code executes through N `11aa70 → b5f70 →
+b5fc8`. It pulses bit 8 of space-6 word `047c` at N `b6018/b6048`
+and enters N `aa040 → a86d0`. The save, mode change and return
+are CMS instructions. No x86 helper from the upstream CPU executes
+these operations in the TM5 machine.
+
+| Guest observation | Address or value |
+|---|---|
+| First entry, command 00 | `3000:8000`, then JMP `f000:65d8` |
+| N `a8ac0..a8af8` | EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI at G `3ffd0..3ffec` |
+| N `a8b00..a8b50` | EIP `70c5`, EFLAGS `46`, CR3 `0`, CR0 `10` at G `3fff0..3fffc` |
+| First handler | Writes `000a0000` to G `3fef8` and `42` to G `3fff4` |
+| G `f63ed` | RSM (`0f aa`), resume at G `f70c5`, JP falls through |
+| Second entry, command 01 | `a000:8000`, JMP `a040:58a5`, saves EIP and EFLAGS at `afff0/afff4` |
+| Third entry, after POST 9D | EAX `33f50001`, ECX `439da9d1`, EDX `0`, EBX `fbf271b6`, ESP `7be2`, EBP `44390000`, ESI `96420000`, EDI `7dbd0000` |
+
+All eight third-entry registers, EIP and flags match QEMU i386
+`-d int`. At the first entry EDX is `00000e34` on TM5 versus
+`00060e34` on i386. The source of that high-half difference is open.
+
+**Compiler evidence.** At G `a0764`, N `cccd0` requires the
+physical backing page `8fe0` in the translation metadata. Using
+page `a0` reaches a failed guest check at N `ccdb8`. The generated
+atom `06b08fe0` compares all 20 page bits against r32 shifted right
+12. Later the IRAM+`860` tag hit for G `a0769` carries `08fe0769`
+and selects the matching native return address. Comparing a linear
+address instead can reenter the previous translation. Generated
+`88` branches are modeled only for the short paired page-check
+sequences terminating in `81016a2e 66bxxxxx`. The miss semantics
+outside that form remain unknown.
+
+### Video, interrupt delivery and the extended memory test
+
+**Memory boundary assumption.** The BIOS reads the high 16 bits of
+the installed memory limit via PCI `00:00.0` offset `4a`. On this
+VAIO [the observed word](CMS.md) was `0700`. See the
+[TM5800 BIOS guide, p. 33](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_BIOSGuide_6-14-02.pdf#page=33).
+The seeded warm restart computes `08f0`. N `a4af0..a4bc8` derives
+144 MiB from the fixture's 128 MiB and 16 MiB reservation. After a
+1 MiB subtraction, N `a3ee0..a3f20` exports `[2220b0] >> 16`.
+Without correction, G `75075` starts clearing at `8e00000`.
+N `a4730` now checks the exact source word and memory profile,
+logs `fixture tom 00221dea 08f0 0700` and the corresponding high
+byte read, and supplies the measured word to the guest. The raw
+native table remains unchanged. Phoenix then clears the MiB at
+`6e00000`, matching i386. This is an explicit fixture. A correct
+cold initialization of the original table is still needed.
+
+**INT 10h.** At G `52777` the CMS reads IDTR from local bank 5
+`44/45`, checks the limit, and uses N `961c0` to push flags, CS
+and IP. G `ff065` leads to IRET at G `fff53` and resumes G
+`52779`. G `c0003` then enters the pinned QEMU VGA ROM at G
+`c55c3`. Word I/O goes through N `97ef0/97ef8` and `97960/97968`.
+QEMU's non-x86 VGA device exposes the DISPI data port via the aligned
+alias `1d0`. The guest observes a single word transfer at `1cf`.
+The models agree on the intended ID `b0c0`, framebuffer BAR
+`fd000000`, and 256 EDID bytes from `fc100000` (SHA-256
+`e2020bcce3f0c2edfbd7be364150dd7d45e737f75df86433308bcba84f9079c1`).
+Python uses a fixture from the QEMU device. The original Sony GPU
+and display have not been emulated.
+
+The VGA ROM clears the four planes in mode 12h. G `1f57e`
+requests VBE mode `111`, 640 × 480 × 16. The BIOS switches banks
+0 through 9 while writing `25800` dwords in the A000 window.
+The recovered code exercises generated RCL, byte SBB, signed
+multiply, integer divide, scaled addressing and the MOV SS
+interrupt shadow. G `c569b` sets mask `0c` in `460[33]`. The
+next instruction clears it via `57b0220c` at N `10b578`.
+
+**IRQ1.** At POST 52, the guest reads reset ACK `fa`, changes port
+`21` from `ff` to `fd` and executes STI at G `73ce1`. PUSH CX at
+`73ce2` completes before delivery. With the PIC output asserted and
+IF set, the model enters IRAM+`38` after N `10b580`, saving G
+`73ce3` as the resume point and `4e0[49] = 0b`. N `b6370` reads
+the vector from space 6 index `1b`. QEMU acknowledges the real
+emulated PIC, which returns 09. N `8f1c8/8f1d0` read the IVT entry
+at `24/26`. The ISR at `f000:2d5c` emits POST D2, reads ISR bits
+00 and 02, sends EOI, writes 02 at G `46b` and returns to
+G `73ce3`. The BIOS consumes `aa` and issues POST 54. The Python
+model implements the corresponding single keyboard request. Neither
+model establishes arbitrary interrupt timing on real TM5800 hardware.
+
+**RAM test.** After POST 9D and another command 01, Phoenix reaches
+POST 60. The x86 code at G `76454` clears memory with REP STOSD,
+then places successive powers of two at power-of-two offsets. At
+G `764b0`, REPE SCASD scans zeros until it finds the next pattern.
+N `104ec0` reads ES:EDI, N `104ed0` compares it against EAX and
+increments EDI, then N `104ee0` decrements ECX and tests the previous
+comparison. G `764b6` verifies the nonzero value before clearing it.
+These operations execute against modeled guest memory.
+
+The clean QEMU run reached N `105de8` at 400,000,000 bundles and
+147,348,297 commits, writing at G `014bb700`. The bundle path
+SHA-256 was `f153742605a0a82fe594f4240caefd910e9de0acc62f1c33f217caace2848a82`.
+This is an intermediate POST checkpoint for the warm fixture.
 
 ### Configuration evidence required for reset
 
@@ -2231,19 +2371,20 @@ destination. The functional model checks the destination range only.
 The default fixture uses bit 0 clear. Python tests both paths. With
 bit 0 set the initializer takes 53,020 bundles instead of 53,018,
 producing identical backup tables. Record this space-6 value separately
-if available. These observations do not establish its reset value.
+if available. N `a17a0` also reads this word during SMM setup. These
+observations do not establish its reset value.
 
 ## 9. Booting the real Phoenix firmware with upstream x86
 
 The [patch](tm5-qemu/0001-native-tm5.patch) registers `vaio-c1msx` on two
 system targets. The executable selects the CPU. The machines share the
 captured CMOS configuration, BIOS reset bytes and visible memory boundary.
-Only the x86 machine currently reaches the later devices.
+Only the x86 machine currently completes the disk test.
 
 | QEMU executable | CPU and firmware path | Evidence |
 |---|---|---|
 | `qemu-system-i386` | Upstream x86 TCG, 512 KiB Phoenix system ROM, PC devices with VAIO configuration | POST, SMI, VGA ROM, BIOS disk service, guest code in two distinct sectors |
-| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, shadow RAM, EC, RTC, x87 initialization, PCI enumeration, VGA ROM discovery and POST 4A. See section 8 |
+| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, SMI handling, VGA mode 111h, IRQ1 and POST 60 RAM test. See section 8 |
 
 No handoff joins these executions. Feeding upstream x86 instructions to
 TCG skips the processor's private CMS translation step. Booting this way
