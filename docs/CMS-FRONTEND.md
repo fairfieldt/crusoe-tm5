@@ -1264,6 +1264,44 @@ the word at `30308c`, via LSU `05c`. N `ee450..ee458` reads the
 field, multiplies it by four and checks the pointer against r40.
 This gives a local check on both the packing and the width.
 
+### The first protected-mode interval and POST
+
+At N `d1940` the seeded native run has executed **793,744 bundles**
+with 498,345 commits. The path hash at this checkpoint is
+`c9d628990838d937ca319b08eca164c50483c6c6b800360ccb694992917c910c`.
+`test_phoenix_protected_mode_and_post` checks the following sequence.
+
+* N `b3ed0..b40b0` provides evidence for selector bank
+  `460[16..21]` (ES, CS, SS, DS, FS, GS), limits in `460[24..29]`
+  and access words in `4e0[16..21]`. The fixture supplies the reset
+  values. G `f570d` executes `2e 0f 01 14` (LGDT with CS override)
+  on G `f5754`. N `f9650` and `f9660` write base `f573c` to
+  `4e0[30]` and limit `17` to `460[30]` respectively.
+* G `f5716` sets PE. N `93b10` changes local bank 5 index `23`
+  from `60000010` to `60000011`. DS, ES, FS and GS take selector 8
+  in order. G `f5728` clears PE and G `f572b` reloads CS via a far
+  jump. The four data selectors return to zero. This checks the visible
+  transitions on this path. Protected access faults remain untested.
+* G `f569a` emits POST bytes `c3 c2 02 c8 c9 24 04` on port 80.
+  N `302258..302337` contains a generated dispatch for G `f5333`.
+  Its conditional exits `eb016a2e` and `eb016a2f` depend on guest
+  ZF. The former falls through five times before the checkpoint.
+* Starting at G `f5cab`, Phoenix uses CPUID leaf 1 and scans nine-byte
+  records from G `f593e`. Family/model/stepping `0543` selects the
+  entry at `f5959`. The byte at offset 3 is `97`. G `f5a7e`
+  executes CS:XLAT, which updates **only AL** via N `fc130`.
+  Preserving AH here is independently observable. The BIOS writes
+  `97` back to CMOS byte `34` in both the CMS and upstream i386 runs.
+  Zero-extending the byte load produces an incorrect write of zero
+  without changing the path hash.
+
+CMOS bytes `10..7f` agree in the two XP captures under
+`results/vaio-c1msx-unattended-20261212/probe-{1,2}-xp/Cmos.bin`.
+Guest writes update the local CMOS image. RTC status D = `80`,
+the i8042 status read of `18` at port 64 and PM1 control high byte
+zero at `8005` are QEMU reset assumptions. The XP status-D snapshot
+is `8d`. No clock or keyboard traffic is inferred from these samples.
+
 ### Configuration evidence required for reset
 
 The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)

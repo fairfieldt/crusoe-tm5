@@ -263,6 +263,8 @@ class TestSonyBoot(unittest.TestCase):
         fetched = []
         ports = []
         for line in events[5:]:
+            if line.startswith(("cr0 ", "segment ")):
+                continue
             if not line.startswith("fetch"):
                 ports.append(line)
                 continue
@@ -282,7 +284,7 @@ class TestSonyBoot(unittest.TestCase):
             expected += [f"out 0008f5d0 0070 {0x90+i:02x}",
                          f"in 0008ea60 0071 {0x10+i:02x} {CONFIG[i]:02x}"]
         self.assertEqual(ports, expected)
-        self.assertEqual(sum(CONFIG[:30]), int.from_bytes(CONFIG[30:], "big"))
+        self.assertEqual(sum(CONFIG[:30]), int.from_bytes(CONFIG[30:32], "big"))
         self.assertEqual(result["cs"], 0xF000)
         self.assertEqual(result["saved"][:4],
                          [0xD69F, 0, 0x05430000, 0x68510000 | (sum(CONFIG[:15]) & 255)])
@@ -488,6 +490,36 @@ class TestSonyBoot(unittest.TestCase):
             cfg[PCI, addr] = (cfg[PCI, addr] & ~mask) | (value & mask)
             expected.append([f"{addr:08x}", f"{cfg[PCI, addr]:02x}"])
         self.assertEqual(writes[6:], expected)
+
+    def test_phoenix_protected_mode_and_post(self):
+        from tm5_sony import image, run
+        raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        events, r = run(raw, until=(0xD1940,))
+        self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
+                         ("boundary", 0xD1940, 793744, 498345))
+        self.assertEqual(r["path"], "c9d628990838d937ca319b08eca164c50483c6c6b800360ccb694992917c910c")
+        limit, base = struct.unpack_from("<HI", raw, 0x180000 + 0x75754)
+        self.assertEqual((limit, base & 0xFFFFFF), (0x17, 0xF573C))
+        modes = [e for e in events if e.startswith(("cr0 ", "segment ", "gdtr "))]
+        self.assertEqual(modes[:16], [
+            "segment 000f9e68 1 f000", "cr0 00093b10 60000010",
+            "segment 000f9e68 1 f000", f"gdtr 000f9650 base {base & 0xFFFFFF:08x}",
+            f"gdtr 000f9660 limit {limit:08x}", "cr0 00093b10 60000011",
+            "segment 000f8d28 3 0008", "segment 000f8c88 0 0008",
+            "segment 000f8d78 4 0008", "segment 000f8dc8 5 0008",
+            "cr0 00093b10 60000010", "segment 000f9e68 1 f000",
+            "segment 000f8d28 3 0000", "segment 000f8c88 0 0000",
+            "segment 000f8d78 4 0000", "segment 000f8dc8 5 0000",
+        ])
+        self.assertEqual(events.count("in 0008ea60 0064 18"), 2)
+        self.assertEqual(events.count("in 0008ecb0 8005 00"), 2)
+        self.assertLess(events.index("in 0008ea60 0071 35 13"),
+                        events.index("in 0008ea60 0071 35 03"))
+        self.assertEqual([e[-2:] for e in events if e.startswith("out 0008f720 0080 ")],
+                         ["c3", "c2", "02", "c8", "c9", "24", "04"])
+        self.assertEqual(events.count("native 00302290 003022a0"), 5)
+        cmos = events.index("in 0008ea60 0071 34 97")
+        self.assertIn("out 0008f5d0 0071 97", events[cmos:])
 
     def test_compressor(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))

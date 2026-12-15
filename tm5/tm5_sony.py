@@ -19,7 +19,15 @@ from tm5 import (CMOS, CODE, CPU, GUEST, IO, IRAM, LINK, LOCAL, PCI, POOL_BASE, 
 from tm5_boot import Board
 
 # Stable configuration window only. The RTC time differs between the captures.
-CONFIG = bytes.fromhex("00edf00503800200fc0100004634d64734d68798c0c0ff9fff01000000a40be6")
+CONFIG = bytes.fromhex(
+    "00edf00503800200fc0100004634d647"
+    "34d68798c0c0ff9fff01000000a40be6"
+    "00fc20c49713ff07780b60e00ae40700"
+    "00180c00000000002163fd0bf80b0044"
+    "000000000000000000000040180c0000"
+    "00c0c300462780140000000000000000"
+    "000000000000000000000000c53a118e"
+)
 
 
 def image(directory):
@@ -76,6 +84,18 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
             (LOCAL + 5, 0xE0): 1, (LOCAL + 5, 0xE1): 1, (0x460, 8): 0x0A}
     csrs.update((key, v) for key, v in installer.csrs.items() if key[0] == IRAM)
     csrs.update({(CMOS, i): v for i, v in enumerate(CONFIG, 0x10)})
+    csrs[CMOS, 0x0D] = 0x80  # MC146818 valid RAM and time bit.
+    csrs[CMOS, 0x0E] = csrs[CMOS, 0x0F] = 0
+    csrs[IO, 0x64] = 0x18  # QEMU i8042 reset, command + unlocked.
+    csrs[IO, 0x8005] = 0  # PM1 control high byte in the QEMU VAIO PM model.
+    # B3ED0..B40B0 initialize ES, CS, SS, DS, FS, GS, GDTR and IDTR.
+    for i in range(16, 22):
+        csrs[0x460, i] = 0xF000 if i == 17 else 0
+        csrs[0x460, i + 8] = 0xFFFF
+        csrs[0x4E0, i] = 0x93
+    csrs[0x460, 30] = csrs[0x460, 31] = csrs[0x460, 34] = 0xFFFF
+    csrs[0x4E0, 30] = csrs[0x4E0, 31] = 0
+    csrs[LOCAL + 5, 0x53] = 0x9B
     csrs.update(pci_reset(bios))
     c = board.cpu(0x109B20, {1: 0, 2: 0x543, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
                              8: 0xFFF0, 9: 0, 10: 0, 11: 0xFFFF0000, 12: 0,
@@ -209,6 +229,13 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
         if POOL_BASE <= e["pc"] < POOL_END:
             events.append(f'native {e["pc"]:08x} {e["next"]:08x}')
         for (key, index), value in e["csr"]:
+            if (key, index) == (LOCAL + 5, 0x23):
+                events.append(f'cr0 {e["pc"]:08x} {value:08x}')
+            if (key, index) in ((0x4E0, 30), (0x460, 30)):
+                field = "base" if key == 0x4E0 else "limit"
+                events.append(f'gdtr {e["pc"]:08x} {field} {value:08x}')
+            if key == 0x460 and 16 <= index <= 21:
+                events.append(f'segment {e["pc"]:08x} {index-16} {value:04x}')
             if key == PUBLISHED and index & 31 == 0:
                 events.append(f'publish {e["pc"]:08x} {index:08x}')
             if key == IO:
@@ -220,6 +247,8 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
                 events.append(f'pci-read {e["pc"]:08x} {address:08x} {value:08x}')
             if space == "cmos":
                 events.append(f'in {e["pc"]:08x} 0071 {address:02x} {value:02x}')
+            if space == "port":
+                events.append(f'in {e["pc"]:08x} {address:04x} {value:02x}')
             if space == GUEST:
                 atom = e["raw"][-1]
                 width = 1 << ((atom & 3) - 1)
