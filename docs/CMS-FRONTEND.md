@@ -828,8 +828,9 @@ executes generated native code, completes the first 38-record chipset
 table, links generated exits, switches into and out of protected mode,
 programs the PIT, walks a Super I/O table, handles a profiling check,
 checksums the top of the BIOS and enters the Phoenix E segment after POST `28`.
-It then services the BIOS DRAM probe, moves the CMS reservation and
-re-enters N `11add0` with new memory bounds.
+It then services the BIOS DRAM probe, moves the CMS reservation,
+re-enters N `11add0`, executes the SMBus retries in generated native
+code, and resumes again with the BIOS memory-probe bounds.
 The harness provides startup entry points and working RAM. Full
 hardware reset and Phoenix POST under the native CPU remain open.
 
@@ -1672,6 +1673,56 @@ byte `86` at N `b38c8`, the guest retries the OUT instruction at G
 `e076e`, proceeds to `e0770`, and reads M7101 byte `b5` at G `e01a3`.
 The PCI response matches the i386 machine. The comparison checks these
 events in order to distinguish successful retry from earlier visits.
+
+### SMBus retries and a second restart
+
+**Assumption affecting the trace.** The reset-interpreter fixture has
+always supplied bit 3 on low BIOS pages. After each warm restart,
+N `11cb50` and the host-bridge setup instead leave the bytes for
+`e0000..fffff` at `20`. Without bit 3, the compiler's check at
+N `ccdb8` fails on the first E-segment translation. At N `b38c8`
+both models verify the table pointer, prior flags and configuration
+word, then log `fixture rom-flags 00258c60 32 20 28` and reapply the
+permission to just these 32 pages. They still read the captured BIOS.
+The hardware cause of this discrepancy remains unresolved. All further
+native results depend on the fixture.
+
+**Controller.** Both QEMU machines use `vaio_pm_store` for ALi M7101
+ports `8040..8047`. The Python model implements the same byte protocol
+independently. The BIOS requests wire address `a1`, command `02`,
+protocol `20` three times. The absent SPD device returns status `10`.
+There are 512 status polls per attempt and a final read. The EEPROM
+at `ae/af` is a separate volatile device used later by the i386 machine.
+The unit test covers erased reads, write/readback and an invalid port.
+
+**Generated code.** After the first restart, publication uses
+`2a4000..eff000` exclusive. The old line validity map is discarded.
+The CMS publishes N `efd000` from N `e8410`. G `e055b` compares AL
+with `14` before LOOPNE. N `efd3e0` executes atoms `1357c014` and
+`17204101` in parallel, updating guest flags from AL and native flags
+from the 16-bit CX decrement. The generated branches at N `efd3e8`
+and `efd3f0` test the two sets of flags separately. This pair executes
+1,085 times during the retry sequence on the default profile.
+
+**New bounds.** The model starts local bank 6 slots `07` and `0f`
+at zero. These are provisional. A reset-ROM path at F `715d0..715e8`
+and F `717c8..717dc` loads the pair from N `420` and `424` and
+copies them to those slots. During the BIOS probe N `a3b20` checks
+them and N `a3d18..a3d20` programs `0` and `40000000`. The CMS
+restarts with a temporary `41000000` span including its own 16 MiB.
+Phoenix uses this span to probe memory geometry. The installed
+capacity remains 128 MiB.
+Bounds at N `256318` now read `29a000 eff000 4e4000 eff000`.
+The array at N `258b80` grows to `41000` bytes. At the next
+N `b38c8`, the CMS retries the guest access and advances to G
+`e0a58`, the first 32-bit pattern store of Phoenix's memory test.
+The differential run at this point stops before the store, at
+N `f63a0` with dynamic specification `0830c003`. Both runs include
+the ROM flags fixture twice. The default profile executes 47,166,928
+bundles with SHA-256
+`132528b743427249e88a11f88b1f8799dd7fcbe1c6ffd57621de8e968cb9e36d`.
+The lower initial frequency executes 47,166,363 with SHA-256
+`1047e3e71b53a60a26ff0533b9aee7ab25732bd771a2f8935b1b59605ebbae9b`.
 
 ### Configuration evidence required for reset
 

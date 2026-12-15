@@ -178,6 +178,8 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     for i in range(0x29, 0x2E):
         csrs[LOCAL + 5, i] = 0
     csrs[LOCAL + 5, 0x2F] = 0xFFFF0FF0
+    # Two provisional empty DRAM limits. N A3D18..20 programs them.
+    csrs[LOCAL + 6, 7] = csrs[LOCAL + 6, 15] = 0
     csrs[LOCAL + 6, 0x15] = 0x480  # Second idle DRAM channel.
     csrs[LOCAL + 5, 0xA2] = csrs[LOCAL + 4, 0x57] = 0
     csrs[0x560, 12] = 0x2A00 & 0xFFFFF5FF
@@ -426,26 +428,49 @@ def rotate_middle(c, data, path):
 
 def restart_arena(c):
     """Activate only the extent selected by ED640 from startup bounds."""
-    low, end = 0x25A000, OEM
+    first = c.pool_end == POOL_END
+    low, end = (0x25A000 if first else 0x29A000), OEM
     if (c.pc != 0xB4F30 or c.pending or c.read_reg(40) != low or c.read_reg(41) != end - low
-            or c.csrs.get((0x74B, 14)) != end or c.csrs.get((0x74B, 15)) != 0x259B80
+            or c.csrs.get((0x74B, 14)) != end or c.csrs.get((0x74B, 15)) != low - 0x480
             or c.mem.read(RAM, 0x256318, 16) != struct.pack("<4I", low, end, low, end)):
         raise Stop("restart-bounds")
-    old, keep = bytearray(end - low), []
-    for a, region in c.mem.banks[RAM]:
-        if a >= end or a + len(region) <= low:
-            keep.append((a, region))
-        elif low <= a and a + len(region) <= end:
-            old[a-low:a-low+len(region)] = region
-        else:
-            raise Stop("restart-overlap", a)
-    c.mem.banks[RAM] = keep + [(low, old)]
+    if first:
+        old, keep = bytearray(end - low), []
+        for a, region in c.mem.banks[RAM]:
+            if a >= end or a + len(region) <= low:
+                keep.append((a, region))
+            elif low <= a and a + len(region) <= end:
+                old[a-low:a-low+len(region)] = region
+            else:
+                raise Stop("restart-overlap", a)
+        c.mem.banks[RAM] = keep + [(low, old)]
+        c.mem.map(RAM, 0x259B80, bytes(0x480))
+    else:
+        c.mem.locate(RAM, low, end - low)
+    # Old lines cease to be executable when the underlying arena is cleared.
+    for key in [k for k in c.csrs if k[0] == PUBLISHED]:
+        del c.csrs[key]
+        c.dirty_csrs.pop(key, None)
+        c.saved[3].pop(key, None)
+    c.pool_base, c.pool_end = (0x2A4000 if first else 0x4E4000), end
+
+
+def seed_rom_permissions(c, events):
+    """Same explicit ROM-page fixture as at interpreter reset, on the new table."""
+    flags = c.csrs.get((LOCAL + 5, 0x5F))
+    if (flags != 0x258B80 or c.pending or c.csrs.get((LOCAL + 6, 0x39)) != 0x70000000
+            or c.mem.read(RAM, flags + 0xE0, 32) != b"\x20" * 32
+            or c.mem.read(GUEST, 0xE0000, 0x20000) != c.mem.read(GUEST, 0xFFFE0000, 0x20000)):
+        raise Stop("rom-profile")
+    data, idx = c.mem.locate(RAM, flags + 0xE0, 32)
+    data[idx:idx+32] = b"\x28" * 32
+    events.append("fixture rom-flags 00258c60 32 20 28")
 
 
 def clear_arena(c, path):
     """Fold the middle of the fixed four-store zero loop, as for rotate_middle."""
     from tm5 import WIDE
-    low, end = 0x25A000, OEM
+    low, end = (0x25A000 if c.pool_base == 0x2A4000 else 0x29A000), OEM
     code = c.mem.read(CODE, 0xB4F60, 48)
     if (hashlib.sha256(code).hexdigest() !=
             "86c2d6204c8a183354e7339ee3d20095718e1ef4b831fa984204a92a2b734850"
@@ -493,7 +518,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
         path.update(struct.pack(f"<{len(e['raw'])}I", *e["raw"]))
         if "rollback" in e:
             events.append(f'trap {e["pc"]:08x} {e["rollback"]:08x} {e["next"]:08x} {e["writes"][48]}')
-        if POOL_BASE <= e["pc"] < POOL_END:
+        if 0x2A4000 <= e["pc"] < OEM:
             events.append(f'native {e["pc"]:08x} {e["next"]:08x}')
         for (key, index), value in e["csr"]:
             if key == LOCAL + 6 and index in (0x47C, 0x4BC):
@@ -552,7 +577,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
     commits += clock.commits
     events.append(f"seed {clock.pc:08x} {c.pc:08x} {steps} {commits}")
     try:
-        limit = 40000000 - steps
+        limit = 60000000 - steps
         # 1c0070 is also an address in other overlays. Enter via the
         # specific call site, after the BIOS asks to empty both banks.
         c.run(end=(*until, 0xA57A8), budget=limit)
@@ -574,15 +599,21 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                     c.mem.banks[DRAM].clear()
                     del data
                     c.run(end=(*until, 0xED6A0), budget=limit - c.steps)
-                    if c.pc not in until:
+                    while c.pc == 0xED6A0 and c.pc not in until:
                         c.run(end=(*until, 0xB4F30), budget=limit - c.steps)
-                    if c.pc == 0xB4F30 and c.pc not in until:
+                        if c.pc in until:
+                            break
                         restart_arena(c)
                         c.run(end=(*until, 0xB4F60), budget=limit - c.steps)
-                        if c.pc not in until:
-                            if not trace and not any(0xB4F60 <= pc < 0xB4F90 for pc in until):
-                                clear_arena(c, path)
-                            c.run(end=until, budget=limit - c.steps)
+                        if c.pc in until:
+                            break
+                        if not trace and not any(0xB4F60 <= pc < 0xB4F90 for pc in until):
+                            clear_arena(c, path)
+                        c.run(end=(*until, 0xB38C8), budget=limit - c.steps)
+                        if c.pc in until:
+                            break
+                        seed_rom_permissions(c, events)
+                        c.run(end=(*until, 0xED6A0), budget=limit - c.steps)
     except Stop as exc:
         reason = exc.reason
     else:
@@ -604,7 +635,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                                c.csrs.get((LOCAL + 6, 0x92), 0), c.pcs[0x127FF8]],
                   host=c.mem.read(RAM, 0x221DF8, 8).hex(),
                   attributes=[c.csrs[LOCAL + 6, i] for i in (0x31, 0x39)],
-                  page_flags=c.mem.read(RAM, 0x27C080, 128).hex(),
+                  page_flags=c.mem.read(RAM, c.csrs[LOCAL + 5, 0x5F] + 0x80, 128).hex(),
                   ram=c.mem.read(RAM, 0x2537B1, 1).hex(),
                   pool=(c.mem.read(RAM, 0x25641C, 80) + c.mem.read(RAM, 0x303000, 52)
                         + c.mem.read(RAM, 0x303FF0, 16)).hex(),

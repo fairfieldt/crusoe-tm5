@@ -172,15 +172,23 @@ def run(qemu, scratch, evidence):
             # Transmeta-observe hardware record, CPUID 80860001h and 80860002h.
             # Both initial profiles converge before CMS rebuilds the table.
             tm = struct.pack("<8I", 0x543, 0x01040100, 867, 0x4e, 0, 0x04030009, 197, 0)
-            bounds = struct.pack("<4I", 0x25a000, 0xeff000, 0x2a4000, 0xeff000)
+            bounds = struct.pack("<4I", 0x29a000, 0xeff000, 0x4e4000, 0xeff000)
             if expected["cpuid_tm"] != tm.hex() or expected["arena"] != bounds.hex():
                 raise AssertionError(("warm restart", expected["cpuid_tm"], expected["arena"]))
             previous = -1
-            for event in ("out 001162d0 0090 31", "out 000b38c8 0090 86",
+            restart = ("out 001162d0 0090 31", "fixture rom-flags 00258c60 32 20 28",
+                       "out 000b38c8 0090 86")
+            for event in (*restart,
                           "fetch 0010b5b0 000e076e 1 00000066",
                           "fetch 0010b5b0 000e0770 1 00000066",
-                          "pci-read 000a48e8 800088b4 00000e00"):
+                          "pci-read 000a48e8 800088b4 00000e00",
+                          "out 0008f720 8043 a1", "out 0008f720 8047 02",
+                          "out 0008f720 8042 ff", "publish 000e8410 00efd000",
+                          "native 00efd3e0 00efd3e8", "out 0008f720 8040 10", *restart):
                 previous = events.index(event, previous + 1)
+            if (events.count("out 0008f720 8043 a1") != 3 or
+                    events.count("in 0008ecb0 8040 10") != 3 * 512 + 1):
+                raise AssertionError("SMBus retry trace")
             cmd = sony_cmd.copy()
             if profile:
                 cmd[2] += ",native-config=" + profile

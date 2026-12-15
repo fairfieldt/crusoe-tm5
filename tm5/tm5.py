@@ -31,8 +31,10 @@ WIDE = 0x1007
 PUBLISHED = 0x1008
 PCI = 0x1009
 ISA = 0x100A
+PM = 0x100C
+EEPROM = 0x100D
 OUT8 = (0x0D, 0x40, 0x41, 0x42, 0x43, 0x61, 0x70, 0x71, 0x80, 0xDA,
-        0xED, 0x370, 0x371, 0x3B8, 0x3D8, 0x4D0, 0x4D1)
+        0xED, 0x370, 0x371, 0x3B8, 0x3D8, 0x4D0, 0x4D1, *range(0x8040, 0x8048))
 POOL_PAGES = 64
 POOL_END = 0x304000
 POOL_BASE = POOL_END - 4096 * POOL_PAGES
@@ -191,6 +193,7 @@ class CPU:
     def __init__(self, memory, pc, regs=None, csrs=None, trace=None, *, sony=False):
         self.mem, self.pc = memory, pc
         self.sony = sony
+        self.pool_base, self.pool_end = POOL_BASE, POOL_END
         self.regs = dict(regs or {})
         self.csrs = dict(csrs or {})
         if any(not 0 <= r < 62 or not 0 <= v <= MASK for r, v in self.regs.items()):
@@ -262,15 +265,15 @@ class CPU:
         raw = ()
         try:
             if self.sony and (IRAM_BASE <= self.pc < IRAM_BASE + 0x2000
-                              or POOL_BASE <= self.pc < POOL_END):
+                              or self.pool_base <= self.pc < self.pool_end):
                 if self.pc & 7:
                     raise Stop("pc-alignment", self.pc)
-                if self.pc < POOL_BASE:
+                if self.pc < self.pool_base:
                     image = self.csrs.get(IRAM_IMAGE, 0)
                     if not 0 <= image < len(IRAM_IMAGES):
                         raise Stop("missing-overlay", image)
                     base, end = IRAM_IMAGES[image]
-                bank, i = ((PUBLISHED, self.pc) if self.pc >= POOL_BASE
+                bank, i = ((PUBLISHED, self.pc) if self.pc >= self.pool_base
                            else (IRAM, (self.pc - IRAM_BASE) >> 3))
                 words = []
                 for k in (i, i + (8 if bank == PUBLISHED else 1)):
@@ -324,7 +327,7 @@ class CPU:
         ops, reads = [], []
         new_flags = None
         dram_store = None
-        generated = self.sony and POOL_BASE <= self.pc < POOL_END
+        generated = self.sony and self.pool_base <= self.pc < self.pool_end
 
         def put(reg, value):
             if reg == 62:
@@ -683,13 +686,13 @@ class CPU:
                     raise Stop("guest-limit", d)
                 ops.append("guest-limit-i")
                 continue
-            if self.sony and op in (0x030, 0x038) and d in (13, 6, 31) and atom & 3 == 3:
+            if self.sony and op in (0x030, 0x038) and d in (13, 6, 29, 31) and atom & 3 == 3:
                 if self.read_reg(y) + int(op == 0x038) > self.read_reg(x):
                     raise Stop("guest-limit", d)
                 ops.append("check-limit")
                 continue
-            if self.sony and op == 0x073 and d == 31:
-                if signed(self.read_reg(x), 32) <= imm:
+            if self.sony and op in (0x063, 0x073) and d == 31:
+                if signed(self.read_reg(x), 32) < imm + int(op == 0x073):
                     raise Stop("signed-limit", d)
                 ops.append("check-signed-i")
                 continue
@@ -763,6 +766,8 @@ class CPU:
                     value |= self.read_reg(d) & ~65535
             elif self.sony and op == 0x1BA and b.literal is not None and slot == "alu0":
                 name, value = "oril", (self.read_reg(x) | b.literal) & 65535
+            elif self.sony and op == 0x1A2 and b.literal is not None and slot == "alu0":
+                name, value = "andil", self.read_reg(x) & b.literal & 65535
             elif self.sony and op == 0x1E2 and b.literal is not None and slot == "alu0":
                 name, value = "andil.c", self.read_reg(x) & b.literal & 65535
             elif self.sony and 0x008 <= op <= 0x00F:
@@ -981,7 +986,7 @@ class CPU:
                 if generated and d < 8:
                     value |= self.read_reg(d) & ~65535
             elif self.sony and (op in (0x104, 0x134) and atom & 3 == 1 or atom == 0x0C591C01
-                                or op == 0x135 and d == 62):
+                                or op == 0x135 and (d == 62 or generated)):
                 key = 0x460, 0
                 if key not in self.csrs:
                     raise Stop("unmodeled-csr", *key)
@@ -1178,7 +1183,7 @@ class CPU:
                 addr = self.read_reg(y)
                 if self.pending or not b.commit:
                     raise Stop("sync-pending")
-                if not POOL_BASE <= addr < POOL_END or addr & 31:
+                if not self.pool_base <= addr < self.pool_end or addr & 31:
                     raise Stop("code-line", addr)
                 for offset, pair in enumerate(struct.iter_unpack("<Q", self.mem.read(RAM, addr, 32))):
                     key = PUBLISHED, addr + offset * 8
@@ -1244,6 +1249,25 @@ class CPU:
                     if mode != 3:
                         csr_writes[ISA, 4 + channel] = (value16 if mode == 2 else value) or 65536
                     csr_writes[ISA, channel] = 2 if mode == 3 else 0
+                elif 0x8040 <= addr < 0x8048:
+                    # Match vaio_pm_store in the common QEMU VAIO machine.
+                    if addr == 0x8040:
+                        csr_writes[PM, 0x40] = 4
+                    elif addr == 0x8041 and value == 4:
+                        csr_writes[PM, 0x40] = 0x80
+                    elif addr == 0x8042:
+                        wire = self.csrs.get((PM, 0x43), 0)
+                        if wire & 0xFE == 0xAE and self.csrs.get((PM, 0x41)) == 0x20:
+                            index = self.csrs.get((PM, 0x47), 0)
+                            if wire & 1:
+                                csr_writes[PM, 0x44] = self.csrs.get((EEPROM, index), 0xFF)
+                            else:
+                                csr_writes[EEPROM, index] = self.csrs.get((PM, 0x44), 0)
+                            csr_writes[PM, 0x40] = 0x14
+                        else:
+                            csr_writes[PM, 0x40] = 0x10
+                    else:
+                        csr_writes[PM, addr & 255] = value
                 elif addr not in OUT8 and not (self.pc in (0x1162D0, 0xB38C8) and addr == 0x90):
                     raise Stop("unmodeled-port", addr)
                 csr_writes[IO, addr] = value
@@ -1261,6 +1285,9 @@ class CPU:
                     refresh = self.csrs.get((ISA, 3), 0) ^ 16
                     csr_writes[ISA, 3] = refresh
                     value = self.csrs.get((IO, addr), 0) & 3 | refresh | 32
+                    reads.append(("port", addr, value))
+                elif 0x8040 <= addr < 0x8048:
+                    value = self.csrs.get((PM, addr & 255), 0)
                     reads.append(("port", addr, value))
                 elif addr in (0x64, 0x8005) and (IO, addr) in self.csrs:
                     value = self.csrs[IO, addr]
@@ -1394,6 +1421,14 @@ class CPU:
                 pair = self.csrs[WIDE, x]
                 ops.append("clear64" if not pair else "st64")
                 stores[addr], stores[addr + 4] = pair & MASK, pair >> 32
+            elif (self.sony and op == 0x040 and x == 21 and atom & 3 == 3
+                  and self.pc in (0x127E20, 0x127E30, 0x127E40, 0x127E50)):
+                addr = self.read_reg(y)
+                if (not 0xC00 <= addr < 0x1000 or addr & 3
+                        or self.csrs.get((LOCAL + 5, addr & ~7)) != 0):
+                    raise Stop("translation-invalidate", addr)
+                put(d, 0)
+                ops.append("read-empty-translation")
             elif self.sony and op == 0x09C and d == 13 and x == 16 and atom & 3 == 3:
                 addr = self.read_reg(y)
                 if not 0xC00 <= addr < 0x1000 or addr & 7:
@@ -1444,6 +1479,12 @@ class CPU:
                 reads.append(("pci", address, value))
                 put(d, value)
                 ops.append("pci-data")
+            elif self.sony and self.pc == 0x127EC0 and atom == 0x0439C660:
+                # Miss in the fixture's empty translation structure.
+                if self.csrs.get((LOCAL + 6, 0x40)) != 2 or self.csrs.get((LOCAL + 6, 0x50)) != 0:
+                    raise Stop("translation-invalidate")
+                put(d, 0)
+                ops.append("read-empty-tag")
             elif self.sony and self.pc == 0xA2920 and atom == 0x043F8601:
                 # Local read with discarded result before host bridge dispatch.
                 ops.append("host-sync")

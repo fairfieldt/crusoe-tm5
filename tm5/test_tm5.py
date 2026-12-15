@@ -253,6 +253,38 @@ class TestTM5(unittest.TestCase):
             c.csrs[0x4E0, 49] = 0
             c.execute(op)
 
+    def test_smbus(self):
+        from tm5 import EEPROM
+        c = CPU(Memory(), 0, {0: 0xABCD1234}, sony=True)
+
+        def write(port, value):
+            c.regs.update({40: port, 41: value})
+            c.execute(decode((NOP, 0xAC4680A1)))
+            c.execute(decode((NOP, 0xA442A9A1)))
+
+        def read(port):
+            c.regs[40] = port
+            c.execute(decode((NOP, 0xA40012A1)))
+            self.assertEqual(c.regs[0] >> 8, 0xABCD12)
+            return c.regs[0] & 255
+
+        write(0x8040, 255)
+        self.assertEqual(read(0x8040), 4)
+        write(0x8041, 4)
+        self.assertEqual(read(0x8040), 0x80)
+        write(0x8041, 0x20)
+        write(0x8047, 2)
+        for address, status in ((0xA1, 0x10), (0xAF, 0x14), (0xAE, 0x14), (0xAF, 0x14)):
+            write(0x8043, address)
+            write(0x8044, 0xC7 if address == 0xAE else 0)
+            write(0x8042, 255)
+            self.assertEqual(read(0x8040), status)
+            if address == 0xAF:
+                self.assertEqual(read(0x8044), c.csrs.get((EEPROM, 2), 255))
+        self.assertEqual(c.csrs[EEPROM, 2], 0xC7)
+        with self.assertRaisesRegex(Stop, "unmodeled-port"):
+            write(0x8048, 1)
+
     def test_code_publication(self):
         from tm5 import PUBLISHED
         address = 0x302000
