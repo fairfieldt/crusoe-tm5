@@ -932,6 +932,46 @@ class TestTM5(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("VAIO_CMS_EVIDENCE"), "requires local Sony evidence")
 class TestSonyBoot(unittest.TestCase):
+    def test_rom_to_relocated_code(self):
+        from tm5 import LOCAL, IRAM_BASE
+        from tm5_boot import reset_path
+        from tm5_sony import NATIVE_CONFIG
+        bank = baseline(Path(os.environ["VAIO_CMS_EVIDENCE"]))[:0x80000]
+        for cfg, count, changes in ((NATIVE_CONFIG, 11252, 1),
+                                    ((0x40190188, 0x1D0000, 0x02180B5E), 11308, 13)):
+            for selector in (0, 1):
+                c = reset_path(bank, cfg, selector=selector)
+                self.assertEqual((c.pc, c.steps, c.commits), (0x506F0, count + 84 * (1 - selector), 4828))
+                self.assertEqual(c.csrs[LOCAL + 6, 0x47C], 0x100000)
+                self.assertEqual(c.pcs[0x03FF0550], changes)
+                self.assertEqual((c.pcs[0x03FF0840], c.pcs[0x03FF12A0]), (1739, 8))
+                self.assertEqual(tuple(c.csrs[LOCAL + 6, i] for i in (9, 0x53, 1, 0x59)),
+                                 (0x7000000, 0x7000000, 0x7100000, 0x8C))
+                self.assertEqual((c.pcs[0x03FFE000], c.pcs[IRAM_BASE], c.pcs[IRAM_BASE+16]), (1, 1, 1))
+                self.assertEqual(c.pcs[0x50070], 1607)
+                with self.assertRaisesRegex(Stop, "unmapped"):
+                    c.mem.read(CODE, 0x50010, 8)
+
+    def test_reset_faults(self):
+        from tm5 import LOCAL, RESET_TAG
+        from tm5_boot import reset_cpu
+        from tm5_sony import NATIVE_CONFIG
+        bank = baseline(Path(os.environ["VAIO_CMS_EVIDENCE"]))[:0x80000]
+        for offset, failure in ((0x71B2C, 0x03FF0958), (0x71B50, 0x03FF1430), (0x71C04, 0x03FF1880)):
+            raw = bytearray(bank)
+            raw[offset] ^= 1
+            c = reset_cpu(raw, NATIVE_CONFIG)
+            c.run((failure, 0x506F0))
+            self.assertEqual(c.pc, failure)
+            self.assertFalse(c.pcs[0x50010])
+        for key, stop, address in (((LOCAL + 6, 0x49C), "config-read", 0x03FF0100),
+                                   ((RESET_TAG, 0x2400), "reset-tag", 0x03FF12A0)):
+            c = reset_cpu(bank, NATIVE_CONFIG)
+            del c.csrs[key]
+            with self.assertRaisesRegex(Stop, stop):
+                c.run((0x506F0,))
+            self.assertEqual(c.pc, address)
+
     def test_aam(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
         for divisor in (2, 10, 16):

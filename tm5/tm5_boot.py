@@ -12,7 +12,8 @@ import sys
 
 from cms_flash_inspect import BOOT_START, NORMAL_START, envelope_at, reconstruct_recovery
 from cms_frontend import baseline, check, reset_checks
-from tm5 import CODE, LINK, RAM, ROM, CPU, Memory, Stop, trace_line
+from tm5 import (CODE, IRAM, LINK, LOCAL, RAM, RESET_MODE, RESET_TAG, ROM,
+                 CPU, Memory, Stop, trace_line)
 
 
 class Board:
@@ -51,6 +52,40 @@ class Board:
         mem.map(RAM, oem, self.flash[0x7BE00:0x7C600])
         mem.map(RAM, 0x8E000, self.cms)
         return CPU(mem, pc, regs, csrs, trace, sony=sony)
+
+
+def reset_cpu(flash, config, *, selector=0, trace=None):
+    """Early power-on hypothesis. No decoded code or preloaded RAM fragments."""
+    if len(config) != 3 or any(not 0 <= word <= 0xFFFFFFFF for word in config) or selector not in (0, 1):
+        raise ValueError("expected three 32-bit mode words and a one-bit selector")
+    bank = flash[:0x80000]
+    mem = Memory()
+    mem.map(ROM, 0xFFF80000, bank)
+    mem.map(CODE, 0x03FF0000, bank[0x70000:0x71B2C])
+    mem.map(CODE, 0x03FFE000, bank[0x7E000:0x7E010])
+    mem.map(RAM, 0x400, bytes(0x20))  # Cold resume record absent.
+    mem.map(RAM, 0x50000, bytes(0x7400))
+    mem.map(RAM, 0x66000, bytes(0x4000))
+    # Explicit empty tags, zero working registers, no pending transactions,
+    # and the same bridge/idle assumptions used by tm5_sony.reset_interpreter.
+    csrs = {RESET_MODE: 1, LINK: 0, (0x460, 1): 0, (0x460, 8): 0x400A,
+            (0x4E0, 59): 0, (0x4E0, 62): 0, (0x560, 54): 6,
+            (0x740, 0x7F8): selector, (LOCAL + 6, 0x3B): 0x092266A6,
+            (LOCAL + 6, 0x53): 0, (LOCAL + 6, 0x59): 0xBC}
+    csrs.update(((RESET_TAG, i), 0) for i in range(0x2000, 0x3000, 0x200))
+    csrs.update(((LOCAL + 6, a), v) for a, v in zip((0x45C, 0x47C, 0x49C), config))
+    return CPU(mem, 0x03FF0000, dict.fromkeys(range(63), 0), csrs, trace, sony=True)
+
+
+def reset_path(flash, config, *, selector=0, trace=None):
+    c = reset_cpu(flash, config, selector=selector, trace=trace)
+    c.run((0x506F0,), budget=20000)
+    check(not c.pending, "uncommitted reset fragment")
+    code = b"".join(struct.pack("<Q", c.csrs[IRAM, i]) for i in range(4))
+    check(code == flash[0x71B30:0x71B50], "reset overlay")
+    for src, end, dst in ((0x71B64, 0x71C04, 0x50000), (0x71CF8, 0x73614, 0x500A4)):
+        check(c.mem.read(RAM, dst, end - src) == flash[src:end], "reset relocation")
+    return c
 
 
 def compressor_case(message):
@@ -146,12 +181,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--trace", action="store_true", help="print each bundle to stderr")
+    parser.add_argument("--reset", action="store_true", help="run the early ROM path to N 506f0")
     args = parser.parse_args()
 
     def emit(name, line):
         print(trace_line({"probe": name, "event": json.loads(line)}), file=sys.stderr)
 
-    result = probes(Board(baseline(args.evidence)), emit if args.trace else None)
+    if args.reset:
+        flash = baseline(args.evidence)
+        result = {}
+        for name, config in (("high", (0x40190188, 0x000E0000, 0x04381AD6)),
+                             ("low", (0x40190188, 0x001D0000, 0x02180B5E))):
+            for selector in (0, 1):
+                label = f"{name}-{selector}"
+                c = reset_path(flash, config, selector=selector,
+                               trace=(lambda line: emit(label, line)) if args.trace else None)
+                result[label] = dict(c.report(), mode_words=[hex(v) for v in config],
+                                     final_mode=hex(c.csrs[LOCAL + 6, 0x47C]))
+    else:
+        result = probes(Board(baseline(args.evidence)), emit if args.trace else None)
     print(json.dumps(result, indent=2, sort_keys=True))
 
 

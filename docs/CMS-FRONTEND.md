@@ -145,7 +145,7 @@ with zeros. A matching sum alone cannot uniquely locate their starts.
 | F interval | Sum at end | Mapping and evidence |
 |---|---|---|
 | `70000–71b2c` | `d3d88a7e` | Early ROM code, direct branch coordinates around `03ff0000` and data literals `ffffxxxx` |
-| `71b30–71b50` | `bb551a76` | Short fragment with branch-like words, destination unconfirmed |
+| `71b30–71b50` | `bb551a76` | Four instruction-store pairs, indices `11000..11003`, observed at F `713f0` |
 | `71b64–71c04` | `200b07f2` | F `71630,71640,71650` name source, end and N `50000` |
 | `71cf8–73614` | `35677c96` | F `71ba4,71bb4,71bbc` name source, end and N `500a4` |
 | `73618–73a68` | `6781c666` | Source and end at F `72764,72784`, conditional path, destination uncertain |
@@ -157,6 +157,66 @@ The overlap suggests alternate or successive contents in this range. A single me
 image would lose that distinction. F `7e000` begins with `80fffc00`, whose low 23 bits
 shifted left three give `03ffe000`. A Transmeta copyright follows at F `7e024`. The word
 cannot establish the silicon reset PC by itself.
+
+### Executing the reset ROM through N 506f0
+
+Run `python3 -B dross/vaio/tm5_boot.py "$VAIO_CMS_EVIDENCE" --reset`.
+Add `--trace` for individual bundles on stderr. The standalone
+[probe](tm5_boot.py) starts with bank 0 and empty RAM. It never
+loads the decoded CMS or maps ROM fragments at their RAM destinations.
+This is a separate experiment from the QEMU disk test in section 8.
+There is no handoff from N `506f0` to the QEMU startup seeds.
+
+**Input assumptions.** Start at N `03ff0000`, clear working registers
+and the four-word resume marker at RAM `400`, use the two native word
+profiles from section 8 and run both values of selector `740/7f8`.
+The initial bridge, unoccupied tag slots, S54=6 and idle state are
+fixtures. A late CMS reading cannot verify the power-on values.
+The clock model advances through delay loops in four-bundle steps.
+
+**Observed execution under these assumptions.** F `70000..700b8`
+spills registers to local 5, including dword indices `100..111`.
+The sequence at F `700a8/700b8` transfers the link via r62. The
+inverse pattern is visible at F `71cb0..71ce8`. This is evidence
+against a universal discard-register interpretation. The model only
+permits that extra write on the exact early-ROM read-link atom.
+The OEM selector at F `700f0` picks `ffffe200`. The lookup at
+F `702e0` walks the nonlinear table described in section 8. F
+`70550` programs `047c[20:16]` at each step, changing the initial
+value 14 to 16 in one write, or 29 to 16 in thirteen. These are
+decimal field values. The ROM sums 1,739 dwords at F `70840`.
+Local 6 indices `09` and `53` both become `07000000` and index
+`01` becomes `07100000`. This independently supports the 112 MiB
+guest boundary used at the Phoenix RAM test.
+
+F `712a0` selects eight entries at `2000..2e00` in steps of
+`200` and reads back cell `4e0[60]`. The functional model requires
+an explicit value for each, currently zero. F `713f0` installs the
+32 bytes at F `71b30`. F `71660..71878` copies and sums 160 bytes
+from F `71b64`. F `71850` branches to N `03ffe000`.
+
+**Inferred overlay transition.** F `7e000` writes `cc` via both
+`74b[16]` and local `6[59]` while branching to its own address.
+The newly installed code contains two branches to `50010`. The
+second writes `8c` to the same cells. The hypothesis is that these
+branches first select the instruction store and then the RAM copy.
+The emulator requires the exact three destinations, both mode writes
+and identical transferred bytes. It fetches directly from the store
+and the newly populated RAM, including pending native stores before
+the first commit bit. N `50060..50070` then performs 1,607 iterations
+and copies F `71cf8..73614` to N `500a4..519c0` before entering
+N `506f0`. Both RAM fragments match bank 0 byte for byte at entry.
+
+| Initial profile | Selector 0 bundles | Selector 1 bundles | Commits | Final 047c |
+|---|---:|---:|---:|---|
+| High | 11,336 | 11,252 | 4,828 | `00100000` |
+| Low | 11,392 | 11,308 | 4,828 | `00100000` |
+
+Changing one bit of each checksum in private test buffers at F
+`71b2c`, `71b50` or `71c04` transfers control to F `70958`,
+`71430` or `71880` respectively. Missing native configuration or
+tag values stop before the attempted read. These checks constrain
+the ROM path without establishing exact hardware reset state.
 
 ### Handoff graph
 
@@ -309,7 +369,7 @@ four bytes against two on the other path. This independently supports the native
 | `r34` | Byte fetch cursor advanced by instruction length | Strong within the loop |
 | `r30,r36` | Selected dispatch page and prefix-adjusted working page | Strong within the loop |
 | `r47` | Native stack pointer, distinct from guest ESP | Strong from frame adjustments |
-| `r62,r63` | Discard destination and zero source, respectively | Consistent with native report and checksum leaf |
+| `r62,r63` | Usually a discarded result and a zero source in the recovered subset | See section 2 for the r62 link spill exception |
 
 These assignments are path-specific. For example `116220` is an initialization context,
 and `a6820` allocates a native frame. It would be unsafe to appropriate an apparently
@@ -2359,6 +2419,13 @@ MSR `80868003` at G `ef6a1` and the CMS waits for a LongRun request.
 The replay is diagnostic only. For the cross-engine comparison,
 `compare.py` stops both engines at 295 million bundles after POST 60,
 before QEMU's live IDE path diverges from the standalone model.
+Two parallel comparisons ran the 39 shared cases plus one profile
+each. Both matched in the full event stream and terminal state.
+
+| Profile | PC at 295,000,000 | Native path SHA-256 |
+|---|---|---|
+| High | `105dd8` | `5c3a3f9b0409c4e004b73552fe54be0125575b422c14d4dadd0b229af8916c15` |
+| Low | `105da0` | `c1f06593c0c260cdb345c62b4ef7a4f5d3e12c309ba007475a4d33dc05151fd5` |
 
 ### LongRun transition and OEM table read
 
@@ -2444,9 +2511,11 @@ branch in sector one. No instruction at G `7e02` was fetched in that run.
 | Tag TM | `7e02` | `VAIO INT13 PASS` | 85 | `f6bbec1d3c92b822aee11522f1a4b1a6de20316fc3f469ffe6c8864ae12ada5a` |
 | Tag XX | `7c2e` | `VAIO INT13 FAIL` | 87 | `43fd5b7debe1a4954ae418bbf13ab2d8c2079eb55f0251d293ef725934b0d2d2` |
 
-The [reproduction harness](tm5-qemu/boot_tm5.py) also checks the
+The [reproduction harness](tm5-qemu/boot_tm5.py) also checked the
 `publish` event at N `e8410` and execution at N `efd3e0` in the
-same run as each boot. It sets a limit of two billion bundles.
+same run as each boot. The two independent runs passed. The retained
+logs are `results/vaio-cms-software-20261213/tm5-native-20261215/tm5-{valid,bad}-live.trace`.
+The test sets a limit of two billion bundles.
 The disk guest fits in two sectors and terminates via an emulated
 debug device. This does not establish boot of Windows or a general OS.
 
