@@ -15,7 +15,7 @@ import re
 import struct
 
 from cms_frontend import baseline, check
-from tm5 import (CMOS, CODE, CPU, DRAM, GUEST, IO, IRAM, IRAM_BASE, IRAM_IMAGE, ISA, LINK,
+from tm5 import (CMOS, CODE, CPU, DRAM, FP, GUEST, IO, IRAM, IRAM_BASE, IRAM_IMAGE, ISA, LINK,
                  LOCAL, PCI, POOL_BASE, POOL_END,
                  POOL_PAGES, PUBLISHED, RAM, EventSink, Stop, trace_line)
 from tm5_boot import Board
@@ -50,7 +50,13 @@ def install(board, trace=None):
 def pci_reset(bios):
     """Only the observed selectors. Table values are applied by the guest."""
     pmu, isa = 0x80008800, 0x80003800
-    initial = {pmu + i: 0 for i in (0x80, 0xD1, 0xE0, 0xE1, 0xE2, 0xE3)}
+    # M7101 register set accessed through Phoenix's POST 0F table.
+    initial = {pmu + i: 0 for i in (
+        *range(0x40, 0x50), *range(0x51, 0x55), 0x63, 0x66, 0x67,
+        *range(0x6B, 0x74), *range(0x75, 0x7A), 0x7B, 0x7F, 0x80, 0x81,
+        0x84, 0xB1, 0xB3, 0xB4, 0xB7, 0xB8, 0xBB, 0xBF, 0xC0, 0xD1,
+        0xE0, 0xE1, 0xE2, 0xE3, 0xF0)}
+    initial.update({0x80008004: 0, 0x80008050: 3})  # M5229 command and channel control.
     handlers = {(0x6E66, 0x6E69): pmu, (0x606D, 0x6073): isa}
     for read, write, index, _, _ in struct.iter_unpack("<HHBBB", bios[0x7500F:0x75119]):
         check((read, write) in handlers, "unknown Phoenix PCI handler")
@@ -68,6 +74,7 @@ def pci_reset(bios):
         pos += 4 if kind == 1 else 9
     check(pos == 0x7378C, "ISA table end")
     initial[pmu + 0xB5] = 0x0E  # Same as vaio_pmu_reset in the shared QEMU header.
+    initial[pmu + 0x41] = 0x40
     return {(PCI, key): value for key, value in initial.items()}
 
 
@@ -134,7 +141,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     csrs[CMOS, 0x0C] = 0
     csrs[CMOS, 0x0D] = 0x80  # MC146818 valid RAM and time bit.
     csrs[CMOS, 0x0E] = csrs[CMOS, 0x0F] = 0
-    csrs[IO, 0x8005] = 0  # PM1 control high byte in the QEMU VAIO PM model.
+    csrs[FP, 1], csrs[FP, 2] = 0x37F, 0
     # B3ED0..B40B0 initialize ES, CS, SS, DS, FS, GS, GDTR and IDTR.
     for i in range(16, 22):
         csrs[0x460, i] = 0xF000 if i == 17 else 0
@@ -194,6 +201,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0, bytes(0x80))
     c.mem.map(RAM, 0xFFC, bytes(4))  # F13E0 when the list at 256418 is empty.
     c.mem.map(RAM, 0x1CA360, bytes(0x2000))
+    c.mem.map(RAM, 0x1C9504, bytes(20))
     c.mem.map(RAM, 0x1AA830, bytes(0x1B0D70 - 0x1AA830))
     c.mem.map(RAM, 0x1CC360, bytes(0x20A614 - 0x1CC360))
     c.mem.map(RAM, 0x222104, bytes(0x40))
@@ -355,6 +363,12 @@ def setup_longrun(c, trace=None):
     clock.csrs.update((k, v) for k, v in c.csrs.items() if k[0] == IRAM)
     clock.run((0x1258C0,))
     check(not clock.pending, "LongRun pending stores")
+    # Post-calibration fixture from N 125350, N 1253C0. Count 45 is
+    # inferred from CPUID(80860007).EDX. All other rows remain empty.
+    data, off = c.mem.locate(RAM, 0x210110, 4)
+    struct.pack_into("<I", data, off, c.mem.read(RAM, 0x2225EC, 1)[0] & 31)
+    data, off = c.mem.locate(RAM, 0x219B54 + 2 * 16, 2)
+    struct.pack_into("<H", data, off, 45)
     # N1257D8 builds a pending clock word on its stack. The unexecuted
     # transition may change this value. A captured 04bc takes precedence.
     c.csrs.setdefault((LOCAL + 6, 0x4BC), int.from_bytes(c.mem.read(RAM, 0x1CC320, 4), "little"))

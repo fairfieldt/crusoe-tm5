@@ -1978,8 +1978,72 @@ The path SHA-256 up to that boundary is
 The low profile takes 133,734,346 bundles and 65,587,320 commits.
 Its path SHA-256 is
 `f0adb0b710c52265354e62d730b28348851329a020b2914127ef62c1aea531df`.
-This establishes firmware execution through POST 0F in the seeded run.
-The native target has yet to boot a disk.
+### LongRun power query, x87 and interrupt vectors
+
+**Measured in the seeded run.** Phoenix reads IDE command 00 at
+00:10.0+04 and changes +50 from 03 to 02. The M7101 model covers the
+additional registers accessed through this point, with status bytes
+42, 43, 48–4b, 4d and 51–53 cleared by writing ones. POST advances
+through `10 14 1a 1c 22 c8 32`. Port 64 command AA queues self-test
+result 55. The i8042 status changes from 18 to 1d and then to 1c after
+the data read. Phoenix writes controller mode 55. In QEMU the two
+i8259 PICs and i8257 DMA controllers receive the actual ISA writes.
+The parent INTR line is sampled but delivery to TM5 is unimplemented.
+
+G `741ff` executes CPUID with EAX = `80860001`. The CMS caller at
+N `a68f0` also refreshes leaf `80860007` through N `124380` when
+OEM+578 bit 0 is set. N `20a658` selects an operating point at
+`222260 + d0*i`. At 867 MHz this supplies 1300 mV, 100 percent and
+index 16 decimal. The call at N `124530` passes r41 = 1 to N
+`122b20`. G `74221..7423b` uses the LongRun MSR `80868010`,
+including the read through N `a7940` and N `1241c0`.
+
+**Calibration inputs are inferred.** N `125350` supplies the low
+five bits at N `2225ec`, yielding 11 at N `210110`. N `1253c0`
+copies 32 halfwords to N `219b54`. The routine at N
+`178260..178330` appears to accumulate changes in native
+`04bc[31:23]` modulo 512. We have no measured reset-time series.
+The model seeds only row 16 with count 45. The other rows are
+zero-filled and give no calibrated power estimate. The separate
+captured high-profile CPUID leaf reports EDX = `5675` hex.
+
+The recovered routine saves the control word and status at
+N `1cc5a0/4`, loads control `0340` from N `1a0c9c`, multiplies 11
+by 100 from the table at N `183ab0`, converts both integer inputs
+to extended precision and evaluates the equivalent of
+`round(3000000000 × count / (1100 × 5544.96))`. N `17faf0` supplies
+the first factor when r41 = 1. N `17fb00` instead holds 30000000.
+N `17fb10` supplies the denominator constant. The emulators use
+the actual extended-precision payloads, Python integer arithmetic
+and QEMU SoftFloat. The test executes N `122b20` on counts 44, 45
+and 46, producing 21641, 22133 and 22625 decimal. Agreement on
+the middle point constrains that count under these model inputs.
+It cannot validate the physical calibration mechanism.
+
+POST `67 69 6b 3c` brackets controller commands B1, BE/8C, FF and
+B2, and accesses at 8003 and 8021. G `f2c9e` executes `DB E3`
+(FNINIT). N `10b770` saves the status at `1c950c`. Table entry
+`[1a0188 + 3e3] = 1d` selects the handler at N `10efd0` through
+`[1a0a44 + 8*1d + 4]`. N `10b9e8` and `10f038` set then clear
+bit 0 of `047c`. The path through N `9a910`, `9ea10`, `a0990`
+and `99a28` leaves control `037f`, status zero and r23's low byte
+FF. The x87 subset is limited to the exercised reset and power
+calculation paths.
+
+After POST 3D, G `f5867` uses BSF. The helpers at N `972b0` and
+`97300` select the least or most significant set bit and update
+ZF via atom `4ac03af3`. After POST 42, the guest initializes 120
+interrupt vectors at G `00000..001df`, using two stores per vector.
+POST 46 precedes the checksum at G `74d2f`, including ADC AH,0
+in generated code. POST `45 47 49` follows. The PCI helper at
+G `fa342` uses SHRD through N `faef8..faf50`. These observations
+cover a seeded run. The native target has yet to boot a disk.
+
+At the first PCI read for 00:09.0+48 (G `fa32c`, N `a48e8`), the
+high profile has executed 136,523,308 bundles with 66,517,452 commits,
+path SHA-256 `cd081e4c14de5287086b153e056a56af48ab0d3562b3455cb8595496c881c830`.
+The low profile takes 136,522,541 bundles with 66,516,685 commits,
+path SHA-256 `52033943f215d98d47bf723a977c036e4c1e86e32976a927c84f2ef8e69f5f6b`.
 
 ### Configuration evidence required for reset
 
@@ -2066,7 +2130,7 @@ Only the x86 machine currently reaches the later devices.
 | QEMU executable | CPU and firmware path | Evidence |
 |---|---|---|
 | `qemu-system-i386` | Upstream x86 TCG, 512 KiB Phoenix system ROM, PC devices with VAIO configuration | POST, SMI, VGA ROM, BIOS disk service, guest code in two distinct sectors |
-| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, shadow RAM, EC, RTC and POST 0F. See section 8 |
+| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, shadow RAM, EC, RTC, x87 initialization and POST 49. See section 8 |
 
 No handoff joins these executions. Feeding upstream x86 instructions to
 TCG skips the processor's private CMS translation step. Booting this way

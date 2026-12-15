@@ -281,6 +281,24 @@ class TestTM5(unittest.TestCase):
         self.assertEqual(read(0x64), 0x18)
         with self.assertRaisesRegex(Stop, "kbd-command"):
             write(0x64, 0x00)
+        write(0x64, 0xAA)
+        self.assertEqual(read(0x64), 0x1D)
+        self.assertEqual(read(0x60), 0x55)
+        self.assertEqual(read(0x64), 0x1C)
+        write(0x64, 0x60)
+        write(0x60, 0x55)
+        write(0x64, 0xB1)
+        write(0x64, 0xBE)
+        write(0x60, 0x8C)
+        write(0x64, 0xFF)
+        self.assertEqual(read(0x64), 0x1C)
+        self.assertEqual(read(0x60), 0x55)
+        write(0x64, 0xB2)
+        write(0x60, 0xFF)
+        for value in (0xFA, 0xAA):
+            self.assertEqual(read(0x64), 0x1D)
+            self.assertEqual(read(0x60), value)
+        self.assertEqual(read(0x64), 0x1C)
 
     def test_smbus(self):
         from tm5 import EEPROM
@@ -581,6 +599,32 @@ class TestTM5(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("VAIO_CMS_EVIDENCE"), "requires local Sony evidence")
 class TestSonyBoot(unittest.TestCase):
+    def test_longrun_power_and_fninit(self):
+        from tm5 import FP, LOCAL
+        from tm5_sony import image, install, reset_interpreter, setup_longrun
+        raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        board = Board(raw[:0x180000])
+        c = reset_interpreter(board, raw[0x180000:], install(board))
+        setup_longrun(c)
+        data, off = c.mem.locate(RAM, 0x219B54 + 2 * 16, 2)
+        self.assertEqual(struct.unpack_from("<H", data, off)[0], 45)
+        for count, expected in ((44, 21641), (45, 0x5675), (46, 22625)):
+            struct.pack_into("<H", data, off, count)
+            c.pc = 0x122B20
+            c.regs.update({40: 16, 41: 1})
+            c.csrs[LINK] = 0x71000
+            c.run((0x71000,))
+            self.assertEqual(c.regs[40], expected)
+            self.assertEqual((c.csrs[FP, 1], c.csrs[FP, 2]), (0x37F, 0))
+        c.pc = 0x10B770
+        c.regs.update(dict.fromkeys(range(48), 0))
+        c.regs.update({40: 0x3E3, 41: 3, 42: 3, 47: 0x1CC360, 17: 0x257BB4})
+        c.csrs.update({LINK: 0x71000, (LOCAL + 5, 0x22): 0, (LOCAL + 5, 0x52): 0x93})
+        c.run((0x71000,))
+        self.assertEqual(c.regs[23] & 255, 255)
+        self.assertEqual((c.csrs[FP, 1], c.csrs[FP, 2]), (0x37F, 0))
+        self.assertEqual(c.csrs[LOCAL + 6, 0x47C] & 1, 0)
+
     def test_decompressed_module_math(self):
         from tm5 import LOCAL, IRAM
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
@@ -600,6 +644,20 @@ class TestSonyBoot(unittest.TestCase):
                 c.run((0x71000,), budget=40)
                 self.assertEqual(c.regs[36], ((high << count) | low >> (32 - count)) & MASK)
                 self.assertEqual(c.csrs[0x460, 0] & 1, high >> (32 - count) & 1)
+                c = board.cpu(0xFAEF8, {28: low, 27: high, 36: count},
+                              sony=True, csrs={LINK: 0x71000, (0x460, 0): 2,
+                                               (IRAM, 128): int.from_bytes(board.cms[0x87BE0:0x87BE8], "little")})
+                c.run((0x71000,), budget=40)
+                self.assertEqual(c.regs[36], ((high << 32 | low) >> count) & MASK)
+                self.assertEqual(c.csrs[0x460, 0] & 1, low >> (count - 1) & 1)
+        for addr, index in ((0x972B0, 9), (0x97300, 14)):
+            for bits in (0, 0x5200):
+                c = board.cpu(addr, {40: bits, 41: 0}, sony=True,
+                              csrs={LINK: 0x71000, (0x460, 0): 0x203})
+                c.run((0x71000,), budget=120)
+                self.assertEqual(c.csrs[0x460, 0], 0x203 if bits else 0x243)
+                if bits:
+                    self.assertEqual(c.regs[40], index)
 
     def test_reset_interpreter(self):
         from tm5_sony import CONFIG, image, run

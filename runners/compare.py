@@ -245,7 +245,28 @@ def run(qemu, scratch, evidence):
                           "in 0008ea60 0071 0a 26", "in 0008ea60 0071 04 01",
                           "in 0008ea60 0071 00 48", "in 0008ea60 0071 02 15",
                           "in 0008ecb0 0080 ff",
-                          *("out 0008f720 0080 " + code for code in ("ce", "3a", "0b", "d1", "0f"))):
+                          *("out 0008f720 0080 " + code for code in ("ce", "3a", "0b", "d1", "0f")),
+                          "pci-read 000a48e8 80008004 00000000",
+                          "pci-write 000a4ad0 80008050 02",
+                          "out 0008f720 0080 10", "out 0008f720 0080 14",
+                          "out 0008f5d0 0064 aa", "out 0008f720 0080 1a",
+                          "out 0008f5d0 0008 00", "out 0008f5d0 00d6 c0",
+                          "out 0008f720 0080 1c", "out 0008f5d0 0020 11",
+                          "out 0008f5d0 00a0 11", "out 0008f5d0 00f1 00",
+                          "out 0008f720 0080 22", "in 0008ecb0 0064 1d",
+                          "in 0008ea60 0060 55", "out 0008f5d0 0064 60",
+                          "out 0008f5d0 0060 55", "out 0008f720 0080 c8",
+                          "out 0008f720 0080 32",
+                          *("fetch 0010b5b0 000" + pc + " 1 0000000f"
+                            for pc in ("741ff", "74221", "74233", "7423b")),
+                          "out 0008f720 0080 67", "out 0008f720 0080 69",
+                          "out 0008f5d0 0064 be", "out 0008f5d0 0060 8c",
+                          "out 0008f5d0 0064 ff", "in 0008ea60 0060 55",
+                          "out 0008f5d0 0064 b2",
+                          "out 0008f720 8003 00", "out 0008f720 8021 00",
+                          "out 0008f720 0080 6b", "out 0008f720 0080 3c",
+                          "fetch 0010b5b0 000f2c9e 1 000000db",
+                          *("out 0008f720 0080 " + code for code in ("3d", "42", "46", "45", "47", "49"))):
                 previous = events.index(event, previous + 1)
             if (events.count("fetch 0010b5b0 00070420 1 0000001e") != 4 or
                     events.count("fetch 0010b5b0 0001397c 1 000000c3") != 4):
