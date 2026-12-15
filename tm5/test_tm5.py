@@ -402,6 +402,29 @@ class TestTM5(unittest.TestCase):
                         flags = (flags & ~0x800) | (overflow << 11)
                     self.assertEqual((c.regs[2], c.csrs[0x460, 0]), (value, flags))
 
+    def test_carry_and_shift16(self):
+        for count in (0, 1, 2, 8, 16, 17, 18, 31, 32):
+            c = CPU(Memory(), 0, {0: 0x56788203, 1: count, 2: 0x12340000},
+                    {(0x460, 0): 0x8D7}, sony=True)
+            c.execute(decode(alu(rr(0x0B4, 2, 0, 1) & ~1)))
+            value, carry = 0x8203, 1
+            for _ in range((count & 31) % 17):
+                value, carry = ((value << 1) | carry) & 65535, value >> 15
+            self.assertEqual((c.regs[2], c.csrs[0x460, 0] & 1), (0x12340000 | value, carry))
+        for op in (0x094, 0x09C):
+            c = CPU(Memory(), 0, {0: 0x12340001, 1: 0}, {(0x460, 0): 0x8D7}, sony=True)
+            c.execute(decode(alu(rr(op, 0, 0, 1) & ~1)))
+            self.assertEqual((c.regs[0], c.csrs[0x460, 0]), (0x12340001, 0x8D7))
+
+    def test_remainder16(self):
+        for value, divisor in ((0, 1), (424, 76), (65535, 3), (0xF0F0, 251)):
+            c = CPU(Memory(), 0xEE570, {0: (value << 1) & 65535, 1: 0, 2: divisor},
+                    {(0x460, 0): value >> 15}, sony=True)
+            for i in range(16):
+                op = 0x0D6 if i < 15 else 0x0D2
+                c.execute(decode(alu(ri(op, 0, 0, 1), rr(0x068, 1, 1, 2) & ~1)))
+            self.assertEqual((c.regs[0], c.regs[1]), divmod(value, divisor))
+
     def test_code_publication(self):
         from tm5 import PUBLISHED
         address = 0x302000

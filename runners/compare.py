@@ -201,9 +201,20 @@ def run(qemu, scratch, evidence):
                           "fetch 0010b5b0 000158af 1 000000c3",
                           "guest-store 00105d30 000c0000 4 ffffffff",
                           "guest-store 00105d30 000efffc 4 ffffffff",
+                          "guest-store 00103040 00070420 1 0000001e",
                           "guest-store 00103040 000f2c30 1 00000093",
-                          "guest-store 00103040 000f87bc 1 00000000"):
+                          "guest-store 00103040 000f87bc 1 00000000",
+                          "native 00efd2d0 001c0850",
+                          "fetch 0010b5b0 00070420 1 0000001e",
+                          "fetch 0010b5b0 00070837 1 00000087",
+                          "fetch 0010b5b0 000706a0 1 000000ac",
+                          "native 00efda90 001789d8"):
                 previous = events.index(event, previous + 1)
+            decomp = bytes(int(e.split()[4], 16) for e in events
+                           if e.startswith("guest-store 00103040 ") and
+                           0x70420 <= int(e.split()[2], 16) < 0x70850)
+            if decomp != raw[0x1ffbc0:0x1ffff0]:
+                raise AssertionError("Phoenix decompressor relocation")
             copy = b"".join(int(e.split()[4], 16).to_bytes(4, "little") for e in events
                             if e.startswith("guest-store 00101bb0 "))
             if copy != raw[0x1f2c30:0x1f87c0]:
@@ -214,7 +225,7 @@ def run(qemu, scratch, evidence):
             cmd = sony_cmd.copy()
             if profile:
                 cmd[2] += ",native-config=" + profile
-            proc = subprocess.run(cmd, capture_output=True, timeout=60, text=True)
+            proc = subprocess.run(cmd, capture_output=True, timeout=120, text=True)
             actual = json.loads(proc.stdout) if proc.stdout else {}
             observed = proc.stderr.splitlines()
             if proc.returncode != 2 or observed != events or actual != expected:

@@ -243,6 +243,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
+    c.mem.map(RAM, 0x1bd070, bytes(0x4))
     c.mem.map(RAM, 0x24bee8, bytes(0x94))
     c.mem.map(RAM, 0x24bf80, bytes(0x290))
     c.mem.map(RAM, 0x257bac, bytes(0x8))
@@ -604,6 +605,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
             if space == "port":
                 events.append(f'in {e["pc"]:08x} {address:04x} {value:02x}')
             if space == "guest-store" and (e["pc"] != 0x105D30 or address & 4095 in (0, 4092)):
+                # A guest write from the wide register file emits two words.
                 width = 1 << ((e["raw"][-1] & 3) - 1)
                 events.append(f'guest-store {e["pc"]:08x} {address:08x} {width} {value:08x}')
             if space == GUEST:

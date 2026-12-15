@@ -1814,6 +1814,66 @@ the high profile records 71,791,742 bundles and path SHA-256
 The low profile records 71,790,975 bundles and
 `78dee8d179d02fef81fa2b9d930e7cacf2035d7db1e2d746eee4ac3f524f067f`.
 
+### Translated CALL, RET and the Phoenix module loader
+
+G `17dd5` reads the next module pointer and calls the one-byte RET at
+G `158af`. N `efd2d8..efd318` eventually implements the pointer
+test, AL mask, next-pointer read and call. The compiler sets r8 to
+the return IP `7dec`, writes it to `460[32]` and to the guest stack,
+then uses `89` to exit with a recorded source PC. The same exit
+later points directly to the translated RET at N `efd2a0`.
+An `88` branch reaches an in-page call target without the source-PC
+write. The model checks that a return IP has been supplied. Any
+additional hardware return-stack prediction remains unknown.
+
+The translated RET reads a word from SS:SP, adds two to SP, and
+stores the popped IP to `460[35]`. Its exit word is `08c00000`.
+**Inferred functional dispatch.** The model records the exit PC
+and reuses the installed software path at IRAM+`850`. That path
+reads the guest tag, checks the CS limit, compares the linear PC
+and jumps via the paired link on a hit. On a miss it reaches
+IRAM+`8b0`, the address configured in `460[37]`. Special
+registers 35 and 36 identify the guest IP and native code pointer
+when atom `4b8` publishes a tag. Keeping only the most recent
+global link incorrectly returns to the wrong caller when a
+different IP hits. The paired link restores the high-ROM module
+walk. The exact hardware implementation and timing are unknown.
+The profile trap also occurs with the generated-mode value
+`1ffd` in `5e0[55]`.
+
+**Observed.** G `17daa` consumes a Phoenix record with a next
+pointer at +0, header length at +9, compression byte at +10,
+destination at +11, and payload count at +19 (decimal offsets).
+The translated code at N `efd370` uses address additions of
+9, 11 and 26 bytes. The byte at +26 distinguishes the fragment
+path to G `17e97`. One record at G `fffffba5` specifies a
+`1b`-byte header, G `70420` destination and `430`-byte body.
+The test compares the copied body byte-for-byte with the ROM.
+The processor runs the copied x86 code via the CMS and enters
+G `70837` and `706a0`, as in the upstream i386 trace.
+
+**Model.** The decompressor builds working tables in DS
+`2000`. During compilation N `d3c08` tests two page attributes.
+For the observed unpaged data page with software flags `38`,
+the model supplies a valid tag with the masked bits `18` set.
+The complete translation tag encoding remains unknown.
+At N `efda90` generated code invokes N `1789d8` for REP STOSW.
+This routine duplicates AX into a word pair through local slots
+8 and 9, then uses wide register 16 and LSU `094` to write
+four words per aligned operation. The trace contains both dwords.
+LSU `054/05c` is restricted here to the aligned halfword path.
+The address and validity of guest pages are checked separately
+from native RAM. At N `ee570` and `ee6d0` the compiler uses
+16 rounds of paired `0d6/068` (last round `0d2/068`) to
+calculate a remainder within an allocator page. The standalone
+test compares the pairs with unsigned `divmod`.
+
+At the first generated G `705d3` ADD immediate to DI (N `ef5438`),
+the high profile has 76,643,128 bundles and path SHA-256
+`d7e95c7521d5cb50abf55456ba0fcad6dc2bd90dda07831811cb684e081547cb`.
+The low profile has 76,642,361 bundles and
+`cf825ec85d9363918ebe5c7ad745a42b90e24d14937cadd4842ff5c3d85224eb`.
+
 ### Configuration evidence required for reset
 
 The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)
