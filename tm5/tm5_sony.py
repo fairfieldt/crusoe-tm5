@@ -40,6 +40,7 @@ def reset_interpreter(board, bios, installer, trace=None):
     """Inputs from b36f8, b3d68..b3f78, plus reset and empty-cache assumptions."""
     csrs = {(0x460, 0): 2, (0x460, 17): 0xF000, (0x460, 25): 0xFFFF,
             (0x460, 33): 1, (0x460, 59): 0,
+            (LOCAL + 4, 0x49): 0, (LOCAL + 5, 0xE4): 0, (LOCAL + 4, 0x39): 0,
             (LOCAL + 5, 0x80): 0x17F6C4, (LOCAL + 5, 0x81): 13,
             (LOCAL + 5, 0xAE): 0, (LOCAL + 5, 0x23): 0x60000010,
             (LOCAL + 5, 0x24): 0, (LOCAL + 6, 2): 0, (0x5E0, 0): 0,
@@ -58,6 +59,7 @@ def reset_interpreter(board, bios, installer, trace=None):
                   csrs=csrs, trace=trace, sony=True)
     c.mem.map(GUEST, 0xFFF80000, bios)
     c.mem.map(GUEST, 0xE0000, bios[-0x20000:])
+    c.mem.map(RAM, 0, bytes(0x80))
     c.mem.map(RAM, 0x2229F8, bytes(4))
     c.mem.map(RAM, 0x1CA360, bytes(0x2000))
     c.mem.map(RAM, 0x222958, bytes(4))
@@ -68,14 +70,25 @@ def reset_interpreter(board, bios, installer, trace=None):
     c.mem.map(RAM, 0x4000, bytes(0x4000))
     c.mem.map(RAM, 0x10000, bytes(0x10000))
     c.mem.map(RAM, 0x222A28, bytes(4))
+    c.mem.map(RAM, 0x222A58, bytes(4))
+    c.mem.map(RAM, 0x242A9C, bytes(16))
+    c.mem.map(RAM, 0x221D3C, bytes(4))
+    c.mem.map(RAM, 0x1BD074, bytes(0x1C80C0 - 0x1BD074))
+    c.mem.map(RAM, 0x2100F0, bytes(4))
+    c.mem.map(RAM, 0x20A62C, bytes(4))
+    c.mem.map(RAM, 0x20A650, bytes(4))
+    c.mem.map(RAM, 0x20A660, bytes(4))
+    c.mem.map(RAM, 0x221C2C, bytes(4))
+    c.mem.map(RAM, 0x222250, bytes(4))
+    c.mem.map(RAM, 0x24BDE4, bytes(8 * 8))
     c.mem.map(RAM, 0x20A65C, bytes(4))
     c.mem.map(RAM, 0x222A98, bytes(0x20000))
-    c.mem.map(RAM, 0x243DE0, bytes(0x24BE24 - 0x243DE0))
+    c.mem.map(RAM, 0x243DE0, bytes(0x24BDE4 - 0x243DE0))
     c.mem.map(RAM, 0x24E240, bytes(65536))
     return c
 
 
-def run(flash, trace=None):
+def run(flash, trace=None, *, until=()):
     board = Board(flash[:0x180000])
     path = hashlib.sha256()
     events = []
@@ -100,7 +113,7 @@ def run(flash, trace=None):
                 if atom >> 20 & 0x1FF == 0x58:
                     original = c.regs[(atom >> 2) & 63]
                     width -= 4 - (original & 3)
-                else:
+                elif atom >> 20 & 0x1FF == 0x50:
                     width = min(width, 4 - (address & 3))
                 events.append(f'fetch {e["pc"]:08x} {address:08x} {width} {value:08x}')
 
@@ -108,11 +121,11 @@ def run(flash, trace=None):
     events.append(f"seed {installed.pc:08x} 00109b20 {installed.steps} {installed.commits}")
     c = reset_interpreter(board, flash[0x180000:], installed, record)
     try:
-        c.run(budget=50000 - installed.steps)
+        c.run(end=until, budget=50000 - installed.steps)
     except Stop as exc:
         reason = exc.reason
     else:
-        raise AssertionError("expected an explicit exit")
+        reason = "boundary"
     flags = c.flags
     bits = 0 if flags is None else (16 | int(flags.z) | (int(flags.s) << 1)
                                     | (int(flags.c) << 2) | (int(flags.o) << 3))
@@ -122,6 +135,8 @@ def run(flash, trace=None):
                   path=path.hexdigest(), pairs=1002, seeded=True, cs=c.csrs[0x460, 17],
                   eflags=c.csrs[0x460, 0], cr0=c.csrs[LOCAL + 5, 0x23],
                   ram=c.mem.read(RAM, 0x2537B1, 1).hex(),
+                  saved_flags=c.csrs.get((LOCAL + 5, 0x21)),
+                  records=(c.mem.read(RAM, 0x1BD078, 36) + c.mem.read(RAM, 0x1BD348, 296)).hex(),
                   saved=[c.csrs[LOCAL + 5, i] for i in range(8)])
     return events, result
 

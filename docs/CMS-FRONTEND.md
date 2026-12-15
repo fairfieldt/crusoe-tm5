@@ -12,7 +12,8 @@ A stable function for submitting arbitrary intermediate operations to the optimi
 boot fragments. The RV32I frontend runs a small guest on a reference backend and on native
 bundles. A separate QEMU target agrees with the interpreter on 40 cases, including
 the real CMS interpreting the Phoenix reset vector and the first 15 iterations
-of the CMOS checksum loop. **The Sony run has an explicit state seed between two
+of the CMOS checksum loop, then constructing the first two instruction records
+through the descriptor decoder. **The Sony run has an explicit state seed between two
 native entries. It has not cold-booted or reached a disk.** See section 8.
 
 The eventual RISC-V target is a **guest ISA implemented by CMS on a real Crusoe**. The QEMU
@@ -829,7 +830,8 @@ banks 0, 1, 2 and the system ROM in that order. It launches
 inflates the normal gzip member in C, and rejects a changed input. The test
 checks every reported BIOS read and port transaction, the SHA-256 over little-endian
 `pc, next_pc, raw words` for every successful bundle, the live register file,
-saved guest registers, flags, one profile byte, counts and termination reason.
+saved guest registers and flags, one profile byte, the first block and two
+instruction records, counts and termination reason.
 Use `--trace` on the first command for complete native JSON lines. Each `fetch`
 record has native PC, guest physical address, byte count and little-endian value.
 An unsupported operation returns status 2 from QEMU. The differential test requires
@@ -882,8 +884,7 @@ The configuration bytes sum to `0be6`, equal to the big-endian checksum at
 EAX is `d69f`, EDX is `05430000`, EBX is `685100b4` and EFLAGS is `83`,
 consistent with the BIOS instructions and the 15 observed input bytes.
 At `b6910`, CMS calls `d8d30` with r40 = 4, r41 = 100 and r42 = 15.
-This is a candidate translation-builder entry. At the first checkpoint both
-models stop at `d8d98`, after 15,251 bundles with trace SHA-256
+The first checkpoint at `d8d98` follows 15,251 bundles with trace SHA-256
 `c8dcf37ee2ed340a47957b3266661e1d1ea6c8355e5c4f76e73d0df00277446d`.
 
 **Model assumptions.** The Sony profile is experimental. It models alignment
@@ -895,3 +896,99 @@ of special state, ephemeral upper register bits and cache operations remains
 inferred. The models share these assumptions. Agreement catches implementation
 drift and enables repeatable tests, but cannot validate those assumptions against
 silicon. The generic `tm5-test` machine still rejects the Sony-specific forms.
+
+### The hot path invokes the second decoder
+
+**Observed in both models.** The call to `d8d30` consumes saved CS and IP.
+N `d8f90` calls `f3740`. With the count at `242aa0` zero the helper returns
+all ones. The compare at `d8f98` uses signed byte immediate `ff` extended to
+32 bits. Treating this as 255 would wrongly enter `1248b0`. The observed
+path goes through `d9080` to `d8aa0`. At `d8ad0` the guest PC is `f361b`.
+
+N `d8440` uses two end pointers at `19fa90` and `19fa94` to clear two
+areas via `b45d0 → b4f30`. The recovered 64-bit clear form is `09c`
+with d=28 and x=16. The first area spans `1bd348..1c80b8` (300 × 148 bytes),
+the second `1bd078..1bd348` (20 × 36 bytes). Subsequent allocations
+advance the pointers by exactly those strides. The native data space and
+the model's instruction-store alias at `1c0000` are separate.
+
+N `d8980 → dc3c0` starts a block. The hash lookup at `b24b0` uses
+`222a98 + 4 * ((IP >> 12) + linear_address & 7fff)`, with the sum masked
+before scaling. On this empty table it misses. N `dcbd0 → d99f0 → bca10`
+enters the second decoder. N `bcb08` reads a guest byte, then `bcb18` and
+`bcb20` multiply its value by 5 and by 8 respectively. Both opcodes below
+use the 16/16 table at `18415c` and the zero-index target at `17a310`,
+which leads through the local instruction store to `bcda8`. N `d9af0`
+reads the opcode again. N `d9668` fetches the immediate.
+
+| Field in a 148-byte record | N `1bd348` | N `1bd3dc` |
+|---|---|---|
+| Guest instruction | OR AL,80h | OUT 70h,AL |
+| +00 IP, +04 linear, +08 following IP | `361b f361b 361d` | `361d f361d 361f` |
+| +24 length | 2 | 2 |
+| +30 descriptor flags | `10000040` | `1040` |
+| +38 pointer = `18415c + 40 × opcode` | `18433c` | `18654c` |
+| +46 opcode byte | `0c` | `e6` |
+| +4c sign-extended immediate | `ffffff80` | `70` |
+| +7c, +84, +90 links | `1bd3dc 0 1bd3dc` | `0 1bd348 0` |
+
+The 36-byte record at `1bd078` begins with pointers to both instructions
+and holds `361b`, `f361b` at +0c, +10. Its +20 word is 2. At N `d87a0`
+the cumulative trace is 22,542 bundles, 12,889 commits, no pending stores,
+SHA-256 `e40a333d6eb084f2116debd27c1f167676bc6b9aa569ec64eda9e9040b04b40a`.
+The optimization decoder has **not** issued another port write. Its output
+is a pair of linked instruction descriptions, not yet executable code.
+
+**Inferred.** Comparisons `134/137/1b7`, logical tests `124/127/1a7` and
+their associated selects and branches use the x86 flag bank. The native
+`170/173/1f3` family can update independently in the same bundle. The
+interpreter has saved guest flags `83` to slot 21 before repurposing the
+live flags. This distinction matters to a future RV32 decoder. Retain
+the architectural snapshot across optimizer calls and treat the x86
+descriptor fields as inputs to study, not an established general-purpose IR.
+The model assumes zero-initialized working RAM for the two arrays, queue,
+stack, null-page speculative reads and the flags at local 4[39,49], 5[e4].
+Only the observed real-mode linear address, successful checking operations,
+and shift counts are covered. Other address modes require independent traces.
+
+### Configuration evidence required for reset
+
+The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)
+places mode-bit loading at power-on, before normal processor execution.
+The captured flash contains no identified copy of that separate 2 Kbit
+device. The code below reads native space 6, with no proof of a direct
+offset mapping to EEPROM, x86 physical memory, PCI configuration or MSRs.
+The addresses here are **native byte addresses**. All reads use LSU
+`040`, x = 6, width bits 3 (one aligned 32-bit word).
+
+| F bundle / atom | Atom | Address | Destination and use |
+|---|---|---|---|
+| `700e0 / 700ec` | `040ac6a7` | `045c` | r43, extract bits 17–19 and compare with 4 |
+| `70100 / 7010c` | `040d06b3` | `049c` | r52, fields below |
+| `702c0 / 702cc` | `040cc6a3` | `047c` | r51, conditional on OEM+5d0 bit 0, extract bits 16–20 |
+| `709d0 / 709d4` | `240c86b7` | `045c` | r50, repeated extraction of bits 17–19 |
+| `718b0 / 718b4` | `240c060b` | `045c` | r48, alternative control path |
+| `718b8 / 718bc` | `240a86a3` | `049c` | r42, alternative control path |
+
+In execution order after the initial spill, the first two reads bracket a
+ROM read of `ffffea00` (Sony value `fabbaabe`). The selected OEM base is
+`ffffe200` or `ffffbe00`. Both copies have `01 0f 00 00 00 00` at +5d0.
+The comparison at +5d2 combines bit 5 of `049c >> 9` with the low five
+bits of `049c >> 3`. The next three comparisons use two bits at shift 1,
+four at shift 19 and four at shift 23. Zero expected bytes skip these
+checks, so the image cannot determine the input values. The +57c table
+contains 32 pairs with first members counting down from 31 to 0, followed
+by `ff 00`. Inspect `047c` bits 16–20 against the first members. F `70330`
+also reads special bank `560`, index 54, and tests bit 5. This is a
+separate register class. The branches determine which later reads occur.
+
+**Capture contract.** Preserve source, machine, CMS version, CPUID
+`80860001`, reset type, phase, timestamp, address space, address, width,
+raw value and repetition number. Capture `045c,049c,047c` in that order,
+twice, and retain any differences. Preserve the special register separately
+if accessible. A resident reading is a later snapshot. It cannot establish
+reset values without evidence that the cells are unchanged. If the mode ROM
+is captured, retain two full reads in device order (128 × 16-bit words),
+explicit byte order, original data and separate SHA-256 digests. Agreement
+of reads is necessary for reproducibility. A mapping from that device
+to the three native cells remains to be demonstrated.
