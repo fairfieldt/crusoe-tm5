@@ -13,8 +13,13 @@ boot fragments. The RV32I frontend runs a small guest on a reference backend and
 bundles. A separate QEMU target agrees with the interpreter on 40 cases, including
 the real CMS interpreting the Phoenix reset vector and the first 15 iterations
 of the CMOS checksum loop, then constructing the first two instruction records
-through the descriptor decoder. **The Sony run has an explicit state seed between two
-native entries. It has not cold-booted or reached a disk.** See section 8.
+through the descriptor decoder. **The native TM5 run seeds startup state and
+has not cold-booted or reached a disk.** See section 8.
+
+**The separate upstream i386 machine boots a disk through the captured Phoenix
+BIOS.** Two test sectors and a deliberately damaged control exercise real
+firmware disk services. This provides an x86 reference trace for the native
+CMS model. See section 9 for the POST warnings and device approximations.
 
 The eventual RISC-V target is a **guest ISA implemented by CMS on a real Crusoe**. The QEMU
 target implements part of **Crusoe’s native VLIW ISA** and runs bundles on another computer.
@@ -757,7 +762,9 @@ adds `tm5-softmmu`, a QOM CPU and a `tm5-test` machine. Upstream is
 `84f07211cc5b4fc6a371559bf8a5de4fb068e648`, release archive SHA-256
 `6ee1d1a61f68212476b27108c26da5f449dc09b626d42f8279ba0dc2e08fa858`.
 The [build script](tm5-qemu/build.sh) checks the archive before extraction.
-It builds only `qemu-system-tm5` and runs [the differential suite](tm5-qemu/compare.py).
+It builds `qemu-system-tm5` and `qemu-system-i386`, runs
+[the differential suite](tm5-qemu/compare.py), and, with the evidence directory
+set, runs [both Phoenix boot tests](tm5-qemu/boot_sony.py).
 The release sources, build and temporary fixtures stay under `target/vaio-tm5-qemu`.
 
 ```sh
@@ -811,8 +818,8 @@ for the remaining opaque operations and devices.
 
 ## 8. Sony firmware and native x86 interpreter
 
-**Verified scope.** [tm5_sony.py](tm5_sony.py) and the QEMU machine
-`vaio-c1msx` execute the recovered native interpreter. Neither backend
+**Verified scope.** [tm5_sony.py](tm5_sony.py) and
+`qemu-system-tm5 -M vaio-c1msx` execute the recovered native interpreter. Neither backend
 decodes x86 opcodes in host code. The real CMS reads the captured BIOS bytes,
 selects handlers and executes native atoms, including atoms it constructs at
 runtime. This demonstrates the interpreter and some profiling. It does not yet
@@ -1089,3 +1096,105 @@ The default fixture uses bit 0 clear. Python tests both paths. With
 bit 0 set the initializer takes 53,020 bundles instead of 53,018,
 producing identical backup tables. Record this space-6 value separately
 if available. These observations do not establish its reset value.
+
+## 9. Booting the real Phoenix firmware with upstream x86
+
+The [patch](tm5-qemu/0001-native-tm5.patch) registers `vaio-c1msx` on two
+system targets. The executable selects the CPU. The machines share the
+captured CMOS configuration, BIOS reset bytes and visible memory boundary.
+Only the x86 machine currently reaches the later devices.
+
+| QEMU executable | CPU and firmware path | Evidence |
+|---|---|---|
+| `qemu-system-i386` | Upstream x86 TCG, 512 KiB Phoenix system ROM, PC devices with VAIO configuration | POST, SMI, VGA ROM, BIOS disk service, guest code in two distinct sectors |
+| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Native code processes the reset vector and builds intermediate records, as detailed in section 8 |
+
+No handoff joins these executions. Feeding upstream x86 instructions to
+TCG skips the processor's private CMS translation step. Booting this way
+answers whether the system firmware, memory map and peripheral models can
+cooperate. Run the same disk test on the TM5 path before claiming CMS boot.
+
+### Reproduction
+
+Run the section 7 build with an absolute `VAIO_CMS_EVIDENCE` path. To repeat
+the two disk tests without a rebuild, use
+
+```sh
+python3 -B dross/vaio/tm5-qemu/boot_sony.py \
+    target/vaio-tm5-qemu/qemu-11.1.0/build/qemu-system-i386 \
+    --evidence "$VAIO_CMS_EVIDENCE"
+```
+
+The test checks the captured `transmeta-system-rom-20261213.bin` against
+SHA-256 `c41bece0836ac298156e0a4451c681d8715af49c8ea1b2df027e83127c5078ce`.
+It uses QEMU's standard VGA ROM, SHA-256
+`e8fc9e55790dbe3cb31f019a3deb57206ba6c54f5e581adb2ab2677a9d391472`.
+PCI identification and resource assignments come from
+`results/vaio-c1msx-unattended-20261212/probe-1-xp/Pci.bin`,
+SHA-256 `6d167bd3b6ba0427151f33818ece5f09f2abf4ec7d0147b999adba16ae48db4a`,
+and the two CMOS captures in section 8. The 32 MiB raw disks are generated
+in the build tree, attached in snapshot mode and removed at exit. Neither
+the laptop's disk nor any Windows installation is part of this test.
+
+**Observed trace.** The harness waits for Phoenix's keyboard loop at
+G `eea83` and sends an ordinary F1 through the QEMU monitor. POST reports
+configuration warnings, including CMOS, floppy and IDE resource errors.
+This is an assisted boot. The harness never sets PC, patches guest RAM,
+replaces interrupt vectors or writes the firmware. It checks these events
+in order, plus the first 15 CMOS reads against the native run.
+
+| Event | Check |
+|---|---|
+| `fffffff0 → f361b → e0030` | CPU reset, CMOS loop, Transmeta bridge check |
+| `a8000 → c0003` | System management handler, then VGA option ROM |
+| `eb277 → eb283` | Phoenix prepares AH=02, AL=1, BX=7c00, CX=1, DX=80 and issues INT 13h |
+| DMA LBA 0, `eb287 → eb1cf → 7c00` | Signature check, firmware return, first-sector execution on drive 80h |
+| DMA LBA 1 | The guest asks the same BIOS service to read CHS 0/0/2 to address 7e00 |
+| Positive control | Tag `TM` dispatches to `7e02`, prints `VAIO INT13 PASS` and exits with host status 85 |
+| Negative control | Tag `XX` takes the error branch in the first sector, prints `VAIO INT13 FAIL` and exits with status 87. The trace must exclude `7e02` |
+
+### What the platform implements
+
+* **CPU.** The harness sets the Pentium III model's family, model, stepping
+  and vendor string to reproduce signature `543` and `GenuineTMx86`. It
+  disables the local APIC as on the capture. PIC IRQ1 then delivers the
+  keyboard event. Other feature bits, Transmeta leaves and MSRs remain
+  incomplete. TCG flushes address translations across SMI and RSM so the
+  same addresses can select SMRAM and the banked VGA aperture correctly.
+* **Host and memory.** A PC i440FX foundation supplies PAM and SMRAM. The
+  BIOS sees `1279:0395/0396/0397` at 00:00.0–2. A narrow geometry model
+  presents the first 4 KiB at the 32 and 128 MiB probe addresses during
+  function 1's byte-wide configuration cycle at `41h`. Phoenix derives the
+  128 MiB layout. The guest sees 112 MiB, reflecting the 16 MiB CMS
+  reservation. This is a behavioral model of those probes.
+* **RTC and EC.** The i386 RTC starts with captured configuration bytes
+  `10..7f`. On this machine `37h` is independent of the PS/2 century alias
+  at `32h`. Phoenix reads field `231h` using the descriptor at `f865f`.
+  The default alias yielded POST mode 4 and skipped the boot table.
+  Controller command `be 88` supplies an eight-byte blank version field.
+  Commands `8c` and `8e` after the same prefix consume one byte. Other
+  keyboard commands go to QEMU's i8042.
+* **Power management.** M7101 at 00:11.0 exposes configuration status and
+  enable pairs selected by the SMM table at `a5edc`. Port `b1` latches the
+  command, sets status `43h` bit 6 and requests SMI. Phoenix reads and clears
+  status in its own code. The model supplies a PM timer at `8008`, byte
+  transactions at `8040..8047` and a volatile, initially erased device
+  at SMBus address `57h`. The firmware itself initializes 16 bytes through
+  `eb297` and `eb61a`. Those bytes are a test fixture. The processor's
+  separate Microwire mode ROM remains uncaptured.
+* **Storage.** QEMU's legacy PIIX IDE engine and IRQ14/15 back the M5229
+  profile at 00:10.0. The model preserves the observed BAR4 assignment
+  `1401h` when the BIOS allocator clears it. This leaves the resource
+  warning unresolved. The ATA SMART autosave handler reads sector **count**
+  for subcommand `d2h`. Phoenix writes `f1h` there while sector number
+  is `ffh`. Checking sector number yielded ERR and no boot-sector read.
+* **Limits.** The `10b9:1533` ISA profile on the legacy southbridge and
+  standard VGA at slot 0c are sufficient for this disk test. Radeon M6,
+  USB, CardBus, real EC firmware, power transitions, suspend, migration,
+  hotplug and operating-system compatibility remain unverified. This
+  experiment demonstrates one cold start per QEMU process.
+
+For RISC-V work, compare the device-visible read order and data, CPU
+exceptions and checkpoint state at the same firmware instruction. An
+upstream x86 trace cannot validate native speculative rollback, private
+register values, the code cache or the optimizer's choice of schedules.
