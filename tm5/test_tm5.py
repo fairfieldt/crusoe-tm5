@@ -375,6 +375,84 @@ class TestTM5(unittest.TestCase):
             with self.assertRaisesRegex(Stop, "descriptor-selector"):
                 c.execute(decode(alu(NOP, 0x5109BFA3)))
 
+    def test_memory_probe_retry(self):
+        from tm5 import LOCAL, POOL_BASE, VAIO_TOM
+        addr = VAIO_TOM << 16
+        regs = {0: 1, 7: addr, 8: 0x566A, 10: 0, 11: 0x70D90, 26: addr + 4, 28: addr}
+        csrs = {(LOCAL + 6, 0x29): 0x08000000, (LOCAL + 5, 0x23): 0x10,
+                (LOCAL + 5, 0xA4): 0x40000, (0x4E0, 48): 0x40000, (0x460, 59): 0xEC1EA0,
+                (0x5E0, 55): 0x1FFD}
+        c = CPU(Memory(), POOL_BASE, regs, csrs, sony=True)
+        probe = decode((0x134F8003, 0x34400073))
+        with self.assertRaisesRegex(Stop, "memory-probe-context"):
+            c.execute(probe)
+        c.pc += 8
+        c.execute(probe)
+        self.assertEqual((c.pc, c.regs[48], c.csrs[0x4E0, 59]), (0x11A8A0, 30, POOL_BASE))
+        self.assertFalse(c.pending)
+        for p in (addr, addr + 4):
+            c.regs[28] = p
+            c.execute(decode((NOP, 0x20000000 | rr(0x44, 56, 0, 28))))
+            self.assertFalse(c.pending)
+            self.assertEqual(c.guest_data(p, 4), 0)
+        for p, size in ((addr, 1), (addr + 8, 4)):
+            with self.assertRaisesRegex(Stop, "guest-ram"):
+                c.guest_data(p, size)
+        c.csrs[LOCAL + 5, 0x23] |= 1 << 31
+        with self.assertRaisesRegex(Stop, "guest-paging"):
+            c.guest_data(addr, 4)
+
+    def test_word_and_dword_carry(self):
+        for bits, width in ((16, 2), (32, 3)):
+            mask = (1 << bits) - 1
+            sign = 1 << (bits - 1)
+            for a, b in ((0, 0), (mask, 1), (sign - 1, 0), (sign, mask), (0, mask)):
+                for carry in (0, 1):
+                    for sub, op in ((False, 0x10C), (True, 0x12C)):
+                        c = CPU(Memory(), 0xFE260, {3: 0xABCD0000, 27: b, 28: a},
+                                {(0x460, 0): 0x202 | carry}, sony=True)
+                        c.execute(decode(alu(NOP, rr(op, 3, 28, 27) & ~3 | width)))
+                        mult = -1 if sub else 1
+                        total = a + mult * (b + carry)
+                        value = total & mask
+                        signed = ((a ^ sign) - sign) + mult * ((b ^ sign) - sign + carry)
+                        flags = 0x202 | int(not 0 <= total <= mask)
+                        flags |= int((value & 255).bit_count() % 2 == 0) << 2
+                        flags |= int(not 0 <= (a & 15) + mult * ((b & 15) + carry) <= 15) << 4
+                        flags |= int(value == 0) << 6 | int(value >= sign) << 7
+                        flags |= int(not -sign <= signed < sign) << 11
+                        self.assertEqual(c.regs[3], value | (0xABCD0000 & ~mask))
+                        self.assertEqual(c.csrs[0x460, 0], flags)
+
+    def test_reverse_split_read(self):
+        from tm5 import LOCAL
+        for offset in range(4):
+            c = CPU(Memory(), 0x179358, {27: 0x104 + offset, 41: 0x100 + offset, 35: MASK},
+                    {(LOCAL + 6, 0x29): 0x08000000, (LOCAL + 5, 0x23): 0x10}, sony=True)
+            c.guest_words = {0x100: 0x03020100, 0x104: 0x07060504}
+            c.execute(decode((NOP, 0x20000000 | rr(0x58, 35, 48, 27))))
+            c.execute(decode((NOP, 0x20000000 | rr(0x50, 35, 48, 41))))
+            self.assertEqual(c.regs[35], int.from_bytes(bytes(range(offset, offset + 4)), "little"))
+
+    def test_fnstcw(self):
+        from tm5 import FP, LOCAL
+        c = CPU(Memory(), 0x10F0B0, {34: 0x467, 58: 0x67},
+                {(LOCAL + 6, 0x29): 0x08000000, (LOCAL + 5, 0x23): 0x10,
+                 (0x5E0, 0): 0x0830C001, (0x460, 27): 0x67, (FP, 1): 0x37F, LINK: 0x71000}, sony=True)
+        op = decode((0, 0x9C003A00, NOP, 0x0BCE0089))
+        with self.assertRaisesRegex(Stop, "guest-limit"):
+            c.execute(op)
+        self.assertFalse(c.pending)
+        c.csrs[0x460, 27] = 0x68
+        c.execute(op)
+        self.assertEqual(c.guest_data(0x467, 2), 0x37F)
+        self.assertFalse(c.guest_words)
+        self.assertIn(("guest-store", 0x467, 0x37F), c.last["reads"])
+        c.execute(decode(alu(NOP)))
+        self.assertEqual(c.guest_data(0x467, 2), 0x37F)
+        with self.assertRaisesRegex(Stop, "guest-uninitialized"):
+            c.guest_data(0x469, 1)
+
     def test_guest_geometry(self):
         from tm5 import LOCAL
         c = CPU(Memory(), 0, {46: 0, 36: 0xC3C3C3C3},
@@ -861,6 +939,26 @@ class TestSonyBoot(unittest.TestCase):
                 quotient, rem = divmod(hi << 16 | lo, divisor)
             self.assertEqual((c.regs[0], c.regs[2]), (0x12340000 | quotient, 0x56780000 | rem))
             self.assertEqual(c.csrs[0x460, 0], 0x246)
+
+    def test_div8_mul32(self):
+        board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
+        for ax, divisor in ((0, 1), (0x1234, 0x56), (0xFEFF, 0xFF), (0xFF00, 255), (0, 0)):
+            c = board.cpu(0x96BC0, {0: 0xABCD0000 | ax, 40: divisor}, sony=True,
+                          csrs={LINK: 0x71000, (0x460, 0): 0x807})
+            if ax >> 8 >= divisor:
+                with self.assertRaisesRegex(Stop, "guest-check|divide-range"):
+                    c.run((0x71000,), budget=32)
+                continue
+            c.run((0x71000,), budget=32)
+            q, rem = divmod(ax, divisor)
+            self.assertEqual(c.regs[0], 0xABCD0000 | rem << 8 | q)
+            self.assertEqual(c.csrs[0x460, 0], 0x807)
+        for a, b in ((17, 9), (MASK, MASK), (0x80000000, 2), (0, 1)):
+            c = board.cpu(0x97000, {0: a, 2: 0, 40: b}, sony=True,
+                          csrs={LINK: 0x71000, (0x460, 0): 0x246})
+            c.run((0x71000,), budget=32)
+            self.assertEqual((c.regs[2], c.regs[0]), divmod(a * b, 1 << 32))
+            self.assertEqual(c.csrs[0x460, 0], 0x246 | (0x801 if a * b > MASK else 0))
 
     def test_div32(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))

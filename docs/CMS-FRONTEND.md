@@ -15,10 +15,10 @@ and two Sony configurations. The captured CMS interprets and recompiles Phoenix,
 which unpacks four modules and begins executing the decompressed code. All
 four SHA-256s match the independent upstream i386 run. QEMU also runs
 the recovered CMS through Phoenix's SMI setup, VGA mode changes, the
-keyboard interrupt and POST 60. Section 8 separates these observations
+keyboard interrupt, POST 60 RAM test and IDE identification. Section 8 separates these observations
 from the earlier differential checkpoints.
 **The native TM5 run seeds startup state and
-has not cold-booted or reached a disk.** See section 8.
+has not cold-booted or executed a disk sector.** See section 8.
 
 **The separate upstream i386 machine boots a disk through the captured Phoenix
 BIOS.** Two test sectors and a deliberately damaged control exercise real
@@ -2229,9 +2229,11 @@ atom `06b08fe0` compares all 20 page bits against r32 shifted right
 12. Later the IRAM+`860` tag hit for G `a0769` carries `08fe0769`
 and selects the matching native return address. Comparing a linear
 address instead can reenter the previous translation. Generated
-`88` branches are modeled only for the short paired page-check
-sequences terminating in `81016a2e 66bxxxxx`. The miss semantics
-outside that form remain unknown.
+`88` and `89` branches require a nonzero `460[32]` and take the
+encoded target in observed blocks. `89` also updates `460[59]`.
+A previous theory that `88` independently tests a following
+`81016a2e 66bxxxxx` pair had an unreachable check in both models.
+Miss semantics remain unverified.
 
 ### Video, interrupt delivery and the extended memory test
 
@@ -2297,6 +2299,63 @@ The clean QEMU run reached N `105de8` at 400,000,000 bundles and
 147,348,297 commits, writing at G `014bb700`. The bundle path
 SHA-256 was `f153742605a0a82fe594f4240caefd910e9de0acc62f1c33f217caace2848a82`.
 This is an intermediate POST checkpoint for the warm fixture.
+
+### End of RAM, input devices and IDE
+
+**The first absent megabyte matters.** The code generated for G `76410`
+includes N `ec3cf8` atoms `134f8003 34400073` and N `ec3d10` atom
+`134f830f`. The optimized check compares each pattern register to
+itself. That assumes ordinary memory with store forwarding. Outside
+RAM, those comparisons would let the guest continue past the boundary.
+The emulator infers a retry via event 30, resuming the CMS dispatcher
+at N `11a8a0` with previous PC N `ec3cf0`. The handler at N `bc810`
+retries G `76410` through the CMS interpreter at N `10b5b0`.
+N `f63f0` writes 1 and 0 at G `07000000` and `07000004`. Both
+writes fall outside RAM, and N `f61e0` reads back zero. The JNE to
+G `76500` and then G `766e9` matches the independent i386 trace and
+all eight integer registers. This supports the retry's effect. It
+does not establish the precise hardware signal used by TM5800.
+
+POST advances through `62 64 66 68 6a 6c ca 70 72 4f cd 7d 7e`.
+G `75321` executes FNSTCW (`d9 3e 67 00`). N `10f0b0` atom
+`0bce0089` stores the two-byte control word `037f` to G `467`.
+The keyboard returns `fa ab 41` for F2, then acknowledges each byte
+of LED commands `ed 02 ed 00`. IRQ1 dispatch via N `10b580` and
+IRET via N `109b10` service the guest at G `f9957`. AUX reset
+`d4 ff` returns `fa aa 00`. The empty CardBus aperture covers four
+pages at G `d4000`. No card image is required.
+
+**IDE.** The TM5 machine connects the CMS port operations to QEMU's
+IDE controllers. A warm run with the 32 MiB test disk reached POST
+`90`, device diagnostic `90`, IDENTIFY DEVICE `ec`, 256 data reads
+from `1f0` and IRQ14/15 vectors `76/77` at G `eca8a`. Both the native
+and upstream i386 runs recorded 257,496 zero reads at `177` while
+probing the empty secondary channel. The native trace includes
+RCR AL,1 at G `77252`, multiply at N `97028`, byte DIV at N `96bc0`
+and CMPSB at G `78533`. POST continues through `8b 95 92 b6 98`.
+
+The order of split accesses affects BIOS callbacks. N `179350`
+and `179360` read the high fragment before the low one, yielding
+`41010036` at G `27700` from G `fcf8a`. G `79063` builds a
+16-byte IDE record from G `7abbe`. N `1795d0` and `1795e0`
+place dwords `9e3e0100 241870d9` at G `fb338`. N `f88d0` and
+`f8900` read the resulting far pointer at G `fb33a` as
+`70d9:9e3e`, resolving to G `7abce` (`b0 00 ea c8 1e d9 70`).
+This agrees with the i386 run. Discarding the earlier high fragment
+had caused a jump to `70d9:0000`.
+
+A continuous warm run reached ATA command `91` and N `fe260`
+before the ADC addition, at 1,119,047,904 bundles, 224,337,218
+commits and path SHA-256
+`92161d76be69da7e1a895b8fcf6b2200eeda780d31fe12d49d405c344b3c65ef`.
+A separate development replay, with IDE and interrupt state
+reinitialized, observed commands `c6 b0 b0 ef ef` and POST
+`93 9c c7 9e a0 a2 cf a4 c2 ba`. The shared IDE patch decodes
+SMART autosave from the sector count register. The BIOS then reads
+MSR `80868003` at G `ef6a1` and the CMS waits for a LongRun request.
+The replay is diagnostic only. For the cross-engine comparison,
+`compare.py` stops both engines at 295 million bundles after POST 60,
+before QEMU's live IDE path diverges from the standalone model.
 
 ### Configuration evidence required for reset
 
@@ -2384,7 +2443,7 @@ Only the x86 machine currently completes the disk test.
 | QEMU executable | CPU and firmware path | Evidence |
 |---|---|---|
 | `qemu-system-i386` | Upstream x86 TCG, 512 KiB Phoenix system ROM, PC devices with VAIO configuration | POST, SMI, VGA ROM, BIOS disk service, guest code in two distinct sectors |
-| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, SMI handling, VGA mode 111h, IRQ1 and POST 60 RAM test. See section 8 |
+| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, SMI handling, VGA mode 111h, IRQ1, RAM test and IDE identification. See section 8 |
 
 No handoff joins these executions. Feeding upstream x86 instructions to
 TCG skips the processor's private CMS translation step. Booting this way

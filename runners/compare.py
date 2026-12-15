@@ -173,12 +173,17 @@ def run(qemu, scratch, evidence):
         with drive.open("wb") as output:
             output.write(disk(True))
             output.truncate(32 << 20)
-        sony_cmd = [qemu, "-M", "vaio-c1msx", "-accel", "tcg", "-nodefaults",
+        # Compare both models immediately after Phoenix POST 60. Further
+        # device tests use QEMU's real IDE/PIC path and boot_sony.py.
+        budget = 295_000_000
+        sony_cmd = [qemu, "-M", f"vaio-c1msx,bundle-limit={budget}", "-accel", "tcg", "-nodefaults",
                     "-nographic", "-L", str(bios_dir), "-bios", str(binary),
                     "-drive", f"file={drive},format=raw,if=ide,index=0,snapshot=on"]
         for profile in ("", "40190188:001d0000:02180b5e:002d0d6b:12345678:9abcdef0"):
             config = native_config(profile) if profile else NATIVE_CONFIG
-            events, expected = sony(raw, config=config, vga_rom=vga_rom)
+            events, expected = sony(raw, config=config, vga_rom=vga_rom, budget=budget)
+            if expected["stop"] != "budget" or expected["bundles"] != budget:
+                raise AssertionError(("premature stop", expected["stop"], hex(expected["pc"])))
             # Transmeta-observe hardware record, CPUID 80860001h and 80860002h.
             # Both initial profiles converge before CMS rebuilds the table.
             tm = struct.pack("<8I", 0x543, 0x01040100, 867, 0x4e, 0, 0x04030009, 197, 0)
@@ -379,8 +384,6 @@ def run(qemu, scratch, evidence):
                          for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k)}
                 raise AssertionError((cmd[2], proc.returncode, mismatch,
                                       observed[mismatch:mismatch + 3], events[mismatch:mismatch + 3], diffs))
-            if not profile:
-                print(*events, sep="\n")
             print(f'{cmd[2]} {expected["bundles"]} bundles {expected["stop"]} '
                   f'pc={expected["pc"]:#x} path={expected["path"]}')
             passed.append(cmd[2])

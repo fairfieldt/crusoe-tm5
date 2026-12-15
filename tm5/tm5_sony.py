@@ -54,8 +54,8 @@ def pci_reset(bios):
     initial = {pmu + i: 0 for i in (
         *range(0x40, 0x55), 0x63, 0x66, 0x67,
         *range(0x6B, 0x74), *range(0x75, 0x7A), 0x7B, 0x7F, 0x80, 0x81,
-        0x84, 0x99, 0xB1, 0xB3, 0xB4, 0xB7, 0xB8, 0xBB, 0xBF, 0xC0, 0xD1,
-        0xE0, 0xE1, 0xE2, 0xE3, 0xF0)}
+        0x84, *range(0x98, 0x9C), 0xB1, 0xB3, 0xB4, 0xB7, 0xB8, 0xBB, 0xBF, 0xC0, 0xD1,
+        0xC2, 0xC4, 0xE0, 0xE1, 0xE2, 0xE3, 0xF0)}
     # Configuration headers matching the i386 fixture. CMS supplies host
     # bridge functions 0..2 itself. External IDSELs without a responder
     # return all ones during enumeration.
@@ -173,6 +173,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     csrs[0x4E0, 30] = csrs[0x4E0, 31] = 0
     # N 99450..99480 LIDT writes the real-mode interrupt table pair.
     csrs[LOCAL + 5, 0x44] = 0
+    csrs[LOCAL + 5, 0xE2] = 0  # Cleared by N A22F0 and B44F8.
     csrs[LOCAL + 5, 0x45] = 0xFFFF
     csrs[LOCAL + 5, 0x53] = 0x9B
     # N B3ED0..B4010. r7 = 0x93 - 17.
@@ -291,7 +292,8 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x219bc8, bytes(0x4))
     c.mem.map(RAM, 0x24bf7c, bytes(0x4))
     c.mem.map(RAM, 0x258b80, bytes(0x1000))
-    c.mem.map(RAM, 0x221c8c, bytes(0x4))
+    # Include the reset LongRun table selector for RDMSR 80868018.
+    c.mem.map(RAM, 0x221c8c, bytes(0x1C))
     c.mem.map(RAM, 0x210110, bytes(0xb0))
     c.mem.map(RAM, 0x256270, bytes(0x98))
     c.mem.map(RAM, 0x256240, bytes(0x2c))
@@ -303,6 +305,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x257bb4, bytes(0x8))
     c.mem.map(RAM, 0x2220a8, bytes(0x10))
     c.mem.map(RAM, 0x1bc684, bytes(0x24))
+    c.mem.map(RAM, 0x1BC714, bytes(0x10))
     c.mem.map(RAM, 0x221c74, bytes(0x4))
     c.mem.map(RAM, 0x222230, bytes(0x4))
     c.mem.map(RAM, 0x22220c, bytes(0x4))
@@ -606,7 +609,7 @@ def clear_guest(c, path, events):
 
 
 def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, config=NATIVE_CONFIG,
-        vga_rom=None):
+        vga_rom=None, budget=800000000):
     board = Board(flash[:0x180000])
     path = hashlib.sha256()
     events = []
@@ -657,7 +660,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                 events.append(f'in {e["pc"]:08x} {address:04x} {value:02x}')
             if space == "guest-store" and (e["pc"] != 0x105D30 or address & 4095 in (0, 4092)):
                 # A guest write from the wide register file emits two words.
-                width = 1 << ((e["raw"][-1] & 3) - 1)
+                width = 2 if e["pc"] == 0x10F0B0 else 1 << ((e["raw"][-1] & 3) - 1)
                 events.append(f'guest-store {e["pc"]:08x} {address:08x} {width} {value:08x}')
             if space == GUEST:
                 atom = e["raw"][-1]
@@ -699,7 +702,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
     commits += clock.commits
     events.append(f"seed {clock.pc:08x} {c.pc:08x} {steps} {commits}")
     try:
-        limit = 400000000 - steps
+        limit = budget - steps
         # 1c0070 is also an address in other overlays. Enter via the
         # specific call site, after the BIOS asks to empty both banks.
         c.run(end=(*until, 0xA57A8), budget=limit)
@@ -740,6 +743,9 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                         boundaries = (*until, 0xED6A0, *((0x105D08,) if fold else ()))
                         c.run(end=boundaries, budget=limit - c.steps)
                         while c.pc == 0x105D08 and fold:
+                            if limit - c.steps < 18 * (c.read_reg(1) - 1) + 6:
+                                c.run(end=(*until, 0xED6A0), budget=limit - c.steps)
+                                break
                             clear_guest(c, path, events)
                             c.run(end=boundaries, budget=limit - c.steps)
     except Stop as exc:
