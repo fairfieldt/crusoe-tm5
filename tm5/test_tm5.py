@@ -253,6 +253,35 @@ class TestTM5(unittest.TestCase):
             c.csrs[0x4E0, 49] = 0
             c.execute(op)
 
+    def test_keyboard_version(self):
+        c = CPU(Memory(), 0, {0: 0x12345600}, sony=True)
+
+        def write(port, value):
+            c.regs.update({40: port, 41: value})
+            c.execute(decode((NOP, 0xAC4680A1)))
+            c.execute(decode((NOP, 0xA442A9A1)))
+
+        def read(port):
+            c.regs[40] = port
+            c.execute(decode((NOP, 0xA40012A1)))
+            self.assertEqual(c.regs[0] >> 8, 0x123456)
+            return c.regs[0] & 255
+
+        for command in (0xA7, 0xAD):
+            write(0x64, command)
+            self.assertEqual(read(0x64), 0x18)
+        self.assertEqual(read(0x60), 0)
+        with self.assertRaisesRegex(Stop, "kbd-data"):
+            write(0x60, 0x88)
+        write(0x64, 0xBE)
+        write(0x60, 0x88)
+        for value in b"       \x00":
+            self.assertEqual(read(0x64), 0x19)
+            self.assertEqual(read(0x60), value)
+        self.assertEqual(read(0x64), 0x18)
+        with self.assertRaisesRegex(Stop, "kbd-command"):
+            write(0x64, 0x00)
+
     def test_smbus(self):
         from tm5 import EEPROM
         c = CPU(Memory(), 0, {0: 0xABCD1234}, sony=True)
@@ -414,6 +443,50 @@ class TestTM5(unittest.TestCase):
         self.assertEqual(c.guest_word(0xE8000), 0xE8000)
         with self.assertRaisesRegex(Stop, "guest-ram"):
             c.guest_word(0xF0000)
+        c.regs.update({36: 0xBEEF, 38: 0xF0001})
+        c.execute(decode((NOP, 0xAC4E009A)))
+        c.execute(decode((NOP, 0xA44E249A)))
+        self.assertEqual(c.guest_data(0xF0000, 4), 2)
+        self.assertEqual(c.last["reads"], [("guest-store", 0xF0001, 0xBEEF)])
+        self.assertFalse(c.pending)
+        self.assertFalse(c.readonly_shadow(0xC3FFF, 2))
+
+    def test_generated_not8(self):
+        from tm5 import POOL_BASE
+        c = CPU(Memory(), POOL_BASE, {1: 0x12340302, 35: 0x14203}, sony=True)
+        # G 14210, the CMS lowers NOT CL after loading the table mask.
+        c.execute(decode(alu(0x0E106300)))
+        self.assertEqual(c.regs[1], 0x123403FC)
+
+    def test_cmos_arithmetic(self):
+        from tm5 import POOL_BASE
+        for base in (0x7F, 0xFF, 0x80, 0):
+            for carry in (0, 1):
+                flags = 0x202 | carry
+                c = CPU(Memory(), POOL_BASE, {28: 0x11223300 | base, 27: 0},
+                        {(0x460, 0): flags}, sony=True)
+                c.execute(decode(alu(0x10971C00)))
+                self.assertEqual(c.regs[28], 0x11223300 | ((base + carry) & 255))
+                self.assertEqual(c.csrs[0x460, 0], flags)
+                c.regs[28] = base
+                c.pc = 0xFDF10
+                c.execute(decode(alu(NOP, rr(0x10C, 36, 28, 27) & ~2)))
+                self.assertEqual(c.regs[36], (base + carry) & 255)
+                self.assertEqual(c.csrs[0x460, 0] & 0x801,
+                                 carry * (0x800 if base == 0x7F else int(base == 0xFF)))
+        c = CPU(Memory(), POOL_BASE, {2: 0xCAFE1235}, {(0x460, 0): 2}, sony=True)
+        # G FF071 ROR DX,1 then XOR DX,A001 on carry.
+        c.execute(decode(alu(NOP, 0x0AE08201)))
+        self.assertEqual((c.regs[2], c.csrs[0x460, 0]), (0xCAFE891A, 0x803))
+        c.execute(decode((0xFFFFA001, 0x59E08200)))
+        self.assertEqual((c.regs[2], c.csrs[0x460, 0] & 0x801), (0xCAFE291B, 0))
+        c.regs.update({0: 0x80000000, 16: 0x87B8})
+        c.execute(decode((0xFFFF842E, 0x5B201000)))
+        self.assertEqual(c.regs[0], 0x8000038A)
+        c.regs.update({1: 0xC1200BE6, 34: 0x34000020, 32: 0x34000020})
+        c.execute(decode(alu(NOP, 0x09906204)))
+        c.execute(decode(alu(0x1218220F)))
+        self.assertEqual((c.regs[1], c.regs[32]), (0xC1200B02, 0x34000000))
 
     def test_rotate_carry(self):
         for left in (True, False):
@@ -508,6 +581,26 @@ class TestTM5(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("VAIO_CMS_EVIDENCE"), "requires local Sony evidence")
 class TestSonyBoot(unittest.TestCase):
+    def test_decompressed_module_math(self):
+        from tm5 import LOCAL, IRAM
+        board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
+        for x, y in ((0, 18), (7, 18), (-1, 18), (-32768, -1), (32767, 32767)):
+            csrs = {LINK: 0x71000, (0x460, 0): 0xA47,
+                    (LOCAL + 5, 8): 0xAAAA0000, (LOCAL + 5, 9): 0xBBBB0000}
+            c = board.cpu(0x97088, {40: x & MASK, 41: y & MASK}, sony=True, csrs=csrs)
+            c.run((0x71000,))
+            self.assertEqual(c.regs[40], (x * y) & MASK)
+            overflow = not -32768 <= x * y <= 32767
+            self.assertEqual(c.csrs[0x460, 0], 0x246 | (0x801 if overflow else 0))
+        for high, low in ((0x10E30001, 0x08000000), (0xA5A55A5A, 0x55AA0000)):
+            for count in (1, 16, 31):
+                c = board.cpu(0xFAD98, {28: high, 27: low, 36: count},
+                              sony=True, csrs={LINK: 0x71000, (0x460, 0): 2,
+                                               (IRAM, 128): int.from_bytes(board.cms[0x87BE0:0x87BE8], "little")})
+                c.run((0x71000,), budget=40)
+                self.assertEqual(c.regs[36], ((high << count) | low >> (32 - count)) & MASK)
+                self.assertEqual(c.csrs[0x460, 0] & 1, high >> (32 - count) & 1)
+
     def test_reset_interpreter(self):
         from tm5_sony import CONFIG, image, run
         events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), page_count=4, until=(0xD8D98,))

@@ -220,7 +220,32 @@ def run(qemu, scratch, evidence):
                           "module 00070d90 0000b270 92a9c85468152b8f57ea87cbe4ce101bd280a9cdb87bfe0a75a4f3c38a079df6",
                           "module 000e54b0 0000d780 458739a7cd5c607ba93d250d0aab5aa3b192c9bf160a313a0cd8f93239486560",
                           "module 0004f350 00007cb0 14e074d2223447b93d000a527da0af7ac1c75b04fbc57f0bd8f9045a2dd472bc",
-                          "fetch 0010b5b0 000f9101 1 00000053"):
+                          "fetch 0010b5b0 000f9101 1 00000053",
+                          "out 0008f5d0 0064 a7", "in 0008ea60 0064 18",
+                          "out 0008f5d0 0064 ad", "in 0008ecb0 0064 18",
+                          "in 0008ea60 0060 00", "out 0008f5d0 0064 be",
+                          "out 0008f5d0 0060 88",
+                          *(item for value in [0x20] * 7 + [0] for item in
+                            ("in 0008ea60 0064 19", f"in 0008ea60 0060 {value:02x}")),
+                          "fetch 0010b5b0 00017d36 1 00000088",
+                          "guest-store 000f5e60 000fffff 1 00000033",
+                          "fetch 0010b5b0 000f39bc 1 0000000f",
+                          "guest-store 000f6010 000f9bbd 2 00000001",
+                          "guest-store 000fbcc0 000f9bb9 4 00ffffff",
+                          *("guest-store 000f6260 000f9bb9 4 " + mask for mask in
+                            ("00f3ffff", "00c3ffff", "0003ffff")),
+                          *("out 0008f720 0080 " + code for code in ("d5", "01", "20", "29")),
+                          "fetch 0010b5b0 000f9af3 1 00000080",
+                          "fetch 0010b5b0 000ff071 1 000000d1",
+                          "out 0008f5d0 0072 02", "in 0008ea60 0073 ff",
+                          "fetch 0010b5b0 000f9b3c 1 0000008b",
+                          "fetch 0010b5b0 000f41bb 1 000000f7",
+                          *("out 0008f720 0080 " + code for code in ("33", "2b", "c1", "3b", "09")),
+                          "out 0008f5d0 0070 8a", "out 0008f5d0 0071 26",
+                          "in 0008ea60 0071 0a 26", "in 0008ea60 0071 04 01",
+                          "in 0008ea60 0071 00 48", "in 0008ea60 0071 02 15",
+                          "in 0008ecb0 0080 ff",
+                          *("out 0008f720 0080 " + code for code in ("ce", "3a", "0b", "d1", "0f"))):
                 previous = events.index(event, previous + 1)
             if (events.count("fetch 0010b5b0 00070420 1 0000001e") != 4 or
                     events.count("fetch 0010b5b0 0001397c 1 000000c3") != 4):
@@ -234,8 +259,9 @@ def run(qemu, scratch, evidence):
                             if e.startswith("guest-store 00101bb0 "))
             if copy != raw[0x1f2c30:0x1f87c0]:
                 raise AssertionError("REP MOVSD did not copy Phoenix boot block")
-            if (events.count("out 0008f720 8043 a1") != 3 or
-                    events.count("in 0008ecb0 8040 10") != 3 * 512 + 1):
+            early = events[:events.index("out 0008f5d0 0064 a7")]
+            if (early.count("out 0008f720 8043 a1") != 3 or
+                    early.count("in 0008ecb0 8040 10") != 3 * 512 + 1):
                 raise AssertionError("SMBus retry trace")
             cmd = sony_cmd.copy()
             if profile:

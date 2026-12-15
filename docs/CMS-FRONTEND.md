@@ -1921,6 +1921,66 @@ The low profile reaches it at 95,127,464 bundles, path SHA-256
 These include all seeded phases, pre-commit stores and generated
 instruction bytes in the comparison. A full cold boot remains open.
 
+### From Phoenix decompression to the IDE setup
+
+**Controller.** Both machines route ports 60 and 64 to QEMU's i8042
+through the same Sony overlay. After commands `a7 ad`, G `72806` uses
+`be 88` and reads eight bytes into G `ebd6f` via G `f45e7`. The
+version reply consists of seven spaces and a NUL. This is a placeholder.
+The later SMBus transfer at G `eb616` uses device 57 (wire bytes
+`ae af`) and returns 128 fixture bytes to G `ebc4d..ebccc`.
+It provides no evidence about the separate native mode EEPROM.
+
+**Generated calls.** N `ef4398` pushes CX, CS and IP, then enters
+`ea0f:1526` for G `eb616`. A tag hit at N `ef4438` must install
+the paired native link before `81800104` enters IRAM+820. The return
+goes through N `ef4348` and restores CX at `ef44c8`. Omitting that
+link produced a bad return after 31 calls. N `b2e58` atom `578025ff`
+is modeled as an ordering fence. N `a7d48..a7d70` walks 32-byte lines
+from G `f0000` to the 1 MiB boundary. Our write-through model has no
+stale lines to flush. N `a7e70` uses the same `0814` fixture.
+
+**Shadow RAM.** At G `14210`, the sequence
+`mov cl,cs:[di+4] / not cl / and ah,cl / or ah,ch` provided a useful
+counterexample to replacing an entire register with a temporary.
+With ECX = `00000302` and r35 = `00014203`, N `ef4d30` atom
+`0e1` must produce ECX = `000003fc`. Taking CH from r35 instead
+introduced `42` into the PCI mask. With the corrected byte merge,
+PAB0:59 follows `3f → 1f → 3f` (i440FX `30 → 10 → 30`).
+G `17d36` writes the checksum byte `33` at G `fffff` through the
+writable shadow. G `f39bc` sets bit 0 at G `f9bbd`. The mask at
+G `f9bb9` changes from `00ffffff` through `00f3ffff` and
+`00c3ffff` to `0003ffff`. After protection, attempted writes are
+logged and leave the shadow unchanged. POST emits `d5 01 20 29`.
+
+**CMOS and time.** The CRC loop uses `ADC DH,0` at G `f9af3`
+and `ROR DX,1 / XOR DX,a001` at G `ff071`. G `f5370` uses
+`SHR CL,4` and a byte mask. Here too preserving the temporary's
+upper lanes matters. G `f60aa..f60b0` selects 02 at port 72 and
+reads FF at 73, as on the upstream machine with no extended CMOS.
+POST emits `33 2b c1 3b 09`. G `79ff1` executes signed 16-bit
+`IMUL DI,DI,12h` through N `97088..97100`, using local bank 5
+slots 8 and 9 and wide multiply `860`. G `76c44` writes RTC
+register A = `26`. The BCD clock seen by G `76d58..76d66` is
+fixed to the upstream trace sample (2026-12-15 01:15:48). It does
+not advance. Writes to status C and D have no effect. G `7a77c`
+uses `SHLD EDX,EAX,16` via N `fad98..fadf0`. A read of POST port
+80 returns FF. POST emits `ce 3a 0b d1 0f`.
+
+The generated N `ef28b0` bundle pairs `CMP BX,327a` with a write
+of the next guest IP. Both must retire. The first differential run
+lost the carry update in QEMU, diverging at event 22,113,008
+(zero-based) on the G `f6be4` conditional jump. The fixed high
+profile reaches the first IDE configuration read at G `f6009`,
+N `a48e8`, after 133,735,113 bundles and 65,588,087 commits.
+The path SHA-256 up to that boundary is
+`9b7de2ce02639b80af1750b1c8011adcc3c9ffea625c2b920be21e30ae6bf883`.
+The low profile takes 133,734,346 bundles and 65,587,320 commits.
+Its path SHA-256 is
+`f0adb0b710c52265354e62d730b28348851329a020b2914127ef62c1aea531df`.
+This establishes firmware execution through POST 0F in the seeded run.
+The native target has yet to boot a disk.
+
 ### Configuration evidence required for reset
 
 The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)
@@ -2006,7 +2066,7 @@ Only the x86 machine currently reaches the later devices.
 | QEMU executable | CPU and firmware path | Evidence |
 |---|---|---|
 | `qemu-system-i386` | Upstream x86 TCG, 512 KiB Phoenix system ROM, PC devices with VAIO configuration | POST, SMI, VGA ROM, BIOS disk service, guest code in two distinct sectors |
-| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Native code processes the reset vector and builds intermediate records, as detailed in section 8 |
+| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, shadow RAM, EC, RTC and POST 0F. See section 8 |
 
 No handoff joins these executions. Feeding upstream x86 instructions to
 TCG skips the processor's private CMS translation step. Booting this way

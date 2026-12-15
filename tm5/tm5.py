@@ -35,7 +35,8 @@ PM = 0x100C
 EEPROM = 0x100D
 DESCRIPTOR = 0x100E
 TAG_PC = 0x100F
-OUT8 = (0x0D, 0x40, 0x41, 0x42, 0x43, 0x61, 0x70, 0x71, 0x80, 0xDA,
+KBD = 0x1010
+OUT8 = (0x0D, 0x40, 0x41, 0x42, 0x43, 0x60, 0x61, 0x64, 0x70, 0x71, 0x72, 0x73, 0x80, 0xDA,
         0xED, 0x370, 0x371, 0x3B8, 0x3D8, 0x4D0, 0x4D1, *range(0x8040, 0x8048))
 POOL_PAGES = 64
 POOL_END = 0x304000
@@ -113,7 +114,7 @@ def decode(words):
     elif form == 2:
         alu = [("alu0", b)]
         if ((b >> 20) & 0x183) == 0x183 or ((b >> 20) & 0x1FF) in (
-                0x182, 0x1A6, 0x1B6, 0x1BA, 0x1E2, 0x1F2):
+                0x182, 0x19E, 0x1A6, 0x1B2, 0x1B6, 0x1BA, 0x1E2, 0x1F2):
             literal = a
         else:
             alu.append(("alu1", a))
@@ -239,6 +240,12 @@ class CPU:
         index = 0x59 if slot >= 12 else 0x5A + slot // 2
         value = self.mem.read(RAM, 0x221DA0 + index, 1)[0]
         return value >> (4 if slot >= 12 or slot & 1 else 0) & 3
+
+    def readonly_shadow(self, addr, width):
+        return (0xC0000 <= addr <= 0x100000 - width
+                and self.csrs.get((LOCAL + 6, 0x29)) == 0x08000000
+                and not self.csrs.get((LOCAL + 5, 0x23), MASK) & SIGN
+                and self.shadow(addr) == self.shadow(addr + width - 1) == 1)
 
     def guest_word(self, addr, access=2):
         """Canonical byte address for Phoenix geometry probes, before paging."""
@@ -472,20 +479,22 @@ class CPU:
                 csr_writes[WIDE, d] = self.csrs[WIDE, x]
                 ops.append("mov.wide")
                 continue
-            if self.sony and slot == "alu1" and op == 0x860 and atom & 3 == 3 and (
+            if self.sony and slot == "alu1" and op == 0x860 and atom & 3 in (2, 3) and (
                     d < 32 and x < 32 and y < 32):
                 if (WIDE, x) not in self.csrs or (WIDE, y) not in self.csrs:
                     raise Stop("wide-input")
                 # N A6468..A6548 corrects the high half of * -1431655765
                 # for signed /3. Unsigned multiplication gives 2167 MHz.
-                product = signed(self.csrs[WIDE, x] & MASK) * signed(self.csrs[WIDE, y] & MASK)
-                csr_writes[WIDE, d] = product & ((1 << 64) - 1)
+                bits = 16 if atom & 3 == 2 else 32
+                mask = (1 << bits) - 1
+                product = signed(self.csrs[WIDE, x] & mask, bits) * signed(self.csrs[WIDE, y] & mask, bits)
+                csr_writes[WIDE, d] = product & ((1 << (2 * bits)) - 1)
                 ops.append("mul.wide")
                 continue
             if self.sony and slot == "alu1" and op == 0x068 and "div.quotient" in ops:
                 # This pair is coupled. The quotient and remainder are outputs of one step.
                 continue
-            if self.sony and atom == 0x578025FF and self.pc in (0xEB0F0, 0xB4930, 0xB5160):
+            if self.sony and atom == 0x578025FF and slot == "alu1":
                 # Fence after removal of a published translation. The
                 # functional model has no pending host instruction fetch.
                 ops.append("tag-sync")
@@ -675,7 +684,8 @@ class CPU:
                 if op == 0x4B0:
                     address = self.csrs.get(key, self.csrs[0x4B0, 0])
                     put(d, address)
-                    if self.pc == IRAM_BASE + 0x860 and address == self.read_reg(8) + self.read_reg(11):
+                    if ((self.pc == IRAM_BASE + 0x860 or generated and d == 40)
+                            and address == self.read_reg(8) + self.read_reg(11)):
                         pc = self.csrs.get((TAG_PC, key[1]))
                         if not pc or (PUBLISHED, pc) not in self.csrs:
                             raise Stop("return-tag")
@@ -686,12 +696,13 @@ class CPU:
                     csr_writes[TAG_PC, key[1]] = self.csrs[0x460, 36]
                     ops.append("tag-write")
                 continue
-            if self.sony and slot == "alu1" and op == 0x4AF and d == 0 and atom & 255 == 1:
+            if self.sony and slot == "alu1" and op == 0x4AF and d == 0 and atom & 255 in (1, 0x21):
                 key = 0x460, 0
-                if key not in self.csrs:
+                if key not in self.csrs or key in csr_writes:
                     raise Stop("unmodeled-csr", *key)
-                csr_writes[key] = (self.csrs[key] & ~1) | (self.read_reg(x) & 1)
-                ops.append("write-cf")
+                mask = 0x801 if atom & 32 else 1
+                csr_writes[key] = (self.csrs[key] & ~mask) | (self.read_reg(x) & mask)
+                ops.append("write-cf-of" if atom & 32 else "write-cf")
                 continue
             if self.sony and slot == "alu1" and atom in (0x5109BFA3, 0x5009A6A3):
                 selector = self.read_reg(y)
@@ -720,6 +731,13 @@ class CPU:
                 csr_writes[0x4E0, 16+x] = 0x8093
                 put(d, 0)
                 ops.append("load-flat-data")
+                continue
+            if self.sony and slot == "alu1" and atom == 0x4AF02E1F and self.pc == 0xF7D30:
+                key = 0x460, 0
+                if key not in self.csrs or key in csr_writes:
+                    raise Stop("unmodeled-csr", *key)
+                csr_writes[key] = self.csrs[key] & ~0xD5 | self.read_reg(x) & 0xD5
+                ops.append("sahf")
                 continue
             if self.sony and atom in (0x1C002100, 0x1C002600, 0x1C000600, 0x1C000700, 0x1C002700, 0x1C002E00):
                 spec = self.csrs.get((0x5E0, 0))
@@ -766,13 +784,13 @@ class CPU:
                     put(dest, self.read_reg(dest) & ~mask | self.read_reg(source) & mask)
                     ops.append("dynamic-mov")
                     continue
-                if (spec is None or spec & ~0x1C7FD not in (0x10400002, 0x11C00002,
+                if (spec is None or spec & ~0x1C7FD not in (0x10400002, 0x11C00002, 0x12400002,
                                                             0x13400002, 0x13C00002)
                         or 8 <= (spec >> 2 & 63) != 28):
                     raise Stop("dynamic-atom", spec)
                 op, d, x, y = spec >> 20, spec >> 14 & 7, spec >> 8 & 7, spec >> 2 & 63
                 atom = spec
-                ops.append({0x104: "dynamic-add", 0x11C: "dynamic-xor",
+                ops.append({0x104: "dynamic-add", 0x11C: "dynamic-xor", 0x124: "dynamic-and",
                             0x134: "dynamic-sub", 0x13C: "dynamic-or"}[op])
             if self.sony and op in (0x030, 0x031) and d == 31 and (op == 0x031 or atom & 3 == 1):
                 rhs = atom & 255 if op == 0x031 else self.read_reg(y) & 255
@@ -805,8 +823,8 @@ class CPU:
                     raise Stop("guest-event")
                 ops.append("event-check")
                 continue
-            if generated and op == 0x038 and d == 13 and atom & 3 == 2:
-                if self.read_reg(y) & 65535 >= self.read_reg(x) & 65535:
+            if generated and op in (0x030, 0x038) and d == 13 and atom & 3 == 2:
+                if (self.read_reg(y) & 65535) + (op == 0x038) > (self.read_reg(x) & 65535):
                     raise Stop("guest-limit", d)
                 ops.append("check-limit16")
                 continue
@@ -940,8 +958,12 @@ class CPU:
                 name, value = "ror", ((a & mask) >> imm) | (a << (16 - imm) & mask)
                 if d < 8 or not generated:
                     value |= a & ~mask
-            elif generated and op == 0x0E1 and imm == 0:
-                name, value = "not8", self.read_reg(x) ^ 255
+            elif generated and op in (0x0E1, 0x0E2, 0x0E3) and imm == 0:
+                bits = 8 << ((op & 3) - 1)
+                mask = (1 << bits) - 1
+                name, value = f"not{bits}", ~self.read_reg(x) & mask
+                if d < 8:
+                    value |= self.read_reg(d) & ~mask
             elif self.sony and op == 0x125 and (d == 62 or generated):
                 key = (0x460, 0)
                 if key not in self.csrs:
@@ -952,6 +974,11 @@ class CPU:
                 name = "test8.x86" if d == 62 else "andi8.x86"
                 if d != 62:
                     value |= self.read_reg(d) & ~255
+            elif generated and op == 0x109 and imm == 0:
+                if (0x460, 0) not in self.csrs:
+                    raise Stop("unmodeled-csr", 0x460, 0)
+                name = "adc8"
+                value = self.read_reg(d) & ~255 | (self.read_reg(x) + (self.csrs[0x460, 0] & 1)) & 255
             elif self.sony and op == 0x10B and imm == 0:
                 if (0x460, 0) not in self.csrs:
                     raise Stop("unmodeled-csr", 0x460, 0)
@@ -1043,7 +1070,7 @@ class CPU:
             elif self.sony and op in (0x193, 0x1A3, 0x1B3, 0x1E3, 0x1F3) and slot == "alu1":
                 test = self.x86cc((op >> 3) & 14)
                 name, value = "select.x86", self.read_reg(x) if test else imm
-            elif self.sony and op == 0x012 and atom & 3 == 3:
+            elif self.sony and op == 0x012 and atom & 3 == 3 and not generated:
                 name, value = "add-offset", self.read_reg(x) + self.read_reg(y) + 11
             elif self.sony and op == 0x01A:
                 name, value = "add-offset", self.read_reg(x) + self.read_reg(y) + 32 + 4 * (atom & 3)
@@ -1053,7 +1080,7 @@ class CPU:
                 name, value = "sra", signed(self.read_reg(x), 32) >> (self.read_reg(y) & 31)
             elif self.sony and op == 0x098 and atom & 3 == 3:
                 name, value = "srl", self.read_reg(x) >> (self.read_reg(y) & 31)
-            elif self.sony and op == 0x07B and imm in (7, 9, 10, 11, 13, 14, 15, 17, 19, 21, 23, 26, 27, 30, 31):
+            elif self.sony and op == 0x07B and imm in (7, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22, 23, 26, 27, 30, 31):
                 name, value = "shift-count", self.read_reg(x) & 31
             elif generated and op == 0x0BB and 0 < imm < 32:
                 if (0x460, 0) not in self.csrs:
@@ -1082,10 +1109,10 @@ class CPU:
                     csr_writes[0x460, 0] = flags
                 if d < 8 and bits == 16:
                     value |= self.read_reg(d) & ~mask
-            elif self.sony and op in (0x0A4, 0x0AC) and atom & 3:
-                a, count = self.read_reg(x), self.read_reg(y) & 31
+            elif self.sony and (op in (0x0A4, 0x0AC) and atom & 3 or generated and op == 0x0AE and imm == 1):
+                a, count = self.read_reg(x), 1 if op == 0x0AE else self.read_reg(y) & 31
                 left = op == 0x0A4
-                bits = 8 << ((atom & 3) - 1)
+                bits = 16 if op == 0x0AE else 8 << ((atom & 3) - 1)
                 a &= (1 << bits) - 1
                 n = (count if left else -count) % bits
                 name = "rol.x86" if left else "ror.x86"
@@ -1100,13 +1127,27 @@ class CPU:
                         overflow = value >> (bits - 1) ^ (carry if left else (value >> (bits - 2)) & 1)
                         flags = flags & ~0x800 | overflow << 11
                     csr_writes[key] = flags
+                if op == 0x0AE and d < 8:
+                    value |= self.read_reg(d) & ~65535
+            elif self.sony and op == 0x0D4 and atom & 3 == 3 and self.pc == 0xFADF0:
+                key = 0x460, 0
+                if key not in self.csrs or key in csr_writes:
+                    raise Stop("unmodeled-csr", *key)
+                a = self.read_reg(x)
+                name, value = "shld1", (a << 1 & MASK) | self.read_reg(y) >> 31
+                csr_writes[key] = ((self.csrs[key] & ~0x8D5) | int(not value) << 6 | (a >> 31)
+                                   | ((value >> 31) << 7) | ((1 - ((value & 255).bit_count() & 1)) << 2)
+                                   | (((a ^ value) >> 31) << 11))
             elif self.sony and op == 0x0A0 and atom & 3 == 3:
                 a, count = self.read_reg(x), self.read_reg(y) & 31
                 name, value = "rol", (a << count) | (a >> (32 - count))
-            elif self.sony and op == 0x0E0 and y == 63 and atom & 3 == 1:
-                name, value = "not8", ~self.read_reg(x) & 255
+            elif self.sony and op == 0x0E0 and y == 63 and atom & 3 in (1, 2):
+                bits = 8 if atom & 3 == 1 else 16
+                name, value = f"not{bits}", ~self.read_reg(x) & ((1 << bits) - 1)
             elif self.sony and op == 0x099 and 0 <= imm < 8:
                 name, value = "srli8", (self.read_reg(x) & 255) >> imm
+                if generated and d < 8:
+                    value |= self.read_reg(d) & ~255
             elif self.sony and op == 0x09A and 0 <= imm < 16:
                 name, value = "srli16", (self.read_reg(x) & 65535) >> imm
             elif self.sony and (op == 0x134 and atom & 3 == 2 or op == 0x136
@@ -1133,17 +1174,22 @@ class CPU:
                 name, value = "arith16", (a + rhs if op == 0x100 else a - rhs) & 65535
                 if d < 8:
                     value |= self.read_reg(d) & ~65535
-            elif self.sony and (op in (0x104, 0x134) and atom & 3 == 1 or atom == 0x0C591C01
+            elif self.sony and (op in (0x104, 0x10C, 0x134) and atom & 3 == 1
+                                or op in (0x0C5, 0x0F5) and imm == 1 and (generated or d == 36 and x == 28)
                                 or op == 0x135 and (d == 62 or generated)):
                 key = 0x460, 0
                 if key not in self.csrs:
                     raise Stop("unmodeled-csr", *key)
                 a = self.read_reg(x) & 255
-                rhs = 1 if op == 0x0C5 else atom & 255 if op == 0x135 else self.read_reg(y) & 255
-                sub = op in (0x134, 0x135)
-                name = "sub8.x86" if sub else "inc8.x86" if op == 0x0C5 else "add8.x86"
+                unary = op in (0x0C5, 0x0F5)
+                rhs = 1 if unary else atom & 255 if op == 0x135 else self.read_reg(y) & 255
+                sub = op in (0x134, 0x135, 0x0F5)
+                name = {0x0C5: "inc8.x86", 0x0F5: "dec8.x86"}.get(op, "sub8.x86" if sub else "add8.x86")
                 value = a - rhs if sub else a + rhs
-                carry = self.csrs[key] & 1 if op == 0x0C5 else int(value < 0 or value > 255)
+                if op == 0x10C:
+                    name = "adc8.x86"
+                    value += self.csrs[key] & 1
+                carry = self.csrs[key] & 1 if unary else int(value < 0 or value > 255)
                 value &= 255
                 overflow = ((a ^ rhs if sub else ~(a ^ rhs)) & (value ^ a)) >> 7 & 1
                 parity = int(bin(value).count("1") % 2 == 0)
@@ -1155,13 +1201,13 @@ class CPU:
             elif self.sony and (op in (0x124, 0x11C, 0x094, 0x13C) and atom & 3
                                 or op == 0x09C and atom & 3
                                 or op in (0x096, 0x097, 0x09E, 0x126, 0x13D, 0x13E, 0x13F)
-                                or op in (0x1A6, 0x1BF) and slot == "alu0" and b.literal is not None):
+                                or op in (0x19E, 0x1A6, 0x1BF) and slot == "alu0" and b.literal is not None):
                 key = 0x460, 0
                 if key not in self.csrs:
                     raise Stop("unmodeled-csr", *key)
                 a = self.read_reg(x)
-                immediate = op in (0x096, 0x097, 0x09E, 0x126, 0x13D, 0x13E, 0x13F, 0x1A6, 0x1BF)
-                rhs = b.literal if op in (0x1A6, 0x1BF) else imm if immediate else self.read_reg(y)
+                immediate = op in (0x096, 0x097, 0x09E, 0x126, 0x13D, 0x13E, 0x13F, 0x19E, 0x1A6, 0x1BF)
+                rhs = b.literal if op in (0x19E, 0x1A6, 0x1BF) else imm if immediate else self.read_reg(y)
                 bits = 8 << (((op if immediate else atom) & 3) - 1)
                 mask = (1 << bits) - 1
                 a, rhs = a & mask, rhs & mask
@@ -1187,6 +1233,8 @@ class CPU:
                     name, value = "oril.x86" if op == 0x1BF else "or.x86", a | rhs
                 elif op == 0x1A6:
                     name, value = "andil.x86", a & rhs
+                elif op == 0x19E:
+                    name, value = "xoril.x86", a ^ rhs
                 else:
                     name, value = ("and.x86", a & rhs) if op in (0x124, 0x126) else ("xor.x86", a ^ rhs)
                 parity = int(bin(value & 255).count("1") % 2 == 0)
@@ -1209,7 +1257,7 @@ class CPU:
             elif self.sony and op in (0x121, 0x11B):
                 name = "mask8" if op == 0x121 else "xori"
                 value = self.read_reg(x) & (atom & 255) if op == 0x121 else self.read_reg(x) ^ imm
-                if op == 0x121 and generated and d < 8:
+                if op == 0x121 and generated and d != 62:
                     value |= self.read_reg(d) & ~255
             elif self.sony and op in (0x04B, 0x053, 0x05B):
                 shift = (op - 0x40) >> 3
@@ -1314,6 +1362,10 @@ class CPU:
             elif op in (0x093, 0x09B) and 0 <= imm < 32:
                 a = self.read_reg(x)
                 name, value = ("slli", a << imm) if op == 0x093 else ("srli", a >> imm)
+            elif self.sony and op == 0x1B2 and slot == "alu0" and b.literal is not None:
+                name, value = "subl16", (self.read_reg(x) - b.literal) & 0xFFFF
+                if generated and d < 8:
+                    value |= self.read_reg(d) & ~65535
             elif self.sony and op in (0x19B, 0x1B3) and slot == "alu0" and b.literal is not None:
                 a = self.read_reg(x)
                 name, value = ("xorl", a ^ b.literal) if op == 0x19B else ("subl", a - b.literal)
@@ -1321,7 +1373,7 @@ class CPU:
                 name, a, rhs = "subil.c", self.read_reg(x) & 65535, b.literal & 65535
                 value = a - rhs
             elif (generated and op == 0x1F3 and d == 62 and slot == "alu0"
-                  and b.literal is not None and atom & 255 in (1, 3, 5, 7, 13)):
+                  and b.literal is not None and atom & 255 in (1, 3, 5, 7, 9, 11, 13)):
                 name, a, rhs = "subil.c", self.read_reg(x), b.literal
                 value = a - rhs
             elif (op in (0x183, 0x1A3, 0x1BB, 0x1F3, 0x1E3) and slot == "alu0"
@@ -1346,7 +1398,7 @@ class CPU:
                 and not (generated and b.literal == 0xDEADBABE)
                 and not any(name in ops for name in ("addil", "andil", "oril", "subil.c",
                                                       "andil.c", "andil.x86", "oril.x86", "cmpil.x86",
-                                                      "subl", "xorl"))):
+                                                      "subl", "xorl", "subl16", "xoril.x86"))):
             raise Stop("unconsumed-literal", hex(b.literal))
         if b.memory is not None:
             if len(b.words) == 4 and b.memory & 0x60000000:
@@ -1355,6 +1407,13 @@ class CPU:
             op, d, x, y = atom >> 20, (atom >> 14) & 63, (atom >> 8) & 63, (atom >> 2) & 63
             if atom == LSU_NOP:
                 ops.append("nop.lsu")
+            elif (self.sony and op == 0x024 and d == 8 and x == 0 and atom & 3 == 3
+                  and 0xA7D48 <= self.pc <= 0xA7D70):
+                addr = self.read_reg(y)
+                if (addr & 31 or not self.read_reg(40) <= addr < self.read_reg(38)
+                        or not 0xC0000 <= addr < 0x100000 or self.pending):
+                    raise Stop("shadow-sync", addr)
+                ops.append("shadow-sync")
             elif self.sony and op == 0x024 and d == 12 and x == 0 and atom & 3 == 3:
                 # E8410/E8420 touch both halves of each 64-byte code line.
                 addr = self.read_reg(y)
@@ -1418,16 +1477,27 @@ class CPU:
             elif self.sony and atom in (0x0C4680A1, 0x0C0F92A1, 0x0C0012A1):
                 # Access checks. The actual transfer is separate.
                 addr = self.read_reg(y)
-                if addr not in OUT8 and addr not in (0x64, 0x8005) and not 0xCFC <= addr <= 0xCFF:
+                if addr not in OUT8 and addr != 0x8005 and not 0xCFC <= addr <= 0xCFF:
                     raise Stop("unmodeled-port", addr)
                 ops.append("port-check")
             elif self.sony and op == 0x44 and d == 10 and atom & 3 == 1:
                 addr, value = self.read_reg(y), self.read_reg(x) & 255
                 if addr == 0x71:
                     index = self.csrs.get((IO, 0x70), 0) & 127
-                    if (index < 0x0E and index != 11) or (CMOS, index) not in self.csrs:
+                    if ((CMOS, index) not in self.csrs or index < 10 and value != self.csrs[CMOS, index]
+                            or index == 10 and value != 0x26):
                         raise Stop("cmos-write", index)
-                    csr_writes[CMOS, index] = value
+                    if index not in (12, 13):
+                        csr_writes[CMOS, index] = value
+                elif addr == 0x64:
+                    if value not in (0xA7, 0xAD, 0xBE):
+                        raise Stop("kbd-command", value)
+                    csr_writes[KBD, 0] = value
+                elif addr == 0x60:
+                    if self.csrs.get((KBD, 0)) != 0xBE or value != 0x88:
+                        raise Stop("kbd-data", value)
+                    csr_writes[KBD, 0] = 0
+                    csr_writes[KBD, 1] = 8
                 elif addr == 0x43:
                     if value not in (0x36, 0x54, 0xB6):
                         raise Stop("pit-control", value)
@@ -1467,8 +1537,8 @@ class CPU:
                 ops.append("out8")
             elif self.sony and atom == 0x040012A1:
                 addr = self.read_reg(y)
-                if addr == 0x371:
-                    value = 0xFF  # Unpopulated Super I/O on the QEMU i386 machine.
+                if addr in (0x371, 0x73, 0x80):
+                    value = 0xFF  # Super I/O, extended CMOS, and PC POST port on QEMU.
                     reads.append(("port", addr, value))
                 elif addr == 0x61:
                     # Mode 3 drives OUT high while the gate is low.
@@ -1481,7 +1551,18 @@ class CPU:
                 elif 0x8040 <= addr < 0x8048:
                     value = self.csrs.get((PM, addr & 255), 0)
                     reads.append(("port", addr, value))
-                elif addr in (0x64, 0x8005) and (IO, addr) in self.csrs:
+                elif addr in (0x60, 0x64):
+                    left = self.csrs.get((KBD, 1), 0)
+                    if addr == 0x64:
+                        value = 0x18 | int(left != 0)
+                    else:
+                        # VAIO version field fixture. Keep reads side-effect free
+                        # until the entire native bundle can retire.
+                        value = 0x20 if left > 1 else 0
+                        if left:
+                            csr_writes[KBD, 1] = left - 1
+                    reads.append(("port", addr, value))
+                elif addr == 0x8005 and (IO, addr) in self.csrs:
                     value = self.csrs[IO, addr]
                     reads.append(("port", addr, value))
                 elif addr == 0x71 and (IO, 0x70) in self.csrs:
@@ -1512,7 +1593,7 @@ class CPU:
                 put(d, value)
                 ops.append("read-native-config")
             elif self.sony and ((atom, self.pc) in ((0x04000607, 0x129B60), (0x040EC6EF, 0x128068),
-                                                     (0x04088693, 0x8E038))
+                                                     (0x04088693, 0x8E038), (0x04094693, 0xA7E70))
                                or op == 0x040 and x == 6 and atom & 3 == 3
                                and self.csrs.get(IRAM_IMAGE) == 1):
                 addr = self.read_reg(y)
@@ -1659,7 +1740,7 @@ class CPU:
                 # Only the progress byte is observed in slot e3.
                 csr_writes[key] = (self.csrs.get(key, 0) & ~255) | (self.read_reg(x) & 255)
                 ops.append("st.local8")
-            elif self.sony and op == 0x46 and d in (13, 28):
+            elif self.sony and op == 0x46 and d in (13, 28, 29):
                 key = (LOCAL + (d & 7), atom & 255)
                 if key not in self.csrs:
                     raise Stop("local-read", *key)
@@ -1732,11 +1813,13 @@ class CPU:
                 self.guest_data(addr, 4)
                 put(d, addr)
                 ops.append("guest-code-page")
-            elif generated and op in (0x100, 0x108, 0x140) and not x and atom & 3:
+            elif (generated and op in (0x100, 0x108, 0x140) and atom & 3
+                  and (not x or atom & 0x1FFFFFFF == 0x1402014E)):
                 addr, width = self.read_reg(y), 1 << ((atom & 3) - 1)
                 value = self.guest_data(addr, width)
                 reads.append((GUEST, addr, value))
-                put(d, value if width == 4 else self.read_reg(d) & ~((1 << (8 * width)) - 1) | value)
+                put(d, value if width == 4 or d == 62 else
+                    self.read_reg(d) & ~((1 << (8 * width)) - 1) | value)
                 ops.append("translated-read")
             elif self.sony and op == 0x0C0 and d == 0 and x == 48 and atom & 3:
                 self.guest_data(self.read_reg(y), 1 << ((atom & 3) - 1))
@@ -1752,8 +1835,9 @@ class CPU:
             elif self.sony and op == 0x0C4 and d == 56 and x in (0, 62) and atom & 3:
                 addr = self.read_reg(y)
                 width = 1 << ((atom & 3) - 1)
-                self.guest_word(addr & ~3)
-                self.guest_word((addr + width - 1) & ~3)
+                if not self.readonly_shadow(addr, width):
+                    self.guest_word(addr & ~3)
+                    self.guest_word((addr + width - 1) & ~3)
                 ops.append("check-guest-store")
             elif (self.sony and atom & 3 and
                   (op == 0x044 and d in (40, 56) or generated and op in (0x104, 0x144) and d in (0, 1, 3)
@@ -1761,10 +1845,11 @@ class CPU:
                    or self.pc == 0x178D10 and op == 0x054 and d == 56 and not self.read_reg(y) & 1)):
                 addr = self.read_reg(y)
                 width = 1 << ((atom & 3) - 1)
-                physical = self.guest_word(addr & ~3)
                 value = self.read_reg(x) & ((1 << (width * 8)) - 1)
-                if width == 4 and addr % 4 == 0:
-                    stores[(1 << 32) | physical] = value
+                if self.readonly_shadow(addr, width):
+                    ops.append("ignore-readonly-shadow-store")
+                elif width == 4 and addr % 4 == 0:
+                    stores[(1 << 32) | self.guest_word(addr)] = value
                 else:
                     for i in range(width):
                         a = addr + i
@@ -1834,18 +1919,19 @@ class CPU:
                 reads.append((RAM, addr, value))
                 csr_writes[WIDE, d] = value
                 ops.append("ld.wide-table")
-            elif self.sony and op == 0x08A and (x, atom & 255) in ((21, 8), (5, 16)):
+            elif self.sony and op in (0x089, 0x08A) and (x, atom & 255) in ((21, 8), (21, 9), (5, 16)):
                 index = atom & 255
                 if (LOCAL + 5, index) not in self.csrs:
                     raise Stop("wide-input")
-                csr_writes[WIDE, d] = self.csrs[LOCAL + 5, index]
+                csr_writes[WIDE, d] = self.csrs[LOCAL + 5, index] & (65535 if op == 0x089 else MASK)
                 ops.append("ld.wide")
-            elif self.sony and op == 0x08F and (d, atom & 255) in ((29, 8), (13, 16)):
+            elif self.sony and op in (0x08E, 0x08F) and (d, atom & 255) in ((29, 8), (13, 16)):
                 index = atom & 255
                 if (WIDE, x) not in self.csrs:
                     raise Stop("wide-input")
                 csr_writes[LOCAL + 5, index] = self.csrs[WIDE, x] & MASK
-                csr_writes[LOCAL + 5, index + 1] = (self.csrs[WIDE, x] >> 32) & MASK
+                if op == 0x08F:
+                    csr_writes[LOCAL + 5, index + 1] = (self.csrs[WIDE, x] >> 32) & MASK
                 ops.append("st.wide")
             elif self.sony and op == 0x5C and d in (12, 28) and atom & 3 == 3:
                 # Partner to 054. The last byte of the unaligned 32-bit
@@ -1894,14 +1980,14 @@ class CPU:
         if b.branch is not None:
             w = b.branch
             target = (w & 0x7FFFFF) << 3
-            if self.sony and (w >> 23 in (0x102, 0x106) or w == 0x01000000):
+            if self.sony and (w >> 23 in (0x102, 0x106) or w in (0x01000000, 0x81800104)):
                 # The generated exit uses %from to look up the owning block.
                 if (0x460, 59) in csr_writes:
                     raise Stop("from-collision")
                 csr_writes[0x460, 59] = self.pc
-            if self.sony and w & 0x800000 and w >> 24 in (
+            if self.sony and (w == 0x81800104 or w & 0x800000 and w >> 24 in (
                     0x80, 0x82, 0xA4, 0xA8, 0xAA, 0xB2, 0xB8, 0xBA, 0xBC, 0xBE,
-                    0xE8, 0xEA, 0xEC, 0xEE, 0xF8, 0xFC, 0xFE):
+                    0xE8, 0xEA, 0xEC, 0xEE, 0xF8, 0xFC, 0xFE)):
                 image, target = divmod(target, 0x2000)
                 if image >= len(IRAM_IMAGES) or image != self.csrs.get(IRAM_IMAGE, 0):
                     raise Stop("missing-overlay", image, target)

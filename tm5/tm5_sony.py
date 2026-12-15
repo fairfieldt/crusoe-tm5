@@ -128,11 +128,12 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
             (LOCAL + 5, 0xE0): 1, (LOCAL + 5, 0xE1): 1, (0x460, 8): 0x400A}
     csrs.update((key, v) for key, v in installer.csrs.items() if key[0] == IRAM)
     csrs.update({(CMOS, i): v for i, v in enumerate(CONFIG, 0x10)})
+    # Static 2026-12-15 01:15:48 BCD fixture from the i386 comparison trace.
+    csrs.update({(CMOS, i): v for i, v in enumerate(bytes.fromhex("4800150001000315122626"))})
     csrs[CMOS, 0x0B] = 2  # MC146818 24-hour format, no enabled interrupts.
     csrs[CMOS, 0x0C] = 0
     csrs[CMOS, 0x0D] = 0x80  # MC146818 valid RAM and time bit.
     csrs[CMOS, 0x0E] = csrs[CMOS, 0x0F] = 0
-    csrs[IO, 0x64] = 0x18  # QEMU i8042 reset, command + unlocked.
     csrs[IO, 0x8005] = 0  # PM1 control high byte in the QEMU VAIO PM model.
     # B3ED0..B40B0 initialize ES, CS, SS, DS, FS, GS, GDTR and IDTR.
     for i in range(16, 22):
