@@ -325,7 +325,7 @@ class TestTM5(unittest.TestCase):
         c.execute(store)
         c.execute(decode(alu(NOP)))
         self.assertEqual(c.guest_words, {0: 0xC3C3C3C3})
-        for address, fault in ((2, "alignment"), (4 << 20, "guest-uninitialized"),
+        for address, fault in ((2, "guest-uninitialized"), (4 << 20, "guest-uninitialized"),
                                (0x40000000, "guest-ram")):
             c.regs[46] = address
             with self.assertRaisesRegex(Stop, fault):
@@ -333,6 +333,74 @@ class TestTM5(unittest.TestCase):
         c.csrs[LOCAL + 5, 0x23] |= 0x80000000
         with self.assertRaisesRegex(Stop, "guest-paging"):
             c.execute(store)
+
+    def test_guest_partial_stores(self):
+        from tm5 import LOCAL
+        for width, n in enumerate((1, 2, 4), 1):
+            for offset in range(4):
+                c = CPU(Memory(), 0, {46: offset, 36: 0x44332211},
+                        {(LOCAL + 6, 0x29): 0x08000000, (LOCAL + 5, 0x23): 0x10}, sony=True)
+                c.guest_words = {0: 0x76543210, 4: 0xFEDCBA98}
+                before = c.guest_words.copy()
+                expected = bytearray.fromhex("1032547698badcfe")
+                expected[offset:offset+n] = bytes.fromhex("11223344")[:n]
+                store = decode((NOP, 0x20000000 | (rr(0x44, 56, 36, 46) & ~3) | width))
+                c.execute(store)
+                self.assertEqual(c.guest_words, before)
+                self.assertEqual(c.guest_data(offset, n), 0x44332211 & ((1 << (8*n))-1))
+                c.rollback()
+                self.assertEqual(c.guest_words, before)
+                self.assertFalse(c.pending)
+                c.execute(store)
+                c.execute(decode(alu(NOP)))
+                self.assertEqual(struct.pack("<II", *c.guest_words.values()), expected)
+
+    def test_partial_uninitialized(self):
+        from tm5 import LOCAL
+        c = CPU(Memory(), 0, {46: 3, 36: 0x2211},
+                {(LOCAL + 6, 0x29): 0x08000000, (LOCAL + 5, 0x23): 0x10}, sony=True)
+        c.execute(decode((NOP, 0x20000000 | rr(0x44, 56, 36, 46) & ~1)))
+        for commit in (False, True):
+            if commit:
+                c.execute(decode(alu(NOP)))
+            self.assertEqual(c.guest_data(3, 2), 0x2211)
+            for addr in (2, 5):
+                with self.assertRaisesRegex(Stop, "guest-uninitialized"):
+                    c.guest_data(addr, 1)
+
+    def test_shadow(self):
+        from tm5 import GUEST, LOCAL
+        c = CPU(Memory(), 0, {}, {(LOCAL + 6, 0x29): 0x08000000,
+                                 (LOCAL + 5, 0x23): 0x10}, sony=True)
+        c.mem.map(RAM, 0x221DF9, bytes.fromhex("1f213300000002"))
+        self.assertEqual([c.shadow(i << 14) for i in range(48, 64)],
+                         [1, 2, 3, 3, 0, 0, 0, 0, 0, 0, 2, 0, 1, 1, 1, 1])
+        c.mem.map(GUEST, 0xE8000, b"rom!")
+        c.guest_words = {0xE8000: 1, 0xF0000: 2}
+        self.assertEqual(c.guest_data(0xE8000, 4), int.from_bytes(b"rom!", "little"))
+        self.assertEqual(c.guest_data(0xF0000, 4), 2)
+        self.assertEqual(c.guest_word(0xE8000), 0xE8000)
+        with self.assertRaisesRegex(Stop, "guest-ram"):
+            c.guest_word(0xF0000)
+
+    def test_rotate_carry(self):
+        for left in (True, False):
+            for count in (0, 1, 2, 31, 32, 33):
+                for carry in (0, 1):
+                    value = 0xDABC0001
+                    flags = 0x8D6 | carry
+                    c = CPU(Memory(), 0, {0: value, 1: count}, {(0x460, 0): flags}, sony=True)
+                    c.execute(decode(alu(rr(0x0B4 if left else 0x0BC, 2, 0, 1))))
+                    for _ in range(count & 31):
+                        if left:
+                            value, carry = ((value << 1) | carry) & MASK, value >> 31
+                        else:
+                            value, carry = (value >> 1) | (carry << 31), value & 1
+                    flags = flags & ~1 | carry
+                    if count & 31 == 1:
+                        overflow = (value >> 31) ^ (carry if left else value >> 30 & 1)
+                        flags = (flags & ~0x800) | (overflow << 11)
+                    self.assertEqual((c.regs[2], c.csrs[0x460, 0]), (value, flags))
 
     def test_code_publication(self):
         from tm5 import PUBLISHED

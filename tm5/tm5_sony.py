@@ -509,6 +509,55 @@ def clear_arena(c, path):
     c.run((0xB4F90,), budget=4)
 
 
+def clear_guest(c, path, events):
+    """Fold only validated interrupt-free Phoenix REP STOSD profiles."""
+    start, count, value = c.read_reg(7), c.read_reg(1), c.read_reg(0)
+    if (c.pc != 0x105D08 or c.pending or
+            (start, count, value) not in ((0, 0x28000, 0), (0x100000, 0xC0000, 0),
+                                           (0xC0000, 0xC000, 0xFFFFFFFF)) or
+            (start == 0xC0000 and any(c.shadow(a) != 3 for a in range(start, 0xF0000, 16384))) or
+            c.read_reg(10) or c.read_reg(22) != 1 or
+            c.csrs.get((LOCAL + 5, 0xAE)) != 0 or c.csrs.get((LOCAL + 5, 0x54)) != 0 or
+            c.csrs.get((0x460, 24)) != 0xFFFFFFFF or c.csrs.get((0x460, 0), 0) & 0x400 or
+            c.csrs.get((LOCAL + 6, 0x29)) != 0x08000000 or
+            hashlib.sha256(c.mem.read(CODE, 0x105D08, 0xE8)).hexdigest() !=
+            "9964fdd4e34f19d097e2604fffd4f2781376782cb68b163a53c65bf5629abe7d"):
+        c.step()
+        return
+    counts, pcs = c.counts.copy(), c.pcs.copy()
+    commits = c.commits
+    pattern = bytearray()
+    for _ in range(18):
+        c.step()
+        e = c.last
+        pattern.extend(struct.pack("<2I", e["pc"], e["next"]))
+        pattern.extend(struct.pack(f"<{len(e['raw'])}I", *e["raw"]))
+    if (c.pc != 0x105D08 or c.pending or c.commits - commits != 2
+            or c.guest_words.get(start) != value or c.read_reg(7) != start + 4
+            or c.read_reg(1) != count - 1 or c.read_reg(33) != start):
+        raise Stop("stos-loop-shape")
+    # Keep the final iteration scalar. Its conditional branch differs and
+    # the last store stays speculative until the ordinary CMS exit.
+    repeat = count - 2
+    end = start + 4 * count
+    c.guest_words.update(dict.fromkeys(range(start + 4, end - 4, 4), value))
+    for addr in range(start+4096, end, 4096):
+        events.append(f"guest-store 00105d30 {addr-4:08x} 4 {value:08x}")
+        events.append(f"guest-store 00105d30 {addr:08x} 4 {value:08x}")
+    block = pattern * 1024
+    for _ in range(repeat // 1024):
+        path.update(block)
+    path.update(pattern * (repeat % 1024))
+    for before, current in ((counts, c.counts), (pcs, c.pcs)):
+        for k, value in (current - before).items():
+            current[k] += value * repeat
+    c.steps += repeat * 18
+    c.commits += repeat * 2
+    for regs in (c.regs, c.saved[1]):
+        regs.update({1: 1, 7: end - 4, 33: end - 8})
+    c.run((0x105D40,), budget=6)
+
+
 def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, config=NATIVE_CONFIG):
     board = Board(flash[:0x180000])
     path = hashlib.sha256()
@@ -554,14 +603,14 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                 events.append(f'in {e["pc"]:08x} 0071 {address:02x} {value:02x}')
             if space == "port":
                 events.append(f'in {e["pc"]:08x} {address:04x} {value:02x}')
-            if space == "guest-store":
-                events.append(f'guest-store {e["pc"]:08x} {address:08x} 4 {value:08x}')
+            if space == "guest-store" and (e["pc"] != 0x105D30 or address & 4095 in (0, 4092)):
+                width = 1 << ((e["raw"][-1] & 3) - 1)
+                events.append(f'guest-store {e["pc"]:08x} {address:08x} {width} {value:08x}')
             if space == GUEST:
                 atom = e["raw"][-1]
                 width = 1 << ((atom & 3) - 1)
                 if atom >> 20 & 0x1FF == 0x58:
-                    original = c.regs[(atom >> 2) & 63]
-                    width -= 4 - (original & 3)
+                    width = e["tail_width"]
                 elif atom >> 20 & 0x1FF == 0x50:
                     width = min(width, 4 - (address & 3))
                 events.append(f'fetch {e["pc"]:08x} {address:08x} {width} {value:08x}')
@@ -584,7 +633,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
     commits += clock.commits
     events.append(f"seed {clock.pc:08x} {c.pc:08x} {steps} {commits}")
     try:
-        limit = 60000000 - steps
+        limit = 90000000 - steps
         # 1c0070 is also an address in other overlays. Enter via the
         # specific call site, after the BIOS asks to empty both banks.
         c.run(end=(*until, 0xA57A8), budget=limit)
@@ -621,7 +670,12 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                         if c.pc in until:
                             break
                         seed_rom_permissions(c, events)
-                        c.run(end=(*until, 0xED6A0), budget=limit - c.steps)
+                        fold = not trace and not any(0x105D08 <= pc < 0x105DF0 for pc in until)
+                        boundaries = (*until, 0xED6A0, *((0x105D08,) if fold else ()))
+                        c.run(end=boundaries, budget=limit - c.steps)
+                        while c.pc == 0x105D08 and fold:
+                            clear_guest(c, path, events)
+                            c.run(end=boundaries, budget=limit - c.steps)
     except Stop as exc:
         reason = exc.reason
     else:

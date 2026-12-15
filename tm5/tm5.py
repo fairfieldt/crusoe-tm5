@@ -229,19 +229,53 @@ class CPU:
             raise Stop("uninitialized-register", index)
         return self.regs[index]
 
-    def guest_word(self, addr):
+    def shadow(self, addr):
+        """PAB0:59h..5Fh route guest reads (bit 0) and writes (bit 1)."""
+        if not 0xC0000 <= addr < 0x100000:
+            return 0
+        slot = (addr - 0xC0000) >> 14
+        index = 0x59 if slot >= 12 else 0x5A + slot // 2
+        value = self.mem.read(RAM, 0x221DA0 + index, 1)[0]
+        return value >> (4 if slot >= 12 or slot & 1 else 0) & 3
+
+    def guest_word(self, addr, access=2):
         """Canonical byte address for Phoenix geometry probes, before paging."""
         if addr & 3:
             raise Stop("alignment", addr)
         if self.csrs.get((LOCAL + 5, 0x23), MASK) & SIGN:
             raise Stop("guest-paging")
-        probe = self.csrs.get((LOCAL + 6, 0x29)) == 0x40000000
+        limit = self.csrs.get((LOCAL + 6, 0x29))
+        if limit == 0x08000000 and (addr < 0xA0000 or 0x100000 <= addr < limit):
+            return addr
+        if limit == 0x08000000 and self.shadow(addr) & access:
+            return addr
+        probe = limit == 0x40000000
         if probe and (addr & ~4095) in (32 << 20, 128 << 20):
             return addr & 4095
         if (probe and (addr & ~4095) in (0, 4 << 20, 8 << 20, 16 << 20,
                                           64 << 20, 256 << 20, 512 << 20)):
             return addr
         raise Stop("guest-ram", addr)
+
+    def guest_lanes(self, physical):
+        # Bits 32..35 track missing bytes. Zero denotes a fully written word.
+        return self.pending.get((1 << 32) | physical,
+                                self.guest_words.get(physical, 15 << 32))
+
+    def guest_data(self, addr, size):
+        if (0xE0000 <= addr < 0x100000 and not self.shadow(addr) & 1) or addr >= 0xFFF80000:
+            return int.from_bytes(self.mem.read(GUEST, addr, size), "little")
+        if not 1 <= size <= 4:
+            raise Stop("alignment", addr)
+        first = 4 - (addr & 3)
+        if size > first:
+            lo = self.guest_data(addr, first)
+            return lo | self.guest_data(addr + first, size - first) << (first * 8)
+        physical = self.guest_word(addr & ~3, 1)
+        value = self.guest_lanes(physical)
+        if (value >> 32) & (((1 << size) - 1) << (addr & 3)):
+            raise Stop("guest-uninitialized", addr)
+        return value >> ((addr & 3) * 8) & ((1 << (size * 8)) - 1)
 
     def read_link(self):
         if LINK not in self.csrs:
@@ -343,6 +377,7 @@ class CPU:
         ops, reads = [], []
         new_flags = None
         dram_store = None
+        tail_width = 0
         generated = self.sony and self.pool_base <= self.pc < self.pool_end
 
         def put(reg, value):
@@ -369,7 +404,7 @@ class CPU:
                     raise Stop("page-check", self.read_reg(32))
                 ops.append("check-rom-page")
                 continue
-            if generated and op == 0x043 and d < 6 and atom & 255 <= 3:
+            if self.sony and op in (0x043, 0x083) and d < 6 and atom & 255 in (0, 1, 2, 3, 7):
                 if ((0x460, 24 + d) not in self.csrs
                         or self.read_reg(x) + (atom & 255) > self.csrs[0x460, 24 + d]):
                     raise Stop("guest-limit", d)
@@ -674,7 +709,7 @@ class CPU:
                 put(d, 0)
                 ops.append("load-flat-data")
                 continue
-            if self.sony and atom in (0x1C002100, 0x1C002600):
+            if self.sony and atom in (0x1C002100, 0x1C002600, 0x1C000600, 0x1C000700, 0x1C002700):
                 spec = self.csrs.get((0x5E0, 0))
                 if (spec is None or spec & ~0x1C003 not in (0x04300000, 0x08300000)
                         or (spec & 3) == 2):
@@ -688,7 +723,7 @@ class CPU:
                 if self.read_reg(x) + width - 1 > self.csrs[key]:
                     raise Stop("guest-limit", segment)
                 store = spec >> 20 == 0x083
-                if b.memory is not None and store != (b.memory >> 20 & 0x1FF == 0x044):
+                if b.memory is not None and store != (b.memory >> 20 & 0x1FF in (0x044, 0x0C4)):
                     raise Stop("dynamic-access", spec)
                 ops.append("dynamic-limit-store" if store else "dynamic-limit")
                 continue
@@ -983,8 +1018,30 @@ class CPU:
                 name, value = "sra", signed(self.read_reg(x), 32) >> (self.read_reg(y) & 31)
             elif self.sony and op == 0x098 and atom & 3 == 3:
                 name, value = "srl", self.read_reg(x) >> (self.read_reg(y) & 31)
-            elif self.sony and op == 0x07B and imm in (7, 9, 10, 11, 13, 14, 15, 17, 19, 21, 23):
+            elif self.sony and op == 0x07B and imm in (7, 9, 10, 11, 13, 14, 15, 17, 19, 21, 23, 27, 31):
                 name, value = "shift-count", self.read_reg(x) & 31
+            elif generated and op == 0x0BB and 0 < imm < 32:
+                if (0x460, 0) not in self.csrs:
+                    raise Stop("unmodeled-csr", 0x460, 0)
+                pair = self.read_reg(x) | (self.csrs[0x460, 0] & 1) << 32
+                name, value = "rcr32", pair >> imm | pair << (33 - imm)
+            elif self.sony and (op in (0x0B4, 0x0BC) and atom & 3 == 3
+                                or generated and op == 0x0B7 and imm == 1):
+                if (0x460, 0) not in self.csrs:
+                    raise Stop("unmodeled-csr", 0x460, 0)
+                flags = self.csrs[0x460, 0]
+                count = imm if op == 0x0B7 else self.read_reg(y) & 31
+                pair = self.read_reg(x) | (flags & 1) << 32
+                left = op != 0x0BC
+                n = 33 - count if left else count
+                pair = (pair >> n | pair << (33 - n)) & ((1 << 33) - 1)
+                name, value = "rcl32.x86" if left else "rcr32.x86", pair & MASK
+                if count:
+                    flags = flags & ~1 | pair >> 32
+                    if count == 1:
+                        other = flags if left else value >> 30
+                        flags = flags & ~0x800 | (((value >> 31) ^ other) & 1) << 11
+                    csr_writes[0x460, 0] = flags
             elif self.sony and op in (0x0A4, 0x0AC) and atom & 3:
                 a, count = self.read_reg(x), self.read_reg(y) & 31
                 left = op == 0x0A4
@@ -1057,13 +1114,13 @@ class CPU:
                     value |= self.read_reg(d) & ~255
             elif self.sony and (op in (0x124, 0x11C, 0x094, 0x13C) and atom & 3
                                 or op == 0x09C and atom & 3
-                                or op in (0x096, 0x13D, 0x13E, 0x13F)
+                                or op in (0x096, 0x126, 0x13D, 0x13E, 0x13F)
                                 or op == 0x1BF and slot == "alu0" and b.literal is not None):
                 key = 0x460, 0
                 if key not in self.csrs:
                     raise Stop("unmodeled-csr", *key)
                 a = self.read_reg(x)
-                immediate = op in (0x096, 0x13D, 0x13E, 0x13F, 0x1BF)
+                immediate = op in (0x096, 0x126, 0x13D, 0x13E, 0x13F, 0x1BF)
                 rhs = b.literal if op == 0x1BF else imm if immediate else self.read_reg(y)
                 bits = 8 << (((op if immediate else atom) & 3) - 1)
                 mask = (1 << bits) - 1
@@ -1083,7 +1140,7 @@ class CPU:
                 elif op in (0x13C, 0x13D, 0x13E, 0x13F, 0x1BF):
                     name, value = "oril.x86" if op == 0x1BF else "or.x86", a | rhs
                 else:
-                    name, value = ("and.x86", a & rhs) if op == 0x124 else ("xor.x86", a ^ rhs)
+                    name, value = ("and.x86", a & rhs) if op in (0x124, 0x126) else ("xor.x86", a ^ rhs)
                 parity = int(bin(value & 255).count("1") % 2 == 0)
                 csr_writes[key] = ((self.csrs[key] & ~0x8D5) | carry | (int(value == 0) << 6)
                                    | ((value >> (bits - 1)) << 7) | (parity << 2) | (overflow << 11))
@@ -1139,6 +1196,8 @@ class CPU:
                 shift = (op - 0x40) >> 3
                 value = self.read_reg(y)
                 name, value = f"sh{shift}add16", value & ~65535 | ((self.read_reg(x) << shift) + value) & 65535
+            elif self.sony and op == 0x0E0 and y == 63 and atom & 3 == 3:
+                name, value = "not32", ~self.read_reg(x)
             elif self.sony and op in (0x048, 0x050, 0x058) and atom & 3 == 3:
                 shift = (op - 0x40) >> 3
                 name, value = f"sh{shift}add", (self.read_reg(x) << shift) + self.read_reg(y)
@@ -1252,16 +1311,24 @@ class CPU:
                                 atom == 0x060004A3 and self.pc == 0x129BC0):
                 self.mem.locate(RAM, self.read_reg(y), 32)
                 ops.append("ram-check")
+            elif self.sony and atom in (0x0089F0B9, 0x008BB0B9) and self.pc in (
+                    0x105CD0, 0x101B08, 0x102F98, 0x102FB8):
+                addr = self.read_reg(y)
+                self.guest_data(addr, 1)
+                if self.csrs.get((LOCAL + 5, 0x23), MASK) & SIGN:
+                    raise Stop("guest-page", addr)
+                put(d, (addr & ~4095) | 1)
+                ops.append("guest-tag-valid")
             elif self.sony and atom == 0x00827029 and self.pc == 0xCE5C0:
                 addr = self.read_reg(y)
-                self.mem.locate(GUEST, addr, 1)
+                self.guest_data(addr, 1)
                 if self.csrs.get((0x4B0, 0)) != 0:
                     raise Stop("translation-tag")
                 put(d, 0)
                 ops.append("guest-tag-miss")
             elif self.sony and atom == 0x0C0030E9:
                 addr = self.read_reg(y)
-                self.mem.locate(GUEST, addr, 1)
+                self.guest_data(addr, 1)
                 ops.append("guest-check-fetch")
             elif self.sony and op in (0x0D0, 0x0D8) and x == 18 and d == 0 and atom & 3 in (2, 3):
                 addr = self.read_reg(y) - (4 if op & 8 else 0)
@@ -1329,9 +1396,8 @@ class CPU:
                     value = 0xFF  # Unpopulated Super I/O on the QEMU i386 machine.
                     reads.append(("port", addr, value))
                 elif addr == 0x61:
-                    # QEMU pcspk.c flips refresh bit 4 on each read. Before
-                    # the first PIT reload use reset mode 3, high half-cycle.
-                    if (ISA, 6) in self.csrs:
+                    # Mode 3 drives OUT high while the gate is low.
+                    if (ISA, 6) in self.csrs and self.csrs.get((IO, addr), 0) & 1:
                         raise Stop("pit-phase", addr)
                     refresh = self.csrs.get((ISA, 3), 0) ^ 16
                     csr_writes[ISA, 3] = refresh
@@ -1563,42 +1629,54 @@ class CPU:
                 ops.append("read-descriptor")
             elif generated and op == 0x018 and x in (32, 48) and d == 32 and atom & 3 == 3:
                 addr = self.read_reg(y)
-                self.mem.locate(GUEST, addr, 4)
+                self.guest_data(addr, 4)
                 put(d, addr)
                 ops.append("guest-code-page")
             elif generated and op == 0x140 and not x and atom & 3:
                 addr, width = self.read_reg(y), 1 << ((atom & 3) - 1)
-                value = int.from_bytes(self.mem.read(GUEST, addr, width), "little")
+                value = self.guest_data(addr, width)
                 reads.append((GUEST, addr, value))
                 put(d, value if width == 4 else self.read_reg(d) & ~((1 << (8 * width)) - 1) | value)
                 ops.append("translated-read")
-            elif self.sony and op == 0x044 and d == 56 and atom & 3 == 3:
+            elif self.sony and op == 0x0C4 and d == 56 and x in (0, 62) and atom & 3:
                 addr = self.read_reg(y)
-                physical = self.guest_word(addr)
-                value = self.read_reg(x)
-                stores[(1 << 32) | physical] = value
+                width = 1 << ((atom & 3) - 1)
+                self.guest_word(addr & ~3)
+                self.guest_word((addr + width - 1) & ~3)
+                ops.append("check-guest-store")
+            elif (self.sony and atom & 3 and
+                  (op == 0x044 and d in (40, 56) or generated and op == 0x144 and d == 0)):
+                addr = self.read_reg(y)
+                width = 1 << ((atom & 3) - 1)
+                physical = self.guest_word(addr & ~3)
+                value = self.read_reg(x) & ((1 << (width * 8)) - 1)
+                if width == 4 and addr % 4 == 0:
+                    stores[(1 << 32) | physical] = value
+                else:
+                    for i in range(width):
+                        a = addr + i
+                        base, lane = self.guest_word(a & ~3), a & 3
+                        tag = (1 << 32) | base
+                        old = stores.get(tag, self.guest_lanes(base))
+                        mask = (255 << (lane * 8)) | (1 << (32 + lane))
+                        stores[tag] = old & ~mask | ((value >> (i * 8)) & 255) << (lane * 8)
                 reads.append(("guest-store", addr, value))
                 ops.append("guest-store")
-            elif self.sony and op in (0x40, 0x50, 0x58) and x in (48, 49) and atom & 3:
+            elif self.sony and op in (0x40, 0x50, 0x58) and x in (32, 48, 49) and atom & 3:
                 addr, width = self.read_reg(y), 1 << ((atom & 3) - 1)
-                if op != 0x58 and width == 4 and not 0xE0000 <= addr < 0x100000 and addr < 0xFFF80000:
-                    physical = self.guest_word(addr)
-                    value = self.pending.get((1 << 32) | physical, self.guest_words.get(physical))
-                    if value is None:
-                        raise Stop("guest-uninitialized", addr)
-                    reads.append((GUEST, addr, value))
-                elif op == 0x58:
+                if op == 0x58:
                     taken = min(width, 4 - (addr & 3))
                     length = width - taken
                     value = self.read_reg(d) & ((1 << (8 * taken)) - 1)
                     if length:
                         p = addr & ~3
-                        tail = int.from_bytes(self.mem.read(GUEST, p, length), "little")
+                        tail = self.guest_data(p, length)
+                        tail_width = length
                         reads.append((GUEST, p, tail))
                         value |= tail << (8 * taken)
                 else:
                     length = min(width, 4 - (addr & 3)) if op == 0x50 else width
-                    value = int.from_bytes(self.mem.read(GUEST, addr, length), "little")
+                    value = self.guest_data(addr, length)
                     reads.append((GUEST, addr, value))
                 if d < 8 and width < 4:
                     value |= self.read_reg(d) & ~((1 << (8 * width)) - 1)
@@ -1607,7 +1685,7 @@ class CPU:
             elif self.sony and (atom in (0x018A30A1, 0x018FB099, 0x018670A5)
                                 or op == 0x010 and x == 48 and atom & 3 == 3):
                 addr = self.read_reg(y)
-                self.mem.locate(GUEST, addr, 1)
+                self.guest_data(addr, 1)
                 put(d, addr)
                 ops.append("guest-linear")
             elif self.sony and op == 0x58 and x in (4, 20) and atom & 3 == 3:
@@ -1824,6 +1902,7 @@ class CPU:
         self.event({"pc": pc, "raw": b.words, "ops": ops, "reads": reads, "writes": writes,
                     "stores": stores, "csr": list(csr_writes.items()),
                     **({"dram": (addr, value)} if dram_store else {}),
+                    **({"tail_width": tail_width} if tail_width else {}),
                     "commit": b.commit, "next": self.pc,
                     "flags": list(vars(new_flags).values()) if new_flags else None})
 

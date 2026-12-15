@@ -1774,6 +1774,46 @@ bundles, path hash
 The low profile reaches 52,062,892 bundles, path hash
 `82fee2f84472a04eb67054a459e7facf4d9543508aac3146b0d92aec1e00b6ff`.
 
+### Phoenix low-memory copy and shadow RAM
+
+**Observed.** G `f3ada` and `f3af6` clear `00000..9ffff` and
+`100000..3fffff`. The CMS checks the segment bounds, advances the
+index and stores at N `105d30`. Each non-final iteration executes
+18 bundles with two commits. The PIT control and walking-bit test
+exercise RCR and RCL through the saved carry bit. Phoenix emits
+POST `2c 2e 0a 3a 2f 38`. G `f405d` executes REP MOVSD. The
+differential test compares the entire sequence of 5,860 dword
+stores at N `101bb0` against flash bytes `1f2c30..1f87bf`.
+The destination is G `12c30..187bf`. The far return enters the
+copy at G `17cba` in CS `1000`. Its first CALL reaches G `158af`.
+
+**Model.** The CMS's PCI image at N `221da0` now has PAB0 bytes
+`59..5f = 3f 33 33 33 33 33 33`. The low-memory decoder uses
+the high pair at offset `59` for the F segment and two fields
+per byte at `5a..5f` for the twelve preceding 16 KiB regions.
+See the [TM5800 BIOS guide, p. 34](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_BIOSGuide_6-14-02.pdf#page=34).
+Reads and writes have separate enables. The high ROM alias stays
+immutable. Phoenix fills G `c0000..effff` with FF, walks a list of
+modules in high ROM and issues REP MOVSB at G `17e1f`. The native
+store at N `103040` writes G `f2c30` with byte `93`. Unaligned
+stores preserve adjacent lanes. A byte write initializes only that
+lane. Both implementations retain missing-byte masks through
+forwarding, commit and rollback. Tests cover every byte offset at
+widths 1, 2 and 4, including reads spanning two backing words.
+
+**Limits.** The page-tag probe at N `105cd0`, `101b08` and
+`102f98` models a hit for mapped, unpaged code. No hardware timing
+or replacement policy is claimed. Python folds only the three
+known REP STOSD profiles with fixed code hash, bounds, direction,
+segment and control state. It executes the first and last iterations,
+hashes the repeated path and samples the first and last store per
+4 KiB page. QEMU executes every bundle. Both run the copy loops
+without folding. At the first translated near RET exit N `efd2d0`
+the high profile records 71,791,742 bundles and path SHA-256
+`797ed2a16773c5bc7018218017406c0b4eb338d5d7c213485cd6cece3c230e6a`.
+The low profile records 71,790,975 bundles and
+`78dee8d179d02fef81fa2b9d930e7cacf2035d7db1e2d746eee4ac3f524f067f`.
+
 ### Configuration evidence required for reset
 
 The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)

@@ -189,8 +189,25 @@ def run(qemu, scratch, evidence):
                           "guest-store 000f63a0 02000000 4 a5125243",
                           "guest-store 000f63a0 08000000 4 a5094352",
                           "guest-store 000f63a0 20000000 4 550153aa",
-                          *restart, *restart, "out 0008f720 0080 cb", "out 0008f720 0080 2a"):
+                          *restart, *restart, "out 0008f720 0080 cb", "out 0008f720 0080 2a",
+                          "guest-store 00105d30 00000000 4 00000000",
+                          "guest-store 00105d30 0009fffc 4 00000000",
+                          "guest-store 00105d30 00100000 4 00000000",
+                          "guest-store 00105d30 003ffffc 4 00000000",
+                          *("out 0008f720 0080 " + code for code in ("2c", "2e", "0a", "3a", "2f", "38")),
+                          "guest-store 00101bb0 00012c30 4 35ba2f93",
+                          "guest-store 00101bb0 000187bc 4 15ec0000",
+                          "fetch 0010b5b0 00017cba 1 000000e8",
+                          "fetch 0010b5b0 000158af 1 000000c3",
+                          "guest-store 00105d30 000c0000 4 ffffffff",
+                          "guest-store 00105d30 000efffc 4 ffffffff",
+                          "guest-store 00103040 000f2c30 1 00000093",
+                          "guest-store 00103040 000f87bc 1 00000000"):
                 previous = events.index(event, previous + 1)
+            copy = b"".join(int(e.split()[4], 16).to_bytes(4, "little") for e in events
+                            if e.startswith("guest-store 00101bb0 "))
+            if copy != raw[0x1f2c30:0x1f87c0]:
+                raise AssertionError("REP MOVSD did not copy Phoenix boot block")
             if (events.count("out 0008f720 8043 a1") != 3 or
                     events.count("in 0008ecb0 8040 10") != 3 * 512 + 1):
                 raise AssertionError("SMBus retry trace")
