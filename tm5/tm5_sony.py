@@ -616,6 +616,12 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                 elif atom >> 20 & 0x1FF == 0x50:
                     width = min(width, 4 - (address & 3))
                 events.append(f'fetch {e["pc"]:08x} {address:08x} {width} {value:08x}')
+                if e["pc"] == 0x10B5B0 and address == 0x17E4F:
+                    # Phoenix has returned from all four decompressor calls.
+                    for base, size in ((0xF87BE, 0x7842), (0x70D90, 0xB270),
+                                       (0xE54B0, 0xD780), (0x4F350, 0x7CB0)):
+                        data = bytes(c.guest_data(i, 1) for i in range(base, base + size))
+                        events.append(f'module {base:08x} {size:08x} {hashlib.sha256(data).hexdigest()}')
 
     record = EventSink(observe)
     steps = commits = 0
@@ -635,7 +641,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
     commits += clock.commits
     events.append(f"seed {clock.pc:08x} {c.pc:08x} {steps} {commits}")
     try:
-        limit = 90000000 - steps
+        limit = 180000000 - steps
         # 1c0070 is also an address in other overlays. Enter via the
         # specific call site, after the BIOS asks to empty both banks.
         c.run(end=(*until, 0xA57A8), budget=limit)

@@ -355,6 +355,38 @@ class TestTM5(unittest.TestCase):
                 c.execute(decode(alu(NOP)))
                 self.assertEqual(struct.pack("<II", *c.guest_words.values()), expected)
 
+    def test_decompressor_indexes(self):
+        # Effective address arithmetic for both LODSB (N FF5D0) and STOSB
+        # (N FF6A0) wraps the low word and preserves the guest high half.
+        for reg in (6, 7):
+            c = CPU(Memory(), 0xFF6A0, {reg: 0xF4401, 22: 1}, sony=True)
+            c.execute(decode(alu(rr(0x100, reg, reg, 22) & ~1)))
+            self.assertEqual(c.regs[reg], 0xF4402)
+            c.regs[reg] = 0xF0000
+            c.execute(decode(alu(rr(0x130, reg, reg, 22) & ~1)))
+            self.assertEqual(c.regs[reg], 0xFFFFF)
+        c = CPU(Memory(), 0, {0: 0xABCD1234, 1: 0xABCD0010}, {(0x460, 0): 2}, sony=True)
+        c.execute(decode(alu(ri(0x097, 0, 0, 16))))
+        self.assertEqual(c.regs[0], 0x12340000)
+        self.assertEqual(c.csrs[0x460, 0] & 1, 1)
+        c.execute(decode(alu(ri(0x09E, 1, 1, 2))))
+        self.assertEqual(c.regs[1], 0xABCD0004)
+        c.execute(decode(alu(ri(0x153, 62, 1, 31))))
+        self.assertFalse(c.flags.z)
+
+    def test_decompressor_split_dword(self):
+        from tm5 import LOCAL
+        c = CPU(Memory(), 0x178C90, {0: 0xABCD1234, 41: 2, 37: 6, 7: 0x4540E, 22: 1},
+                {(LOCAL + 6, 0x29): 0x08000000, (LOCAL + 5, 0x23): 0x10}, sony=True)
+        c.guest_words = {0: 0, 4: 0}
+        c.execute(decode((0, 0x14800003, 0x0501D61F, 0x054E00A7)))
+        self.assertEqual(c.guest_data(2, 4), 0xABCD1234)
+        self.assertEqual(c.guest_words, {0: 0, 4: 0})
+        c.execute(decode((0x050A56A7, 0x25CE0097)))
+        c.execute(decode(alu(NOP)))
+        self.assertEqual(c.guest_words, {0: 0x12340000, 4: 0xABCD})
+        self.assertEqual((c.regs[7], c.regs[41]), (0x45412, 6))
+
     def test_partial_uninitialized(self):
         from tm5 import LOCAL
         c = CPU(Memory(), 0, {46: 3, 36: 0x2211},

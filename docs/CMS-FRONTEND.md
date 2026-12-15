@@ -10,10 +10,11 @@ A stable function for submitting arbitrary intermediate operations to the optimi
 
 **Offline execution now works for a recovered subset.** The native interpreter runs real
 boot fragments. The RV32I frontend runs a small guest on a reference backend and on native
-bundles. A separate QEMU target agrees with the interpreter on 40 cases, including
-the real CMS interpreting the Phoenix reset vector and the first 15 iterations
-of the CMOS checksum loop, then constructing the first two instruction records
-through the descriptor decoder. **The native TM5 run seeds startup state and
+bundles. The QEMU TM5 target agrees with the interpreter in 39 shared cases
+and two Sony configurations. The captured CMS interprets and recompiles Phoenix,
+which unpacks four modules and begins executing the decompressed code. All
+four SHA-256s match the independent upstream i386 run.
+**The native TM5 run seeds startup state and
 has not cold-booted or reached a disk.** See section 8.
 
 **The separate upstream i386 machine boots a disk through the captured Phoenix
@@ -1873,6 +1874,52 @@ the high profile has 76,643,128 bundles and path SHA-256
 `d7e95c7521d5cb50abf55456ba0fcad6dc2bd90dda07831811cb684e081547cb`.
 The low profile has 76,642,361 bundles and
 `cf825ec85d9363918ebe5c7ad745a42b90e24d14937cadd4842ff5c3d85224eb`.
+
+### Phoenix unpacks and enters the BIOS modules
+
+**Observed.** The firmware calls G `70420` four times and returns to
+G `1397c` four times. The first input is a fragmented stream assembled at
+G `200000`. The others reside in high ROM. The caller supplies DS scratch
+at G `20000` and copies the output in chunks of up to 8 KiB. At the first
+fetch of G `17e4f`, before Phoenix clears the temporary stream, all four
+regions have the following SHA-256s. Addresses and lengths are hexadecimal.
+
+| Record | First input byte | Output | Bytes | SHA-256 |
+| --- | --- | --- | --- | --- |
+| ffff87bf | 00200000 | 000f87be | 7842 | `90c71d47e959ae57b0bdbccc8fce81aed3d88fac84e12fa0a1cb0a5912b8b482` |
+| fffbe569 | fffbe584 | 00070d90 | b270 | `92a9c85468152b8f57ea87cbe4ce101bd280a9cdb87bfe0a75a4f3c38a079df6` |
+| fffb4d4b | fffb4d66 | 000e54b0 | d780 | `458739a7cd5c607ba93d250d0aab5aa3b192c9bf160a313a0cd8f93239486560` |
+| fffaf657 | fffaf672 | 0004f350 | 7cb0 | `14e074d2223447b93d000a527da0af7ac1c75b04fbc57f0bd8f9045a2dd472bc` |
+
+The references came from reading memory with `cpu_memory_rw_debug`
+on the upstream i386 machine at first translation of G `17e4f` and
+G `f9101`. To reproduce in a debugger, pause at the first of those
+guest addresses, use the QEMU monitor's `pmemsave` with each output
+address and byte count prefixed by `0x`, and hash the four files.
+Both TM5 models emit `module` events for the earlier point.
+`compare.py` checks the hashes, event order and first fetched opcode
+at G `f9101`. Only the hashes are retained in the repository.
+
+**Inferred.** N `ff5d0` and `ff6a0` advance SI and DI with
+`100` width 2. Preserving the high half matters even in the CMS
+interpreter. On the first pass, an earlier model lost EDI bits
+16–31 at G `705e3` and copied to G `87be` instead of G `f87be`.
+The corrected high halves and the chunk data agree with i386.
+N `178c90/178ca0` uses paired LSU `054/05c` on unaligned STOSD.
+The model queues both parts at the head and validates the tail
+before the loop commits. N `d3c08` accepts read mask `08` for
+scratch pages with flags `38`, alongside mask `18`. The aligned
+copy loop N `1791d0..179240` uses wide registers 16–19 and LSU
+`090/094`. The fixed Phoenix trace uses the scalar path for all
+three later module destinations.
+
+The high profile reaches the first i8042 command (G `f99dd`,
+N `8f5d0`) at 95,128,231 bundles, path SHA-256
+`ccf26aae6cab8af4bee58a72738c84078b6f47f865ab53402ba8dcfed381e884`.
+The low profile reaches it at 95,127,464 bundles, path SHA-256
+`85c27200a747644eb27d6fcee6379ba291abe824804d36441d9790701fb6fd03`.
+These include all seeded phases, pre-commit stores and generated
+instruction bytes in the comparison. A full cold boot remains open.
 
 ### Configuration evidence required for reset
 

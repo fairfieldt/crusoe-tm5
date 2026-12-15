@@ -407,7 +407,7 @@ class CPU:
                 ops.append("check-rom-page")
                 continue
             if self.sony and op in (0x043, 0x083) and d < 6 and (
-                    (atom & 255) < 16):
+                    (atom & 255) < 32):
                 if ((0x460, 24 + d) not in self.csrs
                         or self.read_reg(x) + (atom & 255) > self.csrs[0x460, 24 + d]):
                     raise Stop("guest-limit", d)
@@ -879,9 +879,9 @@ class CPU:
                 name, value = "imm16", imm & 65535
                 if generated and d < 8:
                     value |= self.read_reg(d) & ~65535
-            elif self.sony and op == 0x182 and x == 63 and b.literal is not None and slot == "alu0":
-                name, value = "addil", b.literal & 65535
-                if generated:
+            elif self.sony and op == 0x182 and b.literal is not None and slot == "alu0":
+                name, value = "addil", (self.read_reg(x) + b.literal) & 65535
+                if generated and d < 8:
                     value |= self.read_reg(d) & ~65535
             elif self.sony and op == 0x1BA and b.literal is not None and slot == "alu0":
                 name, value = "oril", (self.read_reg(x) | b.literal) & 65535
@@ -956,13 +956,13 @@ class CPU:
                 if (0x460, 0) not in self.csrs:
                     raise Stop("unmodeled-csr", 0x460, 0)
                 name, value = "adc", self.read_reg(x) + (self.csrs[0x460, 0] & 1)
-            elif self.sony and (op in (0x106, 0x107) and imm == -1
+            elif self.sony and (op in (0x106, 0x107)
                                 or op == 0x104 and atom & 3 in (2, 3)):
                 k = atom & 3 if op == 0x104 else op & 3
                 sign = (0, 128, 0x8000, SIGN)[k]
                 mask = sign * 2 - 1
                 a = self.read_reg(x) & mask
-                rhs = self.read_reg(y) & mask if op == 0x104 else mask
+                rhs = (self.read_reg(y) if op == 0x104 else imm) & mask
                 value = (a + rhs) & mask
                 key = (0x460, 0)
                 if key not in self.csrs:
@@ -1131,7 +1131,7 @@ class CPU:
             elif self.sony and op in (0x100, 0x130) and atom & 3 == 2:
                 a, rhs = self.read_reg(x), self.read_reg(y)
                 name, value = "arith16", (a + rhs if op == 0x100 else a - rhs) & 65535
-                if generated and d < 8:
+                if d < 8:
                     value |= self.read_reg(d) & ~65535
             elif self.sony and (op in (0x104, 0x134) and atom & 3 == 1 or atom == 0x0C591C01
                                 or op == 0x135 and (d == 62 or generated)):
@@ -1154,19 +1154,19 @@ class CPU:
                     value |= self.read_reg(d) & ~255
             elif self.sony and (op in (0x124, 0x11C, 0x094, 0x13C) and atom & 3
                                 or op == 0x09C and atom & 3
-                                or op in (0x096, 0x126, 0x13D, 0x13E, 0x13F)
+                                or op in (0x096, 0x097, 0x09E, 0x126, 0x13D, 0x13E, 0x13F)
                                 or op in (0x1A6, 0x1BF) and slot == "alu0" and b.literal is not None):
                 key = 0x460, 0
                 if key not in self.csrs:
                     raise Stop("unmodeled-csr", *key)
                 a = self.read_reg(x)
-                immediate = op in (0x096, 0x126, 0x13D, 0x13E, 0x13F, 0x1A6, 0x1BF)
+                immediate = op in (0x096, 0x097, 0x09E, 0x126, 0x13D, 0x13E, 0x13F, 0x1A6, 0x1BF)
                 rhs = b.literal if op in (0x1A6, 0x1BF) else imm if immediate else self.read_reg(y)
                 bits = 8 << (((op if immediate else atom) & 3) - 1)
                 mask = (1 << bits) - 1
                 a, rhs = a & mask, rhs & mask
                 carry = overflow = 0
-                if op in (0x094, 0x096, 0x09C):
+                if op in (0x094, 0x096, 0x097, 0x09C, 0x09E):
                     if rhs == 0:
                         if bits < 32 and (d < 8 or generated and d != 62):
                             a |= self.read_reg(d) & ~mask
@@ -1175,7 +1175,7 @@ class CPU:
                         continue
                     if rhs > 31:
                         raise Stop("shift-count", rhs)
-                    if op == 0x09C:
+                    if op in (0x09C, 0x09E):
                         name, value = "shr.x86", a >> rhs
                         carry = a >> (rhs - 1) & 1
                     else:
@@ -1247,8 +1247,9 @@ class CPU:
                 name, value = f"sh{shift}add16", value & ~65535 | ((self.read_reg(x) << shift) + value) & 65535
             elif self.sony and op == 0x0E0 and y == 63 and atom & 3 == 3:
                 name, value = "not32", ~self.read_reg(x)
-            elif generated and op == 0x013 and atom & 3 == 1:
-                name, value = "add-offset", self.read_reg(x) + self.read_reg(y) + 26
+            elif generated and op in (0x012, 0x013):
+                offset = ((op & 7) * 4 + (atom & 3)) * 2
+                name, value = "add-offset", self.read_reg(x) + self.read_reg(y) + offset
             elif self.sony and op == 0x091 and imm == 4:
                 value = self.read_reg(x) << imm & 255
                 if d < 8:
@@ -1298,9 +1299,10 @@ class CPU:
             elif op == 0x0A3 and 0 <= imm < 32:
                 a = self.read_reg(x)
                 name, value = "roli", (a << imm) | (a >> (32 - imm))
-            elif self.sony and op == 0x150 and atom & 3 == 3:
-                a, rhs = self.read_reg(x) & ~self.read_reg(y), 0
-                name, value = "andn.c", a
+            elif self.sony and (op == 0x150 and atom & 3 == 3 or op == 0x153):
+                mask = self.read_reg(y) if op == 0x150 else imm
+                a, rhs = self.read_reg(x) & ~mask, 0
+                name, value = "andn.c" if op == 0x150 else "andni.c", a
             elif self.sony and op == 0x17B:
                 a, rhs = self.read_reg(x) | (imm & MASK), 0
                 name, value = "ori.c", a
@@ -1319,7 +1321,7 @@ class CPU:
                 name, a, rhs = "subil.c", self.read_reg(x) & 65535, b.literal & 65535
                 value = a - rhs
             elif (generated and op == 0x1F3 and d == 62 and slot == "alu0"
-                  and b.literal is not None and atom & 255 in (1, 3, 5, 13)):
+                  and b.literal is not None and atom & 255 in (1, 3, 5, 7, 13)):
                 name, a, rhs = "subil.c", self.read_reg(x), b.literal
                 value = a - rhs
             elif (op in (0x183, 0x1A3, 0x1BB, 0x1F3, 0x1E3) and slot == "alu0"
@@ -1380,7 +1382,7 @@ class CPU:
                 addr = self.read_reg(y)
                 self.guest_word(addr & ~3, 1)
                 flags = self.mem.read(RAM, self.csrs[LOCAL + 5, 0x5F] + (addr >> 12), 1)[0]
-                if flags != 0x38 or self.read_reg(41) != 0x18:
+                if flags != 0x38 or self.read_reg(41) not in (0x08, 0x18):
                     raise Stop("guest-page-tag", addr, flags, self.read_reg(41))
                 put(d, (addr & ~4095) | 0x19)
                 ops.append("guest-tag-data")
@@ -1606,8 +1608,18 @@ class CPU:
                     raise Stop("wide-input", d)
                 csr_writes[WIDE, d] = self.csrs[LOCAL + 5, 8] | self.csrs[LOCAL + 5, 9] << 32
                 ops.append("ld64.local")
-            elif (self.sony and op == 0x094 and d == 56 and x == 16 and atom & 3 == 3
-                  and 0x178B20 <= self.pc <= 0x178BE0):
+            elif (self.sony and op == 0x090 and x == 48 and atom & 3 == 3 and 16 <= d <= 19
+                  and 0x1791D0 <= self.pc <= 0x179200):
+                addr = self.read_reg(y)
+                if addr & 7:
+                    raise Stop("wide-guest-load", addr)
+                lo, hi = self.guest_data(addr, 4), self.guest_data(addr + 4, 4)
+                reads.extend(((GUEST, addr, lo), (GUEST, addr + 4, hi)))
+                csr_writes[WIDE, d] = lo | hi << 32
+                ops.append("ld64.guest")
+            elif (self.sony and op == 0x094 and d == 56 and atom & 3 == 3
+                  and (0x178B20 <= self.pc <= 0x178BE0 and x == 16 or
+                       0x179220 <= self.pc <= 0x179240 and 16 <= x <= 19)):
                 addr = self.read_reg(y)
                 if addr & 7 or (WIDE, x) not in self.csrs:
                     raise Stop("wide-guest-store", addr)
@@ -1720,7 +1732,7 @@ class CPU:
                 self.guest_data(addr, 4)
                 put(d, addr)
                 ops.append("guest-code-page")
-            elif generated and op in (0x100, 0x140) and not x and atom & 3:
+            elif generated and op in (0x100, 0x108, 0x140) and not x and atom & 3:
                 addr, width = self.read_reg(y), 1 << ((atom & 3) - 1)
                 value = self.guest_data(addr, width)
                 reads.append((GUEST, addr, value))
@@ -1729,6 +1741,10 @@ class CPU:
             elif self.sony and op == 0x0C0 and d == 0 and x == 48 and atom & 3:
                 self.guest_data(self.read_reg(y), 1 << ((atom & 3) - 1))
                 ops.append("check-guest-load")
+            elif self.sony and self.pc == 0x178CA0 and atom == 0x05CE0097:
+                if self.read_reg(y) != self.read_reg(41) + 4 or not self.read_reg(y) & 3:
+                    raise Stop("guest-split", self.read_reg(y))
+                ops.append("guest-split-tail")
             elif self.sony and self.pc == 0x178D20 and op == 0x05C and d == 56:
                 if self.read_reg(y) & 1:
                     raise Stop("guest-split", self.read_reg(y))
@@ -1740,7 +1756,8 @@ class CPU:
                 self.guest_word((addr + width - 1) & ~3)
                 ops.append("check-guest-store")
             elif (self.sony and atom & 3 and
-                  (op == 0x044 and d in (40, 56) or generated and op in (0x104, 0x144) and d in (0, 1)
+                  (op == 0x044 and d in (40, 56) or generated and op in (0x104, 0x144) and d in (0, 1, 3)
+                   or self.pc == 0x178C90 and atom == 0x054E00A7 and self.read_reg(y) & 3
                    or self.pc == 0x178D10 and op == 0x054 and d == 56 and not self.read_reg(y) & 1)):
                 addr = self.read_reg(y)
                 width = 1 << ((atom & 3) - 1)

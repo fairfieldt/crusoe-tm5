@@ -208,8 +208,23 @@ def run(qemu, scratch, evidence):
                           "fetch 0010b5b0 00070420 1 0000001e",
                           "fetch 0010b5b0 00070837 1 00000087",
                           "fetch 0010b5b0 000706a0 1 000000ac",
-                          "native 00efda90 001789d8"):
+                          "native 00efda90 001789d8",
+                          "fetch 0010b5b0 000705cb 1 0000009d",
+                          "fetch 0010b5b0 0001397c 1 000000c3",
+                          "guest-store 00105940 00070d90 4 061e6066",
+                          "guest-store 00105940 000e54b0 4 86b866f9",
+                          "guest-store 00105940 0004f350 4 9a525066",
+                          "fetch 0010b5b0 00017e4f 1 000000b0",
+                          # Reference memory at the same guest PC on the upstream i386 target.
+                          "module 000f87be 00007842 90c71d47e959ae57b0bdbccc8fce81aed3d88fac84e12fa0a1cb0a5912b8b482",
+                          "module 00070d90 0000b270 92a9c85468152b8f57ea87cbe4ce101bd280a9cdb87bfe0a75a4f3c38a079df6",
+                          "module 000e54b0 0000d780 458739a7cd5c607ba93d250d0aab5aa3b192c9bf160a313a0cd8f93239486560",
+                          "module 0004f350 00007cb0 14e074d2223447b93d000a527da0af7ac1c75b04fbc57f0bd8f9045a2dd472bc",
+                          "fetch 0010b5b0 000f9101 1 00000053"):
                 previous = events.index(event, previous + 1)
+            if (events.count("fetch 0010b5b0 00070420 1 0000001e") != 4 or
+                    events.count("fetch 0010b5b0 0001397c 1 000000c3") != 4):
+                raise AssertionError("Phoenix decompressor calls")
             decomp = bytes(int(e.split()[4], 16) for e in events
                            if e.startswith("guest-store 00103040 ") and
                            0x70420 <= int(e.split()[2], 16) < 0x70850)
@@ -225,7 +240,7 @@ def run(qemu, scratch, evidence):
             cmd = sony_cmd.copy()
             if profile:
                 cmd[2] += ",native-config=" + profile
-            proc = subprocess.run(cmd, capture_output=True, timeout=120, text=True)
+            proc = subprocess.run(cmd, capture_output=True, timeout=240, text=True)
             actual = json.loads(proc.stdout) if proc.stdout else {}
             observed = proc.stderr.splitlines()
             if proc.returncode != 2 or observed != events or actual != expected:
