@@ -285,6 +285,55 @@ class TestTM5(unittest.TestCase):
         with self.assertRaisesRegex(Stop, "unmodeled-port"):
             write(0x8048, 1)
 
+    def test_data_descriptor(self):
+        from tm5 import DESCRIPTOR, GUEST, LOCAL
+        c = CPU(Memory(), 0, {40: 8}, {(LOCAL + 5, 0x23): 0x60000011,
+                                       (0x460, 30): 23, (0x4E0, 30): 0xF573C}, sony=True)
+        c.mem.map(GUEST, 0xF5744, bytes.fromhex("ffff000000938f00"))
+        for op in (0x5109BFA3, 0x5009A6A3):
+            c.execute(decode(alu(NOP, op)))
+        self.assertEqual(c.regs[38], 0xF5744)
+        c.execute(decode((NOP, 0x2780309B)))
+        load = decode(alu(NOP, rr(0x538, 13, 3, 40)))
+        c.csrs[DESCRIPTOR, 0] ^= 1 << 55
+        with self.assertRaisesRegex(Stop, "descriptor-type"):
+            c.execute(load)
+        self.assertNotIn(13, c.regs)
+        c.csrs[DESCRIPTOR, 0] ^= 1 << 55
+        c.execute(load)
+        self.assertEqual((c.regs[13], c.csrs[0x460, 19], c.csrs[0x460, 27]), (0, 8, MASK))
+        for selector, limit in ((8, 14), (16, 23), (12, 23), (0, 23)):
+            c.regs[40], c.csrs[0x460, 30] = selector, limit
+            with self.assertRaisesRegex(Stop, "descriptor-selector"):
+                c.execute(decode(alu(NOP, 0x5109BFA3)))
+
+    def test_guest_geometry(self):
+        from tm5 import LOCAL
+        c = CPU(Memory(), 0, {46: 0, 36: 0xC3C3C3C3},
+                {(LOCAL + 6, 0x29): 0x40000000, (LOCAL + 5, 0x23): 0x60000010}, sony=True)
+        store = decode((NOP, 0x20000000 | rr(0x44, 56, 36, 46)))
+        load = decode((NOP, 0x20000000 | rr(0x40, 32, 48, 46)))
+        c.execute(store)
+        self.assertEqual(c.guest_words, {})
+        for address in (0, 32 << 20, 128 << 20):
+            c.regs[46] = address
+            c.execute(load)
+            self.assertEqual(c.regs[32], 0xC3C3C3C3)
+        c.rollback()
+        with self.assertRaisesRegex(Stop, "guest-uninitialized"):
+            c.execute(load)
+        c.execute(store)
+        c.execute(decode(alu(NOP)))
+        self.assertEqual(c.guest_words, {0: 0xC3C3C3C3})
+        for address, fault in ((2, "alignment"), (4 << 20, "guest-uninitialized"),
+                               (0x40000000, "guest-ram")):
+            c.regs[46] = address
+            with self.assertRaisesRegex(Stop, fault):
+                c.execute(load)
+        c.csrs[LOCAL + 5, 0x23] |= 0x80000000
+        with self.assertRaisesRegex(Stop, "guest-paging"):
+            c.execute(store)
+
     def test_code_publication(self):
         from tm5 import PUBLISHED
         address = 0x302000
@@ -594,8 +643,8 @@ class TestSonyBoot(unittest.TestCase):
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         events, r = run(raw, until=(0xD1940,))
         self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
-                         ("boundary", 0xD1940, 797137, 500725))
-        self.assertEqual(r["path"], "4f7873f4b9ff321232cb15c6c86b3e1690a7bf1a0a7ffe93fbae5e36211e3293")
+                         ("boundary", 0xD1940, 797430, 500713))
+        self.assertEqual(r["path"], "aebaf5d138a2665cd62110b3c7ee48d3269ed91ddf624307d3bc8e254c17a5e2")
         limit, base = struct.unpack_from("<HI", raw, 0x180000 + 0x75754)
         self.assertEqual((limit, base & 0xFFFFFF), (0x17, 0xF573C))
         modes = [e for e in events if e.startswith(("cr0 ", "segment ", "gdtr "))]
@@ -603,12 +652,18 @@ class TestSonyBoot(unittest.TestCase):
             "segment 000f9e68 1 f000", "cr0 00093b10 60000010",
             "segment 000f9e68 1 f000", f"gdtr 000f9650 base {base & 0xFFFFFF:08x}",
             f"gdtr 000f9660 limit {limit:08x}", "cr0 00093b10 60000011",
-            "segment 000f8d28 3 0008", "segment 000f8c88 0 0008",
-            "segment 000f8d78 4 0008", "segment 000f8dc8 5 0008",
+            "segment 000a5990 3 0008", "segment 000a58e0 0 0008",
+            "segment 000a5a40 4 0008", "segment 000a5af0 5 0008",
             "cr0 00093b10 60000010", "segment 000f9e68 1 f000",
             "segment 000f8d28 3 0000", "segment 000f8c88 0 0000",
             "segment 000f8d78 4 0000", "segment 000f8dc8 5 0000",
         ])
+        self.assertEqual(r["segment_limits"], [MASK, 65535, 65535, MASK, MASK, MASK])
+        desc = struct.unpack_from("<II", raw, 0x180000 + 0x75744)
+        self.assertEqual(desc, (65535, 0x8F9300))
+        for pc in (0xA5988, 0xA58D8, 0xA5A38, 0xA5AE8):
+            for i, value in enumerate(desc):
+                self.assertIn(f"fetch {pc:08x} {0xF5744 + 4*i:08x} 4 {value:08x}", events)
         self.assertEqual(events.count("in 0008ea60 0064 18"), 2)
         self.assertEqual(events.count("in 0008ecb0 8005 00"), 2)
         self.assertLess(events.index("in 0008ea60 0071 35 13"),
@@ -624,8 +679,8 @@ class TestSonyBoot(unittest.TestCase):
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         events, r = run(raw, until=(0x302998,))
         self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
-                         ("boundary", 0x302998, 1704857, 1247494))
-        self.assertEqual(r["path"], "27975b67a674a75180f0ef63b98c24ca0fb6abe9d11ddeef56ba9a69d43c8e03")
+                         ("boundary", 0x302998, 1705162, 1247494))
+        self.assertEqual(r["path"], "242dba9f1d749701c3ac80ec9675b56543ac2510547efe4152e8b351e40e2ebf")
         self.assertEqual([e[-2:] for e in events if e.startswith("out 0008f720 0080 ")],
                          "c3 c2 02 c8 c9 24 04 06 18 07 08 c4 11".split())
         self.assertEqual(r["pit"], [65536, raw[0x1F7FE7], 65536])
@@ -656,8 +711,8 @@ class TestSonyBoot(unittest.TestCase):
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         events, r = run(raw, until=(0xA4B40,))
         self.assertEqual((r["stop"], r["bundles"], r["commits"], r["cs"]),
-                         ("boundary", 2464994, 1746511, 0xE002))
-        self.assertEqual(r["path"], "981d6ae8319bb40f1a1fa328df9e6cbfa7c41052d035c9c14b64901a2bff652a")
+                         ("boundary", 2465207, 1746419, 0xE002))
+        self.assertEqual(r["path"], "5a14cf68caa010d8d8c6b8eda60a8994462672da214d0ad760ea4641399e3cd3")
         self.assertEqual([e for e in events if e.startswith("trap ")],
                          ["trap 001c0940 001c08b8 0011a8a0 23"])
         self.assertEqual(r["profile_remaining"], 3997)
@@ -686,7 +741,7 @@ class TestSonyBoot(unittest.TestCase):
                 f"config-write 001c0648 047c 00{0xA0 + vid:02x}2008",
                 "idle 001c0660 443904")),
             "iram 0011b748 74800003800234c0",
-            "config-read 001c1d78 04dc 0082bf98",
+            "config-read 001c1d78 04dc 0082c06d",
             "config-read 001c1d80 04fc 00000000",
         ])
 

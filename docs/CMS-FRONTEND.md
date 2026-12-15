@@ -1279,9 +1279,9 @@ This gives a local check on both the packing and the width.
 
 ### The first protected-mode interval and POST
 
-At N `d1940` the seeded native run has executed **797,137 bundles**
-with 500,725 commits. The path hash at this checkpoint is
-`4f7873f4b9ff321232cb15c6c86b3e1690a7bf1a0a7ffe93fbae5e36211e3293`.
+At N `d1940` the seeded native run has executed **797,430 bundles**
+with 500,713 commits. The path hash at this checkpoint is
+`aebaf5d138a2665cd62110b3c7ee48d3269ed91ddf624307d3bc8e254c17a5e2`.
 `test_phoenix_protected_mode_and_post` checks the following sequence.
 
 * N `b3ed0..b40b0` provides evidence for selector bank
@@ -1293,8 +1293,21 @@ with 500,725 commits. The path hash at this checkpoint is
 * G `f5716` sets PE. N `93b10` changes local bank 5 index `23`
   from `60000010` to `60000011`. DS, ES, FS and GS take selector 8
   in order. G `f5728` clears PE and G `f572b` reloads CS via a far
-  jump. The four data selectors return to zero. This checks the visible
-  transitions on this path. Protected access faults remain untested.
+  jump. The four data selectors return to zero. Their cached limits
+  remain `ffffffff`. CS and SS retain `ffff`.
+* **Correction.** The earlier model reported selector 8 but entered
+  the real-mode load path even with PE set. This left DS unable to
+  address the BIOS memory test. N `f8d10..f8d28` reads bit 1 of
+  `460[33]` to choose between a simple selector load and a call to
+  `a5960`. The model now derives that read bit from CR0.PE for this
+  path. N `a5970..a5990` executes ALUs `510/500`, LSU `078`,
+  then ALU `538`. The model enforces selector 8, checks GDTR bounds
+  and reads G `f5744` and `f5748`. It accepts exactly the captured
+  present, writable, flat data descriptor `008f93000000ffff`.
+  The corresponding ES/FS/GS sequences perform independent reads.
+  This is evidence for the sequence as a whole. Precise division of
+  checks between these atoms, other descriptor types, privilege faults
+  and the behavior of bit 1 during virtual 8086 operation remain open.
 * G `f569a` emits POST bytes `c3 c2 02 c8 c9 24 04` on port 80.
   N `302258..302337` contains a generated dispatch for G `f5333`.
   Its conditional exits `eb016a2e` and `eb016a2f` depend on guest
@@ -1317,9 +1330,9 @@ is `8d`. No clock or keyboard traffic is inferred from these samples.
 
 ### ISA setup, host bridge and regenerated code
 
-The checkpoint immediately before N `302998` executes has 1,704,857
+The checkpoint immediately before N `302998` executes has 1,705,162
 bundles, 1,247,494 commits and path SHA-256
-`27975b67a674a75180f0ef63b98c24ca0fb6abe9d11ddeef56ba9a69d43c8e03`.
+`242dba9f1d749701c3ac80ec9675b56543ac2510547efe4152e8b351e40e2ebf`.
 The POST bytes after `04` are `06 18 07 08 c4 11`.
 `test_isa_setup_and_recompiled_exit` checks the following effects.
 
@@ -1361,9 +1374,9 @@ The POST bytes after `04` are `06 18 07 08 c4 11`.
 
 ### Profiling check, cache scan and BIOS checksum
 
-The next checkpoint is N `a3ff0`, at 2,443,757 bundles and 1,734,046
-commits. The path hash is
-`dc03813eeaa38841cb9ef582bcaddd9d72dc725640b5aa02c4804fb0b04a9f33`.
+The next checkpoint is N `a3ff0`, at 2,443,970 bundles.
+The path hash is
+`9c1b1913115dd0559d1ceb2b748c8b8b4380aeef9e01a6e4308a7bdb2cbf0010`.
 Python and QEMU agree on events and final state.
 `test_phoenix_checksum_and_far_jump` compares every byte consumed by
 the checksum routine with the independently reconstructed bank data.
@@ -1541,11 +1554,11 @@ seeded with `480` for a quiescent second channel. Bank 5 scratch
 slots 10 through 28 decimal are zero before save and restore.
 
 Both implementations subsequently reach N `a4b40` in the bridge
-handler. The high profile takes 2,464,994 bundles and 1,746,511
+handler. The high profile takes 2,465,207 bundles and 1,746,419
 commits with path hash
-`981d6ae8319bb40f1a1fa328df9e6cbfa7c41052d035c9c14b64901a2bff652a`.
-The low profile takes 2,464,575 bundles and 1,746,092 commits with
-`4d44abb778fc3db582a0daefcfb2d6057714567ecc874b83db62eb3e5dcd463a`.
+`5a14cf68caa010d8d8c6b8eda60a8994462672da214d0ad760ea4641399e3cd3`.
+The low profile takes 2,464,788 bundles and 1,746,000 commits with
+`ba813d17b640d1ee1b8758f00e64aa5ac4b47efccb8ccd8db47fe6498dadf270`.
 
 ### Moving the private reservation during BIOS memory sizing
 
@@ -1606,21 +1619,21 @@ Its last 16 MiB are the native RAM fixture including boot code, CMS,
 tables, stack, translations and OEM. All other bytes start at zero.
 This assumption does not describe the contents of RAM on the laptop.
 The high fixture has SHA-256
-`fac16389dad6b5a9240eb3c397e8dbde02f10da9635e7fe42375d8bb546476a4`
-before and `3241e1b6bb1639b0a24742fdd974ace9e346bdb64f5993c5ad7f3624943871bb`
+`76b112ba1773afd50e0c6ba03a35eb8f0166caf524aff1778dbd8397f4b9e24c`
+before and `2a14eb552a3e0418bed01c1a3655b491504973f68fae627382511559a5602263`
 after the rotation. Each implementation verifies the recovered CMS region
 before releasing the temporary aperture. QEMU executes all 33,554,432
 bundles. Python checks the loop image, runs the first and last iterations,
 rotates the intervening bytes in bulk and feeds the repeated bundle trace
 into SHA-256. Python `--trace` uses scalar execution throughout. A separate
 test uses 256 distinct bytes to expose reversed lanes or wrong carry
-registers. The Sony budget is 40 million bundles per run.
+registers. The Sony budget is 60 million bundles per run.
 
-At the second visit to N `11ae10`, the high profile totals 36,115,490
-bundles and 35,396,969 commits with path hash
-`8bf1e76c3ca383602b8ac3b9bb98618c4d9772390ade3a0a0115604e797cfcf0`.
-The low profile totals 36,115,071 bundles with path hash
-`b236b2b5c5530b53ca833169d4a55dde7644c42cee087ebc892ce062708a43a9`.
+At the second visit to N `11ae10`, the high profile totals 36,115,703
+bundles and 35,396,877 commits with path hash
+`a88a36934ce1012574fd8df9d3283c775fffaa90961f0a4cbcda2f7eb0431ae2`.
+The low profile totals 36,115,284 bundles with path hash
+`690cb0563e5428bd6059b5b1f2c26d6536c26400386fe399b64f602c0caca3fa`.
 
 ### Warm restart and guest resumption
 
@@ -1716,13 +1729,50 @@ Bounds at N `256318` now read `29a000 eff000 4e4000 eff000`.
 The array at N `258b80` grows to `41000` bytes. At the next
 N `b38c8`, the CMS retries the guest access and advances to G
 `e0a58`, the first 32-bit pattern store of Phoenix's memory test.
-The differential run at this point stops before the store, at
-N `f63a0` with dynamic specification `0830c003`. Both runs include
-the ROM flags fixture twice. The default profile executes 47,166,928
-bundles with SHA-256
-`132528b743427249e88a11f88b1f8799dd7fcbe1c6ffd57621de8e968cb9e36d`.
-The lower initial frequency executes 47,166,363 with SHA-256
-`1047e3e71b53a60a26ff0533b9aee7ab25732bd771a2f8935b1b59605ebbae9b`.
+
+### Phoenix DRAM geometry and POST CB, 2A
+
+N `f63a0` pairs the dynamic DS check `0830c003` with a guest
+store, LSU `044` with destination field 56. A guest word can be
+forwarded from a pending store. Commit adds it to the guest word map.
+Rollback drops the store. The model rejects reads of unwritten words.
+The captured routine uses aligned 32-bit accesses and disabled paging.
+
+The first four stores at G `0, 4, 8, c` have values `c3c3c3c3`,
+`d2d2d2d2`, `2d2d2d2d`, `3c3c3c3c`. G `e0a85` checks them
+after WBINVD. The subsequent writes address 4, 16, 32 MiB, 1 KiB,
+64, 128 MiB, 2 KiB, 8 MiB and 512 MiB. During this test the first
+4 KiB of the 32 MiB and 128 MiB probe offsets alias address zero.
+QEMU uses the same offsets in both machines. The i386 model enables
+them for PCI 00:00.1 register 41 = 05. The native model enables them
+while local bank 6 slot 29 reports `40000000`. The result is a
+behavioral fixture with no timing or DIMM-level electrical model.
+
+Four BIOS reconfigurations now return through N `b38c8` in order.
+The second through fourth entries reuse the arena and drop published
+translations. Each return includes the explicit ROM flags fixture.
+The lower page boundary is the next 4 KiB boundary after N `258b80`
+plus one byte per page. Two dword arrays then consume eight bytes per
+page, followed by `42000` bytes of additional allocations.
+
+| Restart | Total span | Arena start | First free page | Arena end |
+|---|---|---|---|---|
+| 1 | `01000000` | `25a000` | `2a4000` | `eff000` |
+| 2 | `41000000` | `29a000` | `4e4000` | `eff000` |
+| 3 | `01000000` | `25a000` | `2a4000` | `eff000` |
+| 4 | `09000000` | `262000` | `2ec000` | `eff000` |
+
+The final span includes the CMS reservation beyond the guest area at
+`08000000`. This is where firmware memory sizing leaves the boundary.
+The i386 disk test exposes 112 MiB after reserving 16 MiB. Subsequent
+native behavior must establish the final operating system view.
+The BIOS emits POST bytes `cb 2a` and reaches G `f3ada`, a 32-bit
+REP STOSD to zero the first 640 KiB.
+Immediately before N `105cd0` the high profile reaches 52,063,659
+bundles, path hash
+`3948a1d67ff34fdd18ebbb32e2eee39ceeeac281c3c757c79881abf896c329df`.
+The low profile reaches 52,062,892 bundles, path hash
+`82fee2f84472a04eb67054a459e7facf4d9543508aac3146b0d92aec1e00b6ff`.
 
 ### Configuration evidence required for reset
 

@@ -33,6 +33,7 @@ PCI = 0x1009
 ISA = 0x100A
 PM = 0x100C
 EEPROM = 0x100D
+DESCRIPTOR = 0x100E
 OUT8 = (0x0D, 0x40, 0x41, 0x42, 0x43, 0x61, 0x70, 0x71, 0x80, 0xDA,
         0xED, 0x370, 0x371, 0x3B8, 0x3D8, 0x4D0, 0x4D1, *range(0x8040, 0x8048))
 POOL_PAGES = 64
@@ -200,6 +201,7 @@ class CPU:
             raise ValueError("invalid register seed")
         self.flags = None
         self.pending = {}
+        self.guest_words = {}
         self.saved = (pc, self.regs.copy(), self.flags, self.csrs.copy())
         self.dirty_csrs = {}
         self.steps = self.commits = 0
@@ -226,6 +228,20 @@ class CPU:
         if index not in self.regs:
             raise Stop("uninitialized-register", index)
         return self.regs[index]
+
+    def guest_word(self, addr):
+        """Canonical byte address for Phoenix geometry probes, before paging."""
+        if addr & 3:
+            raise Stop("alignment", addr)
+        if self.csrs.get((LOCAL + 5, 0x23), MASK) & SIGN:
+            raise Stop("guest-paging")
+        probe = self.csrs.get((LOCAL + 6, 0x29)) == 0x40000000
+        if probe and (addr & ~4095) in (32 << 20, 128 << 20):
+            return addr & 4095
+        if (probe and (addr & ~4095) in (0, 4 << 20, 8 << 20, 16 << 20,
+                                          64 << 20, 256 << 20, 512 << 20)):
+            return addr
+        raise Stop("guest-ram", addr)
 
     def read_link(self):
         if LINK not in self.csrs:
@@ -512,6 +528,9 @@ class CPU:
                 if key not in self.csrs:
                     raise Stop("unmodeled-csr", *key)
                 value = self.csrs[key]
+                if self.sony and key == (0x460, 33) and (LOCAL + 5, 0x23) in self.csrs:
+                    # N F8D10 tests bit 1 to select the protected DS load.
+                    value = (value & ~2) | ((self.csrs[LOCAL + 5, 0x23] & 1) << 1)
                 if self.sony and key == (0x460, 8) and (LOCAL + 6, 0x3B) in self.csrs:
                     # AA258..AA348 waits for PCI quiescence. Acknowledge the
                     # request synchronously in the absence of a bus master.
@@ -627,9 +646,38 @@ class CPU:
                 csr_writes[key] = (self.csrs[key] & ~1) | (self.read_reg(x) & 1)
                 ops.append("write-cf")
                 continue
+            if self.sony and slot == "alu1" and atom in (0x5109BFA3, 0x5009A6A3):
+                selector = self.read_reg(y)
+                if (selector != 8 or not self.csrs.get((LOCAL + 5, 0x23), 0) & 1
+                        or self.csrs.get((0x460, 30), 0) < selector + 7
+                        or (0x4E0, 30) not in self.csrs):
+                    raise Stop("descriptor-selector", selector)
+                if op == 0x510:
+                    put(d, selector)
+                else:
+                    if self.read_reg(x) != selector:
+                        raise Stop("descriptor-index")
+                    put(d, self.csrs[0x4E0, 30] + selector)
+                ops.append("descriptor-index" if op == 0x510 else "descriptor-address")
+                continue
+            if (self.sony and slot == "alu1" and op == 0x538 and x in (0, 3, 4, 5)
+                    and d == x + 10 and atom & 255 == 0xA3):
+                selector = self.read_reg(y)
+                descriptor = self.csrs.get((DESCRIPTOR, 0))
+                if (selector != 8 or descriptor != 0x008F93000000FFFF
+                        or self.csrs.get((DESCRIPTOR, 1)) != self.csrs.get((0x4E0, 30), -8) + selector
+                        or not self.csrs.get((LOCAL + 5, 0x23), 0) & 1):
+                    raise Stop("descriptor-type", selector, descriptor)
+                csr_writes[0x460, 16+x] = selector
+                csr_writes[0x460, 24+x] = MASK
+                csr_writes[0x4E0, 16+x] = 0x8093
+                put(d, 0)
+                ops.append("load-flat-data")
+                continue
             if self.sony and atom in (0x1C002100, 0x1C002600):
                 spec = self.csrs.get((0x5E0, 0))
-                if spec is None or spec & ~0x1C003 != 0x04300000 or (spec & 3) == 2:
+                if (spec is None or spec & ~0x1C003 not in (0x04300000, 0x08300000)
+                        or (spec & 3) == 2):
                     raise Stop("dynamic-atom", spec)
                 width = (spec & 3) + 1
                 segment = spec >> 14 & 7
@@ -639,7 +687,10 @@ class CPU:
                     raise Stop("segment-limit", spec)
                 if self.read_reg(x) + width - 1 > self.csrs[key]:
                     raise Stop("guest-limit", segment)
-                ops.append("dynamic-limit")
+                store = spec >> 20 == 0x083
+                if b.memory is not None and store != (b.memory >> 20 & 0x1FF == 0x044):
+                    raise Stop("dynamic-access", spec)
+                ops.append("dynamic-limit-store" if store else "dynamic-limit")
                 continue
             if self.sony and atom == 0x1C000000:
                 spec = self.csrs.get((0x5E0, 0))
@@ -1500,6 +1551,16 @@ class CPU:
                         value |= 0x400
                 put(d, value & (255 if op == 0x51 else 65535 if op == 0x52 else MASK))
                 ops.append("ld.local")
+            elif self.sony and atom == 0x0780309B:
+                addr = self.read_reg(y)
+                if addr != self.csrs.get((0x4E0, 30), -8) + 8:
+                    raise Stop("descriptor-load", addr)
+                value = int.from_bytes(self.mem.read(GUEST, addr, 8), "little")
+                csr_writes[DESCRIPTOR, 0] = value
+                csr_writes[DESCRIPTOR, 1] = addr
+                reads.append((GUEST, addr, value & MASK))
+                reads.append((GUEST, addr + 4, value >> 32))
+                ops.append("read-descriptor")
             elif generated and op == 0x018 and x in (32, 48) and d == 32 and atom & 3 == 3:
                 addr = self.read_reg(y)
                 self.mem.locate(GUEST, addr, 4)
@@ -1511,9 +1572,22 @@ class CPU:
                 reads.append((GUEST, addr, value))
                 put(d, value if width == 4 else self.read_reg(d) & ~((1 << (8 * width)) - 1) | value)
                 ops.append("translated-read")
+            elif self.sony and op == 0x044 and d == 56 and atom & 3 == 3:
+                addr = self.read_reg(y)
+                physical = self.guest_word(addr)
+                value = self.read_reg(x)
+                stores[(1 << 32) | physical] = value
+                reads.append(("guest-store", addr, value))
+                ops.append("guest-store")
             elif self.sony and op in (0x40, 0x50, 0x58) and x in (48, 49) and atom & 3:
                 addr, width = self.read_reg(y), 1 << ((atom & 3) - 1)
-                if op == 0x58:
+                if op != 0x58 and width == 4 and not 0xE0000 <= addr < 0x100000 and addr < 0xFFF80000:
+                    physical = self.guest_word(addr)
+                    value = self.pending.get((1 << 32) | physical, self.guest_words.get(physical))
+                    if value is None:
+                        raise Stop("guest-uninitialized", addr)
+                    reads.append((GUEST, addr, value))
+                elif op == 0x58:
                     taken = min(width, 4 - (addr & 3))
                     length = width - taken
                     value = self.read_reg(d) & ((1 << (8 * taken)) - 1)
@@ -1730,6 +1804,9 @@ class CPU:
             struct.pack_into("<Q", data, off, value)
         if b.commit:
             for addr, value in self.pending.items():
+                if addr > MASK:
+                    self.guest_words[addr & MASK] = value
+                    continue
                 data, i = self.mem.locate(RAM, addr, 4)
                 struct.pack_into("<I", data, i, value)
             self.pending.clear()

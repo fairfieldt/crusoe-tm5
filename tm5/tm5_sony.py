@@ -429,9 +429,11 @@ def rotate_middle(c, data, path):
 def restart_arena(c):
     """Activate only the extent selected by ED640 from startup bounds."""
     first = c.pool_end == POOL_END
-    low, end = (0x25A000 if first else 0x29A000), OEM
-    if (c.pc != 0xB4F30 or c.pending or c.read_reg(40) != low or c.read_reg(41) != end - low
-            or c.csrs.get((0x74B, 14)) != end or c.csrs.get((0x74B, 15)) != low - 0x480
+    low, end = (c.csrs.get((0x74B, 15), 0) + 0xFFF) & ~0xFFF, OEM
+    span = c.csrs.get((LOCAL + 6, 1), 0)
+    if (span not in (16 << 20, 1040 << 20, 144 << 20) or first and low != 0x25A000
+            or c.pc != 0xB4F30 or c.pending or c.read_reg(40) != low or c.read_reg(41) != end - low
+            or c.csrs.get((0x74B, 14)) != end or c.csrs.get((0x74B, 15)) != 0x258B80 + (span >> 12)
             or c.mem.read(RAM, 0x256318, 16) != struct.pack("<4I", low, end, low, end)):
         raise Stop("restart-bounds")
     if first:
@@ -452,7 +454,8 @@ def restart_arena(c):
         del c.csrs[key]
         c.dirty_csrs.pop(key, None)
         c.saved[3].pop(key, None)
-    c.pool_base, c.pool_end = (0x2A4000 if first else 0x4E4000), end
+    c.pool_base, c.pool_end = low + (span >> 9) + 0x42000, end
+    return low
 
 
 def seed_rom_permissions(c, events):
@@ -470,7 +473,9 @@ def seed_rom_permissions(c, events):
 def clear_arena(c, path):
     """Fold the middle of the fixed four-store zero loop, as for rotate_middle."""
     from tm5 import WIDE
-    low, end = (0x25A000 if c.pool_base == 0x2A4000 else 0x29A000), OEM
+    low, end = c.read_reg(40), OEM
+    if low not in (0x25A000, 0x29A000, 0x262000):
+        raise Stop("arena-loop-bounds")
     code = c.mem.read(CODE, 0xB4F60, 48)
     if (hashlib.sha256(code).hexdigest() !=
             "86c2d6204c8a183354e7339ee3d20095718e1ef4b831fa984204a92a2b734850"
@@ -549,6 +554,8 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                 events.append(f'in {e["pc"]:08x} 0071 {address:02x} {value:02x}')
             if space == "port":
                 events.append(f'in {e["pc"]:08x} {address:04x} {value:02x}')
+            if space == "guest-store":
+                events.append(f'guest-store {e["pc"]:08x} {address:08x} 4 {value:08x}')
             if space == GUEST:
                 atom = e["raw"][-1]
                 width = 1 << ((atom & 3) - 1)
@@ -603,7 +610,8 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                         c.run(end=(*until, 0xB4F30), budget=limit - c.steps)
                         if c.pc in until:
                             break
-                        restart_arena(c)
+                        low = restart_arena(c)
+                        events.append(f"arena {low:08x} {c.pool_base:08x} {c.pool_end:08x}")
                         c.run(end=(*until, 0xB4F60), budget=limit - c.steps)
                         if c.pc in until:
                             break
@@ -626,6 +634,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                   flags=bits, link=c.csrs.get(LINK), regs={str(r): v for r, v in c.regs.items()},
                   cpuid_tm=c.mem.read(RAM, 0x183A40, 32).hex(),
                   arena=c.mem.read(RAM, 0x256318, 16).hex(),
+                  segment_limits=[c.csrs[0x460, i] for i in range(24, 30)],
                   path=path.hexdigest(), pairs=1002, seeded=True, cs=c.csrs[0x460, 17],
                   longrun=c.mem.read(RAM, 0x222260, 5 * 0xD0).hex(),
                   eflags=c.csrs[0x460, 0], cr0=c.csrs[LOCAL + 5, 0x23],

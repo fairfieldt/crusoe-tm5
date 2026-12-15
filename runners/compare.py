@@ -172,7 +172,7 @@ def run(qemu, scratch, evidence):
             # Transmeta-observe hardware record, CPUID 80860001h and 80860002h.
             # Both initial profiles converge before CMS rebuilds the table.
             tm = struct.pack("<8I", 0x543, 0x01040100, 867, 0x4e, 0, 0x04030009, 197, 0)
-            bounds = struct.pack("<4I", 0x29a000, 0xeff000, 0x4e4000, 0xeff000)
+            bounds = struct.pack("<4I", 0x262000, 0xeff000, 0x2ec000, 0xeff000)
             if expected["cpuid_tm"] != tm.hex() or expected["arena"] != bounds.hex():
                 raise AssertionError(("warm restart", expected["cpuid_tm"], expected["arena"]))
             previous = -1
@@ -184,7 +184,12 @@ def run(qemu, scratch, evidence):
                           "pci-read 000a48e8 800088b4 00000e00",
                           "out 0008f720 8043 a1", "out 0008f720 8047 02",
                           "out 0008f720 8042 ff", "publish 000e8410 00efd000",
-                          "native 00efd3e0 00efd3e8", "out 0008f720 8040 10", *restart):
+                          "native 00efd3e0 00efd3e8", "out 0008f720 8040 10", *restart,
+                          "guest-store 000f63a0 00000000 4 c3c3c3c3",
+                          "guest-store 000f63a0 02000000 4 a5125243",
+                          "guest-store 000f63a0 08000000 4 a5094352",
+                          "guest-store 000f63a0 20000000 4 550153aa",
+                          *restart, *restart, "out 0008f720 0080 cb", "out 0008f720 0080 2a"):
                 previous = events.index(event, previous + 1)
             if (events.count("out 0008f720 8043 a1") != 3 or
                     events.count("in 0008ecb0 8040 10") != 3 * 512 + 1):
