@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the recovered TM5800 instruction-store install and x86 reset interpreter.
 
-Two explicit entry points. The reset-state seed between them is a discontinuity.
+Explicit entry points with discontinuous register seeds between startup routines.
 The emulators execute captured native words for every guest instruction.
 """
 
@@ -14,7 +14,7 @@ from pathlib import Path
 import struct
 
 from cms_frontend import baseline, check
-from tm5 import CMOS, GUEST, IO, IRAM, LINK, LOCAL, RAM, Stop
+from tm5 import CMOS, CPU, GUEST, IO, IRAM, LINK, LOCAL, RAM, Stop
 from tm5_boot import Board
 
 # Stable configuration window only. The RTC time differs between the captures.
@@ -41,6 +41,8 @@ def reset_interpreter(board, bios, installer, trace=None):
     csrs = {(0x460, 0): 2, (0x460, 17): 0xF000, (0x460, 25): 0xFFFF,
             (0x460, 33): 1, (0x460, 59): 0,
             (LOCAL + 4, 0x49): 0, (LOCAL + 5, 0xE4): 0, (LOCAL + 4, 0x39): 0,
+            (LOCAL + 4, 0x24): 0,  # B49E0 clears the translation-list anchor.
+            (LOCAL + 4, 0x31): 0xB52B0 >> 3,  # B8F50, B8F90, B8FB0.
             (LOCAL + 5, 0x80): 0x17F6C4, (LOCAL + 5, 0x81): 13,
             (LOCAL + 5, 0xAE): 0, (LOCAL + 5, 0x23): 0x60000010,
             (LOCAL + 5, 0x24): 0, (LOCAL + 6, 2): 0, (0x5E0, 0): 0,
@@ -65,27 +67,55 @@ def reset_interpreter(board, bios, installer, trace=None):
     c.mem.map(RAM, 0x222958, bytes(4))
     c.mem.map(RAM, 0x222104, bytes(0x40))
     c.mem.map(RAM, 0x222208, bytes(4))
+    c.mem.map(RAM, 0x222200, bytes(4))
+    c.mem.map(RAM, 0x222910, bytes(4))
     c.mem.map(RAM, 0x221DA0 + 0x328, bytes.fromhex("ffffffff00"))
     c.mem.map(RAM, 0x24BE24, struct.pack("<I", 0x80000))
+    c.mem.map(RAM, 0x24BE28, bytes(26 * 4))
     c.mem.map(RAM, 0x4000, bytes(0x4000))
     c.mem.map(RAM, 0x10000, bytes(0x10000))
     c.mem.map(RAM, 0x222A28, bytes(4))
     c.mem.map(RAM, 0x222A58, bytes(4))
+    c.mem.map(RAM, 0x222A80, bytes(4))
+    c.mem.map(RAM, 0x2229D8, bytes(4))
     c.mem.map(RAM, 0x242A9C, bytes(16))
     c.mem.map(RAM, 0x221D3C, bytes(4))
-    c.mem.map(RAM, 0x1BD074, bytes(0x1C80C0 - 0x1BD074))
-    c.mem.map(RAM, 0x2100F0, bytes(4))
-    c.mem.map(RAM, 0x20A62C, bytes(4))
-    c.mem.map(RAM, 0x20A650, bytes(4))
-    c.mem.map(RAM, 0x20A660, bytes(4))
+    c.mem.map(RAM, 0x221D80, bytes(28))
+    c.mem.map(RAM, 0x1BD074, bytes(0x1C81FC - 0x1BD074))
+    c.mem.map(RAM, 0x2100F0, bytes(8 * 4))
+    c.mem.map(RAM, 0x2101C0, bytes(512 * 76))
+    c.mem.map(RAM, 0x243DB0, bytes(7 * 4))
+    c.mem.map(RAM, 0x222234, bytes(7 * 4))
+    c.mem.map(RAM, 0x20A618, bytes(0x4C))
     c.mem.map(RAM, 0x221C2C, bytes(4))
     c.mem.map(RAM, 0x222250, bytes(4))
+    c.mem.map(RAM, 0x2199C0, bytes(0x208))
     c.mem.map(RAM, 0x24BDE4, bytes(8 * 8))
-    c.mem.map(RAM, 0x20A65C, bytes(4))
     c.mem.map(RAM, 0x222A98, bytes(0x20000))
     c.mem.map(RAM, 0x243DE0, bytes(0x24BDE4 - 0x243DE0))
-    c.mem.map(RAM, 0x24E240, bytes(65536))
+    c.mem.map(RAM, 0x24E240, bytes(0x8000))
+    c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
+    c.mem.map(RAM, 0x257BA8, bytes(4))
     return c
+
+
+def setup_allocator(c, trace=None):
+    """Execute the size-class constructor and one iteration of the page loader."""
+    classes = CPU(c.mem, 0xED300, {47: 0x1CC360, **dict.fromkeys(range(25, 32), 0)},
+                  {LINK: 0xB3C48, (0x460, 0): 2}, trace, sony=True)
+    classes.csrs.update((k, v) for k, v in c.csrs.items() if k[0] == IRAM)
+    classes.run((0xB3C48,), budget=100000)
+    check(not classes.pending, "allocator pending stores")
+
+    # Explicit model input. Actual pool placement depends on the early RAM layout.
+    c.mem.map(RAM, 0x300000, bytes(0x1000))
+    data, off = c.mem.locate(RAM, 0x256320, 8)
+    struct.pack_into("<2I", data, off, 0x300000, 0x301000)
+    pages = CPU(c.mem, 0xED900, {25: 0x256318, 26: 0x300000, 27: 0x256324, 29: 1},
+                {(0x460, 0): 2}, trace, sony=True)
+    pages.run((0xED940,))
+    check(not pages.pending, "free page pending stores")
+    return classes, pages
 
 
 def run(flash, trace=None, *, until=()):
@@ -118,10 +148,15 @@ def run(flash, trace=None, *, until=()):
                 events.append(f'fetch {e["pc"]:08x} {address:08x} {width} {value:08x}')
 
     installed = install(board, record)
-    events.append(f"seed {installed.pc:08x} 00109b20 {installed.steps} {installed.commits}")
     c = reset_interpreter(board, flash[0x180000:], installed, record)
+    classes, pages = setup_allocator(c, record)
+    steps = commits = 0
+    for phase, target in ((installed, 0xED300), (classes, 0xED900), (pages, c.pc)):
+        steps += phase.steps
+        commits += phase.commits
+        events.append(f"seed {phase.pc:08x} {target:08x} {steps} {commits}")
     try:
-        c.run(end=until, budget=50000 - installed.steps)
+        c.run(end=until, budget=200000 - steps)
     except Stop as exc:
         reason = exc.reason
     else:
@@ -129,12 +164,15 @@ def run(flash, trace=None, *, until=()):
     flags = c.flags
     bits = 0 if flags is None else (16 | int(flags.z) | (int(flags.s) << 1)
                                     | (int(flags.c) << 2) | (int(flags.o) << 3))
-    result = dict(stop=reason, pc=c.pc, bundles=installed.steps + c.steps,
-                  commits=installed.commits + c.commits, pending=len(c.pending),
+    result = dict(stop=reason, pc=c.pc, bundles=steps + c.steps,
+                  commits=commits + c.commits, pending=len(c.pending),
                   flags=bits, link=c.csrs.get(LINK), regs={str(r): v for r, v in c.regs.items()},
                   path=path.hexdigest(), pairs=1002, seeded=True, cs=c.csrs[0x460, 17],
                   eflags=c.csrs[0x460, 0], cr0=c.csrs[LOCAL + 5, 0x23],
                   ram=c.mem.read(RAM, 0x2537B1, 1).hex(),
+                  pool=(c.mem.read(RAM, 0x25641C, 80) + c.mem.read(RAM, 0x300000, 52)
+                        + c.mem.read(RAM, 0x300FF0, 16)).hex(),
+                  ir=c.mem.read(RAM, 0x2101C0, 6 * 76).hex(),
                   saved_flags=c.csrs.get((LOCAL + 5, 0x21)),
                   records=(c.mem.read(RAM, 0x1BD078, 36) + c.mem.read(RAM, 0x1BD348, 296)).hex(),
                   saved=[c.csrs[LOCAL + 5, i] for i in range(8)])

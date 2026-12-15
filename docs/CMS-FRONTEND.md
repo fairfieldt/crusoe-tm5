@@ -831,13 +831,14 @@ inflates the normal gzip member in C, and rejects a changed input. The test
 checks every reported BIOS read and port transaction, the SHA-256 over little-endian
 `pc, next_pc, raw words` for every successful bundle, the live register file,
 saved guest registers and flags, one profile byte, the first block and two
-instruction records, counts and termination reason.
+instruction records, the size classes, the first allocated object and page
+trailer, six intermediate records, counts and termination reason.
 Use `--trace` on the first command for complete native JSON lines. Each `fetch`
 record has native PC, guest physical address, byte count and little-endian value.
 An unsupported operation returns status 2 from QEMU. The differential test requires
 the same controlled stop in both models.
 
-### Two independent native entries
+### Native entries and discontinuities
 
 1. Start at N `11add0` with the inflated code at `8e000`. The native call to
    `11b700` loads 1,002 pairs of words via special-register cells 60 and 61.
@@ -847,7 +848,16 @@ the same controlled stop in both models.
    instruction-store alias. For example `8280018b` calls byte offset `c58`,
    whose bytes originate at `176438`. CMS itself names these slots from
    `04000000`, as seen in the address conversion at `11c860`.
-2. The trace records `seed 0011ae10 00109b20 5030 5030`. Start a fresh
+2. `seed 0011ae10 000ed300 5030 5030` enters the allocator constructor.
+   Its caller at `b3c40` supplies the link. Use stack top `1cc360`, clear
+   r25..r31 as placeholders for preserved registers and set flags to 2.
+3. `seed 000b3c48 000ed900 39878 18242` enters the page loader with
+   r25 = `256318`, r26 = `300000`, r27 = `256324`, r29 = 1. Supply
+   a single zeroed page at `300000..301000` and its two bounds at
+   `256320` and `256324`. This placement and count are **model inputs**.
+   The real physical range depends on the preceding RAM setup. The call
+   at `ed910` links the page into the list at `2563cc` through `ed1e0`.
+4. `seed 000ed940 00109b20 39894 18258` starts a fresh
    interpreter context with the installed code. This **does not execute**
    the intervening CMS initialization. The model supplies real-mode x86 reset
    state, empty translation tables, no pending events, selected special and
@@ -884,8 +894,9 @@ The configuration bytes sum to `0be6`, equal to the big-endian checksum at
 EAX is `d69f`, EDX is `05430000`, EBX is `685100b4` and EFLAGS is `83`,
 consistent with the BIOS instructions and the 15 observed input bytes.
 At `b6910`, CMS calls `d8d30` with r40 = 4, r41 = 100 and r42 = 15.
-The first checkpoint at `d8d98` follows 15,251 bundles with trace SHA-256
-`c8dcf37ee2ed340a47957b3266661e1d1ea6c8355e5c4f76e73d0df00277446d`.
+The first interpreter checkpoint at `d8d98` follows 50,115 cumulative bundles
+with trace SHA-256
+`604cbc8a6954a6537d04d9731f7e69f8c38574eec57e282b362bba1ed95ec29f`.
 
 **Model assumptions.** The Sony profile is experimental. It models alignment
 and segment checks only for the observed real-mode accesses. It assumes a flat
@@ -934,8 +945,8 @@ reads the opcode again. N `d9668` fetches the immediate.
 
 The 36-byte record at `1bd078` begins with pointers to both instructions
 and holds `361b`, `f361b` at +0c, +10. Its +20 word is 2. At N `d87a0`
-the cumulative trace is 22,542 bundles, 12,889 commits, no pending stores,
-SHA-256 `e40a333d6eb084f2116debd27c1f167676bc6b9aa569ec64eda9e9040b04b40a`.
+the cumulative trace is 57,406 bundles, 26,117 commits, no pending stores,
+SHA-256 `198c4f8c5c2b71dbe9893bc150f7aea79a0fa3b3e4cdc2c0a56e2ccbaa8baffa`.
 The optimization decoder has **not** issued another port write. Its output
 is a pair of linked instruction descriptions, not yet executable code.
 
@@ -950,6 +961,68 @@ The model assumes zero-initialized working RAM for the two arrays, queue,
 stack, null-page speculative reads and the flags at local 4[39,49], 5[e4].
 Only the observed real-mode linear address, successful checking operations,
 and shift counts are covered. Other address modes require independent traces.
+
+### From two guest instructions to six internal records
+
+**Observed with the inputs above.** N `ed300` executes 34,848 bundles and
+returns with 40 in `256e28`. Each halfword at `25641c + 2i` holds a size.
+Each halfword at `256620 + 8i` equals 4,080 divided by that size, rounded
+down. The tests derive all 40 pairs independently by retaining the largest
+size with each count for sizes 36, 44, …, 2,044 and then 2,048. The layout
+leaves 16 bytes of metadata at the end of each 4 KiB page.
+
+The division loops in `174928` and `174cd0` use a shifted dividend, eight
+or 32 coupled `0d7` and `068` pairs and a final `30b0000e`. One pair
+shifts the remainder in with the previous high dividend bit, conditionally
+subtracts the divisor and shifts the quotient in with the comparison result.
+This is a functional model for the observed nonnegative operands. The
+`08a`, `860`, `08f` sequence through local 5[08] models only the low
+product. Other vector operations, rounding and exceptional inputs remain
+uncharacterized.
+
+N `f2120` requests 48 bytes. N `ed030` selects class 2 (52 bytes) and
+N `f1f30` constructs a list of 78 cells. After the first allocation,
+`300ff0` holds the next free cell `300034`. The final four bytes are
+`4d 00 02 01`, consistent with 77 free cells, class 2 and a status byte.
+The allocated object contains guest IP `361b` at +04, linear address
+`f361b` at +08 and next IP `361f` at +24. Local 4[24] starts at zero
+from N `b49e0`. Local 4[31] starts at `b52b0 >> 3` from N `b8f50..b8fb0`.
+
+N `bd048` indexes `17a340` by the word at decoded instruction +28.
+N `bd070` sets the indirect link. N `bd080` jumps to local `420`,
+which reaches the selected handler via local `430`. Class 3 selects
+`c0520`, class 60 selects `bd100`. The first handler calls `d0ee0`.
+It constructs `13d00080` and passes it to `14ea60`. The byte OR at
+`d1080` must preserve the upper bits of its in-place destination.
+Clearing those bits instead changes the operation to `13c00080` and
+loses the immediate `ffffff80` in the emitted record. N `14ea60` calls
+`14ed10` for a new 76-byte entry and then `14ee10`, whose lookup at
+`1819f4 + 2 × 39` yields `84`. This is a *different* representation
+from the 148-byte decoder records. N `14ed10` uses the cursor at `1a4018`
+and limit at `182188`, spanning `2101c0..2199c0` (512 entries).
+
+| N at checkpoint `c9600` | +00 word | +08 next | +14 value | +1c value |
+|---|---|---|---|---|
+| `21033c` | `00310031` | `2101c0` | 0 | 0 |
+| `2101c0` | `18840084` | `21020c` | `ffffff80` | `ffffff80` |
+| `21020c` | `300a000a` | `210258` | `361d` | `361d` |
+| `210258` | `10080008` | `2102a4` | `70` | `70` |
+| `2102a4` | `00200020` | `2102f0` | 0 | `11e88` |
+| `2102f0` | `00200020` | 0 | 0 | `16a2e` |
+
+The final allocated entry precedes the earlier five in list order.
+N `14d620` changes the insertion point before the call to `14e7c0`.
+The checkpoint has 60,002 bundles, 28,713 commits and trace SHA-256
+`200bbf388e2577cee6310fe782f012b2ef06cca27986c38a8836495530b11562`.
+These are intermediate records. The handlers have yet to run generated
+code or produce any additional RTC transactions at this checkpoint.
+
+**Implication for RISC-V.** The first record uses x86 operand-size and flag
+information to select an internal operation. The next records carry the
+faulting guest IP, immediate port and two possible code references. Before
+reusing the record builder, establish how the scheduler consumes those
+fields, including its exception and restart obligations. The allocation
+contract is separable from that ISA-specific work.
 
 ### Configuration evidence required for reset
 

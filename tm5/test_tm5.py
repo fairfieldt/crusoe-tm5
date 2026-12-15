@@ -173,15 +173,19 @@ class TestSonyBoot(unittest.TestCase):
     def test_reset_interpreter(self):
         from tm5_sony import CONFIG, image, run
         events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xD8D98,))
-        self.assertEqual(events[0], "seed 0011ae10 00109b20 5030 5030")
+        self.assertEqual(events[:3], [
+            "seed 0011ae10 000ed300 5030 5030",
+            "seed 000b3c48 000ed900 39878 18242",
+            "seed 000ed940 00109b20 39894 18258",
+        ])
         self.assertEqual(result["pairs"], 1002)
         self.assertEqual(result["path"],
-                         "c8dcf37ee2ed340a47957b3266661e1d1ea6c8355e5c4f76e73d0df00277446d")
+                         "604cbc8a6954a6537d04d9731f7e69f8c38574eec57e282b362bba1ed95ec29f")
         self.assertEqual((result["stop"], result["pc"]), ("boundary", 0xD8D98))
-        self.assertEqual((result["bundles"], result["commits"]), (15251, 5598))
+        self.assertEqual((result["bundles"], result["commits"]), (50115, 18826))
         fetched = []
         ports = []
-        for line in events[1:]:
+        for line in events[3:]:
             if not line.startswith("fetch"):
                 ports.append(line)
                 continue
@@ -213,8 +217,8 @@ class TestSonyBoot(unittest.TestCase):
         from tm5_sony import image, run
         events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xD87A0,))
         self.assertEqual(result["path"],
-                         "e40a333d6eb084f2116debd27c1f167676bc6b9aa569ec64eda9e9040b04b40a")
-        self.assertEqual((result["bundles"], result["commits"]), (22542, 12889))
+                         "198c4f8c5c2b71dbe9893bc150f7aea79a0fa3b3e4cdc2c0a56e2ccbaa8baffa")
+        self.assertEqual((result["bundles"], result["commits"]), (57406, 26117))
         self.assertEqual((result["pending"], result["saved_flags"]), (0, 0x83))
         self.assertEqual(events[-6:], [
             "fetch 000bcb08 000f361b 1 0000000c",
@@ -238,6 +242,42 @@ class TestSonyBoot(unittest.TestCase):
             self.assertEqual(words[0x4C // 4], imm)
             self.assertEqual(words[(0x7C if i == 0 else 0x84) // 4],
                              0x1BD3DC if i == 0 else 0x1BD348)
+
+    def test_allocator(self):
+        from tm5_sony import image, install, reset_interpreter, setup_allocator
+        flash = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        board = Board(flash[:0x180000])
+        c = reset_interpreter(board, flash[0x180000:], install(board))
+        classes, pages = setup_allocator(c)
+        self.assertEqual((classes.steps, pages.steps), (34848, 16))
+        expected = {4080 // size: size for size in range(36, 2048, 8)}
+        expected[1] = 2048
+        self.assertEqual(len(expected), 40)
+        for addr, value in ((0x256E28, 40), (0x2563D8, 1), (0x2563DC, 0x300000)):
+            self.assertEqual(c.mem.read(RAM, addr, 4), struct.pack("<I", value))
+        for i, (cells, size) in enumerate(expected.items()):
+            self.assertEqual(c.mem.read(RAM, 0x25641C + i * 2, 2), struct.pack("<H", size))
+            self.assertEqual(c.mem.read(RAM, 0x256620 + i * 8, 2), struct.pack("<H", cells))
+
+    def test_lowering(self):
+        from tm5_sony import image, run
+        events, r = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xC9600,))
+        self.assertEqual((r["pc"], r["bundles"], r["commits"]), (0xC9600, 60002, 28713))
+        self.assertEqual(r["path"],
+                         "200bbf388e2577cee6310fe782f012b2ef06cca27986c38a8836495530b11562")
+        self.assertEqual(sum(line.startswith("out ") for line in events), 15)
+        pool = bytes.fromhex(r["pool"])
+        self.assertEqual(struct.unpack_from("<4I", pool, 80), (0, 0x361B, 0xF361B, 1))
+        self.assertEqual(struct.unpack_from("<I", pool, 80 + 36), (0x361F,))
+        self.assertEqual(struct.unpack_from("<IIIHBB", pool, len(pool) - 16),
+                         (0x300034, 0x300000, 0x300000, 77, 2, 1))
+        ir = bytes.fromhex(r["ir"])
+        self.assertEqual(ir[::76], bytes.fromhex("84 0a 08 20 20 31"))
+        for i, addr in enumerate((0x21020C, 0x210258, 0x2102A4, 0x2102F0, 0, 0x2101C0)):
+            self.assertEqual(struct.unpack_from("<I", ir, 76 * i + 8), (addr,))
+        self.assertEqual(struct.unpack_from("<I", ir, 20), (0xFFFFFF80,))
+        self.assertEqual(struct.unpack_from("<I", ir, 76 + 20), (0x361D,))
+        self.assertEqual(struct.unpack_from("<I", ir, 152 + 20), (0x70,))
 
     def test_compressor(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
