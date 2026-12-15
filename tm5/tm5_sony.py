@@ -38,7 +38,7 @@ def install(board, trace=None):
 
 def reset_interpreter(board, bios, installer, trace=None):
     """Inputs from b36f8, b3d68..b3f78, plus reset and empty-cache assumptions."""
-    csrs = {(0x460, 0): 2, (0x460, 17): 0xF000, (0x460, 25): 0xFFFF,
+    csrs = {(0x740, 0x7F8): 0, (0x460, 0): 2, (0x460, 17): 0xF000, (0x460, 25): 0xFFFF,
             (0x460, 33): 1, (0x460, 59): 0,
             (LOCAL + 4, 0x49): 0, (LOCAL + 5, 0xE4): 0, (LOCAL + 4, 0x39): 0,
             (LOCAL + 4, 0x24): 0,  # B49E0 clears the translation-list anchor.
@@ -99,11 +99,12 @@ def reset_interpreter(board, bios, installer, trace=None):
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
+    c.mem.map(RAM, 0x24c210, bytes(0x2000))
     return c
 
 
 def setup_allocator(c, trace=None):
-    """Execute the size-class constructor and one iteration of the page loader."""
+    """Execute the size-class constructor and four iterations of the page loader."""
     classes = CPU(c.mem, 0xED300, {47: 0x1CC360, **dict.fromkeys(range(25, 32), 0)},
                   {LINK: 0xB3C48, (0x460, 0): 2}, trace, sony=True)
     classes.csrs.update((k, v) for k, v in c.csrs.items() if k[0] == IRAM)
@@ -111,10 +112,10 @@ def setup_allocator(c, trace=None):
     check(not classes.pending, "allocator pending stores")
 
     # Explicit model input. Actual pool placement depends on the early RAM layout.
-    c.mem.map(RAM, 0x300000, bytes(0x1000))
+    c.mem.map(RAM, 0x300000, bytes(0x4000))
     data, off = c.mem.locate(RAM, 0x256320, 8)
-    struct.pack_into("<2I", data, off, 0x300000, 0x301000)
-    pages = CPU(c.mem, 0xED900, {25: 0x256318, 26: 0x300000, 27: 0x256324, 29: 1},
+    struct.pack_into("<2I", data, off, 0x300000, 0x304000)
+    pages = CPU(c.mem, 0xED900, {25: 0x256318, 26: 0x300000, 27: 0x256324, 29: 4},
                 {(0x460, 0): 2}, trace, sony=True)
     pages.run((0xED940,))
     check(not pages.pending, "free page pending stores")
@@ -201,8 +202,8 @@ def run(flash, trace=None, *, until=()):
                   path=path.hexdigest(), pairs=1002, seeded=True, cs=c.csrs[0x460, 17],
                   eflags=c.csrs[0x460, 0], cr0=c.csrs[LOCAL + 5, 0x23],
                   ram=c.mem.read(RAM, 0x2537B1, 1).hex(),
-                  pool=(c.mem.read(RAM, 0x25641C, 80) + c.mem.read(RAM, 0x300000, 52)
-                        + c.mem.read(RAM, 0x300FF0, 16)).hex(),
+                  pool=(c.mem.read(RAM, 0x25641C, 80) + c.mem.read(RAM, 0x303000, 52)
+                        + c.mem.read(RAM, 0x303FF0, 16)).hex(),
                   ir=c.mem.read(RAM, 0x2101C0, 6 * 76).hex(),
                   saved_flags=c.csrs.get((LOCAL + 5, 0x21)),
                   records=(c.mem.read(RAM, 0x1BD078, 36) + c.mem.read(RAM, 0x1BD348, 296)).hex(),
