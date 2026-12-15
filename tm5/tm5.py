@@ -71,6 +71,7 @@ IRAM_CURSOR = (0x100B, 1)
 RESET_TAG = 0x1015  # Explicit cold-start readback profile for N 03ff12a0.
 RESET_MODE = (0x1016, 0)
 RESET_CONFIG = 0x1017  # Native byte addresses distinct from indexed local words.
+RESET_TICKS = (0x1018, 0)
 RESET_SNAPSHOT = (
     0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0, 0x200, 0x280, 0x2A0, 0x100, 0x120, 0x140, 0x160,
     0x180, 0x104, 0x124, 0x814, 0x834, 0x854, 0x874, 0x894, 0x8B4, 0x88, 0xA8, 0xC8, 0xE8,
@@ -498,7 +499,8 @@ class CPU:
                 b = decode(words)
             elif (self.sony and self.csrs.get(RESET_MODE)
                   and (0x50000 <= self.pc < 0x57400 or 0x46000 <= self.pc < 0x4D320
-                       or 0x8E000 <= self.pc < 0x1AA821 and self.pcs[0x52728])):
+                       or 0x8E000 <= self.pc < 0x1AA821 and self.pcs[0x52728]
+                       or 0x1AA830 <= self.pc < 0x1B0D70 and self.counts["publish-stub"] == 812)):
                 # The first branch occurs before any bundle has bit 31
                 # set in its last atom. Fetch the copied bytes, including
                 # the model's pending stores, never the static CODE mapping.
@@ -882,6 +884,10 @@ class CPU:
                 key = (op - 8, x)
                 if key not in self.csrs and not (self.sony and (
                         op == 0x4E8 and x in (51, 60, 61) or op == 0x568 and x == 56
+                        or self.pc == 0x116620 and atom == 0x4E803FFF
+                        or 0xB3EE0 <= self.pc <= 0xB40B0 and (
+                            op == 0x4E8 and x in (*range(16, 24), 30, 31)
+                            or op == 0x468 and 16 <= x <= 34)
                         or generated and op == 0x468 and x == 32
                         or 0x116880 <= self.pc <= 0x116A90 and y == 63
                         or op == 0x5E8 and 49 <= x <= 53 or op == 0x568 and 57 <= x <= 61
@@ -1006,9 +1012,10 @@ class CPU:
                 csr_writes[0x460, x] = MASK
                 ops.append("smm-limit")
                 continue
-            if self.sony and atom in (0x46B03400, 0x46B03B00, 0x46B03B08, 0x46B03B10):
+            if self.sony and (atom in (0x46B03400, 0x46B03B00, 0x46B03B08, 0x46B03B10)
+                              or self.pc == 0xB3D68 and atom == 0x46B02101):
                 csr_writes[0x460, x] = atom & 255
-                ops.append("clear-special")
+                ops.append("reset-mode" if x == 33 else "clear-special")
                 continue
             if (self.sony and slot == "alu1" and (self.pc, atom) in
                     ((0x11AE10, 0x79800003), (0x11AE20, 0x31300000))):
@@ -1903,6 +1910,15 @@ class CPU:
                     raise Stop("vector-sync")
                 ops.append("vector-sync")
             elif (self.sony and op == 0x024 and d == 12 and x == 0 and atom & 3 == 3
+                  and self.pc in (0x116810, 0x116820) and self.csrs.get(RESET_MODE)):
+                addr = self.read_reg(y)
+                if self.pending or not b.commit or addr & 31 or not 0x1AA800 <= addr < 0x1B0D80:
+                    raise Stop("stub-code", addr)
+                lo, hi = max(0x1AA830, addr), min(0x1B0D70, addr + 32)
+                if lo < hi and self.mem.read(RAM, lo, hi - lo) != self.mem.read(RAM, 0x11AE30, 8) * ((hi - lo) // 8):
+                    raise Stop("stub-code", addr)
+                ops.append("publish-stub")
+            elif (self.sony and op == 0x024 and d == 12 and x == 0 and atom & 3 == 3
                   and self.pc in (0x52040, 0x52050, 0x55BB8, 0x55BC0) and self.csrs.get(RESET_MODE)):
                 addr = self.read_reg(y)
                 start, end = (0x521C0, 0x570C0) if self.pc < 0x55000 else (0x46000, 0x4D340)
@@ -1912,6 +1928,14 @@ class CPU:
                     raise Stop("reset-code", addr)
                 self.mem.locate(RAM, addr, 32)
                 ops.append("publish-reset-code")
+            elif (self.sony and self.csrs.get(RESET_MODE) and self.pc in (0x8E298, 0x8E2A0)
+                  and op == 0x024 and d == 12 and x == 0 and atom & 3 == 3):
+                addr, dest = self.read_reg(y), self.read_reg(58)
+                if (self.pending or not b.commit or addr != (dest & ~63) + 32 * (self.pc == 0x8E2A0)
+                        or dest & 3 or not 0x1757E0 <= dest < 0x179A48):
+                    raise Stop("sync-template", addr, dest)
+                self.mem.locate(RAM, addr, 32)
+                ops.append("sync-template")
             elif self.sony and op == 0x024 and d == 12 and x == 0 and atom & 3 == 3:
                 # E8410/E8420 touch both halves of each 64-byte code line.
                 addr = self.read_reg(y)
@@ -2284,10 +2308,14 @@ class CPU:
                     raise Stop("reset-config", addr, value)
                 csr_writes[LOCAL + 6, addr] = value
                 ops.append("reset-config")
+            elif (self.sony and self.csrs.get(RESET_MODE) and self.pc == 0x116608
+                  and atom == 0x0443BF67 and self.read_reg(y) == 0x4DC):
+                csr_writes[RESET_TICKS] = self.steps + self.csrs.get(IDLE_TICKS, 0) + 1
+                ops.append("reset-timestamp")
             elif (self.sony and op == 0x040 and x == 6 and atom & 3 == 3
                   and self.read_reg(y) in (0x4DC, 0x4FC)):
                 addr = self.read_reg(y)
-                value = self.steps + self.csrs.get(IDLE_TICKS, 0)
+                value = self.steps + self.csrs.get(IDLE_TICKS, 0) - self.csrs.get(RESET_TICKS, 0)
                 value = (value >> (32 if addr == 0x4FC else 0)) & MASK
                 reads.append(("native-config", addr, value))
                 put(d, value)
@@ -2378,7 +2406,8 @@ class CPU:
                     raise Stop("config-change", addr, value)
                 csr_writes[LOCAL + 6, addr] = value
                 ops.append("mode-init")
-            elif self.sony and (self.pc, atom) in ((0x10B9E8, 0x0443A68F), (0x10F038, 0x0443A28F)):
+            elif self.sony and (self.pc, atom) in ((0x10B9E8, 0x0443A68F), (0x10F038, 0x0443A28F),
+                                                    (0x9EA00, 0x0443A393)):
                 addr, value = self.read_reg(y), self.read_reg(x)
                 if (addr != 0x47C or (LOCAL + 6, addr) not in self.csrs
                         or value != (self.csrs[LOCAL + 6, addr] & ~1 | (self.pc == 0x10B9E8))):
@@ -2409,7 +2438,8 @@ class CPU:
                 csr_writes[FP, 1 if self.pc == 0x9EA40 else 2] = self.csrs[LOCAL + 5, 14]
                 ops.append("ld.fp-local")
             elif self.sony and (self.pc, atom) == (0xA0998, 0x0B0014A2):
-                if self.read_reg(y) != self.read_reg(47) or self.pending.get(self.read_reg(y)) != 0:
+                offset = 20 if self.csrs.get(RESET_MODE) and self.csrs.get(LINK) == 0x9E838 else 0
+                if self.read_reg(y) != self.read_reg(47) + offset or self.pending.get(self.read_reg(y)) != 0:
                     raise Stop("fp-state")
                 csr_writes[FP, 2] = 0
                 ops.append("ld.fp-state")
@@ -2521,6 +2551,14 @@ class CPU:
                 csr_writes[WIDE, d] = pair
                 reads.append((RAM, addr, pair))
                 ops.append("ld64")
+            elif (self.sony and x == 20 and d < 8 and not atom & 255 and op in (0x091, 0x093)
+                  and self.pc == 0x9E788 + d * 8 + 64 * (op == 0x091)):
+                if (self.csrs.get((LOCAL + 4, 0)) != 0 or self.csrs.get((LOCAL + 4, 1)) != 0
+                        or (WIDE, d) not in self.csrs):
+                    raise Stop("x87-reset", d)
+                mask = (1 << 64) - 1
+                csr_writes[WIDE, d] = self.csrs[WIDE, d] & (mask if op == 0x091 else ~mask)
+                ops.append("zero.extended")
             elif self.sony and atom == 0x09341508 and 0x1789B0 <= self.pc < 0x178AB0:
                 if (LOCAL + 5, 8) not in self.csrs or (LOCAL + 5, 9) not in self.csrs:
                     raise Stop("wide-input", d)
@@ -2567,6 +2605,15 @@ class CPU:
                     raise Stop("translation-invalidate", addr)
                 put(d, 0)
                 ops.append("read-empty-translation")
+            elif (self.sony and self.csrs.get(RESET_MODE) and op == 0x09C and d == 29 and x == 8
+                  and atom & 3 == 3 and self.pc in (0x116788, 0x116790, 0x1167A0, 0x1167B0)):
+                addr = self.read_reg(y)
+                if (addr >= 0x2000 or addr & 7 or self.csrs.get((WIDE, 8)) != 0
+                        or addr != self.pcs[self.pc] * 32 + (0x116788, 0x116790, 0x1167A0, 0x1167B0).index(self.pc) * 8):
+                    raise Stop("local-clear", addr)
+                csr_writes[LOCAL + 5, addr >> 2] = 0
+                csr_writes[LOCAL + 5, (addr >> 2) + 1] = 0
+                ops.append("clear64.local")
             elif self.sony and op == 0x09C and d == 13 and x == 16 and atom & 3 == 3:
                 addr = self.read_reg(y)
                 if not 0xC00 <= addr < 0x1000 or addr & 7:
@@ -2858,11 +2905,12 @@ class CPU:
                 put(d, value)
                 ops.append("ld.ram")
             elif self.sony and op == 0x088 and atom & 3 == 2 and (
-                    x == 20 or x == 4 and self.pc in (0x122BC0, 0x122BC8, 0x4C0C0)):
+                    x == 20 or x == 4 and self.pc in (0x122BC0, 0x122BC8, 0x4C0C0, 0x1632D0)):
                 addr = self.read_reg(y)
                 if addr & 3 or not (0x183AB0 <= addr < 0x183AC0 or addr in (0x183BEC, 0x222308, 0x2563D0)
                                     or self.pc == 0x122BC0 and addr == 0x210110
-                                    or self.pc == 0x4C0C0 and 0x4C6F4 <= addr < 0x4C704):
+                                    or self.pc == 0x4C0C0 and 0x4C6F4 <= addr < 0x4C704
+                                    or self.pc == 0x1632D0 and 0x1A68E4 <= addr < 0x1A68F4):
                     raise Stop("wide-table", addr)
                 value = int.from_bytes(self.mem.read(RAM, addr, 4), "little")
                 reads.append((RAM, addr, value))
@@ -3019,6 +3067,13 @@ class CPU:
                     if next_pc & 7:
                         raise Stop("pc-alignment", next_pc)
                 ops.append("return-cc")
+            elif self.sony and self.pc == 0xB5148 and w == 0x88016A2B:
+                # B5140 initializes a 16-entry call/return loop. The
+                # fallthrough is an unconditional failing check.
+                if not 0 < self.read_reg(40) <= 16 or self.pending:
+                    raise Stop("call-stack-reset")
+                next_pc = target
+                ops.append("call-stack-reset")
             elif generated and w >> 23 in (0x110, 0x112):
                 if not self.csrs.get((0x460, 32)):
                     raise Stop("call-return")

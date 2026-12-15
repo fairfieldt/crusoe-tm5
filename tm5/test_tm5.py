@@ -914,6 +914,94 @@ class TestTM5(unittest.TestCase):
         c.step()
         self.assertEqual(c.pc, 0x8F448)
 
+    def test_cold_flash_window(self):
+        from tm5 import RESET_MODE
+        from tm5_boot import cms_path
+        m = Memory()
+        m.flash = b"".join(bytes([v]) * 0x80000 for v in (0x11, 0x22, 0x33))
+        m.map(ROM, 0xFFF80000, m.flash[:0x80000])
+        c = CPU(m, 0x52550, {0: 0xFFF80000}, {RESET_MODE: 1, (0x560, 54): 6}, sony=True)
+        read = decode((NOP, 0xA0000000 | rr(0x40, 1, 17, 0)))
+        c.execute(read)
+        self.assertEqual(c.regs[1], 0x11111111)
+        for bank in (1, 2, 0):
+            c.csrs[0x560, 54] = bank * 2
+            for offset in (0, 0x7FFFC):
+                c.regs[0] = 0xFFF80000 + offset
+                c.execute(read)
+                self.assertEqual(c.regs[1], 0x11111111 * (bank + 1))
+                self.assertEqual(c.last["reads"][0], ("flash", bank * 0x80000 + offset, c.regs[1]))
+        for selector, addr in ((2, 0xFFF7FFFC), (6, 0xFFF80000)):
+            c.csrs[0x560, 54] = selector
+            c.regs[0] = addr
+            with self.assertRaisesRegex(Stop, "flash-window"):
+                c.execute(read)
+        with self.assertRaisesRegex(ValueError, "four banks"):
+            cms_path(m.flash, bytes(1))
+        with self.assertRaisesRegex(ValueError, "clock"):
+            cms_path(m.flash, bytes(0x80000), clock=1 << 32)
+
+    def test_cold_reset_atoms(self):
+        from tm5 import LOCAL, RESET_MODE, RESET_TICKS, WIDE
+        c = CPU(Memory(), 0x116608, {25: 0x4DC}, {RESET_MODE: 1}, sony=True)
+        c.execute(decode((NOP, 0xA443BF67)))
+        self.assertEqual(c.csrs[RESET_TICKS], 1)
+        c.execute(decode((NOP, 0xA0000000 | rr(0x040, 15, 6, 25))))
+        self.assertEqual(c.read_reg(15), 0)
+        c.execute(decode((NOP, 0xA0000000 | rr(0x040, 15, 6, 25))))
+        self.assertEqual(c.read_reg(15), 1)
+        c.pc = 0x116788
+        c.regs[45] = 8
+        c.csrs[WIDE, 8] = 0
+        clear = decode((0x103B6D20, 0xA9C748B7))
+        with self.assertRaisesRegex(Stop, "local-clear"):
+            c.execute(clear)
+        self.assertNotIn((LOCAL + 5, 0), c.csrs)
+        c.regs[45] = 0
+        c.execute(clear)
+        self.assertEqual((c.csrs[LOCAL + 5, 0], c.csrs[LOCAL + 5, 1], c.regs[45]), (0, 0, 32))
+        c.pc = 0x9E788
+        c.csrs[WIDE, 0] = (1 << 80) - 1
+        with self.assertRaisesRegex(Stop, "x87-reset"):
+            c.execute(decode((NOP, 0x29301400)))
+        c.csrs[LOCAL + 4, 0] = c.csrs[LOCAL + 4, 1] = 0
+        c.execute(decode((NOP, 0x29301400)))
+        self.assertEqual(c.csrs[WIDE, 0], 0xFFFF << 64)
+        c.pc = 0x9E7C8
+        c.execute(decode((NOP, 0x29101400)))
+        self.assertEqual(c.csrs[WIDE, 0], 0)
+        c.pc = 0xB5148
+        for count in (0, 17):
+            c.regs[40] = count
+            with self.assertRaisesRegex(Stop, "call-stack-reset"):
+                c.execute(decode((0x88016A2B, 0x773A2801)))
+            self.assertEqual(c.read_reg(40), count)
+        c.regs[40] = 16
+        c.execute(decode((0x88016A2B, 0x773A2801)))
+        self.assertEqual((c.pc, c.regs[40]), (0xB5158, 15))
+
+    def test_cold_code_sync(self):
+        from tm5 import RESET_MODE
+        c = CPU(Memory(), 0x116810, {44: 0x1AA840}, {RESET_MODE: 1}, sony=True)
+        stub = decode((0x1B0D70, 0x183A3F00, 0x46803AB3, 0x824300B3))
+        c.mem.map(RAM, 0x11AE30, b"abcdefgh")
+        c.mem.map(RAM, 0x1AA840, b"abcdefgh" * 3 + b"abcdEfgh")
+        with self.assertRaisesRegex(Stop, "stub-code"):
+            c.execute(stub)
+        self.assertEqual(c.counts["publish-stub"], 0)
+        c.mem.locate(RAM, 0x1AA840, 32)[0][28] = ord("e")
+        c.execute(stub)
+        self.assertEqual(c.counts["publish-stub"], 1)
+        c.pc = 0x8E298
+        c.regs.update({58: 0x1757FC, 38: 0x1757E0, 39: 0x1757E0})
+        c.mem.map(RAM, 0x1757C0, bytes(64))
+        with self.assertRaisesRegex(Stop, "sync-template"):
+            c.execute(decode((NOP, 0xA243009B)))
+        c.regs[38] -= 32
+        c.execute(decode((NOP, 0xA243009B)))
+        c.execute(decode((NOP, 0xA243009F)))
+        self.assertEqual(c.counts["sync-template"], 2)
+
     def test_bounds_and_traces(self):
         hashes = []
         for _ in range(2):
@@ -1011,6 +1099,18 @@ class TestSonyBoot(unittest.TestCase):
         c.run((0x52370, 0x463A8), budget=1300000)
         self.assertEqual((c.pc, c.regs[40], c.pcs[0x52D58]), (0x52370, 0, 0x7320))
         self.assertFalse(c.pcs[0x55BB8] or c.pcs[0x52400])
+
+    def test_cms_recovery_cpuid(self):
+        board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
+        # Observe A66C0..A6720 in isolation. The EDX input has bit 6 clear.
+        for flags in range(8):
+            c = board.cpu(0xA66C0, {37: 0x45000}, sony=True)
+            for addr, value in ((0x45000, 0x80000), (0x80438, flags), (0x183A4C, 0x0E)):
+                data, off = c.mem.locate(RAM, addr, 4)
+                struct.pack_into("<I", data, off, value)
+            c.run((0xB4F30,), budget=20)
+            self.assertEqual(c.pcs[0xA6700], flags >> 2)
+            self.assertEqual(c.mem.read(RAM, 0x183A4C, 4), struct.pack("<I", 0x4E | flags >> 2))
 
     def test_boot_diagnostic_inputs(self):
         from tm5 import EventSink, RESET_CONFIG, WIDE

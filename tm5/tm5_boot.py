@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from copy import deepcopy
 import hashlib
 import json
 import struct
@@ -12,9 +13,10 @@ from pathlib import Path
 import sys
 
 from cms_flash_inspect import BOOT_START, NORMAL_START, envelope_at, reconstruct_recovery
+from cms_flash_plan import EXPECTED_NORMAL_PAYLOAD_SHA256
 from cms_frontend import baseline, check, reset_checks
-from tm5 import (CODE, IRAM, LINK, LOCAL, RAM, RESET_CONFIG, RESET_MODE, RESET_SNAPSHOT, RESET_TAG, ROM, WIDE,
-                 CPU, Memory, Stop, trace_line)
+from tm5 import (CMOS, CODE, GUEST, IO, IRAM, LINK, LOCAL, PUBLISHED, RAM, RESET_CONFIG, RESET_MODE,
+                 RESET_SNAPSHOT, RESET_TAG, ROM, WIDE, CPU, EventSink, Memory, Stop, trace_line)
 
 
 class Board:
@@ -135,6 +137,124 @@ def loader_path(flash, config, *, selector=0, trace=None):
     return c
 
 
+def first_translation(c, path, trace=None):
+    """Observe native code before forking an unassisted control and a ROM-page fixture."""
+    from tm5_sony import seed_rom_permissions
+    pool = struct.unpack("<II", c.mem.read(RAM, 0x256320, 8))
+    check(pool == (0x2DB000, 0xEFF000), "unexpected cold translation pool")
+    c.pool_base, c.pool_end = pool
+    c.run((0xE8430,), budget=30000)
+    base = c.pool_end - 0x2000
+    published = b"".join(struct.pack("<Q", c.csrs[PUBLISHED, base + i]) for i in range(0, 32, 8))
+    check(not c.pending and c.pcs[0xE8410] == c.pcs[0xE8420] == 1 and
+          published == c.mem.read(RAM, base, 32) == bytes.fromhex(
+              "1d360000003f3218703f1a100006b083881e01838000d0732e6a01810000b074"),
+          "first Phoenix translation")
+    report = dict(pool=[hex(x) for x in pool], base=hex(base), published=published.hex(),
+                  bundles=c.steps, commits=c.commits, path_sha256=path.hexdigest())
+    control = deepcopy(c)
+    control.trace = EventSink(lambda _: None)  # Keep the main trace on a single path.
+    try:
+        control.run((base,), budget=3000)
+    except Stop as error:
+        if (control.pc, error.reason, error.fields) != (0xCCDB8, "guest-check", (31,)):
+            raise
+        report["control"] = dict(pc=hex(control.pc), reason=error.reason, fields=error.fields,
+                                 bundles=control.steps, commits=control.commits)
+    else:
+        raise ValueError("unassisted ROM check unexpectedly succeeded")
+    fixtures = []
+    seed_rom_permissions(c, fixtures)
+    if trace:
+        trace(trace_line({"pc": c.pc, "fixtures": fixtures}))
+    outputs = c.pcs[0x8F5D0]
+    c.run((0xB5170,), budget=3000)
+    check(all(c.pcs[base + i] == 1 for i in (0, 16, 24)) and c.pcs[0x8F5D0] == outputs + 1
+          and c.csrs[IO, 0x70] == 0x9F, "compiled Phoenix OUT")
+    report["assisted"] = dict(pc=hex(c.pc), fixtures=fixtures, bundles=c.steps, commits=c.commits,
+                              path_sha256=path.hexdigest(), port="0x70", value=hex(c.csrs[IO, 0x70]))
+    return report
+
+
+def cms_path(flash, bios, *, fallback=False, trace=None, clock=0x003E1F5A):
+    """Run ROM through Phoenix's first translation. The recovery control changes a private copy."""
+    from tm5_sony import CONFIG
+    check(len(flash) == 0x180000 and len(bios) == 0x80000, "expected all four banks")
+    check(0 <= clock <= 0xFFFFFFFF, "expected 32-bit clock word")
+    if fallback:
+        scratch = bytearray(flash)
+        scratch[NORMAL_START] ^= 1
+        flash = bytes(scratch)
+    path = hashlib.sha256()
+    events = []
+    ranges = []
+    guest = []
+    words = {2: struct.Struct("<4I"), 4: struct.Struct("<6I")}
+
+    def observe(e):
+        if trace:
+            trace(trace_line(e))
+        if "stop" in e:
+            return
+        pc = e["pc"]
+        path.update(words[len(e["raw"])].pack(pc, e["next"], *e["raw"]))
+        if pc in (0x52400, 0x52410, 0x52570, 0x52580, 0x525F0, 0x52600, 0x52728, 0x52730,
+                  0x11ADD0, 0x116220, 0x1164E0, 0x1167E0, 0x116B58, 0xB3C40, 0xB3D20, 0xB3D68):
+            events.append([hex(pc), hex(e["next"]), hex(c.regs[40])])
+        if 0x8E000 <= pc and not c.pcs[0x109B20]:
+            for space, addr, value in e["reads"]:
+                if space == GUEST:
+                    guest.append([hex(pc), hex(addr), hex(value)])
+        if 0x52200 <= pc <= 0x55CB0:
+            for key, value in e["csr"]:
+                if key == (0x560, 54):
+                    events.append([hex(pc), "s54", hex(value)])
+            for space, pos, _ in e["reads"]:
+                if space == "flash" and pc in (0x55AC0, 0x52B00):
+                    if ranges and ranges[-1][1] == pos:
+                        ranges[-1][1] += 4
+                    else:
+                        ranges.append([pos, pos + 4])
+
+    c = loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=1, trace=EventSink(observe))
+    # OEM + 1c minus the 1 MiB reservation. Retain a single address space
+    # through the B4F30 clear loops, including the first 128 KiB.
+    c.mem.banks[RAM] = []
+    c.mem.map(RAM, 0, bytes(0xF00000))
+    c.mem.map(GUEST, 0xFFF80000, bios)
+    c.mem.map(GUEST, 0xE0000, bios[-0x20000:])
+    c.csrs.update(((CMOS, i), v) for i, v in enumerate(CONFIG, 0x10))
+    c.csrs.update({(0x4B0, 0): 0, (0x5E0, 0): 0, (0x460, 35): 0, (0x460, 36): 0})
+    c.csrs.update(((LOCAL + 4, i), 0) for i in (0x49, 0x39, 0x24, 0x70, 0x6F))
+    c.csrs.update({(LOCAL + 6, 0x76): 0, (0x460, 52): 0, (0x560, 12): 0,
+                   (LOCAL + 6, 0x63): 0, (LOCAL + 6, 3): 0, (LOCAL + 4, 0x57): 0,
+                   (0x460, 59): 0, (LOCAL + 6, 0x4BC): clock, (LOCAL + 4, 0): 0, (LOCAL + 4, 1): 0})
+    c.run((0x11ADD0, 0x52370, 0x526B8), budget=48000000)
+    check(c.pc == 0x11ADD0 and not c.pending, "no committed CMS handoff")
+    cms = c.mem.read(RAM, 0x8E000, 0x11C821)
+    digest = hashlib.sha256(cms).hexdigest()
+    check(digest == EXPECTED_NORMAL_PAYLOAD_SHA256, "native CMS image")
+    flags = int.from_bytes(c.mem.read(RAM, 0xEFF438, 4), "little")
+    check(flags == 4 * int(fallback) and c.pcs[0x525F0] == int(fallback), "unexpected boot path")
+    check([c.regs[n] for n in (40, 41, 42)] == [1, 0x7100000, 0xEFF000], "CMS entry ABI")
+    check(c.pcs[0x52D58] == 0x7320 + len(cms) and c.pcs[0x55C58] == 231 + 9105, "CMS publish count")
+    entry = (c.steps, c.commits, path.hexdigest())
+    c.run((0x116220,), budget=5100)
+    iram = b"".join(struct.pack("<Q", c.csrs[IRAM, i]) for i in range(1002))
+    check(not c.pending and iram == c.mem.read(RAM, 0x1757E0, 0x1F50), "cold IRAM install")
+    c.run((0x109B20,), budget=5000000)
+    check([row[1:] for row in guest] == [["0xfffffff0", "0xea"], ["0xfffffff1", "0x556a"],
+                                          ["0xfffffff3", "0x0"], ["0xfffffff4", "0xf0"],
+                                          ["0xf556a", "0xfa"]], "unexpected Phoenix reset fetches")
+    check(c.regs[11] == 0xF0000 and c.regs[8] == 0x556B and c.regs[2] == 0x543, "Phoenix reset state")
+    report = dict(c.report(), path_sha256=path.hexdigest(), cms_sha256=digest, clock=hex(clock),
+                  entry_bundles=entry[0], entry_commits=entry[1], entry_path_sha256=entry[2],
+                  guest=guest, iram_sha256=hashlib.sha256(iram).hexdigest(),
+                  working_flags=flags, events=events, flash_reads=[[hex(a), hex(b)] for a, b in ranges])
+    report["translation"] = first_translation(c, path, trace)
+    return report
+
+
 def compressor_case(message):
     """One SHA-1 block in the Sony routine's numeric word order."""
     check(len(message) <= 55, "one-block SHA-1 test only")
@@ -231,12 +351,18 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--reset", action="store_true", help="run the early ROM path to N 506f0")
     modes.add_argument("--loader", action="store_true", help="run ROM through boot image call at N 463a8")
+    modes.add_argument("--cms", choices=("normal", "recovery"), help="run ROM through the first Phoenix translation")
     args = parser.parse_args()
 
     def emit(name, line):
         print(trace_line({"probe": name, "event": json.loads(line)}), file=sys.stderr)
 
-    if args.reset or args.loader:
+    if args.cms:
+        from tm5_sony import image
+        raw = image(args.evidence)
+        result = cms_path(raw[:0x180000], raw[0x180000:], fallback=args.cms == "recovery",
+                          trace=(lambda line: emit(args.cms, line)) if args.trace else None)
+    elif args.reset or args.loader:
         flash = baseline(args.evidence)
         result = {}
         for name, config in (("high", (0x40190188, 0x000E0000, 0x04381AD6)),

@@ -8,8 +8,13 @@ of four operand/address modes, 16 opcodes reach identical native branch targets 
 The two maps even survive a release change. This gives us specific routines to model and compare.
 A stable function for submitting arbitrary intermediate operations to the optimizer remains unproven.
 
-**Offline execution now works for a recovered subset.** The native interpreter runs real
-boot fragments. The RV32I frontend runs a small guest on a reference backend and on native
+**From flash to Phoenix.** The standalone model runs the Sony ROM, inflates the boot
+code and either CMS copy in native code, and enters the captured x86 BIOS. Both paths
+reach the same far jump and CLI without restarting the CPU between routines.
+Section 2 lists the assumed reset inputs and the first translation experiment.
+
+**Offline execution now works for a recovered subset.** The RV32I frontend runs
+a small guest on a reference backend and on native
 bundles. The QEMU TM5 target agrees with the interpreter in 39 shared cases
 and two Sony configurations. The captured CMS interprets and recompiles Phoenix,
 which unpacks four modules and begins executing the decompressed code. All
@@ -281,6 +286,129 @@ alters only the gzip CRC. It still produces 29,472 bytes. The loader
 now returns zero to N `52360`, takes the failure path at `52370`
 and never publishes the image or calls the boot table.
 
+### Both stored copies to the x86 reset vector
+
+Run these longer checks separately from the short ROM tests. Each starts a
+fresh standalone CPU at N `03ff0000`. The input checks compare two captures
+of each lower bank and verify the system ROM hash. The native loader sees the
+raw bytes. Only its output is compared to the known decompressed CMS hash.
+
+```sh
+python3 -B dross/vaio/tm5_boot.py "$VAIO_CMS_EVIDENCE" --cms normal
+python3 -B dross/vaio/tm5_boot.py "$VAIO_CMS_EVIDENCE" --cms recovery
+```
+
+**Inputs.** Both use the high profile from section 8, selector 1, empty
+tags, 15 MiB of zeroed RAM within the 16 MiB reservation, and initial
+space-6 words `0814 = 0` and `04bc = 003e1f5a`. The latter comes from
+the LongRun constructor's clock table. It remains an assumed power-on
+value. The guest sees the captured BIOS at `fff80000` and its last
+128 KiB at `e0000`. The CMOS window from section 8 starts at index
+`10`. The full reset assumptions are in `reset_cpu`, `loader_cpu` and
+`cms_path`. The run uses no pre-inflated guest code, saved state or
+replacement register files between startup intervals.
+
+**Control.** Recovery flips bit 0 of the normal envelope magic at
+F `c0000` in a private copy. In both cases N `52400` calls the
+boot callback at `463a8`, which returns to `52410`. N `52550`
+writes 2 to special register `560[54]` before trying the normal
+envelope at `fffc0000`. For these banked dword reads from `fff80000`
+up, the model uses bits 2:1 of that register as a 512 KiB bank index.
+N `525c0` writes 0 on fallback and N `525f0` tries `fff90000`.
+N `52b60` changes banks mid-stream. N `52480` restores 6. The
+reads below are the compressed input refills at N `55ac0` and
+`52b00`, including 27 bytes of read-ahead. The recovery stream
+skips the entire shared boot sector.
+
+| Path | Register 54 writes | F refill ranges | RAM `eff438` | Bundles to N `11add0` | Commits |
+|---|---|---|---|---:|---:|
+| Normal | 2, 4, 6 | `c0070..130800` | 0 | 29,358,603 | 29,113,534 |
+| Recovery | 2, 0, 2, 6 | `10070..70000`, `80000..90800` | 4 | 29,358,784 | 29,113,715 |
+
+The CRC loop at N `52d58` runs once per output byte, 29,472 boot plus
+1,165,345 CMS. N `55c58` runs 231 plus 9,105 times. The two native
+outputs at N `8e000..1aa821` have SHA-256
+`411dd08c3ffa08c20a871f460223112f94e4d0b65d3eace758ccc6741ce63d0f`.
+At the N `52730` handoff, r40, r41, r42 are `1, 07100000, 00eff000`.
+The last points to the working OEM record, including the fallback flag.
+This tests one initial rejection. It provides no evidence that a hang
+after handoff would re-enter the alternate path.
+
+**Startup order.** N `11add0` installs the 1,002 pairs in section 8
+and reaches N `116220` in another 5,032 bundles. The instruction
+store SHA-256 is
+`e6207a9ce6f66cf70c802be1b54a04af14ebbff0c655e6699ca85cba31579522`.
+N `1164e0` prepares the 3,240 return stubs, checked as 812 half-lines
+including boundary padding. N `116608` restarts the modeled timestamp.
+N `116788..1167b0` clears 1,024 pairs of local words. N `116b58`
+calls the LongRun constructor before N `b3c40` calls the allocator
+and N `b3d20` calls the optimizer initializer. N `b3d68` sets
+`460[33]` to 1. The sixteen branches at N `b5148` take the encoded
+target with r40 counting down from 16. Clearing a return stack is a
+hypothesis. The model checks this exact loop and leaves other uses open.
+
+**First guest instructions.** N `10b5b0` reads `ea` at G `fffffff0`.
+N `f9d90, f9dc0, f9dd0` read `556a, 00, f0` at G `fffffff1, fffffff3,
+fffffff4`. The next opcode is `fa` at G `f556a`. At N `109b20` after
+CLI, r11 = `f0000`, r8 = `556b` and r2 = `543`. Each path hash
+covers little-endian u32 PC, next PC and the two or four raw words of
+each successfully executed bundle since reset. Counts stop before the
+named instruction. These are regression hashes of the functional model.
+
+| Path to N `109b20` | Bundles | Commits | SHA-256 |
+|---|---:|---:|---|
+| Normal | 33,142,031 | 32,865,260 | `483949f08c388965054f48ba87b7ebd9c3e9ef5a5d349b7dd8742208a12020dd` |
+| Recovery | 33,142,213 | 32,865,442 | `022d4555336f4d274b820853d2414d604269d3058d7bbcf9d183a8a463f2b6a1` |
+
+### From cold startup to the first published translation
+
+The same `--cms` commands continue in the same CPU. N `256320` and
+`256324` now hold the allocator's own bounds `2db000..eff000`, or
+3,108 pages. The primary page directory at N `260000`, secondary
+directory at N `27c400` and flag array at N `258b80` also come from
+the captured code. The harness validates the bounds and uses them as
+the generated-code window. It never supplies the translated instructions.
+
+The CMS publishes the two halves of a 64-byte line at N `e8410` and
+`e8420`. The leading 32 bytes at N `efd000` match the three bundles
+at N `302000` in section 8 byte for byte. These encode the OR and OUT
+in the Phoenix CMOS checksum loop. The address changed with the
+allocator bounds. Both entry paths generate identical code.
+
+At N `e8430` the harness makes a private copy for a negative control.
+The control stops on `guest-check(31)` at N `ccdb8` before the first
+execution of N `efd000`. The CMS first writes `38` throughout the flag
+array at N `11cb90` and then `20` to the low-memory hole at N `11ccc0`.
+The subsequent call from N `a8088` restores `38` only from G `80000`
+through `9ffff`. N `ccd38` therefore reads `20` at N `258c73` for
+G `f361b`. N `ccda0` computes `20 & 08 = 0` before the check.
+The correct relationship between real ROM mappings, these flags
+and native checks remains open.
+
+The assisted path uses the same explicit ROM fixture as the warm
+restarts in section 8. It verifies that the high and low BIOS aliases
+match and that the 32 flag bytes at `258c60` are all `20`, then
+sets them to `28`. The model executes `efd000, efd010, efd018`
+once each, including the output helper at `8f5d0` that sends
+`9f` to port `70`. It stops on the exit to `b5170`.
+
+| Path | Bundles to publication | Bundles to control stop | Bundles to assisted exit | SHA-256 through publication |
+|---|---:|---:|---:|---|
+| Normal | 33,167,515 | 33,168,510 | 33,169,577 | `a70778c344d6333ff2bf73bed97358085b2b159625dd7bafe01a329fbc09994a` |
+| Recovery | 33,167,697 | 33,168,692 | 33,169,759 | `f1908cc0a36fa318dda52485741c10fb090811c87e3eede4d798a8cb1c92b001` |
+
+Independent runs ending at N `11add0` and at N `109b20` reproduced
+the corresponding prefix hashes on each path. The JSON logs are in
+`results/vaio-cms-software-20261213/tm5-native-20261215/cold/`.
+
+The JSON records the reset-vector checkpoint at the top level.
+`translation` contains the publication counts and code bytes,
+`translation.control` the independent failure, and
+`translation.assisted` the fixture and port event. The optional
+`--trace` stream follows the assisted path only and can be very
+large. This standalone run and the seeded QEMU disk run establish
+separate results. A single cold-reset-to-disk run remains untested.
+
 ### Handoff graph
 
 **Inferred from native instructions.** Addresses in this graph refer to the loaded fragments.
@@ -309,9 +437,8 @@ The first path feeds `fffc0000`, the alternate `fff90000`. N `55768` consumes an
 envelope address in `r40`, derives offsets `08,24,28,2c` at `557b8–55810`, and compares
 the magic at `55a30` or `55a70`. It reaches helpers `55180` and `55268` and a range loop
 at `55bb8`. One path returns zero via `55930`. Another moves `r32` into `r40` at `55c78`.
-The exact error coverage, bank transitions and behavior on a hang after handoff remain unknown.
-This evidence establishes a plausible **loader fallback**, with no guarantee of recovery from a
-valid image that later fails. An OS watchdog only helps once its own environment is running.
+The traces above confirm both bank transitions and fallback on the damaged
+magic in this model. Other error paths remain untested.
 
 **Boot table.** Decoded N `46000–4d320` begins with `463a8,47f04,46a08,47158,49f20`
 and zeros. The main path reads the first word. N `524b8–524e0` loads the second and dereferences
@@ -342,14 +469,18 @@ The marker also corresponds to the directory’s `ffffea00` field for both OEM r
 | `+43c–564` | 296-byte flash-cycle description matching the update mailbox capture |
 | `+614` | Compatibility value `b` |
 
-**Strong inference.** N `526f0–52728` prepares the handoff through `r25` and replaces
+**Observed in the functional model.** N `526f0–52728` prepares the handoff through `r25` and replaces
 bit 2 of working OEM `+438` with `r30 << 2`. CMS N `a66c0–a6700` tests that bit and
 conditionally ORs bit 0 into the CPUID table’s `+1c` word. This is leaf `80860001` EDX.
 The [TM5800 BIOS guide, pp. 15–16](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_BIOSGuide_6-14-02.pdf#page=15)
 calls EDX bit 0 the recovery indication. The retained normal-boot reading is `4e`, with bit 0 clear.
-The chain is consistent with the guide. A later chipset’s description of a similarly placed
-configuration flag is weaker evidence for this firmware. We have no independent observation of a
-recovery boot in this capture.
+Replaying the cold CMS initialization from N `116220` gave table words
+`00000543 01040100 00000363 0000004e` at N `183a40`. Recovery executes
+one more bundle, N `a6700`, and the last word becomes `0000004f`.
+The isolated `test_cms_recovery_cpuid` varies OEM flags from 0 through 7
+and checks that only bit 2 selects this change. These observations
+concern the table in emulated RAM. We have no independent capture of
+the physical laptop booting recovery.
 
 **Authentication.** The stored CMS and signed update files use distinct conventions.
 For the official path, the existing [capsule analysis](CMS-ARCHAEOLOGY.md) and
@@ -381,7 +512,7 @@ N `52730`, `r40=1`, `r41` derives from `r29` and `r42` from `r26`, a plausible
 working OEM pointer. Parallel-slot timing and intervening calls matter. A register assignment
 at an entry is not a stable callable ABI. The `1f50` span fits the 8 KiB local program
 store discussed in the [independent Crusoe report](https://archive.org/download/Transmeta-crusoe-exposed/CrusoeExposed.pdf).
-Its precise transfer mechanism still needs a native trace.
+Sections 2 and 8 trace the installed words and indices in the emulator.
 
 ### From a fetched x86 byte to a native handler
 
@@ -1648,7 +1779,8 @@ The BIOS-triggered DRAM update later modifies those records.
   bits of OEM+5be into bits 21–25. The high fixture becomes
   `00ae2000` before the interpreter changes it to `00ae2008`.
   The next startup call at `1258c0` goes to `124fa0` for an
-  additional clock transition. This is still a discontinuity.
+  additional clock transition. Section 2 traverses this call in
+  the standalone cold run. The QEMU disk test still seeds across it.
   N `125098` reads aligned dword `04bc` in native space 6,
   between the reads of `045c` and `047c` at N `125070/1250a0`.
   Preserve this fourth word and the contemporaneous CPUID
