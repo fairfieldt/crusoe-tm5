@@ -18,8 +18,9 @@ the recovered CMS through Phoenix's SMI setup, VGA mode changes, the
 keyboard interrupt, RAM test, IDE identification and LongRun transition.
 **The native TM5 target boots a two-sector x86 disk through the captured
 CMS and Phoenix firmware.** This is an assisted run from six startup intervals
-with a pre-inflated CMS and a simulated F1 key. Reset from raw flash remains
-open. Section 8 separates the continuous run from the earlier replays.
+with a pre-inflated CMS and a simulated F1 key. Section 2 describes the
+separate raw flash reset experiment. Section 8 separates the continuous
+QEMU run from the earlier replays.
 
 **The separate upstream i386 machine boots a disk through the captured Phoenix
 BIOS.** Two test sectors and a deliberately damaged control exercise real
@@ -148,7 +149,7 @@ with zeros. A matching sum alone cannot uniquely locate their starts.
 | `71b30–71b50` | `bb551a76` | Four instruction-store pairs, indices `11000..11003`, observed at F `713f0` |
 | `71b64–71c04` | `200b07f2` | F `71630,71640,71650` name source, end and N `50000` |
 | `71cf8–73614` | `35677c96` | F `71ba4,71bb4,71bbc` name source, end and N `500a4` |
-| `73618–73a68` | `6781c666` | Source and end at F `72764,72784`, conditional path, destination uncertain |
+| `73618–73a68` | `6781c666` | Second instruction-store overlay, 138 pairs installed at N `50630` |
 | `73a6c–74298` | `f99972f4` | N `50ba8–50bc0` supplies source, end and N `519c4` to `50678` |
 | `7429c–79168` | `e6449ffb` | N `51fd8–51ff0` supplies source, end and N `521f4` to `50678` |
 
@@ -165,7 +166,7 @@ Add `--trace` for individual bundles on stderr. The standalone
 [probe](tm5_boot.py) starts with bank 0 and empty RAM. It never
 loads the decoded CMS or maps ROM fragments at their RAM destinations.
 This is a separate experiment from the QEMU disk test in section 8.
-There is no handoff from N `506f0` to the QEMU startup seeds.
+The experiment does not use the QEMU startup seeds.
 
 **Input assumptions.** Start at N `03ff0000`, clear working registers
 and the four-word resume marker at RAM `400`, use the two native word
@@ -218,6 +219,68 @@ Changing one bit of each checksum in private test buffers at F
 tag values stop before the attempted read. These checks constrain
 the ROM path without establishing exact hardware reset state.
 
+### From bank 0 to the first boot callback
+
+Run `python3 -B dross/vaio/tm5_boot.py "$VAIO_CMS_EVIDENCE" --loader`.
+The emulator starts again at N `03ff0000` with the captured bank 0 bytes
+and empty RAM. It stops on the indirect call to N `463a8`. An independent
+gzip decoder compares the image only after control has reached that address.
+No boot or CMS code is preloaded at its destination.
+
+**Snapshot and memory test.** Selector zero takes the long path.
+N `51010..517e0` saves local and special registers. The 83 pairs in
+N `51870..519bc` each contain a 16-bit destination offset relative to
+`66000` followed by a 16-bit native byte address. N `51840` reads
+one aligned space-6 dword and N `51850` stores it. The destination runs
+from `66270` through `663b8`. The final seven reads are `041c,043c,045c,
+049c,04bc,04fc,04dc`. The fixture supplies explicit zeros to otherwise
+unknown diagnostic slots. Missing slots fault. The table records state,
+so a successful copy gives no evidence for the actual values.
+The test then uses the 138 pairs installed from F `73618..73a68` to
+walk one set bit and its inverse through 64 bits at RAM address zero.
+It writes and reads back bytes at each power-of-two address from 1 through
+`800000`, restoring the original bytes. Selector one skips these tests.
+
+**Shared path.** The model starts its 32 wide registers at zero. The
+paired stores at N `50dc0..50fc0` save 64 low bits and 16 high bits
+in successive 16-byte slots at `8c3c0`. Both selectors complete 9,216
+diagnostic reads and 20,480 local cache queries with empty arrays.
+The operation `78800003` at N `50a28` lies between barriers. Its exact
+effect is unknown. The emulator only accepts it after the expected
+readout counts, with no pending stores and a zeroed 64 KiB result.
+
+N `51f78` copies the OEM block from F `7e200` to `eff000`.
+For the explicit initial `0814 = 0` fixture, N `52120..52150` writes
+512 pairs of index and value through `0834` and `0894`. The index
+starts at `f0000000` and the value is `23`. N `520c0..520c8` writes
+159 entries at `02000a43` through `02000ae1` with value `25`.
+These correspond to 128-byte regions covering the loader. An analogous
+loop later writes 231 entries for the decompressed boot image.
+The inferred purpose is tracking code pages. Permission and eviction
+semantics are still unknown.
+
+**Native inflate.** N `52350` calls the loader at `55768` with source
+`ffff916c`. The actual boot member begins at F `7919c`. Its Huffman
+decoder stores an operation byte and bit count in the low two bytes of
+the first word of an eight-byte table entry. Preserving the upper bytes
+when changing the operation at N `532c8` and `533b0` is necessary
+for this path. N `52d58` XORs each output byte with the CRC state.
+The final complemented CRC-32 is `399335e9`. RAM `46000..4d320`
+matches all 29,472 expected bytes, SHA-256
+`b889d64d4e49d908cc7969c5db3f34c80891486fb9c00e303111b3a45821ee1d`.
+The loader synchronizes the resulting code, returns `46000` and
+N `52400` calls the pointer there with a return link of `52410`.
+
+| Initial profile | Selector 0 bundles | Selector 1 bundles | Selector 0 commits | Selector 1 commits |
+|---|---:|---:|---:|---:|
+| High | 1,209,969 | 1,204,999 | 1,202,569 | 1,197,683 |
+| Low | 1,210,025 | 1,205,055 | 1,202,569 | 1,197,683 |
+
+**Control.** Changing one bit of F `7bdb3` in a private test buffer
+alters only the gzip CRC. It still produces 29,472 bytes. The loader
+now returns zero to N `52360`, takes the failure path at `52370`
+and never publishes the image or calls the boot table.
+
 ### Handoff graph
 
 **Inferred from native instructions.** Addresses in this graph refer to the loaded fragments.
@@ -230,7 +293,7 @@ early ROM                       select OEM copy, relocate small fragments
     51ff0 -> 50678              copy to 521f4 and sum
     52240 .. 522c0              copy 32 bytes at F 7ffd0 into N 52740
     52348 .. 52350 -> 55768     boot envelope at ROM address ffff916c
-    523c0 .. 52400              load [46000], likely call 463a8
+    523c0 .. 52400              load [46000], call 463a8
     52520 .. 52570 -> 55768     normal, source [52740 + 14]
     525b0 .. 525c0              nonzero result -> 52430, zero sets r30 = 1
     525e0 .. 525f0 -> 55768     alternate, source [52740 + 18]
@@ -524,9 +587,11 @@ whole-cache invalidation until it has a differential test for each finer-grained
 
 **Passed for this explicit subset.** [tm5.py](tm5.py) now executes a native bundle
 at a time. [tm5_boot.py](tm5_boot.py) runs independent, bounded entry probes. The
-CPU does **not** cold-boot Sony CMS. The `118` integer operation is now identified as XOR.
-The opening bundles have additional slots that still stop. A whole-system
-emulator still needs native privilege, device, pipeline and recovery semantics.
+table here reports only the original isolated probes with minimal state.
+The later Sony model in sections 2 and 8 executes beyond many of these
+boundaries. The `118` integer operation is now identified as XOR.
+A whole-system emulator still needs native privilege, device, pipeline
+and recovery semantics.
 
 ```sh
 python3 -B dross/vaio/tm5_boot.py "$VAIO_CMS_EVIDENCE"

@@ -972,6 +972,59 @@ class TestSonyBoot(unittest.TestCase):
                 c.run((0x506F0,))
             self.assertEqual(c.pc, address)
 
+    def test_rom_inflates_boot(self):
+        from tm5 import EventSink, IRAM_BASE, LOCAL
+        from tm5_boot import loader_path
+        from tm5_sony import NATIVE_CONFIG
+        bank = baseline(Path(os.environ["VAIO_CMS_EVIDENCE"]))[:0x80000]
+        for selector in (0, 1):
+            c = loader_path(bank, NATIVE_CONFIG, selector=selector, trace=EventSink(lambda e: None))
+            self.assertEqual((c.pc, c.csrs[LINK], c.last["pc"]), (0x463A8, 0x52410, 0x52400))
+            self.assertEqual((c.steps, c.commits), ((1209969, 1202569), (1204999, 1197683))[selector])
+            self.assertEqual(c.counts["st.extended"], 64)
+            self.assertEqual(c.counts["cache-query"], 20480)
+            self.assertEqual(c.counts["read-reset-tag"], 9216)
+            self.assertEqual(c.counts["reset-pattern"], 0 if selector else 512)
+            self.assertEqual(c.pcs[IRAM_BASE + 0x3D0], 0 if selector else 24)
+            self.assertEqual(c.pcs[0x51840], 0 if selector else 83)
+            if not selector:
+                self.assertEqual(struct.unpack("<II", c.mem.read(RAM, 0x663A8, 8)),
+                                 (NATIVE_CONFIG[0], NATIVE_CONFIG[2]))
+            self.assertEqual((c.pcs[0x52120], c.pcs[0x520C0], c.pcs[0x55C58]), (512, 159, 231))
+            self.assertEqual(c.csrs[LOCAL + 6, 0x814], 1)
+            self.assertEqual(c.pcs[0x52D58], 0x7320)
+            self.assertEqual(c.regs[51] ^ MASK, 0x399335E9)
+            self.assertEqual(hashlib.sha256(c.mem.read(RAM, 0x46000, 0x7320)).hexdigest(),
+                             "b889d64d4e49d908cc7969c5db3f34c80891486fb9c00e303111b3a45821ee1d")
+            self.assertEqual(c.mem.read(RAM, 0x52740, 32), bank[0x7FFD0:0x7FFF0])
+            self.assertFalse(c.pending)
+            with self.assertRaisesRegex(Stop, "unmapped"):
+                c.mem.read(CODE, 0x463A8, 8)
+
+    def test_bad_boot_crc(self):
+        from tm5 import EventSink
+        from tm5_boot import loader_cpu
+        from tm5_sony import NATIVE_CONFIG
+        bank = bytearray(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"]))[:0x80000])
+        bank[0x7BDB3] ^= 1
+        c = loader_cpu(bank, NATIVE_CONFIG, selector=1, trace=EventSink(lambda e: None))
+        c.run((0x52370, 0x463A8), budget=1300000)
+        self.assertEqual((c.pc, c.regs[40], c.pcs[0x52D58]), (0x52370, 0, 0x7320))
+        self.assertFalse(c.pcs[0x55BB8] or c.pcs[0x52400])
+
+    def test_boot_diagnostic_inputs(self):
+        from tm5 import EventSink, RESET_CONFIG, WIDE
+        from tm5_boot import loader_cpu
+        from tm5_sony import NATIVE_CONFIG
+        bank = baseline(Path(os.environ["VAIO_CMS_EVIDENCE"]))[:0x80000]
+        for key, reason, pc in (((WIDE, 2), "reset-wide", 0x50DE0),
+                                ((RESET_CONFIG, 0x20), "reset-snapshot", 0x51840)):
+            c = loader_cpu(bank, NATIVE_CONFIG, trace=EventSink(lambda e: None))
+            del c.csrs[key]
+            with self.assertRaisesRegex(Stop, reason):
+                c.run((0x50810,))
+            self.assertEqual(c.pc, pc)
+
     def test_aam(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
         for divisor in (2, 10, 16):

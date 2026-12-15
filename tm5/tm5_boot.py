@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 import struct
 from pathlib import Path
@@ -12,7 +13,7 @@ import sys
 
 from cms_flash_inspect import BOOT_START, NORMAL_START, envelope_at, reconstruct_recovery
 from cms_frontend import baseline, check, reset_checks
-from tm5 import (CODE, IRAM, LINK, LOCAL, RAM, RESET_MODE, RESET_TAG, ROM,
+from tm5 import (CODE, IRAM, LINK, LOCAL, RAM, RESET_CONFIG, RESET_MODE, RESET_SNAPSHOT, RESET_TAG, ROM, WIDE,
                  CPU, Memory, Stop, trace_line)
 
 
@@ -65,7 +66,7 @@ def reset_cpu(flash, config, *, selector=0, trace=None):
     mem.map(CODE, 0x03FFE000, bank[0x7E000:0x7E010])
     mem.map(RAM, 0x400, bytes(0x20))  # Cold resume record absent.
     mem.map(RAM, 0x50000, bytes(0x7400))
-    mem.map(RAM, 0x66000, bytes(0x4000))
+    mem.map(RAM, 0x66000, bytes(0x27000))
     # Explicit empty tags, zero working registers, no pending transactions,
     # and the same bridge/idle assumptions used by tm5_sony.reset_interpreter.
     csrs = {RESET_MODE: 1, LINK: 0, (0x460, 1): 0, (0x460, 8): 0x400A,
@@ -85,6 +86,52 @@ def reset_path(flash, config, *, selector=0, trace=None):
     check(code == flash[0x71B30:0x71B50], "reset overlay")
     for src, end, dst in ((0x71B64, 0x71C04, 0x50000), (0x71CF8, 0x73614, 0x500A4)):
         check(c.mem.read(RAM, dst, end - src) == flash[src:end], "reset relocation")
+    return c
+
+
+def loader_cpu(flash, config, *, selector=0, trace=None, policy=0):
+    """Power-on model with empty diagnostic arrays and zeroed private scratch."""
+    c = reset_cpu(flash, config, selector=selector, trace=trace)
+    c.mem.flash = bytes(flash[:0x180000])
+    for start, end in ((0x78, 0x7C), (0x20000, 0x20004), (0x45000, 0x50000),
+                       (0x57400, 0x66000), (0x8E000, 0x1AA840), (0xEFF000, 0xF00000)):
+        c.mem.map(RAM, start, bytes(end - start))
+    c.csrs.update(((WIDE, i), 0) for i in range(32))
+    for base in (0, 0x8000):
+        for offset, stride in ((0, 1), (0x2000, 8)):
+            start = base + offset
+            c.csrs.update(((RESET_TAG, i), 0) for i in range(start, start + 0x1000, stride))
+    c.csrs.update({(0x460, 0): 0, (0x4E0, 48): 0, (0x5E0, 48): 0, (0x5E0, 55): 0,
+                   (LOCAL + 6, 0x814): policy})
+    if not selector:
+        # N 51010..517e0 snapshots architected and diagnostic registers.
+        # The RAM test walks a bit from byte address 1 through 0x800000.
+        # Addresses 0x400, 0x20000, 0x80000 and 0x100000 already have backing.
+        c.mem.map(RAM, 0, bytes(8))
+        for addr in (1 << i for i in range(3, 24) if i not in (10, 17, 19, 20)):
+            c.mem.map(RAM, addr, bytes(4))
+        c.csrs.update(((LOCAL + 4, i), 0) for i in range(2))
+        c.csrs.update(((LOCAL + 5, i), 0) for i in range(8))
+        c.csrs.update(((LOCAL + 6, i), 0) for i in (0x41C, 0x43C, 0x4BC))
+        c.csrs.update(((RESET_CONFIG, i), 0) for i in RESET_SNAPSHOT if i < 0x400 or i > 0x814)
+        for space, indices in (
+                (0x460, (0, *range(16, 39), 40, 52, 59)),
+                (0x4E0, (3, 4, 7, 12, 14, *range(16, 27), *range(30, 36),
+                         40, 41, 42, 43, 49, 50, 56, 57, 58, 63)),
+                (0x560, (*range(8), 11, 40, 48, 49, 50, *range(56, 62))),
+                (0x5E0, (0, 1, *range(49, 54))), (0x5F0, (59,))):
+            for i in indices:
+                c.csrs.setdefault((space, i), 0)
+    return c
+
+
+def loader_path(flash, config, *, selector=0, trace=None):
+    c = loader_cpu(flash, config, selector=selector, trace=trace)
+    c.run((0x463A8, 0x52370), budget=1300000)
+    check(c.pc == 0x463A8 and not c.pending, "boot loader failure")
+    # Compare *after* native inflate, CRC, cache synchronization and indirect call.
+    expected = envelope_at(flash, BOOT_START, "boot")[1]
+    check(c.mem.read(RAM, 0x46000, len(expected)) == expected, "native boot image")
     return c
 
 
@@ -181,23 +228,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--trace", action="store_true", help="print each bundle to stderr")
-    parser.add_argument("--reset", action="store_true", help="run the early ROM path to N 506f0")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--reset", action="store_true", help="run the early ROM path to N 506f0")
+    modes.add_argument("--loader", action="store_true", help="run ROM through boot image call at N 463a8")
     args = parser.parse_args()
 
     def emit(name, line):
         print(trace_line({"probe": name, "event": json.loads(line)}), file=sys.stderr)
 
-    if args.reset:
+    if args.reset or args.loader:
         flash = baseline(args.evidence)
         result = {}
         for name, config in (("high", (0x40190188, 0x000E0000, 0x04381AD6)),
                              ("low", (0x40190188, 0x001D0000, 0x02180B5E))):
             for selector in (0, 1):
                 label = f"{name}-{selector}"
-                c = reset_path(flash, config, selector=selector,
-                               trace=(lambda line: emit(label, line)) if args.trace else None)
+                run = loader_path if args.loader else reset_path
+                c = run(flash, config, selector=selector,
+                        trace=(lambda line: emit(label, line)) if args.trace else None)
                 result[label] = dict(c.report(), mode_words=[hex(v) for v in config],
                                      final_mode=hex(c.csrs[LOCAL + 6, 0x47C]))
+                if args.loader:
+                    result[label]["boot_sha256"] = hashlib.sha256(c.mem.read(RAM, 0x46000, 0x7320)).hexdigest()
     else:
         result = probes(Board(baseline(args.evidence)), emit if args.trace else None)
     print(json.dumps(result, indent=2, sort_keys=True))
