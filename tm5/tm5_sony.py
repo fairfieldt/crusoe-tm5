@@ -14,8 +14,8 @@ from pathlib import Path
 import struct
 
 from cms_frontend import baseline, check
-from tm5 import (CMOS, CODE, CPU, GUEST, IO, IRAM, LINK, LOCAL, PCI, POOL_BASE, POOL_END,
-                 POOL_PAGES, PUBLISHED, RAM, Stop)
+from tm5 import (CMOS, CODE, CPU, GUEST, IO, IRAM, ISA, LINK, LOCAL, PCI, POOL_BASE, POOL_END,
+                 POOL_PAGES, PUBLISHED, RAM, EventSink, Stop, trace_line)
 from tm5_boot import Board
 
 # Stable configuration window only. The RTC time differs between the captures.
@@ -55,7 +55,32 @@ def pci_reset(bios):
         initial[handlers[read, write] + index] = 0
     # Match the QEMU bridge backing the i386 machine, not a silicon reset dump.
     initial.update({isa + 0x60: 0x80, isa + 0x61: 0x80, isa + 0x77: 12, isa + 0x78: 2})
+    # G f359e accesses 6d. G f370f holds another table with 4- and
+    # 9-byte records. The two-byte handler pointers are at +8 and +10.
+    check(bios[0x73717:0x7371B] == bytes.fromhex("6d607360"), "ISA handlers")
+    pos = 0x73721
+    while pos < 0x7378C:
+        kind, index = bios[pos:pos+2]
+        check(kind in (1, 2), "ISA record")
+        initial[isa + index] = 0x80 if index == 0x70 else initial.get(isa + index, 0)
+        pos += 4 if kind == 1 else 9
+    check(pos == 0x7378C, "ISA table end")
     return {(PCI, key): value for key, value in initial.items()}
+
+
+def host_reset():
+    """TM5800 profile in A1E28..A1EF0. See the three XP PCI functions."""
+    data = bytearray(0x300)
+    for i in range(3):
+        base = i << 8
+        struct.pack_into("<I", data, base, 0x03951279 + (i << 16))
+        struct.pack_into("<I", data, base + 8, 0x05000000 if i else 0x06000002)
+        data[base + 14] = 0x80
+    data[4] = 6
+    data[0x59] = 0x0F
+    for offset in (0x1A0, 0x1F0):
+        struct.pack_into("<II", data, offset, 0x80805046, 0x46)
+    return data
 
 
 def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
@@ -84,6 +109,8 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
             (LOCAL + 5, 0xE0): 1, (LOCAL + 5, 0xE1): 1, (0x460, 8): 0x0A}
     csrs.update((key, v) for key, v in installer.csrs.items() if key[0] == IRAM)
     csrs.update({(CMOS, i): v for i, v in enumerate(CONFIG, 0x10)})
+    csrs[CMOS, 0x0B] = 2  # MC146818 24-hour format, no enabled interrupts.
+    csrs[CMOS, 0x0C] = 0
     csrs[CMOS, 0x0D] = 0x80  # MC146818 valid RAM and time bit.
     csrs[CMOS, 0x0E] = csrs[CMOS, 0x0F] = 0
     csrs[IO, 0x64] = 0x18  # QEMU i8042 reset, command + unlocked.
@@ -97,6 +124,10 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     csrs[0x4E0, 30] = csrs[0x4E0, 31] = 0
     csrs[LOCAL + 5, 0x53] = 0x9B
     csrs.update(pci_reset(bios))
+    csrs[LOCAL + 4, 0x23] = 112 << 20
+    csrs[LOCAL + 5, 0xAB] = 0x219BD0
+    csrs[LOCAL + 5, 0xAC] = 0x221BC8
+    csrs[LOCAL + 6, 0x31] = csrs[LOCAL + 6, 0x39] = 0
     c = board.cpu(0x109B20, {1: 0, 2: 0x543, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
                              8: 0xFFF0, 9: 0, 10: 0, 11: 0xFFFF0000, 12: 0,
                              13: 0, 14: 0, 15: 0, 17: 0, 22: 1, 23: 0},
@@ -115,6 +146,12 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     c.mem.map(RAM, 0x222200, bytes(4))
     c.mem.map(RAM, 0x222910, bytes(4))
     c.mem.map(RAM, 0x221DA0 + 0x328, bytes.fromhex("ffffffff00"))
+    c.mem.map(RAM, 0x221DA0, host_reset())
+    c.mem.map(RAM, 0x219BD0, bytes(0x8000))
+    # A1A80..A1B10. OEM+D4 supplies installed memory. Assume 16 MiB reserved.
+    dram, = struct.unpack("<I", c.mem.read(RAM, 0x800D4, 4))
+    check(dram == 128 << 20, "unexpected OEM memory")
+    c.mem.map(RAM, 0x2220B8, struct.pack("<III", dram, dram - (15 << 20), dram))
     c.mem.map(RAM, 0x24BE24, struct.pack("<I", 0x80000))
     c.mem.map(RAM, 0x24BE28, bytes(26 * 4))
     c.mem.map(RAM, 0x4000, bytes(0x4000))
@@ -143,6 +180,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
+    c.mem.map(RAM, 0x222998, bytes(0x4))
     c.mem.map(RAM, 0x2229a8, bytes(0x4))
     c.mem.map(RAM, 0x2220a0, bytes(0x4))
     c.mem.map(RAM, 0x222938, bytes(0x4))
@@ -218,10 +256,9 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
     path = hashlib.sha256()
     events = []
 
-    def record(line):
+    def observe(e):
         if trace:
-            trace(line)
-        e = json.loads(line)
+            trace(trace_line(e))
         if "stop" in e:
             return
         path.update(struct.pack("<2I", e["pc"], e["next"]))
@@ -259,6 +296,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
                     width = min(width, 4 - (address & 3))
                 events.append(f'fetch {e["pc"]:08x} {address:08x} {width} {value:08x}')
 
+    record = EventSink(observe)
     installed = install(board, record)
     c = reset_interpreter(board, flash[0x180000:], installed, record, selector=selector)
     stubs = fill_return_stubs(c, record)
@@ -284,6 +322,10 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
                   flags=bits, link=c.csrs.get(LINK), regs={str(r): v for r, v in c.regs.items()},
                   path=path.hexdigest(), pairs=1002, seeded=True, cs=c.csrs[0x460, 17],
                   eflags=c.csrs[0x460, 0], cr0=c.csrs[LOCAL + 5, 0x23],
+                  pit=[c.csrs.get((ISA, 4 + i), 0) for i in range(3)],
+                  host=c.mem.read(RAM, 0x221DF8, 8).hex(),
+                  attributes=[c.csrs[LOCAL + 6, i] for i in (0x31, 0x39)],
+                  page_flags=c.mem.read(RAM, 0x27C080, 128).hex(),
                   ram=c.mem.read(RAM, 0x2537B1, 1).hex(),
                   pool=(c.mem.read(RAM, 0x25641C, 80) + c.mem.read(RAM, 0x303000, 52)
                         + c.mem.read(RAM, 0x303FF0, 16)).hex(),

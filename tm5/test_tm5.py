@@ -521,6 +521,38 @@ class TestSonyBoot(unittest.TestCase):
         cmos = events.index("in 0008ea60 0071 34 97")
         self.assertIn("out 0008f5d0 0071 97", events[cmos:])
 
+    def test_isa_setup_and_recompiled_exit(self):
+        from tm5_sony import host_reset, image, run
+        raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        events, r = run(raw, until=(0x302998,))
+        self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
+                         ("boundary", 0x302998, 1701464, 1245114))
+        self.assertEqual(r["path"], "16106ea069fed3ccc0b2a87319dbf66975404e59546a162a6f0a0a806d61a3bd")
+        self.assertEqual([e[-2:] for e in events if e.startswith("out 0008f720 0080 ")],
+                         "c3 c2 02 c8 c9 24 04 06 18 07 08 c4 11".split())
+        self.assertEqual(r["pit"], [65536, raw[0x1F7FE7], 65536])
+        self.assertEqual([e.split()[::2] + e.split()[-1:] for e in events
+                          if e.startswith(("in ", "out ")) and " 0061 " in e],
+                         [["out", "0061", "fd"], ["in", "0061", "31"], ["out", "0061", "30"]])
+        self.assertEqual(r["host"], host_reset()[0x58:0x60].hex())
+        self.assertEqual(r["attributes"], [0, 0])
+        self.assertEqual(bytes.fromhex(r["page_flags"]), bytes(96) + bytes([8]) * 32)
+        # Super I/O command 2e enters configuration. The remaining records
+        # perform indexed read/modify/write cycles at the captured port.
+        port, = struct.unpack_from("<H", raw, 0x1F8113)
+        expected = [("out", port, 0x51), ("out", port, 0x23)]
+        self.assertEqual(raw[0x1F35CC:0x1F35D0], bytes.fromhex("01 2e 00 00"))
+        for kind, index, mask, value in struct.iter_unpack("<4B", raw[0x1F35D0:0x1F360C]):
+            self.assertEqual(kind, 1)
+            if mask != 255:
+                expected += [("out", port, index), ("in", port+1, 255)]
+            expected += [("out", port, index), ("out", port+1, 255 & ~mask | value)]
+        actual = [(kind, int(p, 16), int(v, 16)) for kind, _, p, v in
+                  (e.split() for e in events if e.startswith(("in ", "out "))
+                   and e.split()[2] in ("0370", "0371"))]
+        self.assertEqual(actual, expected)
+        self.assertEqual(sum(e.startswith("native 003027e0 ") for e in events), 17)
+
     def test_compressor(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
         for msg in (b"", b"abc", bytes(range(55))):
