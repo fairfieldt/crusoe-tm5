@@ -67,6 +67,7 @@ def pci_reset(bios):
         initial[isa + index] = 0x80 if index == 0x70 else initial.get(isa + index, 0)
         pos += 4 if kind == 1 else 9
     check(pos == 0x7378C, "ISA table end")
+    initial[pmu + 0xB5] = 0x0E  # Same as vaio_pmu_reset in the shared QEMU header.
     return {(PCI, key): value for key, value in initial.items()}
 
 
@@ -86,15 +87,15 @@ def host_reset():
 
 
 # Post-setup fixtures, not silicon reset defaults. See CMS-FRONTEND.md.
-NATIVE_CONFIG = (0x00080000, 0x000E0000, 0x04381AD6)
+NATIVE_CONFIG = (0x40190188, 0x000E0000, 0x04381AD6)
 # N51F60..51F70. The ROM bootstrap probes keep their original scratch
 # address. The interpreter needs the relocated copy for the DRAM remap.
 OEM = 0xEFF000
 
 
 def native_config(text):
-    if not re.fullmatch(r"[0-9A-Fa-f]{8}(:[0-9A-Fa-f]{8}){2,3}", text):
-        raise argparse.ArgumentTypeError("expected 8 hex digits each for 045c:047c:049c[:04bc]")
+    if len(text) not in (26, 35, 53) or not re.fullmatch(r"[0-9A-Fa-f]{8}(:[0-9A-Fa-f]{8}){2,5}", text):
+        raise argparse.ArgumentTypeError("expected 8 hex digits each for 045c:047c:049c[:04bc[:043c:041c]]")
     return tuple(int(word, 16) for word in text.split(":"))
 
 
@@ -110,6 +111,9 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
             (LOCAL + 4, 0x6F): 0,
             (LOCAL + 4, 0x70): 0,
             (LOCAL + 4, 0x4C): 0,
+            (LOCAL + 4, 0x0): 0,
+            (LOCAL + 5, 0x30): 0x400,
+            (LOCAL + 5, 0x31): 0x0,
             (LOCAL + 4, 0x24): 0,  # B49E0 clears the translation-list anchor.
             (LOCAL + 4, 0x31): 0xB52B0 >> 3,  # B8F50, B8F90, B8FB0.
             (LOCAL + 5, 0x80): 0x17F6C4, (LOCAL + 5, 0x81): 13,
@@ -138,6 +142,9 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     csrs[0x460, 30] = csrs[0x460, 31] = csrs[0x460, 34] = 0xFFFF
     csrs[0x4E0, 30] = csrs[0x4E0, 31] = 0
     csrs[LOCAL + 5, 0x53] = 0x9B
+    # N B3ED0..B4010. r7 = 0x93 - 17.
+    csrs[0x4E0, 22] = csrs[0x4E0, 23] = 0x82
+    csrs[LOCAL + 5, 0x3E] = 0xFFFF
     csrs.update(pci_reset(bios))
     # B3B38, B3BA0 and ED640..ED698 use this allocator upper bound.
     csrs[LOCAL + 4, 0x22] = OEM
@@ -156,13 +163,21 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     csrs[LOCAL + 6, 0x2B] = 0x200
     csrs[LOCAL + 6, 0x3B] = 0x092266A6
     csrs[LOCAL + 6, 0x67] = 0x400  # PCI idle at 122DB0.
+    csrs[LOCAL + 6, 0x76] = 0  # Empty state from N116C38, before any writes via N A0330.
+    csrs[LOCAL + 6, 0x63] = 0x01060003 | (board.flash[0x7E409] << 8)  # N112F60..113278.
     csrs[LOCAL + 6, 0x45C], csrs[LOCAL + 6, 0x47C], csrs[LOCAL + 6, 0x49C] = config[:3]
-    if len(config) == 4:
+    if len(config) >= 4:
         csrs[LOCAL + 6, 0x4BC] = config[3]
+    # The machine-specific ID is deliberately synthetic unless supplied.
+    csrs[LOCAL + 6, 0x43C], csrs[LOCAL + 6, 0x41C] = config[4:] or (0, 0)
     # Timebase high half and scratch words saved/restored by N1271F0.
     csrs[0x4E0, 63] = 0
     for i in range(10, 29):
         csrs[LOCAL + 5, i] = 0
+    # B40D8..B4110 initializes x86 DR0..3, DR6 and DR7.
+    for i in range(0x29, 0x2E):
+        csrs[LOCAL + 5, i] = 0
+    csrs[LOCAL + 5, 0x2F] = 0xFFFF0FF0
     csrs[LOCAL + 6, 0x15] = 0x480  # Second idle DRAM channel.
     csrs[LOCAL + 5, 0xA2] = csrs[LOCAL + 4, 0x57] = 0
     csrs[0x560, 12] = 0x2A00 & 0xFFFFF5FF
@@ -175,12 +190,9 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(GUEST, 0xE0000, bios[-0x20000:])
     c.mem.map(RAM, 0, bytes(0x80))
     c.mem.map(RAM, 0xFFC, bytes(4))  # F13E0 when the list at 256418 is empty.
-    c.mem.map(RAM, 0x2229F8, bytes(4))
-    c.mem.map(RAM, 0x222A08, bytes(4))
     c.mem.map(RAM, 0x1CA360, bytes(0x2000))
     c.mem.map(RAM, 0x1AA830, bytes(0x1B0D70 - 0x1AA830))
     c.mem.map(RAM, 0x1CC360, bytes(0x20A614 - 0x1CC360))
-    c.mem.map(RAM, 0x222958, bytes(4))
     c.mem.map(RAM, 0x222104, bytes(0x40))
     c.mem.map(RAM, 0x222208, bytes(4))
     c.mem.map(RAM, 0x222200, bytes(4))
@@ -207,10 +219,6 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x4000, bytes(0x4000))
     c.mem.map(RAM, 0x8000, bytes(0x8000))
     c.mem.map(RAM, 0x10000, bytes(0x10000))
-    c.mem.map(RAM, 0x222A28, bytes(4))
-    c.mem.map(RAM, 0x222A58, bytes(4))
-    c.mem.map(RAM, 0x222A80, bytes(4))
-    c.mem.map(RAM, 0x2229D8, bytes(4))
     # N116260 caches the clock word. The separate LongRun entry
     # derives the voltage selector and state tables from the OEM bytes.
     c.mem.map(RAM, 0x242A98, struct.pack("<I", config[2]) + bytes(16))
@@ -227,11 +235,30 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x222250, bytes(4))
     c.mem.map(RAM, 0x2199C0, bytes(0x208))
     c.mem.map(RAM, 0x24BDE4, bytes(8 * 8))
+    c.mem.map(RAM, 0x222918, bytes(24 * 16))  # N E41F0 clears the descriptor table.
     c.mem.map(RAM, 0x222A98, bytes(0x20000))
     c.mem.map(RAM, 0x243DE0, bytes(0x24BDE4 - 0x243DE0))
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
+    c.mem.map(RAM, 0x24bee8, bytes(0x94))
+    c.mem.map(RAM, 0x24bf80, bytes(0x290))
+    c.mem.map(RAM, 0x257bac, bytes(0x8))
+    c.mem.map(RAM, 0x257bbc, bytes(0xfa4))
+    c.mem.map(RAM, 0x20a664, bytes(0x3e80))
+    c.mem.map(RAM, 0x219bc8, bytes(0x4))
+    c.mem.map(RAM, 0x24bf7c, bytes(0x4))
+    c.mem.map(RAM, 0x258b80, bytes(0x1000))
+    c.mem.map(RAM, 0x221c8c, bytes(0x4))
+    c.mem.map(RAM, 0x210110, bytes(0xb0))
+    c.mem.map(RAM, 0x256270, bytes(0x98))
+    c.mem.map(RAM, 0x256240, bytes(0x2c))
+    c.mem.map(RAM, 0x242aac, bytes(0x12f8))
+    c.mem.map(RAM, 0x256308, bytes(0x4))
+    c.mem.map(RAM, 0x1b1140, bytes(0x4))
+    c.mem.map(RAM, 0x1b0e18, bytes(0xc))
+    c.mem.map(RAM, 0x221d40, bytes(0x4))
+    c.mem.map(RAM, 0x257bb4, bytes(0x8))
     c.mem.map(RAM, 0x2220a8, bytes(0x10))
     c.mem.map(RAM, 0x1bc684, bytes(0x24))
     c.mem.map(RAM, 0x221c74, bytes(0x4))
@@ -249,13 +276,8 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x219bcc, bytes(0x4))
     c.mem.map(RAM, 0x222148, bytes(0x94))
     c.mem.map(RAM, 0x222144, struct.pack("<I", 4))
-    c.mem.map(RAM, 0x222998, bytes(0x4))
-    c.mem.map(RAM, 0x2229a8, bytes(0x4))
     c.mem.map(RAM, 0x2220a0, bytes(0x4))
-    c.mem.map(RAM, 0x222938, bytes(0x4))
-    c.mem.map(RAM, 0x222a48, bytes(0x4))
     c.mem.map(RAM, 0x24bebc, bytes(0x2c))
-    c.mem.map(RAM, 0x2229c8, bytes(0x4))
     c.mem.map(RAM, 0x24C210, bytes(0x2000))
     # B3C10..B3C30 installs this 32 KiB page lookup table before ED300.
     data, off = c.mem.locate(RAM, 0x25633C, 4)
@@ -402,6 +424,61 @@ def rotate_middle(c, data, path):
     c.run((IRAM_BASE + 0x130,), budget=64)
 
 
+def restart_arena(c):
+    """Activate only the extent selected by ED640 from startup bounds."""
+    low, end = 0x25A000, OEM
+    if (c.pc != 0xB4F30 or c.pending or c.read_reg(40) != low or c.read_reg(41) != end - low
+            or c.csrs.get((0x74B, 14)) != end or c.csrs.get((0x74B, 15)) != 0x259B80
+            or c.mem.read(RAM, 0x256318, 16) != struct.pack("<4I", low, end, low, end)):
+        raise Stop("restart-bounds")
+    old, keep = bytearray(end - low), []
+    for a, region in c.mem.banks[RAM]:
+        if a >= end or a + len(region) <= low:
+            keep.append((a, region))
+        elif low <= a and a + len(region) <= end:
+            old[a-low:a-low+len(region)] = region
+        else:
+            raise Stop("restart-overlap", a)
+    c.mem.banks[RAM] = keep + [(low, old)]
+
+
+def clear_arena(c, path):
+    """Fold the middle of the fixed four-store zero loop, as for rotate_middle."""
+    from tm5 import WIDE
+    low, end = 0x25A000, OEM
+    code = c.mem.read(CODE, 0xB4F60, 48)
+    if (hashlib.sha256(code).hexdigest() !=
+            "86c2d6204c8a183354e7339ee3d20095718e1ef4b831fa984204a92a2b734850"
+            or c.pc != 0xB4F60 or c.pending or c.csrs.get((WIDE, 16)) != 0
+            or [c.read_reg(i) for i in (40, 34, 41)] != [low, low + 8, end-low]):
+        raise Stop("arena-loop-profile")
+    data, base = c.mem.locate(RAM, low, end - low)
+    counts, pcs = c.counts.copy(), c.pcs.copy()
+    commits = c.commits
+    pattern = bytearray()
+    for _ in range(4):
+        c.step()
+        e = c.last
+        pattern.extend(struct.pack("<2I", e["pc"], e["next"]))
+        pattern.extend(struct.pack(f"<{len(e['raw'])}I", *e["raw"]))
+    if (c.pc != 0xB4F60 or c.pending or c.commits - commits != 4
+            or [c.read_reg(i) for i in (40, 34, 41)] != [low+32, low+40, end-low-32]):
+        raise Stop("arena-loop-shape")
+    repeat = (end - low) // 32 - 2
+    data[base+32:base+end-low-32] = bytes(repeat * 32)
+    block = pattern * 1024
+    for _ in range(repeat // 1024):
+        path.update(block)
+    path.update(pattern * (repeat % 1024))
+    for before, current in ((counts, c.counts), (pcs, c.pcs)):
+        for k, value in (current - before).items():
+            current[k] += value * repeat
+    c.steps += repeat * 4
+    c.commits += repeat * 4
+    c.regs[40], c.regs[34], c.regs[41] = end - 32, end - 24, 32
+    c.run((0xB4F90,), budget=4)
+
+
 def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, config=NATIVE_CONFIG):
     board = Board(flash[:0x180000])
     path = hashlib.sha256()
@@ -496,7 +573,16 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                             raise Stop("dram-mismatch", addr)
                     c.mem.banks[DRAM].clear()
                     del data
-                    c.run(end=until, budget=limit - c.steps)
+                    c.run(end=(*until, 0xED6A0), budget=limit - c.steps)
+                    if c.pc not in until:
+                        c.run(end=(*until, 0xB4F30), budget=limit - c.steps)
+                    if c.pc == 0xB4F30 and c.pc not in until:
+                        restart_arena(c)
+                        c.run(end=(*until, 0xB4F60), budget=limit - c.steps)
+                        if c.pc not in until:
+                            if not trace and not any(0xB4F60 <= pc < 0xB4F90 for pc in until):
+                                clear_arena(c, path)
+                            c.run(end=until, budget=limit - c.steps)
     except Stop as exc:
         reason = exc.reason
     else:
@@ -507,6 +593,8 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
     result = dict(stop=reason, pc=c.pc, bundles=steps + c.steps,
                   commits=commits + c.commits, pending=len(c.pending),
                   flags=bits, link=c.csrs.get(LINK), regs={str(r): v for r, v in c.regs.items()},
+                  cpuid_tm=c.mem.read(RAM, 0x183A40, 32).hex(),
+                  arena=c.mem.read(RAM, 0x256318, 16).hex(),
                   path=path.hexdigest(), pairs=1002, seeded=True, cs=c.csrs[0x460, 17],
                   longrun=c.mem.read(RAM, 0x222260, 5 * 0xD0).hex(),
                   eflags=c.csrs[0x460, 0], cr0=c.csrs[LOCAL + 5, 0x23],
@@ -540,7 +628,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--native-config", type=native_config, default=NATIVE_CONFIG,
-                        help="native 045c:047c:049c[:04bc] dwords, eight hex digits per word")
+                        help="native 045c:047c:049c[:04bc[:043c:041c]] dwords, eight hex digits per word")
     args = parser.parse_args()
     lines, result = run(image(args.directory), print if args.trace else None, config=args.native_config)
     print(*lines, sep="\n")

@@ -226,6 +226,33 @@ class TestTM5(unittest.TestCase):
         c.rollback()
         self.assertEqual(c.csrs[0x4E0, 49], 2)
 
+    def test_signed_wide_and_restart(self):
+        from tm5 import IRAM, IRAM_IMAGE, WIDE
+        op = decode(alu(NOP, rr(0x860, 2, 0, 1)))
+        for a, b in ((2600, -1431655765), (-1, -2147483648), (-7, 3), (2, 2147483647)):
+            c = CPU(Memory(), 0, {}, {(WIDE, 0): a & MASK, (WIDE, 1): b & MASK}, sony=True)
+            c.execute(op)
+            self.assertEqual(c.csrs[WIDE, 2], a * b & ((1 << 64) - 1))
+        check = decode(alu(ri(0x073, 31, 0, -1)))
+        for a in (-2, -1, 0, 1):
+            c = CPU(Memory(), 0, {0: a & MASK}, {}, sony=True)
+            if a <= -1:
+                with self.assertRaisesRegex(Stop, "signed-limit"):
+                    c.execute(check)
+            else:
+                c.execute(check)
+        for pc, atom in ((0x11AE10, 0x79800003), (0x11AE20, 0x31300000)):
+            c = CPU(Memory(), pc, {}, {IRAM_IMAGE: 0, (0x4E0, 49): 0}, sony=True)
+            op = decode(alu(NOP, atom))
+            with self.assertRaisesRegex(Stop, "restart-control"):
+                c.execute(op)
+            c.csrs[IRAM, 1001] = 1
+            c.csrs[0x4E0, 49] = 1
+            with self.assertRaisesRegex(Stop, "restart-control"):
+                c.execute(op)
+            c.csrs[0x4E0, 49] = 0
+            c.execute(op)
+
     def test_code_publication(self):
         from tm5 import PUBLISHED
         address = 0x302000
@@ -286,9 +313,9 @@ class TestSonyBoot(unittest.TestCase):
             "seed 000b3c48 000ed900 52847 31211",
             "seed 000ed940 00129e28 52938 31302",
             "seed 000b3d30 00125560 105956 80047",
-            "config-read 00125580 045c 00080000",
+            "config-read 00125580 045c 40190188",
             "config-read 00125628 049c 04381ad6",
-            "config-read 00124e60 045c 00080000",
+            "config-read 00124e60 045c 40190188",
             "config-read 001259c0 049c 04381ad6",
             "config-read 00125f90 047c 000e0000",
             "config-write 00125fe0 047c 00ae2000",
@@ -689,15 +716,17 @@ class TestSonyBoot(unittest.TestCase):
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         board = Board(raw[:0x180000])
         installer = install(board)
-        self.assertEqual(native_config("00080000:000e0000:04381AD6"), NATIVE_CONFIG)
-        self.assertEqual(native_config("00080000:000e0000:04381AD6:003E1F5A"),
+        self.assertEqual(native_config("40190188:000e0000:04381AD6"), NATIVE_CONFIG)
+        self.assertEqual(native_config("40190188:000e0000:04381AD6:003E1F5A"),
                          (*NATIVE_CONFIG, 0x3E1F5A))
-        for text in ("", "00080000:000e0000", "00080000:000e0000:04381adx",
-                     "00080000:000e0000:04381ad60", "00080000:000e0000:04381ad6:0000000",
-                     "00080000:000e0000:04381ad6:003e1f5a:00000000"):
+        self.assertEqual(native_config("40190188:000e0000:04381AD6:003E1F5A:12345678:9abcdef0"),
+                         (*NATIVE_CONFIG, 0x3E1F5A, 0x12345678, 0x9ABCDEF0))
+        for text in ("", "40190188:000e0000", "40190188:000e0000:04381adx",
+                     "40190188:000e0000:04381ad60", "40190188:000e0000:04381ad6:0000000",
+                     "40190188:000e0000:04381ad6:003e1f5a:00000000"):
             with self.assertRaises(ArgumentTypeError):
                 native_config(text)
-        low = native_config("00080000:001d0000:02180b5e")
+        low = native_config("40190188:001d0000:02180b5e")
         for config, mhz3, mv, divisor in ((NATIVE_CONFIG, 2600, 1300, 8), (low, 1100, 950, 4)):
             for selector in (0, 1):
                 with self.subTest(config=config, selector=selector):

@@ -166,9 +166,21 @@ def run(qemu, scratch, evidence):
         binary.write_bytes(raw)
         sony_cmd = [qemu, "-M", "vaio-c1msx", "-accel", "tcg", "-nodefaults",
                     "-nographic", "-bios", str(binary)]
-        for profile in ("", "00080000:001d0000:02180b5e:002d0d6b"):
+        for profile in ("", "40190188:001d0000:02180b5e:002d0d6b:12345678:9abcdef0"):
             config = native_config(profile) if profile else NATIVE_CONFIG
             events, expected = sony(raw, config=config)
+            # Transmeta-observe hardware record, CPUID 80860001h and 80860002h.
+            # Both initial profiles converge before CMS rebuilds the table.
+            tm = struct.pack("<8I", 0x543, 0x01040100, 867, 0x4e, 0, 0x04030009, 197, 0)
+            bounds = struct.pack("<4I", 0x25a000, 0xeff000, 0x2a4000, 0xeff000)
+            if expected["cpuid_tm"] != tm.hex() or expected["arena"] != bounds.hex():
+                raise AssertionError(("warm restart", expected["cpuid_tm"], expected["arena"]))
+            previous = -1
+            for event in ("out 001162d0 0090 31", "out 000b38c8 0090 86",
+                          "fetch 0010b5b0 000e076e 1 00000066",
+                          "fetch 0010b5b0 000e0770 1 00000066",
+                          "pci-read 000a48e8 800088b4 00000e00"):
+                previous = events.index(event, previous + 1)
             cmd = sony_cmd.copy()
             if profile:
                 cmd[2] += ",native-config=" + profile
@@ -188,7 +200,7 @@ def run(qemu, scratch, evidence):
                   f'pc={expected["pc"]:#x} path={expected["path"]}')
             passed.append(cmd[2])
         cmd = sony_cmd.copy()
-        cmd[2] += ",native-config=00080000:000e0000:04381adx"
+        cmd[2] += ",native-config=40190188:000e0000:04381adx"
         proc = subprocess.run(cmd, capture_output=True, timeout=10, text=True)
         if proc.returncode != 1 or "expects eight hex digits" not in proc.stderr:
             raise AssertionError("invalid mode word accepted")

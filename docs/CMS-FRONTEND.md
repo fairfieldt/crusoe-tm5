@@ -1428,8 +1428,8 @@ digits per word. Neither tuple has been read directly from the machine.
 
 | State | Native words | PCI function 0 FC..FF | CMS r41, r42, r43, r44 at N `120640` |
 |---|---|---|---|
-| High, default | `00080000:000e0000:04381ad6` | `63 03 78 1a` | 2600, 1300, 1300, 8 |
-| Low | `00080000:001d0000:02180b5e` | `63 03 34 0b` | 1100, 950, 950, 4 |
+| High, default | `40190188:000e0000:04381ad6` | `63 03 78 1a` | 2600, 1300, 1300, 8 |
+| Low | `40190188:001d0000:02180b5e` | `63 03 34 0b` | 1100, 950, 950, 4 |
 
 * `results/vaio-cms-software-20261213/transmeta-observe-20261213.txt`
   gives the first PCI value and CPUID `80860007` EAX/EBX = 867/1300.
@@ -1621,6 +1621,58 @@ bundles and 35,396,969 commits with path hash
 The low profile totals 36,115,071 bundles with path hash
 `b236b2b5c5530b53ca833169d4a55dde7644c42cee087ebc892ce062708a43a9`.
 
+### Warm restart and guest resumption
+
+The second N `11ae10` is a continuous path. The initial explicit
+startup seeds described above are still necessary on the first visit.
+At `11ae10` and `11ae20` the model accepts the two startup controls
+only with the main overlay installed, no pending writes and special
+register `4e0[49]` clear. Their other effects are unresolved.
+N `116220` tests bit 4 in r40 (`11` hex), writes progress byte
+`31` via the OEM port `90` at `1162d0` and skips the cold-start stub
+generator. The `478034ff` form at `1169d0` clears `460[52]` by
+inference from its readback. The paired `01700000` at `116a78`
+is accepted only with `4e8038ff` and an empty store buffer.
+N `125620` branches past clock-table construction to `1258d0`.
+
+N `b3580` starts the warm setup. N `b3b10`, `b3b40` and `b4e30`
+use a timer pair. The low word wraps at one billion as inferred from
+the subtraction code. The clock model advances a tick per bundle.
+N `b3b58..b3b60` writes lower and upper bounds `259b80` and
+`eff000`. N `ed640` rounds the lower bound up to `25a000`. The
+clear loop at N `b4f60..b4f90` writes 32 bytes per pass. QEMU executes
+all 1,657,344 loop bundles. Python checks bounds and loop bytes,
+executes the first and last passes, and reproduces the stores, path
+hash and counters for identical middle passes. Tracing uses scalar
+execution throughout.
+
+The two initial page arrays each span `4000` bytes at `25a000` and
+`25e000`. After further allocations, the four dwords at N `256318`
+are `25a000 eff000 2a4000 eff000`. N `ed900..ed940` now initializes
+the 3,163-page free list from the live allocator. N `2563d0` holds
+`c5b c5b c5b efe000`. N `b5078` clears tags in descending index
+order from 127 to zero. The model flushes the table at index zero,
+as no lookup intervenes. N `129e28` runs again without a new seed.
+
+N `a6468..a6548` uses signed multiplication by `aaaaaaab`
+and correction to divide by three. A zero-extended multiply in
+atom `860` predicted 2167 MHz. With sign extension, both initial
+clock fixtures yield exactly the observed CPUID record at N `183a40`.
+The comparison script checks all eight words against the hardware
+record in `transmeta-observe-20261213.txt`.
+
+| Leaf | EAX | EBX | ECX | EDX |
+|---|---|---|---|---|
+| `80860001` | `00000543` | `01040100` | `00000363` | `0000004e` |
+| `80860002` | `00000000` | `04030009` | `000000c5` | `00000000` |
+
+N `b5730` saved the guest integer registers, flags and EIP in
+local bank 5. N `b5630..b5720` restores those values. After progress
+byte `86` at N `b38c8`, the guest retries the OUT instruction at G
+`e076e`, proceeds to `e0770`, and reads M7101 byte `b5` at G `e01a3`.
+The PCI response matches the i386 machine. The comparison checks these
+events in order to distinguish successful retry from earlier visits.
+
 ### Configuration evidence required for reset
 
 The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)
@@ -1663,6 +1715,28 @@ is captured, retain two full reads in device order (128 × 16-bit words),
 explicit byte order, original data and separate SHA-256 digests. Agreement
 of reads is necessary for reproducibility. A mapping from that device
 to the three native cells remains to be demonstrated.
+
+**Additional constraints from the warm path.** N `a5ef0..a6060`
+checks `045c` fields [11:1] = `c4`, [16:15] = 2, [19:17] > 1,
+[21:20] = 1 and a lookup in the eight bytes at N `179bb8` indexed
+by [27:25]. The earlier provisional `00080000` fails N `a5f60`.
+For a word w, the observed CPUID `80860001` EBX construction is
+`01000000 | ((w >> 1) & 70000) | (((w >> 30) & 3) << 8) | ((w >> 28) & 3)`
+in hexadecimal. The hardware result constrains [19:17] to 4 and
+[31:28] to 4. Both profiles use `40190188`, choosing zero for
+unconstrained fields. This remains a fixture.
+
+N `a61a8..a61b8` also reads aligned words `043c` and `041c` in
+space 6. With selector 0 and N `221c8c` zero, the three words
+`045c 043c 041c` appear in order at N `1839b4..1839bc`, the EBX,
+ECX and EDX slots of CPUID leaf 3. Later serial-number policy can
+hide them. The smallest useful resident check is to record CPUID
+leaf 0 maximum, leaf 1 EDX bit 18 and leaf `80860001`, then read
+leaf 3 twice if enumerated and enabled. Check EBX against the
+constraints above. Keep any serial number local. A hidden or zero
+record gives no reset value. The optional six-word fixture is
+`045c:047c:049c:04bc:043c:041c`. Missing ID words use synthetic zeros.
+This protocol requires no modification of the device or its policy.
 
 N `129b60` also reads native space 6 at byte address `0814`, one
 aligned 32-bit word, during optimizer startup. Bit 0 selects between
