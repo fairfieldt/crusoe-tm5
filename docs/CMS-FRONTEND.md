@@ -15,9 +15,11 @@ and two Sony configurations. The captured CMS interprets and recompiles Phoenix,
 which unpacks four modules and begins executing the decompressed code. All
 four SHA-256s match the independent upstream i386 run. QEMU also runs
 the recovered CMS through Phoenix's SMI setup, VGA mode changes, the
-keyboard interrupt, POST 60 RAM test, IDE identification and LongRun transition.
-**The native TM5 run seeds startup state. Cold boot remains open.** Section 8
-separates the continuous run, the disk replay and the differential checkpoints.
+keyboard interrupt, RAM test, IDE identification and LongRun transition.
+**The native TM5 target boots a two-sector x86 disk through the captured
+CMS and Phoenix firmware.** This is an assisted run from six startup intervals
+with a pre-inflated CMS and a simulated F1 key. Reset from raw flash remains
+open. Section 8 separates the continuous run from the earlier replays.
 
 **The separate upstream i386 machine boots a disk through the captured Phoenix
 BIOS.** Two test sectors and a deliberately damaged control exercise real
@@ -837,8 +839,9 @@ re-enters N `11add0`, executes the SMBus retries in generated native
 code, and resumes again with the BIOS memory-probe bounds. It decompresses
 the Phoenix modules, enumerates PCI functions, sends the ISA PnP key,
 reads the PCI VGA ROM and probes the two CRTC ports.
-The harness provides startup entry points and working RAM. Full
-hardware reset and Phoenix POST under the native CPU remain open.
+The harness provides startup entry points and working RAM. The QEMU
+target also drives PCI bus master IDE through the CMS and executes
+the boot sectors. Hardware cold reset is a separate open question.
 
 ```sh
 python3 -B dross/vaio/tm5_sony.py "$VAIO_CMS_EVIDENCE" \
@@ -2425,12 +2428,32 @@ The first entry is `00007c00 80000200`, the next transfer uses
 raises IRQ14. The narrow model accepts aligned dwords in this window.
 It has no general high-memory DMA support.
 
-A development replay from bundle 1,464,295,176 with reinitialized
-peripherals printed `VAIO INT13 PASS`. The reproducible test starts
-from the six startup seeds, checks the CMS interpreter and generated
-code, compares all 256 DMA dwords against the disk and verifies the
-guest fetches at G `7c00`, `7c1d` (INT 13h), `7c27` and the
-appropriate branch. See section 9 for the two disk variants.
+**Continuous boot evidence at `70162206c`.** Two new QEMU processes
+started from the six startup intervals above. After the last seed,
+N `109b20`, the CMS fetched G `fffffff0` and ran continuously to the
+guest's debug exit. Neither run restored a saved state. Each trace
+contains four ROM-page flag fixtures, four TOM-byte overrides, one
+F1 press and release, G `eb277`, the two PRDs, 256 transferred
+dwords, and guest instruction fetches at G `7c00`, `7c1d` (INT 13h)
+and `7c27` (conditional branch). All 1,024 transferred bytes matched
+the corresponding disk. Changing bytes 512 and 513 selected the error
+branch in sector one. No instruction at G `7e02` was fetched in that run.
+
+| Disk | Branch destination | Debug console | Host exit | SHA-256 of the two transferred sectors |
+|---|---|---|---:|---|
+| Tag TM | `7e02` | `VAIO INT13 PASS` | 85 | `f6bbec1d3c92b822aee11522f1a4b1a6de20316fc3f469ffe6c8864ae12ada5a` |
+| Tag XX | `7c2e` | `VAIO INT13 FAIL` | 87 | `43fd5b7debe1a4954ae418bbf13ab2d8c2079eb55f0251d293ef725934b0d2d2` |
+
+The [reproduction harness](tm5-qemu/boot_tm5.py) also checks the
+`publish` event at N `e8410` and execution at N `efd3e0` in the
+same run as each boot. It sets a limit of two billion bundles.
+The disk guest fits in two sectors and terminates via an emulated
+debug device. This does not establish boot of Windows or a general OS.
+
+The standalone model separately runs the CMS routine N `11ba00`
+with known FP input registers. The tests check positive, negative,
+zero and half-way timestamps, overflow and preservation of f0 and f1.
+The QEMU machine supplies live IDE and interrupt devices for the full test.
 
 ### Configuration evidence required for reset
 
@@ -2518,7 +2541,7 @@ The two disk tests use the same generated sectors.
 | QEMU executable | CPU and firmware path | Evidence |
 |---|---|---|
 | `qemu-system-i386` | Upstream x86 TCG, 512 KiB Phoenix system ROM, PC devices with VAIO configuration | POST, SMI, VGA ROM, BIOS disk service, guest code in two distinct sectors |
-| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, SMI, VGA, IRQ1, RAM, IDE and LongRun. See section 8 for disk evidence |
+| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through Phoenix POST, SMI, VGA, IRQ1, RAM, IDE and LongRun, then the same two-sector test. See section 8 |
 
 No handoff joins these executions. Feeding upstream x86 instructions to
 TCG skips the processor's private CMS translation step. Booting this way

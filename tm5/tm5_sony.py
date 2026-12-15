@@ -93,6 +93,8 @@ def pci_reset(bios):
     initial[pmu + 0xB5] = 0x0E  # Same as vaio_pmu_reset in the shared QEMU header.
     initial[pmu + 0x41] = 0x40
     initial.update({isa + 0x74: 0, pmu + 0xDC: 0, pmu + 0xDD: 0})
+    for addr in (isa + 0x6E, isa + 0x6F, pmu + 0x5A, *(pmu + i for i in range(0xA8, 0xAC))):
+        initial.setdefault(addr, 0)
     for base in (isa, ide):
         initial.update((base + 0x2C + i, byte) for i, byte in enumerate(bytes.fromhex("4d10ec80")))
     for base in (pmu + 0x2C, vga + 0x4C):
@@ -221,6 +223,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     csrs[LOCAL + 6, 7] = csrs[LOCAL + 6, 15] = 0
     csrs[LOCAL + 6, 0x15] = 0x480  # Second idle DRAM channel.
     csrs[LOCAL + 5, 0xA2] = csrs[LOCAL + 4, 0x57] = 0
+    csrs[LOCAL + 5, 0xDD] = 0
     csrs[0x560, 12] = 0x2A00 & 0xFFFFF5FF
     csrs[0x560, 54] = 6  # Same fixture as the reset probe.
     c = board.cpu(0x109B20, {1: 0, 2: 0x543, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
@@ -289,6 +292,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x257bac, bytes(0x8))
     c.mem.map(RAM, 0x257bbc, bytes(0xfa4))
     c.mem.map(RAM, 0x20a664, bytes(0x3e80))
+    c.mem.map(RAM, 0x20E4E4, bytes(0x404))
     c.mem.map(RAM, 0x219bc8, bytes(0x4))
     c.mem.map(RAM, 0x24bf7c, bytes(0x4))
     c.mem.map(RAM, 0x258b80, bytes(0x1000))
@@ -305,7 +309,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x257bb4, bytes(0x8))
     c.mem.map(RAM, 0x2220a8, bytes(0x10))
     c.mem.map(RAM, 0x1bc684, bytes(0x24))
-    c.mem.map(RAM, 0x1BC714, bytes(0x10))
+    c.mem.map(RAM, 0x1BC710, bytes(0x264))
     c.mem.map(RAM, 0x221c74, bytes(0x4))
     c.mem.map(RAM, 0x222230, bytes(0x4))
     c.mem.map(RAM, 0x22220c, bytes(0x4))

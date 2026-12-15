@@ -370,10 +370,38 @@ class TestTM5(unittest.TestCase):
         c.csrs[DESCRIPTOR, 0] ^= 1 << 55
         c.execute(load)
         self.assertEqual((c.regs[13], c.csrs[0x460, 19], c.csrs[0x460, 27]), (0, 8, MASK))
-        for selector, limit in ((8, 14), (16, 23), (12, 23), (0, 23)):
+        c.mem.map(GUEST, 0xF574C, bytes.fromhex("ffff000000930000"))
+        c.regs[40] = 16
+        for op in (0x5109BFA3, 0x5009A6A3):
+            c.execute(decode(alu(NOP, op)))
+        self.assertEqual(c.regs[38], 0xF574C)
+        c.execute(decode((NOP, 0x2780309B)))
+        c.execute(load)
+        self.assertEqual((c.regs[13], c.csrs[0x460, 19], c.csrs[0x460, 27],
+                          c.csrs[0x4E0, 19]), (0, 16, 0xFFFF, 0x93))
+        for selector, limit in ((8, 14), (16, 22), (12, 23), (0, 23)):
             c.regs[40], c.csrs[0x460, 30] = selector, limit
             with self.assertRaisesRegex(Stop, "descriptor-selector"):
                 c.execute(decode(alu(NOP, 0x5109BFA3)))
+
+    def test_generated_constraint_retry(self):
+        from tm5 import LOCAL, POOL_BASE
+        csrs = {(LOCAL + 5, 0xA4): 0x40000, (0x4E0, 48): 0x40000,
+                (0x460, 59): 0xEC1EA0, (0x5E0, 55): 0x1FFD}
+        checks = decode((0x0233D400, 0x4233D601))
+        c = CPU(Memory(), POOL_BASE, {20: 0, 22: 1}, csrs, sony=True)
+        c.execute(checks)
+        self.assertEqual(c.pc, POOL_BASE + 8)
+        for reg in (20, 22):
+            c = CPU(Memory(), POOL_BASE, {20: 0, 22: 1}, csrs, sony=True)
+            c.regs[reg] = MASK
+            c.pc += 264
+            with self.assertRaisesRegex(Stop, "output-context"):
+                c.execute(checks)
+            c.pc = POOL_BASE + 8
+            c.execute(checks)
+            self.assertEqual((c.pc, c.regs[48], c.csrs[0x4E0, 59]), (0x11A8A0, 15, POOL_BASE))
+            self.assertEqual((c.regs[20], c.regs[22]), (0, 1))
 
     def test_memory_probe_retry(self):
         from tm5 import LOCAL, POOL_BASE, VAIO_TOM
@@ -976,6 +1004,32 @@ class TestSonyBoot(unittest.TestCase):
                 self.assertEqual((c.regs[0], c.regs[2]), divmod(hi << 32 | lo, divisor))
                 self.assertEqual(c.csrs[0x460, 0], 0x246)
 
+    def test_longrun_timestamp(self):
+        from fractions import Fraction
+        from tm5 import FP, WIDE, extended_ratio
+        board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
+        stack, slot, factor = 0x20E8E4, 0x20E640, 0x2225A0
+        f0, f1 = extended_ratio(17, 11), extended_ratio(1, 31)
+        for value, numerator, denominator in ((0, 26, 11), (1234567, 26, 11),
+                                               (-1234567, 26, 11), (5, 1, 2), (7, 1, 2),
+                                               (-5, 1, 2), (1 << 62, 26, 11)):
+            c = board.cpu(0x11BA00, {47: stack, 48: slot, 49: factor}, sony=True,
+                          csrs={LINK: 0x71000, (FP, 1): 0x37F, (WIDE, 0): f0, (WIDE, 1): f1})
+            c.mem.map(RAM, stack - 32, b"\xA5" * 32)
+            c.mem.map(RAM, slot, struct.pack("<q", value))
+            c.mem.map(RAM, factor, extended_ratio(numerator, denominator).to_bytes(10, "little"))
+            if value == 1 << 62:
+                with self.assertRaisesRegex(Stop, "timestamp-conversion"):
+                    c.run((0x71000,), budget=25)
+                self.assertEqual(c.mem.read(RAM, slot, 8), struct.pack("<q", value))
+                continue
+            c.run((0x71000,), budget=25)
+            expected = round(Fraction(value * numerator, denominator))
+            self.assertEqual(c.mem.read(RAM, slot, 8), struct.pack("<q", expected))
+            self.assertEqual((c.csrs[WIDE, 0], c.csrs[WIDE, 1]), (f0, f1))
+            self.assertEqual(c.mem.read(RAM, stack - 32, 2), f1.to_bytes(10, "little")[8:])
+            self.assertEqual(c.mem.read(RAM, stack - 30, 6), b"\xA5" * 6)
+
     def test_longrun_power_and_fninit(self):
         from tm5 import FP, LOCAL
         from tm5_sony import image, install, reset_interpreter, setup_longrun
@@ -1027,14 +1081,14 @@ class TestSonyBoot(unittest.TestCase):
                 c.run((0x71000,), budget=40)
                 self.assertEqual(c.regs[36], ((high << 32 | low) >> count) & MASK)
                 self.assertEqual(c.csrs[0x460, 0] & 1, low >> (count - 1) & 1)
-        for addr, index in ((0x972B0, 9), (0x97300, 14)):
-            for bits in (0, 0x5200):
+        for addr, index in ((0x972B0, 9), (0x97300, 14), (0x984A0, 9), (0x984F0, 14)):
+            for bits in ((0, 0x5200) if addr < 0x98000 else (0, 0x5200, 0x80000000)):
                 c = board.cpu(addr, {40: bits, 41: 0}, sony=True,
                               csrs={LINK: 0x71000, (0x460, 0): 0x203})
                 c.run((0x71000,), budget=120)
                 self.assertEqual(c.csrs[0x460, 0], 0x203 if bits else 0x243)
                 if bits:
-                    self.assertEqual(c.regs[40], index)
+                    self.assertEqual(c.regs[40], 31 if bits == 0x80000000 else index)
 
     def test_reset_interpreter(self):
         from tm5_sony import CONFIG, image, run
