@@ -168,10 +168,15 @@ def run(qemu, scratch, evidence):
         sony_cmd = [qemu, "-M", "vaio-c1msx", "-accel", "tcg", "-nodefaults",
                     "-nographic", "-bios", str(binary)]
         proc = subprocess.run(sony_cmd, capture_output=True, timeout=10, text=True)
-        if (proc.returncode != 2 or proc.stderr.splitlines() != events
-                or json.loads(proc.stdout) != expected):
-            raise AssertionError(("vaio-c1msx", proc.returncode, proc.stderr[:2048],
-                                  proc.stdout[:2048], events, expected))
+        actual = json.loads(proc.stdout) if proc.stdout else {}
+        observed = proc.stderr.splitlines()
+        if proc.returncode != 2 or observed != events or actual != expected:
+            mismatch = next((i for i, (a, b) in enumerate(zip(observed, events)) if a != b),
+                            min(len(observed), len(events)))
+            diffs = {k: (str(actual.get(k))[:100], str(expected.get(k))[:100])
+                     for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k)}
+            raise AssertionError(("vaio-c1msx", proc.returncode, mismatch,
+                                  observed[mismatch:mismatch + 3], events[mismatch:mismatch + 3], diffs))
         print(*events, sep="\n")
         print(f'vaio-c1msx {expected["bundles"]} bundles {expected["stop"]} '
               f'pc={expected["pc"]:#x} path={expected["path"]}')

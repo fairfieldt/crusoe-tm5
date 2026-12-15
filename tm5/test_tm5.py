@@ -429,6 +429,35 @@ class TestSonyBoot(unittest.TestCase):
             "pci-write 000a4ad0 800088d1 06",
         ])
 
+    def test_translated_cs_table_read(self):
+        from tm5_sony import image, run, pci_reset, PCI
+        raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        bios = raw[0x180000:]
+        events, r = run(raw, until=(0xDCE58,))
+        self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
+                         ("boundary", 0xDCE58, 307548, 209324))
+        self.assertEqual(r["path"], "b591bd92723e2cf0dea7a4a361b9c51f5a93c4be14b63692e53255b3d3f918dd")
+        self.assertEqual(hashlib.sha256(bytes.fromhex(r["compiled3"])).hexdigest(),
+                         "5dcd073952490d84563f4788e4376a4a4ce8c056fbe4181d8c12c03fadc50fd8")
+        self.assertEqual([e for e in events if e.startswith("fetch 00302")], [
+            "fetch 00302080 000f5077 1 000000ff",
+            "fetch 00302090 000f5073 2 00006073",
+            "fetch 003020a0 000f5076 1 00000000",
+        ])
+        self.assertIn("native 00302110 000b51d0", events)
+        self.assertLess(events.index("native 00302110 000b51d0"),
+                        events.index("pci-write 000a4ad0 80003845 00"))
+        writes = [e.split()[2:] for e in events if e.startswith("pci-write ")]
+        cfg = pci_reset(bios)
+        for addr, value in writes[:6]:
+            cfg[PCI, int(addr, 16)] = int(value, 16)
+        expected = []
+        for read, _, reg, value, mask in struct.iter_unpack("<HHBBB", bios[0x7500F:0x75078]):
+            addr = (0x80008800 if read == 0x6E66 else 0x80003800) + reg
+            cfg[PCI, addr] = (cfg[PCI, addr] & ~mask) | (value & mask)
+            expected.append([f"{addr:08x}", f"{cfg[PCI, addr]:02x}"])
+        self.assertEqual(writes[6:], expected)
+
     def test_compressor(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
         for msg in (b"", b"abc", bytes(range(55))):

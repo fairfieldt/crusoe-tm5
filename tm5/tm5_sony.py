@@ -36,6 +36,19 @@ def install(board, trace=None):
     return c
 
 
+def pci_reset(bios):
+    """Only the observed selectors. Table values are applied by the guest."""
+    pmu, isa = 0x80008800, 0x80003800
+    initial = {pmu + i: 0 for i in (0x80, 0xD1, 0xE0, 0xE1, 0xE2, 0xE3)}
+    handlers = {(0x6E66, 0x6E69): pmu, (0x606D, 0x6073): isa}
+    for read, write, index, _, _ in struct.iter_unpack("<HHBBB", bios[0x7500F:0x75119]):
+        check((read, write) in handlers, "unknown Phoenix PCI handler")
+        initial[handlers[read, write] + index] = 0
+    # Match the QEMU bridge backing the i386 machine, not a silicon reset dump.
+    initial.update({isa + 0x60: 0x80, isa + 0x61: 0x80, isa + 0x77: 12, isa + 0x78: 2})
+    return {(PCI, key): value for key, value in initial.items()}
+
+
 def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     """Inputs from b36f8, b3d68..b3f78, plus reset and empty-cache assumptions."""
     csrs = {(0x740, 0x7F8): selector, (0x460, 0): 2, (0x460, 17): 0xF000, (0x460, 25): 0xFFFF,
@@ -62,7 +75,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
             (LOCAL + 5, 0xE0): 1, (LOCAL + 5, 0xE1): 1, (0x460, 8): 0x0A}
     csrs.update((key, v) for key, v in installer.csrs.items() if key[0] == IRAM)
     csrs.update({(CMOS, i): v for i, v in enumerate(CONFIG, 0x10)})
-    csrs.update({(PCI, 0x80008800 + i): 0 for i in (0x80, 0xD1, 0xE0, 0xE1, 0xE2, 0xE3)})
+    csrs.update(pci_reset(bios))
     c = board.cpu(0x109B20, {1: 0, 2: 0x543, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
                              8: 0xFFF0, 9: 0, 10: 0, 11: 0xFFFF0000, 12: 0,
                              13: 0, 14: 0, 15: 0, 17: 0, 22: 1, 23: 0},
@@ -123,9 +136,11 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     c.mem.map(RAM, 0x25626C, struct.pack("<I", 0x260000))
     c.mem.map(RAM, 0x260000, bytes(0x1C000))
     page_flags = bytearray(0x7000)
-    page_flags[0xF3] = 8  # CCDAC..CCDB8 requires bit 3 for this ROM page.
+    page_flags[0xE0:0x100] = bytes([8]) * 32  # All 32 ROM pages in the low alias.
     c.mem.map(RAM, 0x27C000, page_flags)
     c.mem.map(RAM, 0x284000, bytes(0x1C000))
+    # Speculative fetch at N 140630 for a 0xffff index in the optimizer.
+    c.mem.map(RAM, 0x34C204, bytes(4))
     return c
 
 
@@ -170,6 +185,7 @@ def setup_optimizer(c, trace=None, *, copy_policy=0):
     for src, dst, length in ((0x1A89E0, 0x1A9900, 0x7C0), (0x1A91A0, 0x1AA0C0, 0x760)):
         check(c.mem.read(RAM, src, length) == c.mem.read(RAM, dst, length), "optimizer copy")
     c.csrs.update((k, v) for k, v in opt.csrs.items() if k[0] == LOCAL + 4)
+    c.csrs[LOCAL + 6, 0x814] = copy_policy
     return opt
 
 
@@ -243,6 +259,8 @@ def run(flash, trace=None, *, until=(), selector=0):
                                     for i in range(0x302000, 0x302020, 8)).hex(),
                   compiled2=b"".join(struct.pack("<Q", c.csrs.get((PUBLISHED, i), 0))
                                      for i in range(0x302020, 0x302048, 8)).hex(),
+                  compiled3=b"".join(struct.pack("<Q", c.csrs.get((PUBLISHED, i), 0))
+                                     for i in range(0x302048, 0x302118, 8)).hex(),
                   page=c.mem.read(RAM, 0x2603CC, 4).hex(),
                   cache=c.mem.read(RAM, 0x161A0, 32).hex(),
                   saved_flags=c.csrs.get((LOCAL + 5, 0x21)),

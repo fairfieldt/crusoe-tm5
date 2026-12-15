@@ -1180,6 +1180,49 @@ checks a byte at the r33 offset against the CS limit in special
 register 25 before the paired guest load. Other segments, faults,
 privilege checks and paging require separate evidence.
 
+### The compiler handles CS-relative data and an indirect branch
+
+G `f500f..f5119` is a 38-entry array of seven-byte records. The two
+little-endian 16-bit handler offsets are followed by register, value
+and mask bytes. G `f51ad` walks the array using BP. Handler pair
+`6e66/6e69` accesses the ALi PMU, and `606d/6073` uses the bridge
+device number at G `f7fa6` (7). Both implementations restrict PCI
+operations to the known records and the preceding PMU setup. The
+guest computes and writes the values, including an intermediate
+`7c=90` followed by `7c=31` on the bridge. The backing register
+defaults for the bridge are from QEMU's PIIX fixture. Silicon reset
+values and most device effects remain unverified.
+
+**Observed.** N `302048..302118` is 17 bundles for G `f51bc`.
+Its SHA-256 is `5dcd073952490d84563f4788e4376a4a4ce8c056fbe4181d8c12c03fadc50fd8`.
+The code reads three operands with LSU `140`. On the first run they
+are byte `ff` at G `f5077`, word `6073` at G `f5073` and byte
+`00` at G `f5076`. These match the mask, write target and value
+for the 15th entry. The emitted instructions compute the masked byte,
+set BX to `51d3`, and load IP from the write target. N `302100`
+records the exit PC for the indirect branch. N `302110` then jumps
+to `b51d0`. The interpreter fetches G `f6073` and the bridge write
+sets `45=00`. The first 15 entries are checked against independently
+computed masked writes in `test_translated_cs_table_read`.
+
+**Model choices.** The CMS emitter explicitly constructs `deadbabe`
+at N `143f00`. It appears in otherwise unused literal slots of the
+generated code. The emulator accepts this padding only in published
+native code. The N `302060/302070` pair checks the identity-mapped
+ROM page `f5`. Page flags use the same bit 3 for the entire low ROM
+alias. The segment checks cover the observed offsets within CS only.
+N `140630` reads a word at `24c214 + 16 × ffff` just before a
+branch on a descriptor flag skips the consumer. Replacing the zero
+fixture at `34c204` by `abcdef01` gave the same third block hash,
+same PMU/bridge result and same 201,592 interpreter-phase bundles
+through N `dce58`. This is evidence for a discarded speculative
+load, with no implication for arbitrary memory faults.
+
+With the original four-page pool, the next allocation runs out of
+pages. Both emulators reach the non-null assertion at N `ea5a0`
+after 364,674 bundles, 266,450 commits and path SHA-256
+`ee73b7c7d89d6300c56697fcbdbe9f2b116c49b3d65404a39734f248e34b86d8`.
+
 ### Configuration evidence required for reset
 
 The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)
