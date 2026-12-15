@@ -166,7 +166,7 @@ def run(qemu, scratch, evidence):
         binary.write_bytes(raw)
         sony_cmd = [qemu, "-M", "vaio-c1msx", "-accel", "tcg", "-nodefaults",
                     "-nographic", "-bios", str(binary)]
-        for profile in ("", "00080000:001d0000:02180b5e"):
+        for profile in ("", "00080000:001d0000:02180b5e:002d0d6b"):
             config = native_config(profile) if profile else NATIVE_CONFIG
             events, expected = sony(raw, config=config)
             cmd = sony_cmd.copy()

@@ -1418,7 +1418,7 @@ slot `67` bit 10 high and the exact initial command/status bits
 are model inputs. Bus arbitration and DMA are outside this test.
 
 **Clock fixtures.** These are post-setup values for the seeded
-interpreter. They are in native address order `045c:047c:049c`.
+interpreter. They are in native address order `045c:047c:049c[:04bc]`.
 Pass one string to Python as `--native-config WORDS`, or to QEMU as
 `-M vaio-c1msx,native-config=WORDS`. Both accept exactly eight hex
 digits per word. Neither tuple has been read directly from the machine.
@@ -1501,6 +1501,47 @@ The BIOS-triggered DRAM update later modifies those records.
   between the reads of `045c` and `047c` at N `125070/1250a0`.
   Preserve this fourth word and the contemporaneous CPUID
   `80860007` and PCI FC..FF in any resident capture.
+
+### First dynamic LongRun transition
+
+**Observed execution.** The handler enters N `127560`, `127040`,
+`117660` and reads the pending clock word at `117828`. The fourth
+fixture word, when supplied, takes precedence over the constructor's
+stack word at `1cc320` (`003e1f5a` high, `002d0d6b` low). This
+default is an inference from `1257d8..1257f0` across the discontinuity
+at `1258c0`. It is not a measurement of native `04bc`.
+
+1. The CMS uses its original pair loader at `11b700` to replace the
+   first 258 instruction pairs with `178040..178850`. QEMU invalidates
+   changed translations when publishing each pair. Call `8280107c`
+   at `1273a0` enters offset `83e0` in this overlay, corresponding
+   to `1c03e0` in the model's instruction store.
+2. Both fixtures program `002c416b` into `04bc` at `1c0570`, pulse
+   bits in `047c` and return them to the initial setting. Only the high
+   fixture issues 14 additional writes to `047c` at `1c0648` with VID
+   codes 16 through 29. These lead to the lowest table entry. The
+   captured instructions execute in software with no connection to
+   hardware. The model has no PLL or analog voltage simulation.
+3. Control returns at `1273b0`. At `127440` the CMS reinstalls the
+   original `1757e0..177730` image. The restored code reads the low
+   and high halves of a running timestamp at native `04dc` and `04fc`
+   (`1c1d78` and `1c1d80`). See also `116608` and `a6c50`. No static
+   reset values are needed for these two words.
+
+**Timing assumptions.** The model advances one tick per bundle.
+Two four-bundle polls in this overlay (`1c0520`, `1c0660`) advance
+to the last poll in multiples of four ticks when no external event
+can intervene. The high fixture records 14 skips of 443,904 ticks
+at `1c0660`. Skips affect elapsed time only. Bank 6 slot `15` is
+seeded with `480` for a quiescent second channel. Bank 5 scratch
+slots 10 through 28 decimal are zero before save and restore.
+
+Both implementations subsequently reach N `a4b40` in the bridge
+handler. The high profile takes 2,464,994 bundles and 1,746,511
+commits with path hash
+`981d6ae8319bb40f1a1fa328df9e6cbfa7c41052d035c9c14b64901a2bff652a`.
+The low profile takes 2,464,575 bundles and 1,746,092 commits with
+`4d44abb778fc3db582a0daefcfb2d6057714567ecc874b83db62eb3e5dcd463a`.
 
 ### Configuration evidence required for reset
 

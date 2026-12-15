@@ -89,8 +89,8 @@ NATIVE_CONFIG = (0x00080000, 0x000E0000, 0x04381AD6)
 
 
 def native_config(text):
-    if not re.fullmatch(r"[0-9A-Fa-f]{8}(:[0-9A-Fa-f]{8}){2}", text):
-        raise argparse.ArgumentTypeError("expected 8 hexadecimal digits each for 045c:047c:049c")
+    if not re.fullmatch(r"[0-9A-Fa-f]{8}(:[0-9A-Fa-f]{8}){2,3}", text):
+        raise argparse.ArgumentTypeError("expected 8 hex digits each for 045c:047c:049c[:04bc]")
     return tuple(int(word, 16) for word in text.split(":"))
 
 
@@ -150,7 +150,14 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     csrs[LOCAL + 6, 0x2B] = 0x200
     csrs[LOCAL + 6, 0x3B] = 0x092266A6
     csrs[LOCAL + 6, 0x67] = 0x400  # PCI idle at 122DB0.
-    csrs[LOCAL + 6, 0x45C], csrs[LOCAL + 6, 0x47C], csrs[LOCAL + 6, 0x49C] = config
+    csrs[LOCAL + 6, 0x45C], csrs[LOCAL + 6, 0x47C], csrs[LOCAL + 6, 0x49C] = config[:3]
+    if len(config) == 4:
+        csrs[LOCAL + 6, 0x4BC] = config[3]
+    # Timebase high half and scratch words saved/restored by N1271F0.
+    csrs[0x4E0, 63] = 0
+    for i in range(10, 29):
+        csrs[LOCAL + 5, i] = 0
+    csrs[LOCAL + 6, 0x15] = 0x480  # Second idle DRAM channel.
     csrs[LOCAL + 5, 0xA2] = csrs[LOCAL + 4, 0x57] = 0
     csrs[0x560, 12] = 0x2A00 & 0xFFFFF5FF
     csrs[0x560, 54] = 6  # Same fixture as the reset probe.
@@ -178,6 +185,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     # A1A80..A1B10. OEM+D4 supplies installed memory. Assume 16 MiB reserved.
     dram, = struct.unpack("<I", c.mem.read(RAM, 0x800D4, 4))
     check(dram == 128 << 20, "unexpected OEM memory")
+    c.csrs[LOCAL + 6, 1], c.csrs[LOCAL + 6, 0x29] = dram, dram - (16 << 20)
     c.mem.map(RAM, 0x2220B8, struct.pack("<III", dram, dram - (15 << 20), dram))
     c.mem.map(RAM, 0x24BE24, struct.pack("<I", 0x80000))
     c.mem.map(RAM, 0x24BE28, bytes(0x24BEBC - 0x24BE28))
@@ -209,6 +217,8 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0, config=
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
+    c.mem.map(RAM, 0x221c74, bytes(0x4))
+    c.mem.map(RAM, 0x222230, bytes(0x4))
     c.mem.map(RAM, 0x22220c, bytes(0x4))
     c.mem.map(RAM, 0x258b60, bytes(0x14))
     c.mem.map(RAM, 0x221c30, bytes(0x44))
@@ -302,6 +312,9 @@ def setup_longrun(c, trace=None):
     clock.csrs.update((k, v) for k, v in c.csrs.items() if k[0] == IRAM)
     clock.run((0x1258C0,))
     check(not clock.pending, "LongRun pending stores")
+    # N1257D8 builds a pending clock word on its stack. The unexecuted
+    # transition may change this value. A captured 04bc takes precedence.
+    c.csrs.setdefault((LOCAL + 6, 0x4BC), int.from_bytes(c.mem.read(RAM, 0x1CC320, 4), "little"))
     for key in ((LOCAL + 5, 0xB4), (LOCAL + 6, 0x47C), (0x560, 53)):
         c.csrs[key] = clock.csrs[key]
     return clock
@@ -324,8 +337,10 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
         if POOL_BASE <= e["pc"] < POOL_END:
             events.append(f'native {e["pc"]:08x} {e["next"]:08x}')
         for (key, index), value in e["csr"]:
-            if (key, index) == (LOCAL + 6, 0x47C):
+            if key == LOCAL + 6 and index in (0x47C, 0x4BC):
                 events.append(f'config-write {e["pc"]:08x} {index:04x} {value:08x}')
+            if (key, index) == (IRAM, 0) and steps:
+                events.append(f'iram {e["pc"]:08x} {value:016x}')
             if (key, index) == (LOCAL + 5, 0x23):
                 events.append(f'cr0 {e["pc"]:08x} {value:08x}')
             if (key, index) in ((0x4E0, 30), (0x460, 30)):
@@ -340,6 +355,8 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
             if key == PCI:
                 events.append(f'pci-write {e["pc"]:08x} {index:08x} {value:02x}')
         for space, address, value in e["reads"]:
+            if space == "idle":
+                events.append(f'idle {address:08x} {value}')
             if space == "native-config":
                 events.append(f'config-read {e["pc"]:08x} {address:04x} {value:08x}')
             if space == "pci":
@@ -359,13 +376,13 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
                 events.append(f'fetch {e["pc"]:08x} {address:08x} {width} {value:08x}')
 
     record = EventSink(observe)
+    steps = commits = 0
     installed = install(board, record)
     c = reset_interpreter(board, flash[0x180000:], installed, record,
                           selector=selector, config=config)
     stubs = fill_return_stubs(c, record)
     classes, pages = setup_allocator(c, record, page_count=page_count)
     opt = setup_optimizer(c, record)
-    steps = commits = 0
     for phase, target in ((installed, 0x1164E0), (stubs, 0xED300), (classes, 0xED900),
                           (pages, 0x129E28), (opt, 0x125560)):
         steps += phase.steps
@@ -420,7 +437,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--native-config", type=native_config, default=NATIVE_CONFIG,
-                        help="post-setup 045c:047c:049c dwords, eight hex digits per word")
+                        help="native 045c:047c:049c[:04bc] dwords, eight hex digits per word")
     args = parser.parse_args()
     lines, result = run(image(args.directory), print if args.trace else None, config=args.native_config)
     print(*lines, sep="\n")

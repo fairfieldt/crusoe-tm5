@@ -595,10 +595,10 @@ class TestSonyBoot(unittest.TestCase):
     def test_phoenix_checksum_and_far_jump(self):
         from tm5_sony import image, run
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
-        events, r = run(raw, until=(0xA3FF0,))
+        events, r = run(raw, until=(0xA4B40,))
         self.assertEqual((r["stop"], r["bundles"], r["commits"], r["cs"]),
-                         ("boundary", 2443757, 1734046, 0xE002))
-        self.assertEqual(r["path"], "dc03813eeaa38841cb9ef582bcaddd9d72dc725640b5aa02c4804fb0b04a9f33")
+                         ("boundary", 2464994, 1746511, 0xE002))
+        self.assertEqual(r["path"], "981d6ae8319bb40f1a1fa328df9e6cbfa7c41052d035c9c14b64901a2bff652a")
         self.assertEqual([e for e in events if e.startswith("trap ")],
                          ["trap 001c0940 001c08b8 0011a8a0 23"])
         self.assertEqual(r["profile_remaining"], 3997)
@@ -616,6 +616,20 @@ class TestSonyBoot(unittest.TestCase):
         self.assertEqual(data, raw[start + 0x100000:])
         self.assertEqual(sum(data) & 255, 0)
         self.assertIn("fetch 0010b5b0 000e0020 1 0000008e", events)
+        self.assertEqual([e for e in events if e.startswith(("iram ", "idle ",
+                          "config-write 001c", "config-read 00117828", "config-read 001c1d"))], [
+            "config-read 00117828 04bc 003e1f5a",
+            "iram 0011b748 14b0000014b00000",
+            "config-write 001c0570 04bc 002c416b",
+            "config-write 001c0578 047c 00ae203c",
+            "config-write 001c05d0 047c 00ae2008",
+            *(e for vid in range(16, 30) for e in (
+                f"config-write 001c0648 047c 00{0xA0 + vid:02x}2008",
+                "idle 001c0660 443904")),
+            "iram 0011b748 74800003800234c0",
+            "config-read 001c1d78 04dc 0082bf98",
+            "config-read 001c1d80 04fc 00000000",
+        ])
 
     def test_native_clock_table(self):
         from argparse import ArgumentTypeError
@@ -625,8 +639,11 @@ class TestSonyBoot(unittest.TestCase):
         board = Board(raw[:0x180000])
         installer = install(board)
         self.assertEqual(native_config("00080000:000e0000:04381AD6"), NATIVE_CONFIG)
+        self.assertEqual(native_config("00080000:000e0000:04381AD6:003E1F5A"),
+                         (*NATIVE_CONFIG, 0x3E1F5A))
         for text in ("", "00080000:000e0000", "00080000:000e0000:04381adx",
-                     "00080000:000e0000:04381ad60"):
+                     "00080000:000e0000:04381ad60", "00080000:000e0000:04381ad6:0000000",
+                     "00080000:000e0000:04381ad6:003e1f5a:00000000"):
             with self.assertRaises(ArgumentTypeError):
                 native_config(text)
         low = native_config("00080000:001d0000:02180b5e")

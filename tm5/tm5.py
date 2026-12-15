@@ -425,11 +425,31 @@ class CPU:
                 set_link(self.read_reg(y) & (~7 if self.sony else MASK))
                 ops.append("write-link")
                 continue
+            if self.sony and slot == "alu1" and (
+                    atom == 0x4EB03E0F or (op == 0x4E8 and x == 62 and atom & 3 == 3 and not d)):
+                value = atom & 255 if op == 0x4EB else self.read_reg(y)
+                csr_writes[0x4E0, 62] = (value - self.steps - 1) & MASK
+                ops.append("write-clock-low")
+                continue
             if self.sony and slot == "alu1" and op == 0x4E0 and x == 62 and atom & 255 == 3:
                 key = (op, x)
                 if key not in self.csrs:
                     raise Stop("unmodeled-csr", *key)
-                put(d, self.csrs[key] + self.steps)
+                clock = self.csrs[key] + self.steps
+                if (self.pc in (IRAM_BASE + 0x520, IRAM_BASE + 0x660)
+                        and atom == 0x4E0DBE03
+                        and self.csrs.get((IRAM, 0)) == 0x14B0000014B00000):
+                    # With no asynchronous master, advance the idle clock
+                    # in units of this four-bundle loop to its last poll.
+                    delay = self.read_reg(52)
+                    elapsed = (clock - self.read_reg(56)) & MASK
+                    if elapsed < delay:
+                        skip = ((delay - elapsed + 3) // 4) * 4
+                        clock += skip
+                        csr_writes[key] = (self.csrs[key] + skip) & MASK
+                        csr_writes[0x4E0, 64] = self.csrs.get((0x4E0, 64), 0) + skip
+                        reads.append(("idle", self.pc, skip))
+                put(d, clock)
                 ops.append("read-model-clock")
                 continue
             if (slot == "alu1" and (op in (0x4E0, 0x560, 0x5E0)
@@ -448,7 +468,8 @@ class CPU:
             if (slot == "alu1" and (op in (0x4E8, 0x568, 0x5E8)
                                     or self.sony and op == 0x468) and not d and atom & 3 == 3):
                 key = (op - 8, x)
-                if key not in self.csrs and not (self.sony and op == 0x4E8 and x in (51, 60, 61)):
+                if key not in self.csrs and not (self.sony and (op == 0x4E8 and x in (51, 60, 61)
+                                                                or op == 0x568 and x == 56)):
                     raise Stop("unmodeled-csr", *key)
                 csr_writes[key] = self.read_reg(y)
                 if self.sony and key == (0x4E0, 51):
@@ -461,6 +482,10 @@ class CPU:
                     pair = (self.csrs[0x4E0, 61] << 32) | self.csrs[0x4E0, 60]
                     csr_writes[IRAM, bank * 512 + i] = pair
                 ops.append("write-csr")
+                continue
+            if self.sony and slot == "alu1" and atom == 0x5EB0306F:
+                csr_writes[0x5E0, 48] = 0x6F
+                ops.append("write-s48")
                 continue
             if self.sony and slot == "alu1" and atom == 0x56B0350E:
                 csr_writes[0x560, 53] = 14
@@ -700,6 +725,10 @@ class CPU:
                 name = "test8.x86" if d == 62 else "andi8.x86"
                 if d != 62:
                     value |= self.read_reg(d) & ~255
+            elif self.sony and op == 0x10B and imm == 0:
+                if (0x460, 0) not in self.csrs:
+                    raise Stop("unmodeled-csr", 0x460, 0)
+                name, value = "adc", self.read_reg(x) + (self.csrs[0x460, 0] & 1)
             elif self.sony and (op in (0x106, 0x107) and imm == -1
                                 or op == 0x104 and atom & 3 in (2, 3)):
                 k = atom & 3 if op == 0x104 else op & 3
@@ -1142,7 +1171,15 @@ class CPU:
                 put(d, self.read_reg(d) & ~255 | value)
                 ops.append("in8")
             elif (self.sony and op == 0x040 and x == 6 and atom & 3 == 3
-                  and self.read_reg(y) in (0x45C, 0x47C, 0x49C)):
+                  and self.read_reg(y) in (0x4DC, 0x4FC)):
+                addr = self.read_reg(y)
+                value = self.steps + self.csrs.get((0x4E0, 64), 0)
+                value = (value >> (32 if addr == 0x4FC else 0)) & MASK
+                reads.append(("native-config", addr, value))
+                put(d, value)
+                ops.append("timestamp")
+            elif (self.sony and op == 0x040 and x == 6 and atom & 3 == 3
+                  and self.read_reg(y) in (0x45C, 0x47C, 0x49C, 0x4BC)):
                 addr = self.read_reg(y)
                 if (LOCAL + 6, addr) not in self.csrs:
                     raise Stop("config-read", addr)
@@ -1165,6 +1202,14 @@ class CPU:
                 put(d, 0)
                 reads.append(("clean-tag", index, 0))
                 ops.append("cache-query")
+            elif (self.sony and op == 0x44 and d == 14 and atom & 3 == 3
+                  and IRAM_BASE <= self.pc < IRAM_BASE + 0x810
+                  and self.csrs.get((IRAM, 0)) == 0x14B0000014B00000):
+                addr, value = self.read_reg(y), self.read_reg(x)
+                if addr not in (0x47C, 0x4BC) or (LOCAL + 6, addr) not in self.csrs:
+                    raise Stop("config-change", addr, value)
+                csr_writes[LOCAL + 6, addr] = value
+                ops.append("mode-program")
             elif self.sony and self.pc == 0x125FE0 and atom == 0x0443A393:
                 addr, value = self.read_reg(y), self.read_reg(x)
                 if addr != 0x47C or ((value ^ self.csrs[LOCAL + 6, addr]) & ~0x3E02000):
@@ -1224,19 +1269,34 @@ class CPU:
                     raise Stop("translation-invalidate", addr)
                 csr_writes[LOCAL + 5, addr] = 0
                 ops.append("translation-invalidate")
+            elif self.sony and op == 0x45 and d == 29:
+                key = (LOCAL + 5, atom & 255)
+                if key not in self.csrs:
+                    raise Stop("local-read", *key)
+                csr_writes[key] = (self.csrs[key] & ~255) | (self.read_reg(x) & 255)
+                ops.append("st.local8")
             elif self.sony and op == 0x46 and d in (13, 28):
                 key = (LOCAL + (d & 7), atom & 255)
                 if key not in self.csrs:
                     raise Stop("local-read", *key)
                 csr_writes[key] = (self.csrs[key] & ~65535) | (self.read_reg(x) & 65535)
                 ops.append("st.local16")
-            elif self.sony and op == 0x44 and d == 13 and atom & 3 == 2:
-                addr = self.read_reg(y)
-                if addr != 0x2D2 or (LOCAL + 5, 0xB4) not in self.csrs:
+            elif self.sony and atom & 3 and ((op == 0x44 and d in (13, 29))
+                                             or (op == 0x50 and x == 21)):
+                addr, width = self.read_reg(y), 1 << ((atom & 3) - 1)
+                if addr >= 1024 or addr & (width - 1):
                     raise Stop("local-address", addr)
-                csr_writes[LOCAL + 5, 0xB4] = ((self.csrs[LOCAL + 5, 0xB4] & 65535)
-                                              | (self.read_reg(x) & 65535) << 16)
-                ops.append("st.local-hi16")
+                key, shift = (LOCAL + 5, addr >> 2), (addr & 3) * 8
+                mask = (1 << (width * 8)) - 1
+                if key not in self.csrs and (width != 4 or op == 0x50):
+                    raise Stop("local-read", *key)
+                if op == 0x50:
+                    put(d, self.csrs[key] >> shift & mask)
+                    ops.append("ld.local-indirect")
+                else:
+                    csr_writes[key] = ((self.csrs.get(key, 0) & ~(mask << shift))
+                                       | (self.read_reg(x) & mask) << shift)
+                    ops.append("st.local-indirect")
             elif self.sony and op == 0x47 and d in (12, 13, 14, 28, 29):
                 csr_writes[LOCAL + (d & 7), atom & 255] = self.read_reg(x)
                 if d == 14 and atom & 255 == 27 and self.pc == 0xA4AD0:
@@ -1383,7 +1443,14 @@ class CPU:
                     raise Stop("from-collision")
                 csr_writes[0x460, 59] = self.pc
             if self.sony and w & 0x800000 and w >> 24 in (
-                    0x80, 0x82, 0xA4, 0xA8, 0xAA, 0xE8, 0xEA, 0xEC, 0xEE, 0xF8, 0xFC, 0xFE):
+                    0x80, 0x82, 0xA4, 0xA8, 0xAA, 0xB2, 0xB8, 0xBA, 0xBC, 0xBE,
+                    0xE8, 0xEA, 0xEC, 0xEE, 0xF8, 0xFC, 0xFE):
+                # The LongRun overlay is linked at offset 8000. N11B700
+                # installs it into the same physical pairs as the reset code.
+                if 0x8000 <= target < 0x8810:
+                    target -= 0x8000
+                    if self.csrs.get((IRAM, 0)) != 0x14B0000014B00000:
+                        raise Stop("missing-overlay", target)
                 if (IRAM, target >> 3) not in self.csrs:
                     raise Stop("uninstalled-code", target >> 3)
                 if w >> 24 == 0x82:
