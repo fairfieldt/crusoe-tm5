@@ -14,7 +14,8 @@ from pathlib import Path
 import struct
 
 from cms_frontend import baseline, check
-from tm5 import CMOS, CODE, CPU, GUEST, IO, IRAM, LINK, LOCAL, PCI, PUBLISHED, RAM, Stop
+from tm5 import (CMOS, CODE, CPU, GUEST, IO, IRAM, LINK, LOCAL, PCI, POOL_BASE, POOL_END,
+                 POOL_PAGES, PUBLISHED, RAM, Stop)
 from tm5_boot import Board
 
 # Stable configuration window only. The RTC time differs between the captures.
@@ -122,6 +123,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
+    c.mem.map(RAM, 0x2229a8, bytes(0x4))
     c.mem.map(RAM, 0x2220a0, bytes(0x4))
     c.mem.map(RAM, 0x222938, bytes(0x4))
     c.mem.map(RAM, 0x222a48, bytes(0x4))
@@ -144,8 +146,8 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     return c
 
 
-def setup_allocator(c, trace=None):
-    """Execute the size-class constructor and four iterations of the page loader."""
+def setup_allocator(c, trace=None, *, page_count=POOL_PAGES):
+    """Execute the size-class constructor and page loader."""
     classes = CPU(c.mem, 0xED300, {47: 0x1CC360, **dict.fromkeys(range(25, 32), 0)},
                   {LINK: 0xB3C48, (0x460, 0): 2}, trace, sony=True)
     classes.csrs.update((k, v) for k, v in c.csrs.items() if k[0] == IRAM)
@@ -153,10 +155,12 @@ def setup_allocator(c, trace=None):
     check(not classes.pending, "allocator pending stores")
 
     # Explicit model input. Actual pool placement depends on the early RAM layout.
-    c.mem.map(RAM, 0x300000, bytes(0x4000))
+    check(page_count in (4, POOL_PAGES), "pool page count")
+    base = POOL_END - 4096 * page_count
+    c.mem.map(RAM, base, bytes(4096 * page_count))
     data, off = c.mem.locate(RAM, 0x256320, 8)
-    struct.pack_into("<2I", data, off, 0x300000, 0x304000)
-    pages = CPU(c.mem, 0xED900, {25: 0x256318, 26: 0x300000, 27: 0x256324, 29: 4},
+    struct.pack_into("<2I", data, off, base, POOL_END)
+    pages = CPU(c.mem, 0xED900, {25: 0x256318, 26: base, 27: 0x256324, 29: page_count},
                 {(0x460, 0): 2}, trace, sony=True)
     pages.run((0xED940,))
     check(not pages.pending, "free page pending stores")
@@ -189,7 +193,7 @@ def setup_optimizer(c, trace=None, *, copy_policy=0):
     return opt
 
 
-def run(flash, trace=None, *, until=(), selector=0):
+def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES):
     board = Board(flash[:0x180000])
     path = hashlib.sha256()
     events = []
@@ -202,7 +206,7 @@ def run(flash, trace=None, *, until=(), selector=0):
             return
         path.update(struct.pack("<2I", e["pc"], e["next"]))
         path.update(struct.pack(f"<{len(e['raw'])}I", *e["raw"]))
-        if 0x300000 <= e["pc"] < 0x304000:
+        if POOL_BASE <= e["pc"] < POOL_END:
             events.append(f'native {e["pc"]:08x} {e["next"]:08x}')
         for (key, index), value in e["csr"]:
             if key == PUBLISHED and index & 31 == 0:
@@ -229,7 +233,7 @@ def run(flash, trace=None, *, until=(), selector=0):
     installed = install(board, record)
     c = reset_interpreter(board, flash[0x180000:], installed, record, selector=selector)
     stubs = fill_return_stubs(c, record)
-    classes, pages = setup_allocator(c, record)
+    classes, pages = setup_allocator(c, record, page_count=page_count)
     opt = setup_optimizer(c, record)
     steps = commits = 0
     for phase, target in ((installed, 0x1164E0), (stubs, 0xED300), (classes, 0xED900),
@@ -238,7 +242,7 @@ def run(flash, trace=None, *, until=(), selector=0):
         commits += phase.commits
         events.append(f"seed {phase.pc:08x} {target:08x} {steps} {commits}")
     try:
-        c.run(end=until, budget=500000 - steps)
+        c.run(end=until, budget=2000000 - steps)
     except Stop as exc:
         reason = exc.reason
     else:

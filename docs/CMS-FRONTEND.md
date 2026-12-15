@@ -822,9 +822,10 @@ for the remaining opaque operations and devices.
 `qemu-system-tm5 -M vaio-c1msx` execute the recovered native interpreter. Neither backend
 decodes x86 opcodes in host code. The real CMS reads the captured BIOS bytes,
 selects handlers and executes native atoms, including atoms it constructs at
-runtime. The CMS profiles the Phoenix checksum loop, translates its first
-two instructions, publishes three native bundles, finds them again and runs
-them. The harness provides startup entry points and working RAM. Full
+runtime. The CMS profiles the Phoenix checksum loop, publishes and
+executes generated native code, completes the first 38-record chipset
+table and links a generated indirect exit directly to another translation.
+The harness provides startup entry points and working RAM. Full
 hardware reset and Phoenix POST under the native CPU remain open.
 
 ```sh
@@ -851,6 +852,13 @@ An unsupported operation returns status 2 from QEMU. The differential test requi
 the same controlled stop in both models.
 
 ### Native entries and discontinuities
+
+The counts below use the original four-page test pool. The normal run
+now sets r26 to `2c4000` and r29 to 64 at step 4. Its extra 60 pages
+take 1,500 additional committed bundles before steps 5 and 6. The upper
+bound remains `304000`, so initial allocation addresses do not move.
+Python regression tests can still select `page_count=4` for exact
+comparison with earlier traces.
 
 1. Start at N `11add0` with the inflated code at `8e000`. The native call to
    `11b700` loads 1,002 pairs of words via special-register cells 60 and 61.
@@ -1222,6 +1230,39 @@ With the original four-page pool, the next allocation runs out of
 pages. Both emulators reach the non-null assertion at N `ea5a0`
 after 364,674 bundles, 266,450 commits and path SHA-256
 `ee73b7c7d89d6300c56697fcbdbe9f2b116c49b3d65404a39734f248e34b86d8`.
+
+### Chaining live native translations
+
+With 64 fixture pages the guest reaches G `f51d8` after all 38 table
+entries. Both engines agree at 471,996 bundles, 325,958 commits, path
+`d47f973f8a1295cb76b1e2a286101d5b70f487c26d9378fc1482af69a2c5534c`.
+For each record `test_patched_native_chaining_and_all_pci_records`
+derives the expected write from the handler, prior value and mask.
+The skipped second table at `f5119` follows a literal zero at
+G `f518d` and the conditional branch at G `f5192`.
+
+* N `302118..3021a0` implements the advance by seven and comparison
+  against SP, then reads the new register and indirect read target.
+  It executes 24 times. Twenty-three take the exit at `302198`
+  and the last one leaves through `302140` with BP = `5119`.
+* N `3021a0..302200` spans the jump from G `f6e69` to G `f7110`,
+  validating two ROM pages. It constructs the CF8 selector and calls
+  N `99490` four times. The `13a` partial write to BX must keep
+  the high half containing return offset `518a`.
+* N `b8e30` changes the comparison literal at `3020a0` from 1 to
+  `6e69`. N `b15b0` changes the exit word at `302100` from
+  `a9016a3a` to `a9060434`. Its target field now decodes as
+  `60434 × 8 = 3021a0`. Both stores pair with ALU1 `7c000003`,
+  followed by republication of the containing line. The third block
+  exits indirectly 22 times and directly to the fifth block twice.
+  Its new SHA-256 is `14051c720017ce60cf55d336a44bf6ae4c3415bdb7bf6af7c8b1b5f857920a48`.
+
+The model treats this `7c0` pair as a committed store to published
+code. Other ordering, concurrency and cache effects are unknown.
+N `ee438` stores a packed 24-bit pointer, the low three lanes of
+the word at `30308c`, via LSU `05c`. N `ee450..ee458` reads the
+field, multiplies it by four and checks the pointer against r40.
+This gives a local check on both the packing and the width.
 
 ### Configuration evidence required for reset
 

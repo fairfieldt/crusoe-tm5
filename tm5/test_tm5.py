@@ -247,7 +247,7 @@ class TestTM5(unittest.TestCase):
 class TestSonyBoot(unittest.TestCase):
     def test_reset_interpreter(self):
         from tm5_sony import CONFIG, image, run
-        events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xD8D98,))
+        events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), page_count=4, until=(0xD8D98,))
         self.assertEqual(events[:5], [
             "seed 0011ae10 001164e0 5030 5030",
             "seed 001167e0 000ed300 17999 17999",
@@ -292,7 +292,7 @@ class TestSonyBoot(unittest.TestCase):
 
     def test_optimization_decoder(self):
         from tm5_sony import image, run
-        events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xD87A0,))
+        events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), page_count=4, until=(0xD87A0,))
         self.assertEqual(result["path"],
                          "6ec18ab05d71122bde9d9c854c4c92762f584dee0bd2cb7e0ff0ece9c7c5e209")
         self.assertEqual((result["bundles"], result["commits"]), (123468, 87906))
@@ -325,7 +325,7 @@ class TestSonyBoot(unittest.TestCase):
         flash = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         board = Board(flash[:0x180000])
         c = reset_interpreter(board, flash[0x180000:], install(board))
-        classes, pages = setup_allocator(c)
+        classes, pages = setup_allocator(c, page_count=4)
         self.assertEqual((classes.steps, pages.steps), (34848, 91))
         expected = {4080 // size: size for size in range(36, 2048, 8)}
         expected[1] = 2048
@@ -359,7 +359,7 @@ class TestSonyBoot(unittest.TestCase):
 
     def test_lowering(self):
         from tm5_sony import image, run
-        events, r = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xC9600,))
+        events, r = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), page_count=4, until=(0xC9600,))
         self.assertEqual((r["pc"], r["bundles"], r["commits"]), (0xC9600, 126064, 90502))
         self.assertEqual(r["path"],
                          "58eb6d9c2ff57c7f3362213a761c08636ce784a56024795da7fde7bad66bd45d")
@@ -383,7 +383,7 @@ class TestSonyBoot(unittest.TestCase):
         for selector, path in enumerate((
                 "3367a05255621e1b59550baf1ad8eb6ded4b60622f736c8bbb36ee69c61a4ba2",
                 "0649317d61741c8b139528ae4751473480335a67ba8f31c1a4994b838e5ab875")):
-            events, r = run(raw, until=(0x1C0B70,), selector=selector)
+            events, r = run(raw, page_count=4, until=(0x1C0B70,), selector=selector)
             self.assertEqual((r["stop"], r["pc"]), ("boundary", 0x1C0B70))
             self.assertEqual((r["bundles"], r["commits"], r["path"]),
                              (133838 + selector * 6, 97756 + selector * 6, path))
@@ -404,7 +404,7 @@ class TestSonyBoot(unittest.TestCase):
     def test_second_translation_and_pmu_setup(self):
         from tm5_sony import CONFIG, image, run
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
-        events, r = run(raw, until=(0x109C10,))
+        events, r = run(raw, page_count=4, until=(0x109C10,))
         self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
                          ("boundary", 0x109C10, 165358, 112360))
         self.assertEqual(r["path"], "3918dcfe571e892990736192e99e06a91a376d74a364b7ba755fd6b3e654f7ff")
@@ -433,7 +433,7 @@ class TestSonyBoot(unittest.TestCase):
         from tm5_sony import image, run, pci_reset, PCI
         raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
         bios = raw[0x180000:]
-        events, r = run(raw, until=(0xDCE58,))
+        events, r = run(raw, page_count=4, until=(0xDCE58,))
         self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
                          ("boundary", 0xDCE58, 307548, 209324))
         self.assertEqual(r["path"], "b591bd92723e2cf0dea7a4a361b9c51f5a93c4be14b63692e53255b3d3f918dd")
@@ -453,6 +453,37 @@ class TestSonyBoot(unittest.TestCase):
             cfg[PCI, int(addr, 16)] = int(value, 16)
         expected = []
         for read, _, reg, value, mask in struct.iter_unpack("<HHBBB", bios[0x7500F:0x75078]):
+            addr = (0x80008800 if read == 0x6E66 else 0x80003800) + reg
+            cfg[PCI, addr] = (cfg[PCI, addr] & ~mask) | (value & mask)
+            expected.append([f"{addr:08x}", f"{cfg[PCI, addr]:02x}"])
+        self.assertEqual(writes[6:], expected)
+
+    def test_patched_native_chaining_and_all_pci_records(self):
+        from tm5_sony import image, run, pci_reset, PCI
+        raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        bios = raw[0x180000:]
+        events, r = run(raw, until=(0xFC540,))
+        self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
+                         ("boundary", 0xFC540, 471996, 325958))
+        self.assertEqual(r["path"], "d47f973f8a1295cb76b1e2a286101d5b70f487c26d9378fc1482af69a2c5534c")
+        self.assertEqual(r["regs"]["5"], 0x5119)
+        self.assertEqual(r["regs"]["3"], 0x518A51D3)
+        code = bytes.fromhex(r["compiled3"])
+        self.assertEqual(hashlib.sha256(code).hexdigest(),
+                         "14051c720017ce60cf55d336a44bf6ae4c3415bdb7bf6af7c8b1b5f857920a48")
+        self.assertEqual(struct.unpack_from("<I", code, 0xA0 - 0x48), (0x6E69,))
+        self.assertEqual(struct.unpack_from("<I", code, 0x100 - 0x48), (0xA9060434,))
+        self.assertEqual(events.count("native 00302100 00302110"), 22)
+        self.assertEqual(events.count("native 00302100 003021a0"), 2)
+        self.assertEqual(events.count("native 00302140 000b5170"), 1)
+        self.assertEqual(events.count("native 00302198 000b51d8"), 23)
+        self.assertEqual(events.count("native 003021f0 00099490"), 4)
+        cfg = pci_reset(bios)
+        writes = [e.split()[2:] for e in events if e.startswith("pci-write ")]
+        for addr, value in writes[:6]:
+            cfg[PCI, int(addr, 16)] = int(value, 16)
+        expected = []
+        for read, _, reg, value, mask in struct.iter_unpack("<HHBBB", bios[0x7500F:0x75119]):
             addr = (0x80008800 if read == 0x6E66 else 0x80003800) + reg
             cfg[PCI, addr] = (cfg[PCI, addr] & ~mask) | (value & mask)
             expected.append([f"{addr:08x}", f"{cfg[PCI, addr]:02x}"])
