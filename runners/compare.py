@@ -161,6 +161,25 @@ def run(qemu, scratch, evidence):
             words = struct.unpack_from("<5I", bytes.fromhex(result["ram"]))
             if struct.pack(">5I", *words) != hashlib.sha1(msg).digest():
                 raise AssertionError("native SHA-1 digest")
+        from tm5_sony import image, run as sony
+        raw = image(evidence)
+        events, expected = sony(raw)
+        binary.write_bytes(raw)
+        sony_cmd = [qemu, "-M", "vaio-c1msx", "-accel", "tcg", "-nodefaults",
+                    "-nographic", "-bios", str(binary)]
+        proc = subprocess.run(sony_cmd, capture_output=True, timeout=10, text=True)
+        if (proc.returncode != 2 or proc.stderr.splitlines() != events
+                or json.loads(proc.stdout) != expected):
+            raise AssertionError(("vaio-c1msx", proc.returncode, proc.stderr[:2048],
+                                  proc.stdout[:2048], events, expected))
+        print(*events, sep="\n")
+        print(f'vaio-c1msx {expected["bundles"]} bundles {expected["stop"]} '
+              f'pc={expected["pc"]:#x} path={expected["path"]}')
+        passed.append("vaio-c1msx")
+        binary.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        proc = subprocess.run(sony_cmd, capture_output=True, timeout=10, text=True)
+        if proc.returncode != 1 or "unrecognized Sony flash image" not in proc.stderr:
+            raise AssertionError("changed Sony flash accepted")
     print(f"{len(passed)} differential cases passed")
 
 

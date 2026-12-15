@@ -10,8 +10,10 @@ A stable function for submitting arbitrary intermediate operations to the optimi
 
 **Offline execution now works for a recovered subset.** The native interpreter runs real
 boot fragments. The RV32I frontend runs a small guest on a reference backend and on native
-bundles. A separate QEMU target agrees with the interpreter on 39 cases. Full Sony
-cold boot remains open. Neither the tools nor the QEMU test board access the VAIO.
+bundles. A separate QEMU target agrees with the interpreter on 40 cases, including
+the real CMS interpreting the Phoenix reset vector and the first 15 iterations
+of the CMOS checksum loop. **The Sony run has an explicit state seed between two
+native entries. It has not cold-booted or reached a disk.** See section 8.
 
 The eventual RISC-V target is a **guest ISA implemented by CMS on a real Crusoe**. The QEMU
 target implements part of **Crusoe’s native VLIW ISA** and runs bundles on another computer.
@@ -768,7 +770,7 @@ python3 -B dross/vaio/tm5-qemu/compare.py "$qemu" --evidence "$VAIO_CMS_EVIDENCE
 Verified from a fresh extraction on macOS arm64 using Clang, Python 3.14.7,
 Homebrew GLib 2.90.1, pkg-config and Ninja 1.13.0. The QEMU build creates a
 Python environment and may fetch dependencies. Without the evidence directory,
-29 generated tests are available. Five additional real-image tests use the Sony
+31 generated tests are available. Nine additional real-image tests use the Sony
 captures. No CMS binaries are included in the patch.
 
 The translator fetches little-endian native words using QEMU’s instruction
@@ -788,6 +790,7 @@ every byte in the declared RAM region, and stop reason.
 | Stored Sony loops | 4 | Valid inputs reach `506d8`. Changed inputs reach `506c0`. Both implementations run 1,573 or 15,133 bundles with byte-identical copies |
 | Stored CMS entry | 1 | Both stop on ALU1 `4eb` at `11add0` before publishing effects |
 | Sony SHA-1 | 3 | A native call, 1,173 captured bundles and a return produce the expected 160-bit digest |
+| Sony machine | 1 | The two native execution intervals, guest fetches, port events, state and path digest in section 8 match |
 
 **Fixture ABI.** The 296-byte little-endian `TM5T` header holds four magic bytes,
 nine u32 fields, one u64 initial-register bitmap, and 62 u32 values for r0–r61.
@@ -804,3 +807,91 @@ Python harness can deliberately supply. It does not emulate a real TM5800 reset,
 the Sony chipset, store replay on asynchronous faults, floating point, migration
 or native debugger support. A bootable Sony board requires independent evidence
 for the remaining opaque operations and devices.
+
+## 8. Sony firmware and native x86 interpreter
+
+**Verified scope.** [tm5_sony.py](tm5_sony.py) and the QEMU machine
+`vaio-c1msx` execute the recovered native interpreter. Neither backend
+decodes x86 opcodes in host code. The real CMS reads the captured BIOS bytes,
+selects handlers and executes native atoms, including atoms it constructs at
+runtime. This demonstrates the interpreter and some profiling. It does not yet
+demonstrate execution of an optimized translation, a hardware reset or POST.
+
+```sh
+python3 -B dross/vaio/tm5_sony.py "$VAIO_CMS_EVIDENCE"
+python3 -B dross/vaio/tm5-qemu/compare.py "$qemu" --evidence "$VAIO_CMS_EVIDENCE"
+```
+
+The second command creates the 2 MiB image in a temporary build directory from
+banks 0, 1, 2 and the system ROM in that order. It launches
+`-M vaio-c1msx -accel tcg -nodefaults -nographic -bios FILE`. QEMU checks SHA-256
+`17b19a5ec90c75675c1a6fa3cf39b91c160acf1fd1ee91c20a010227b5d85a73`,
+inflates the normal gzip member in C, and rejects a changed input. The test
+checks every reported BIOS read and port transaction, the SHA-256 over little-endian
+`pc, next_pc, raw words` for every successful bundle, the live register file,
+saved guest registers, flags, one profile byte, counts and termination reason.
+Use `--trace` on the first command for complete native JSON lines. Each `fetch`
+record has native PC, guest physical address, byte count and little-endian value.
+An unsupported operation returns status 2 from QEMU. The differential test requires
+the same controlled stop in both models.
+
+### Two independent native entries
+
+1. Start at N `11add0` with the inflated code at `8e000`. The native call to
+   `11b700` loads 1,002 pairs of words via special-register cells 60 and 61.
+   Writes of indices `11000..111ff` and `19000..191e9` to cell 51 install them.
+   The resulting 8,016 bytes match `1757e0..177730` exactly. The install ends at
+   `11ae10` after 5,030 bundles. The emulator uses `1c0000` as a distinct
+   instruction-store alias. For example `8280018b` calls byte offset `c58`,
+   whose bytes originate at `176438`. CMS itself names these slots from
+   `04000000`, as seen in the address conversion at `11c860`.
+2. The trace records `seed 0011ae10 00109b20 5030 5030`. Start a fresh
+   interpreter context with the installed code. This **does not execute**
+   the intervening CMS initialization. The model supplies real-mode x86 reset
+   state, empty translation tables, no pending events, selected special and
+   local-register values, stack and a working OEM copy from F `7be00`. The
+   complete input list is in `reset_interpreter`. Initial register choices
+   are anchored by `b36f8`, `b3d68..b4120`, `b5040` and `116340`.
+   In particular `b3db0` supplies CR0 `60000010`, `b3dd0` supplies IP
+   `fff0`, `b3f10` supplies the hidden base `ffff0000`, and `b40c0`
+   loads EDX from `183990` (`543`, consistent with CPUID). The model maps
+   the system ROM at `fff80000` and its final 128 KiB at `e0000`. Only the
+   specific fetches in the trace constrain those aliases.
+
+### What the guest did
+
+| Guest address | Observed execution |
+|---|---|
+| `fffffff0` | `ea 6a 55 00 f0` dispatches via N `17da6c` to `f9d80`. Two unaligned word loads resolve the far transfer to `f000:556a`. |
+| `f556a` | CLI, read CR0, AND EAX with `7ffaffd1`, write CR0, clear EAX, write CR3, branch to `f515e`. The ModR/M XOR handler at `fd600` produces `11c00003` through `fcf80`. The atom executes via `1c000000` at `10b550`. |
+| `f515e` | Shift EDX left 16, load BX with `5168`, branch to `f3613`. |
+| `f3613` | BSWAP EBX, set AX to `10`, clear BX. This preserves `6851` in the high half of EBX. |
+| `f361b` | CMOS checksum loop. The actual CMS output helper at `8f5d0` writes `90..9e` to port `70`. The input helper at `8ea60` reads the selected bytes from port `71`. BL accumulates the low byte of the sum. |
+
+The port model uses only configuration indices `10..2f` from two matching
+windows in `results/vaio-c1msx-unattended-20261212/probe-{1,2}-xp/Cmos.bin`.
+Their complete SHA-256 values are
+`fa4ec7ae87785057300a815686c61179008bc80c76a5cac22ddfd0f01efe7616` and
+`7201f8e8edeff58ed490614ccf5022c9c515a1b0ea5edbf5e6fd10e52e4ce015`.
+The configuration bytes sum to `0be6`, equal to the big-endian checksum at
+`2e..2f`. Timekeeping, interrupts and the separate mode-bit EEPROM remain open.
+
+**First hot loop.** On the 15th backward branch a counter reaches the threshold
+`0f` at N `183b0c`. The real path leaves `f5818` for `f5730`, then
+`b6b80 → b68a0 → b5730`. The last routine saves guest GPRs in local slots 0–7.
+EAX is `d69f`, EDX is `05430000`, EBX is `685100b4` and EFLAGS is `83`,
+consistent with the BIOS instructions and the 15 observed input bytes.
+At `b6910`, CMS calls `d8d30` with r40 = 4, r41 = 100 and r42 = 15.
+This is a candidate translation-builder entry. At the first checkpoint both
+models stop at `d8d98`, after 15,251 bundles with trace SHA-256
+`c8dcf37ee2ed340a47957b3266661e1d1ea6c8355e5c4f76e73d0df00277446d`.
+
+**Model assumptions.** The Sony profile is experimental. It models alignment
+and segment checks only for the observed real-mode accesses. It assumes a flat
+guest physical mapping, empty translation caches and no asynchronous devices.
+It gives synchronization atoms functional effects only, models invalidation
+of empty slots, and treats undefined flag bits deterministically. The mapping
+of special state, ephemeral upper register bits and cache operations remains
+inferred. The models share these assumptions. Agreement catches implementation
+drift and enables repeatable tests, but cannot validate those assumptions against
+silicon. The generic `tm5-test` machine still rejects the Sony-specific forms.

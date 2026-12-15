@@ -170,6 +170,45 @@ class TestTM5(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("VAIO_CMS_EVIDENCE"), "requires local Sony evidence")
 class TestSonyBoot(unittest.TestCase):
+    def test_reset_interpreter(self):
+        from tm5_sony import CONFIG, image, run
+        events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])))
+        self.assertEqual(events[0], "seed 0011ae10 00109b20 5030 5030")
+        self.assertEqual(result["pairs"], 1002)
+        self.assertEqual(result["path"],
+                         "c8dcf37ee2ed340a47957b3266661e1d1ea6c8355e5c4f76e73d0df00277446d")
+        self.assertEqual((result["stop"], result["pc"]), ("unknown-alu", 0xD8D98))
+        self.assertEqual((result["bundles"], result["commits"]), (15251, 5598))
+        fetched = []
+        ports = []
+        for line in events[1:]:
+            if not line.startswith("fetch"):
+                ports.append(line)
+                continue
+            _, pc, addr, size, value = line.split()
+            for i, b in enumerate(int(value, 16).to_bytes(int(size), "little")):
+                fetched.append((int(addr, 16) + i, b))
+        prefix = bytes.fromhex("FA 0F20C0 6625D1FFFA7F 0F22C0 6633C0 0F22D8 E9DEFB")
+        loop = bytes.fromhex("0C80 E670 86E0 E471 02D8 86E0 FEC0 3CAD 76EE")
+        self.assertEqual(fetched,
+                         list(enumerate(bytes.fromhex("EA6A5500F0"), 0xFFFFFFF0)) +
+                         list(enumerate(prefix, 0xF556A)) +
+                         list(enumerate(bytes.fromhex("66C1E210 BB6851 E9ABE4"), 0xF515E)) +
+                         list(enumerate(bytes.fromhex("660FCB B81000 33DB"), 0xF3613)) +
+                         list(enumerate(loop, 0xF361B)) * 15)
+        expected = []
+        for i in range(15):
+            expected += [f"out 0008f5d0 0070 {0x90+i:02x}",
+                         f"in 0008ea60 0071 {0x10+i:02x} {CONFIG[i]:02x}"]
+        self.assertEqual(ports, expected)
+        self.assertEqual(sum(CONFIG[:30]), int.from_bytes(CONFIG[30:], "big"))
+        self.assertEqual(result["cs"], 0xF000)
+        self.assertEqual(result["saved"][:4],
+                         [0xD69F, 0, 0x05430000, 0x68510000 | (sum(CONFIG[:15]) & 255)])
+        self.assertEqual(result["eflags"], 0x83)
+        self.assertEqual(result["regs"]["8"], 0x361B)
+        self.assertEqual(result["regs"]["11"], 0xF0000)
+
     def test_compressor(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
         for msg in (b"", b"abc", bytes(range(55))):

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Run the recovered TM5800 instruction-store install and x86 reset interpreter.
+
+Two explicit entry points. The reset-state seed between them is a discontinuity.
+The emulators execute captured native words for every guest instruction.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import struct
+
+from cms_frontend import baseline, check
+from tm5 import CMOS, GUEST, IO, IRAM, LINK, LOCAL, RAM, Stop
+from tm5_boot import Board
+
+# Stable configuration window only. The RTC time differs between the captures.
+CONFIG = bytes.fromhex("00edf00503800200fc0100004634d64734d68798c0c0ff9fff01000000a40be6")
+
+
+def image(directory):
+    return baseline(directory) + (directory / "transmeta-system-rom-20261213.bin").read_bytes()
+
+
+def install(board, trace=None):
+    c = board.cpu(0x11ADD0, {}, trace=trace, sony=True)
+    c.run((0x11AE10,))
+    pairs = sorted((i, v) for (k, i), v in c.csrs.items() if k == IRAM)
+    check([i for i, _ in pairs] == list(range(1002)), "IRAM ranges")
+    data = b"".join(struct.pack("<Q", v) for _, v in pairs)
+    check(data == c.mem.read(RAM, 0x1757E0, 0x1F50), "IRAM contents")
+    check(not c.pending, "IRAM pending stores")
+    return c
+
+
+def reset_interpreter(board, bios, installer, trace=None):
+    """Inputs from b36f8, b3d68..b3f78, plus reset and empty-cache assumptions."""
+    csrs = {(0x460, 0): 2, (0x460, 17): 0xF000, (0x460, 25): 0xFFFF,
+            (0x460, 33): 1, (0x460, 59): 0,
+            (LOCAL + 5, 0x80): 0x17F6C4, (LOCAL + 5, 0x81): 13,
+            (LOCAL + 5, 0xAE): 0, (LOCAL + 5, 0x23): 0x60000010,
+            (LOCAL + 5, 0x24): 0, (LOCAL + 6, 2): 0, (0x5E0, 0): 0,
+            (0x460, 35): 0, (0x4B0, 0): 0, (LOCAL + 5, 0xAD): 0,
+            (LOCAL + 5, 0x1D): 0x1CC360, (LOCAL + 5, 0x63): 0x10000,
+            (0x5E0, 55): 0x1078, (0x460, 36): 0, (LOCAL + 5, 0x64): 0,
+            (LOCAL + 5, 0x65): 0, (LOCAL + 5, 0x1E): 0x1078, (LOCAL + 5, 0x26): 0,
+            (LOCAL + 5, 0x28): 0, (LOCAL + 5, 0x3A): 0, (LOCAL + 5, 0x99): 0,
+            (LOCAL + 5, 0xDE): 1, (LOCAL + 5, 0xDF): 1,
+            (LOCAL + 5, 0xE0): 1, (LOCAL + 5, 0xE1): 1, (0x460, 8): 0x0A}
+    csrs.update((key, v) for key, v in installer.csrs.items() if key[0] == IRAM)
+    csrs.update({(CMOS, i): v for i, v in enumerate(CONFIG, 0x10)})
+    c = board.cpu(0x109B20, {1: 0, 2: 0x543, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
+                             8: 0xFFF0, 9: 0, 10: 0, 11: 0xFFFF0000, 12: 0,
+                             13: 0, 14: 0, 15: 0, 17: 0, 22: 1, 23: 0},
+                  csrs=csrs, trace=trace, sony=True)
+    c.mem.map(GUEST, 0xFFF80000, bios)
+    c.mem.map(GUEST, 0xE0000, bios[-0x20000:])
+    c.mem.map(RAM, 0x2229F8, bytes(4))
+    c.mem.map(RAM, 0x1CA360, bytes(0x2000))
+    c.mem.map(RAM, 0x222958, bytes(4))
+    c.mem.map(RAM, 0x222104, bytes(0x40))
+    c.mem.map(RAM, 0x222208, bytes(4))
+    c.mem.map(RAM, 0x221DA0 + 0x328, bytes.fromhex("ffffffff00"))
+    c.mem.map(RAM, 0x24BE24, struct.pack("<I", 0x80000))
+    c.mem.map(RAM, 0x4000, bytes(0x4000))
+    c.mem.map(RAM, 0x10000, bytes(0x10000))
+    c.mem.map(RAM, 0x222A28, bytes(4))
+    c.mem.map(RAM, 0x20A65C, bytes(4))
+    c.mem.map(RAM, 0x222A98, bytes(0x20000))
+    c.mem.map(RAM, 0x243DE0, bytes(0x24BE24 - 0x243DE0))
+    c.mem.map(RAM, 0x24E240, bytes(65536))
+    return c
+
+
+def run(flash, trace=None):
+    board = Board(flash[:0x180000])
+    path = hashlib.sha256()
+    events = []
+
+    def record(line):
+        if trace:
+            trace(line)
+        e = json.loads(line)
+        if "stop" in e:
+            return
+        path.update(struct.pack("<2I", e["pc"], e["next"]))
+        path.update(struct.pack(f"<{len(e['raw'])}I", *e["raw"]))
+        for (key, index), value in e["csr"]:
+            if key == IO:
+                events.append(f'out {e["pc"]:08x} {index:04x} {value:02x}')
+        for space, address, value in e["reads"]:
+            if space == "cmos":
+                events.append(f'in {e["pc"]:08x} 0071 {address:02x} {value:02x}')
+            if space == GUEST:
+                atom = e["raw"][-1]
+                width = 1 << ((atom & 3) - 1)
+                if atom >> 20 & 0x1FF == 0x58:
+                    original = c.regs[(atom >> 2) & 63]
+                    width -= 4 - (original & 3)
+                else:
+                    width = min(width, 4 - (address & 3))
+                events.append(f'fetch {e["pc"]:08x} {address:08x} {width} {value:08x}')
+
+    installed = install(board, record)
+    events.append(f"seed {installed.pc:08x} 00109b20 {installed.steps} {installed.commits}")
+    c = reset_interpreter(board, flash[0x180000:], installed, record)
+    try:
+        c.run(budget=50000 - installed.steps)
+    except Stop as exc:
+        reason = exc.reason
+    else:
+        raise AssertionError("expected an explicit exit")
+    flags = c.flags
+    bits = 0 if flags is None else (16 | int(flags.z) | (int(flags.s) << 1)
+                                    | (int(flags.c) << 2) | (int(flags.o) << 3))
+    result = dict(stop=reason, pc=c.pc, bundles=installed.steps + c.steps,
+                  commits=installed.commits + c.commits, pending=len(c.pending),
+                  flags=bits, link=c.csrs.get(LINK), regs={str(r): v for r, v in c.regs.items()},
+                  path=path.hexdigest(), pairs=1002, seeded=True, cs=c.csrs[0x460, 17],
+                  eflags=c.csrs[0x460, 0], cr0=c.csrs[LOCAL + 5, 0x23],
+                  ram=c.mem.read(RAM, 0x2537B1, 1).hex(),
+                  saved=[c.csrs[LOCAL + 5, i] for i in range(8)])
+    return events, result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--trace", action="store_true")
+    args = parser.parse_args()
+    lines, result = run(image(args.directory), print if args.trace else None)
+    print(*lines, sep="\n")
+    print(json.dumps(result, sort_keys=True))
