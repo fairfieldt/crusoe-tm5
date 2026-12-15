@@ -831,12 +831,15 @@ programs the PIT, walks a Super I/O table, handles a profiling check,
 checksums the top of the BIOS and enters the Phoenix E segment after POST `28`.
 It then services the BIOS DRAM probe, moves the CMS reservation,
 re-enters N `11add0`, executes the SMBus retries in generated native
-code, and resumes again with the BIOS memory-probe bounds.
+code, and resumes again with the BIOS memory-probe bounds. It decompresses
+the Phoenix modules, enumerates PCI functions, sends the ISA PnP key,
+reads the PCI VGA ROM and probes the two CRTC ports.
 The harness provides startup entry points and working RAM. Full
 hardware reset and Phoenix POST under the native CPU remain open.
 
 ```sh
-python3 -B dross/vaio/tm5_sony.py "$VAIO_CMS_EVIDENCE"
+python3 -B dross/vaio/tm5_sony.py "$VAIO_CMS_EVIDENCE" \
+    --vga-rom "$(dirname "$qemu")/../pc-bios/vgabios-stdvga.bin"
 python3 -B dross/vaio/tm5-qemu/compare.py "$qemu" --evidence "$VAIO_CMS_EVIDENCE"
 ```
 
@@ -2106,6 +2109,55 @@ The low profile uses 145,337,348 bundles and 71,908,510 commits,
 path SHA-256
 `fc7602728f18d5a376796cb28d8e4ee97f87ea2f2bd9d8408bcde158b216f6a9`.
 
+### ISA PnP, PCI ROM sizing and VGA discovery
+
+G `52bcc..52be4` writes two zeroes and a 32-byte ISA Plug and Play
+initiation key to port `0279`. Each successive byte shifts right and
+inserts old bits 0 XOR 1 in bit 7, starting at `6a`. The generated
+loop N `ee99d0..ee9a00` rotates AL right with `0a9`, rotates bytes
+within a 32-bit temporary with `0ab`, replaces its low byte with
+`139`, copies it with `13b`, shifts the low byte with `09141307`,
+rotates back and XORs with `11c`. The shift has to preserve the
+other lanes of r16. Zero extension corrupts the end of the key.
+The regression tests reconstruct the key independently and check
+two complete initiations. G `50c0b..50c31` tries READ_DATA ports
+`020b` and `020f`. There are 64 reads of FF at each port on this
+empty ISA PnP bus. G `7aaa2`, `7aa8e` and `7ab1d` probe serial,
+parallel and floppy controllers. G `72b89` reads IDE status `50`
+and `00` at `01f7` and `0177` with the test disk on primary master.
+
+G `fc332` uses a byte multiply. N `96db0..96e10` supplies two
+operands through bank-5 scratch slots `68/69`, uses wide atom
+`868`, and tests AH to set CF and OF. The result replaces AX.
+N `974f8..97590` divides DX:AX by a word and leaves the high
+halves of EAX and EDX unchanged. G `56c55` uses generated atom
+`0da1ff01` to load DI with `8000`. Only this encoding is modeled.
+
+G `55044` probes `c8000..df800` at 2 KiB intervals, and G `5206a`
+tests `c0000`. These unassigned option ROM addresses read zero
+before shadowing. Phoenix assigns the QEMU VGA BARs `fd000008`
+(16 MiB) and `fc100000` (4 KiB). Sizing the ROM BAR at offset
+`30` returns `ffff0001`. With PCI command bit 1 set and ROM BAR
+`fea00001`, G `52377` sees the word `aa55` at `fea00000`. The
+PCIR structure at +`987c` reports PCI vendor/device `1234:1111`.
+The 9,856 reads at N `105920` account for all `4d` sectors.
+The differential test compares all 39,424 bytes to the pinned
+QEMU option ROM, whose hash is in section 9.
+
+After POST `c6 c5 48 4a`, G `5280d` writes CRTC index `0f` and
+data `55`. Reading back the data gives `ff` at `03d5` and `55`
+at `03b5`, consistent with the initial monochrome I/O setting.
+
+Both profiles agree between backends through the next INT 10h
+(G `52777`, N `8ee90`). High profile 211,317,170 bundles,
+108,409,597 commits and path SHA-256
+`d4c48689d04b6f1d6bb927c1aa62f567f7f15bfce96a01cb7a21e1f852ee3ef9`.
+Low profile 211,316,403 bundles, 108,408,830 commits and path SHA-256
+`ba4482b4d9c1ed6f252f5db475d43d02a64bb236d4efbe9544f72bfc2cf12733`.
+G `70420` runs a fifth time after the four verified module returns.
+The four-call assertion ends at G `17e4f` to exclude later users of
+the same decompressor.
+
 ### Configuration evidence required for reset
 
 The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)
@@ -2191,7 +2243,7 @@ Only the x86 machine currently reaches the later devices.
 | QEMU executable | CPU and firmware path | Evidence |
 |---|---|---|
 | `qemu-system-i386` | Upstream x86 TCG, 512 KiB Phoenix system ROM, PC devices with VAIO configuration | POST, SMI, VGA ROM, BIOS disk service, guest code in two distinct sectors |
-| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, shadow RAM, EC, RTC, x87 initialization, POST 49 and PCI enumeration. See section 8 |
+| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, shadow RAM, EC, RTC, x87 initialization, PCI enumeration, VGA ROM discovery and POST 4A. See section 8 |
 
 No handoff joins these executions. Feeding upstream x86 instructions to
 TCG skips the processor's private CMS translation step. Booting this way

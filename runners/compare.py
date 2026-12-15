@@ -164,15 +164,21 @@ def run(qemu, scratch, evidence):
         from tm5_sony import NATIVE_CONFIG, image, native_config, run as sony
         raw = image(evidence)
         binary.write_bytes(raw)
-        from boot_sony import VGABIOS_SHA256
+        from boot_sony import VGABIOS_SHA256, disk
         bios_dir = qemu.resolve().parents[1] / "pc-bios"
-        if hashlib.sha256((bios_dir / "vgabios-stdvga.bin").read_bytes()).hexdigest() != VGABIOS_SHA256:
+        vga_rom = (bios_dir / "vgabios-stdvga.bin").read_bytes()
+        if hashlib.sha256(vga_rom).hexdigest() != VGABIOS_SHA256:
             raise AssertionError("VGA option ROM")
+        drive = Path(scratch) / "test.raw"
+        with drive.open("wb") as output:
+            output.write(disk(True))
+            output.truncate(32 << 20)
         sony_cmd = [qemu, "-M", "vaio-c1msx", "-accel", "tcg", "-nodefaults",
-                    "-nographic", "-L", str(bios_dir), "-bios", str(binary)]
+                    "-nographic", "-L", str(bios_dir), "-bios", str(binary),
+                    "-drive", f"file={drive},format=raw,if=ide,index=0,snapshot=on"]
         for profile in ("", "40190188:001d0000:02180b5e:002d0d6b:12345678:9abcdef0"):
             config = native_config(profile) if profile else NATIVE_CONFIG
-            events, expected = sony(raw, config=config)
+            events, expected = sony(raw, config=config, vga_rom=vga_rom)
             # Transmeta-observe hardware record, CPUID 80860001h and 80860002h.
             # Both initial profiles converge before CMS rebuilds the table.
             tm = struct.pack("<8I", 0x543, 0x01040100, 867, 0x4e, 0, 0x04030009, 197, 0)
@@ -282,18 +288,44 @@ def run(qemu, scratch, evidence):
                           "pci-write 000a4ad0 80006010 08",
                           "pci-read 000a48e8 80008000 522910b9",
                           "pci-write 000a4ad0 80008020 01", "pci-write 000a4ad0 80008021 14",
-                          "out 0008f5d0 0060 ec", "in 0008ea60 0060 fe"):
+                          "out 0008f5d0 0060 ec", "in 0008ea60 0060 fe",
+                          "out 0008f720 0279 6a", "in 0008ecb0 020b ff", "in 0008ecb0 020f ff",
+                          "in 0008ecb0 03f8 ff", "in 0008ecb0 0378 ff", "in 0008ecb0 03f4 ff",
+                          "in 0008ecb0 01f7 50", "in 0008ecb0 0177 00",
+                          "fetch 000f5f20 000c8000 2 00000000", "fetch 000f5f20 000c0000 2 00000000",
+                          "pci-read 000a48e8 80008020 fffffff1", "pci-read 000a48e8 80006030 ffff0001",
+                          "fetch 000f5f20 fea00000 2 0000aa55", "fetch 000f61e0 fea0987c 4 52494350",
+                          "fetch 000f61e0 fea09880 4 11111234", "fetch 00105920 fea00000 4 e94daa55",
+                          "fetch 00105920 fea099fc 4 00000000",
+                          *("out 0008f720 0080 " + code for code in ("c6", "c5", "48", "4a")),
+                          "in 0008ecb0 03d5 ff", "in 0008ecb0 03b5 55"):
                 previous = events.index(event, previous + 1)
-            if (events.count("fetch 0010b5b0 00070420 1 0000001e") != 4 or
-                    events.count("fetch 0010b5b0 0001397c 1 000000c3") != 4):
+            key = bytearray(2)
+            value = 0x6A
+            for _ in range(32):
+                key.append(value)
+                value = value >> 1 | (((value ^ (value >> 1)) & 1) << 7)
+            stream = bytes(int(e.split()[3], 16) for e in events if e.startswith("out 0008f720 0279 "))
+            if not stream.startswith(key + b"\x02\x02" + key):
+                raise AssertionError("ISA Plug and Play initiation key")
+            copied = b"".join(int(e.split()[4], 16).to_bytes(4, "little")
+                              for e in events if e.startswith("fetch 00105920 fea0"))
+            if copied != vga_rom:
+                raise AssertionError("VGA ROM readback")
+            # Later option-ROM initialization uses the decompressor again.
+            # Scope these exact counts and byte copies to the boot modules.
+            boot = events[:events.index("fetch 0010b5b0 00017e4f 1 000000b0")]
+            if (boot.count("fetch 0010b5b0 00070420 1 0000001e") != 4 or
+                    boot.count("fetch 0010b5b0 0001397c 1 000000c3") != 4):
                 raise AssertionError("Phoenix decompressor calls")
-            decomp = bytes(int(e.split()[4], 16) for e in events
+            decomp = bytes(int(e.split()[4], 16) for e in boot
                            if e.startswith("guest-store 00103040 ") and
                            0x70420 <= int(e.split()[2], 16) < 0x70850)
             if decomp != raw[0x1ffbc0:0x1ffff0]:
                 raise AssertionError("Phoenix decompressor relocation")
-            copy = b"".join(int(e.split()[4], 16).to_bytes(4, "little") for e in events
+            copy = b"".join(int(e.split()[4], 16).to_bytes(4, "little") for e in boot
                             if e.startswith("guest-store 00101bb0 "))
+            del boot
             if copy != raw[0x1f2c30:0x1f87c0]:
                 raise AssertionError("REP MOVSD did not copy Phoenix boot block")
             early = events[:events.index("out 0008f5d0 0064 a7")]

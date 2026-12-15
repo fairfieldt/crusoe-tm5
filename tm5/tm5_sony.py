@@ -54,7 +54,7 @@ def pci_reset(bios):
     initial = {pmu + i: 0 for i in (
         *range(0x40, 0x50), *range(0x51, 0x55), 0x63, 0x66, 0x67,
         *range(0x6B, 0x74), *range(0x75, 0x7A), 0x7B, 0x7F, 0x80, 0x81,
-        0x84, 0xB1, 0xB3, 0xB4, 0xB7, 0xB8, 0xBB, 0xBF, 0xC0, 0xD1,
+        0x84, 0x99, 0xB1, 0xB3, 0xB4, 0xB7, 0xB8, 0xBB, 0xBF, 0xC0, 0xD1,
         0xE0, 0xE1, 0xE2, 0xE3, 0xF0)}
     # Configuration headers matching the i386 fixture. CMS supplies host
     # bridge functions 0..2 itself. External IDSELs without a responder
@@ -591,7 +591,8 @@ def clear_guest(c, path, events):
     c.run((0x105D40,), budget=6)
 
 
-def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, config=NATIVE_CONFIG):
+def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, config=NATIVE_CONFIG,
+        vga_rom=None):
     board = Board(flash[:0x180000])
     path = hashlib.sha256()
     events = []
@@ -662,6 +663,9 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
     installed = install(board, record)
     c = reset_interpreter(board, flash[0x180000:], installed, record,
                           selector=selector, config=config)
+    if vga_rom is not None:
+        check(len(vga_rom) <= 65536 and vga_rom[:2] == b"\x55\xaa", "invalid VGA ROM")
+        c.mem.map(GUEST, 0xFEA00000, vga_rom.ljust(65536, b"\0"))
     stubs = fill_return_stubs(c, record)
     classes, pages = setup_allocator(c, record, page_count=page_count)
     opt = setup_optimizer(c, record)
@@ -675,7 +679,7 @@ def run(flash, trace=None, *, until=(), selector=0, page_count=POOL_PAGES, confi
     commits += clock.commits
     events.append(f"seed {clock.pc:08x} {c.pc:08x} {steps} {commits}")
     try:
-        limit = 180000000 - steps
+        limit = 240000000 - steps
         # 1c0070 is also an address in other overlays. Enter via the
         # specific call site, after the BIOS asks to empty both banks.
         c.run(end=(*until, 0xA57A8), budget=limit)
@@ -765,7 +769,9 @@ if __name__ == "__main__":
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--native-config", type=native_config, default=NATIVE_CONFIG,
                         help="native 045c:047c:049c[:04bc[:043c:041c]] dwords, eight hex digits per word")
+    parser.add_argument("--vga-rom", type=Path, help="QEMU vgabios-stdvga.bin")
     args = parser.parse_args()
-    lines, result = run(image(args.directory), print if args.trace else None, config=args.native_config)
+    lines, result = run(image(args.directory), print if args.trace else None, config=args.native_config,
+                        vga_rom=args.vga_rom.read_bytes() if args.vga_rom else None)
     print(*lines, sep="\n")
     print(json.dumps(result, sort_keys=True))

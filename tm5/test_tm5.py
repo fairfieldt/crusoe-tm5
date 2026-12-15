@@ -497,6 +497,33 @@ class TestTM5(unittest.TestCase):
         c.execute(decode(alu(0x0E106300)))
         self.assertEqual(c.regs[1], 0x123403FC)
 
+    def test_generated_isapnp_loop(self):
+        from tm5 import POOL_BASE
+        # G 52bd9..52be4. The CMS rotates the byte into bits 24..31 of
+        # r16 before shifting the low byte. The other lanes must survive.
+        raw = [(0x0A900001, 0x57204101), (0x0AB4C008, 0x54B00000),
+               (0x1394C000, 0x54B00000), (0x13B41300, 0x54B00000),
+               (0x09141307, 0x54B00000), (0x0AB01018, 0x54B00000),
+               (0xAB016A2E, 0x71C00041)]
+        c = CPU(Memory(), POOL_BASE, {0: 0x8000006A, 1: 32}, {(0x460, 0): 0x46}, sony=True)
+        key = 0x6A
+        for i in range(32):
+            c.pc = POOL_BASE
+            for pair in raw:
+                c.execute(decode(pair))
+            key = (key >> 1) | (((key ^ (key >> 1)) & 1) << 7)
+            self.assertEqual(c.regs[0] & 255, key)
+            self.assertEqual(c.regs[1], 31 - i)
+            self.assertEqual(c.pc, 0xB5170 if i != 31 else POOL_BASE + 56)
+
+    def test_generated_constants(self):
+        from tm5 import POOL_BASE
+        c = CPU(Memory(), POOL_BASE, {3: 0x1234D680, 7: 0x11223344}, {(0x460, 0): 0x42}, sony=True)
+        c.execute(decode((128, 0x5860C300)))
+        self.assertEqual(c.regs[3], 0x1234D700)
+        c.execute(decode(alu(NOP, 0x0DA1FF01)))
+        self.assertEqual(c.regs[7], 0x11228000)
+
     def test_cmos_arithmetic(self):
         from tm5 import POOL_BASE
         for base in (0x7F, 0xFF, 0x80, 0):
@@ -620,6 +647,30 @@ class TestTM5(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("VAIO_CMS_EVIDENCE"), "requires local Sony evidence")
 class TestSonyBoot(unittest.TestCase):
+    def test_mul8_div16(self):
+        from tm5 import LOCAL
+        board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
+        for lo, factor in ((0, 0), (15, 17), (16, 16), (240, 4), (255, 255)):
+            c = board.cpu(0x96DB0, {0: 0xABCD1200 | lo, 40: factor}, sony=True,
+                          csrs={LINK: 0x71000, (0x460, 0): 0x246})
+            c.run((0x71000,), budget=32)
+            self.assertEqual(c.regs[0], 0xABCD0000 | lo * factor)
+            self.assertEqual(c.csrs[0x460, 0], 0x246 | (0x801 if lo * factor > 255 else 0))
+            self.assertEqual((c.csrs[LOCAL + 5, 0x68], c.csrs[LOCAL + 5, 0x69]), (0, 0))
+        for hi, lo, divisor in ((0, 0, 1), (0, 65535, 256), (1, 0x5678, 0x300),
+                                (0xAB00, 0xCDEF, 0xE000), (0, 1, 0), (5, 4, 5)):
+            c = board.cpu(0x974F8, {0: 0x12340000 | lo, 2: 0x56780000 | hi, 40: 0xABCD0000 | divisor},
+                          sony=True, csrs={LINK: 0x71000, (0x460, 0): 0x246})
+            if hi >= divisor:
+                with self.assertRaisesRegex(Stop, "guest-check|divide-range"):
+                    c.run((0x71000,), budget=32)
+                quotient, rem = lo, hi
+            else:
+                c.run((0x71000,), budget=32)
+                quotient, rem = divmod(hi << 16 | lo, divisor)
+            self.assertEqual((c.regs[0], c.regs[2]), (0x12340000 | quotient, 0x56780000 | rem))
+            self.assertEqual(c.csrs[0x460, 0], 0x246)
+
     def test_div32(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
         for hi, lo, divisor in ((0, 0, 1), (0, 255, 17), (0, 65535, 256),
