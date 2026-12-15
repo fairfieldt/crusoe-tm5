@@ -14,7 +14,7 @@ from pathlib import Path
 import struct
 
 from cms_frontend import baseline, check
-from tm5 import CMOS, CODE, CPU, GUEST, IO, IRAM, LINK, LOCAL, RAM, Stop
+from tm5 import CMOS, CODE, CPU, GUEST, IO, IRAM, LINK, LOCAL, PUBLISHED, RAM, Stop
 from tm5_boot import Board
 
 # Stable configuration window only. The RTC time differs between the captures.
@@ -36,11 +36,18 @@ def install(board, trace=None):
     return c
 
 
-def reset_interpreter(board, bios, installer, trace=None):
+def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     """Inputs from b36f8, b3d68..b3f78, plus reset and empty-cache assumptions."""
-    csrs = {(0x740, 0x7F8): 0, (0x460, 0): 2, (0x460, 17): 0xF000, (0x460, 25): 0xFFFF,
+    csrs = {(0x740, 0x7F8): selector, (0x460, 0): 2, (0x460, 17): 0xF000, (0x460, 25): 0xFFFF,
             (0x460, 33): 1, (0x460, 59): 0,
             (LOCAL + 4, 0x49): 0, (LOCAL + 5, 0xE4): 0, (LOCAL + 4, 0x39): 0,
+            (LOCAL + 5, 0x5F): 0x27C000,
+            (LOCAL + 5, 0x60): 112 << 20,
+            (LOCAL + 5, 0x62): 0x284000,
+            (0x4E0, 62): 0,  # One tick per interpreter bundle from seeded reset.
+            (LOCAL + 4, 0x6F): 0,
+            (LOCAL + 4, 0x70): 0,
+            (LOCAL + 4, 0x4C): 0,
             (LOCAL + 4, 0x24): 0,  # B49E0 clears the translation-list anchor.
             (LOCAL + 4, 0x31): 0xB52B0 >> 3,  # B8F50, B8F90, B8FB0.
             (LOCAL + 5, 0x80): 0x17F6C4, (LOCAL + 5, 0x81): 13,
@@ -62,6 +69,7 @@ def reset_interpreter(board, bios, installer, trace=None):
     c.mem.map(GUEST, 0xFFF80000, bios)
     c.mem.map(GUEST, 0xE0000, bios[-0x20000:])
     c.mem.map(RAM, 0, bytes(0x80))
+    c.mem.map(RAM, 0xFFC, bytes(4))  # F13E0 when the list at 256418 is empty.
     c.mem.map(RAM, 0x2229F8, bytes(4))
     c.mem.map(RAM, 0x1CA360, bytes(0x2000))
     c.mem.map(RAM, 0x1AA830, bytes(0x1B0D70 - 0x1AA830))
@@ -75,6 +83,7 @@ def reset_interpreter(board, bios, installer, trace=None):
     c.mem.map(RAM, 0x24BE24, struct.pack("<I", 0x80000))
     c.mem.map(RAM, 0x24BE28, bytes(26 * 4))
     c.mem.map(RAM, 0x4000, bytes(0x4000))
+    c.mem.map(RAM, 0x8000, bytes(0x8000))
     c.mem.map(RAM, 0x10000, bytes(0x10000))
     c.mem.map(RAM, 0x222A28, bytes(4))
     c.mem.map(RAM, 0x222A58, bytes(4))
@@ -99,7 +108,22 @@ def reset_interpreter(board, bios, installer, trace=None):
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
-    c.mem.map(RAM, 0x24c210, bytes(0x2000))
+    c.mem.map(RAM, 0x222938, bytes(0x4))
+    c.mem.map(RAM, 0x222a48, bytes(0x4))
+    c.mem.map(RAM, 0x24bebc, bytes(0x2c))
+    c.mem.map(RAM, 0x2229c8, bytes(0x4))
+    c.mem.map(RAM, 0x24C210, bytes(0x2000))
+    # B3C10..B3C30 installs this 32 KiB page lookup table before ED300.
+    data, off = c.mem.locate(RAM, 0x25633C, 4)
+    struct.pack_into("<I", data, off, 0x8000)
+    # Page pointer and flag tables. B3BD0/B3BF8 use four bytes per 4 KiB.
+    # 112 MiB visible on the VAIO, with fixture addresses for the two arrays.
+    c.mem.map(RAM, 0x25626C, struct.pack("<I", 0x260000))
+    c.mem.map(RAM, 0x260000, bytes(0x1C000))
+    page_flags = bytearray(0x7000)
+    page_flags[0xF3] = 8  # CCDAC..CCDB8 requires bit 3 for this ROM page.
+    c.mem.map(RAM, 0x27C000, page_flags)
+    c.mem.map(RAM, 0x284000, bytes(0x1C000))
     return c
 
 
@@ -147,7 +171,7 @@ def setup_optimizer(c, trace=None, *, copy_policy=0):
     return opt
 
 
-def run(flash, trace=None, *, until=()):
+def run(flash, trace=None, *, until=(), selector=0):
     board = Board(flash[:0x180000])
     path = hashlib.sha256()
     events = []
@@ -160,7 +184,11 @@ def run(flash, trace=None, *, until=()):
             return
         path.update(struct.pack("<2I", e["pc"], e["next"]))
         path.update(struct.pack(f"<{len(e['raw'])}I", *e["raw"]))
+        if 0x300000 <= e["pc"] < 0x304000:
+            events.append(f'native {e["pc"]:08x} {e["next"]:08x}')
         for (key, index), value in e["csr"]:
+            if key == PUBLISHED and index & 31 == 0:
+                events.append(f'publish {e["pc"]:08x} {index:08x}')
             if key == IO:
                 events.append(f'out {e["pc"]:08x} {index:04x} {value:02x}')
         for space, address, value in e["reads"]:
@@ -177,7 +205,7 @@ def run(flash, trace=None, *, until=()):
                 events.append(f'fetch {e["pc"]:08x} {address:08x} {width} {value:08x}')
 
     installed = install(board, record)
-    c = reset_interpreter(board, flash[0x180000:], installed, record)
+    c = reset_interpreter(board, flash[0x180000:], installed, record, selector=selector)
     stubs = fill_return_stubs(c, record)
     classes, pages = setup_allocator(c, record)
     opt = setup_optimizer(c, record)
@@ -205,6 +233,10 @@ def run(flash, trace=None, *, until=()):
                   pool=(c.mem.read(RAM, 0x25641C, 80) + c.mem.read(RAM, 0x303000, 52)
                         + c.mem.read(RAM, 0x303FF0, 16)).hex(),
                   ir=c.mem.read(RAM, 0x2101C0, 6 * 76).hex(),
+                  compiled=b"".join(struct.pack("<Q", c.csrs.get((PUBLISHED, i), 0))
+                                    for i in range(0x302000, 0x302020, 8)).hex(),
+                  page=c.mem.read(RAM, 0x2603CC, 4).hex(),
+                  cache=c.mem.read(RAM, 0x161A0, 32).hex(),
                   saved_flags=c.csrs.get((LOCAL + 5, 0x21)),
                   records=(c.mem.read(RAM, 0x1BD078, 36) + c.mem.read(RAM, 0x1BD348, 296)).hex(),
                   saved=[c.csrs[LOCAL + 5, i] for i in range(8)])

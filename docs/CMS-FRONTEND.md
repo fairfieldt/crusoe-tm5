@@ -816,14 +816,16 @@ the Sony chipset, store replay on asynchronous faults, floating point, migration
 or native debugger support. A bootable Sony board requires independent evidence
 for the remaining opaque operations and devices.
 
-## 8. Sony firmware and native x86 interpreter
+## 8. Sony firmware, native x86 interpreter and generated code
 
 **Verified scope.** [tm5_sony.py](tm5_sony.py) and
 `qemu-system-tm5 -M vaio-c1msx` execute the recovered native interpreter. Neither backend
 decodes x86 opcodes in host code. The real CMS reads the captured BIOS bytes,
 selects handlers and executes native atoms, including atoms it constructs at
-runtime. This demonstrates the interpreter and some profiling. It does not yet
-demonstrate execution of an optimized translation, a hardware reset or POST.
+runtime. The CMS profiles the Phoenix checksum loop, translates its first
+two instructions, publishes three native bundles, finds them again and runs
+them. The harness provides startup entry points and working RAM. Full
+hardware reset and Phoenix POST under the native CPU remain open.
 
 ```sh
 python3 -B dross/vaio/tm5_sony.py "$VAIO_CMS_EVIDENCE"
@@ -839,7 +841,10 @@ checks every reported BIOS read and port transaction, the SHA-256 over little-en
 `pc, next_pc, raw words` for every successful bundle, the live register file,
 saved guest registers and flags, one profile byte, the first block and two
 instruction records, the size classes, the first allocated object and page
-trailer, six intermediate records, counts and termination reason.
+trailer, six intermediate records, emitted native code, a page pointer, a
+two-way lookup row, counts and termination reason. A `publish` line names
+the native issuer and line address. Each `native` line gives the current
+and next PC of a bundle in a published heap page.
 Use `--trace` on the first command for complete native JSON lines. Each `fetch`
 record has native PC, guest physical address, byte count and little-endian value.
 An unsupported operation returns status 2 from QEMU. The differential test requires
@@ -867,18 +872,20 @@ the same controlled stop in both models.
    Its caller at `b3c40` supplies the link. Use stack top `1cc360`, clear
    r25..r31 as placeholders for preserved registers and set flags to 2.
 4. `seed 000b3c48 000ed900 52847 31211` enters the page loader with
-   r25 = `256318`, r26 = `300000`, r27 = `256324`, r29 = 1. Supply
-   a single zeroed page at `300000..301000` and its two bounds at
+   r25 = `256318`, r26 = `300000`, r27 = `256324`, r29 = 4. Supply
+   four zeroed pages at `300000..304000` and their two bounds at
    `256320` and `256324`. This placement and count are **model inputs**.
    The real physical range depends on the preceding RAM setup. The call
-   at `ed910` links the page into the list at `2563cc` through `ed1e0`.
-5. `seed 000ed940 00129e28 52863 31227` enters the actual optimizer
+   at `ed910` links the pages into the list at `2563cc` through `ed1e0`.
+   The head is `303000`, followed by `302000`, `301000` and `300000`.
+   A single page exhausted the list on the code allocation.
+5. `seed 000ed940 00129e28 52938 31302` enters the actual optimizer
    initializer called by `b3d20` with r40 = 1. Its `129660` and
    `129dd0` calls build tables and save both `1a89e0..1a91a0` and
    `1a91a0..1a9900` to contiguous backups starting at `1a9900`.
    It sets local 4[89] to `1cca00`, 4[9c] to `1dca00` and bit 16 of
    4[8b], later consumed at `12a090`. These outputs survive the seed.
-6. `seed 000b3d30 00109b20 105881 79972` starts a fresh
+6. `seed 000b3d30 00109b20 105956 80047` starts a fresh
    interpreter context with the installed code. This **does not execute**
    the intervening CMS initialization. The model supplies real-mode x86 reset
    state, empty translation tables, no pending events, selected special and
@@ -915,9 +922,9 @@ The configuration bytes sum to `0be6`, equal to the big-endian checksum at
 EAX is `d69f`, EDX is `05430000`, EBX is `685100b4` and EFLAGS is `83`,
 consistent with the BIOS instructions and the 15 observed input bytes.
 At `b6910`, CMS calls `d8d30` with r40 = 4, r41 = 100 and r42 = 15.
-The first interpreter checkpoint at `d8d98` follows 116,102 cumulative bundles
+The first interpreter checkpoint at `d8d98` follows 116,177 cumulative bundles
 with trace SHA-256
-`ac76edc1ba1a211298265ecd9d619ef595c5bf48ff7674366c0509af80b025e3`.
+`0652ef57cab8124fa4d2fd9d0aeaf36280971cfea7632d54624ecb4d9e75a0f0`.
 
 **Model assumptions.** The Sony profile is experimental. It models alignment
 and segment checks only for the observed real-mode accesses. It assumes a flat
@@ -966,8 +973,8 @@ reads the opcode again. N `d9668` fetches the immediate.
 
 The 36-byte record at `1bd078` begins with pointers to both instructions
 and holds `361b`, `f361b` at +0c, +10. Its +20 word is 2. At N `d87a0`
-the cumulative trace is 123,393 bundles, 87,831 commits, no pending stores,
-SHA-256 `ed184941d226e2acd4ca7152feb2fdacbbad85511c29986df92f4c082aa59f2c`.
+the cumulative trace is 123,468 bundles, 87,906 commits, no pending stores,
+SHA-256 `6ec18ab05d71122bde9d9c854c4c92762f584dee0bd2cb7e0ff0ece9c7c5e209`.
 The optimization decoder has **not** issued another port write. Its output
 is a pair of linked instruction descriptions, not yet executable code.
 
@@ -1003,7 +1010,7 @@ uncharacterized.
 
 N `f2120` requests 48 bytes. N `ed030` selects class 2 (52 bytes) and
 N `f1f30` constructs a list of 78 cells. After the first allocation,
-`300ff0` holds the next free cell `300034`. The final four bytes are
+`303ff0` holds the next free cell `303034`. The final four bytes are
 `4d 00 02 01`, consistent with 77 free cells, class 2 and a status byte.
 The allocated object contains guest IP `361b` at +04, linear address
 `f361b` at +08 and next IP `361f` at +24. Local 4[24] starts at zero
@@ -1033,8 +1040,8 @@ and limit at `182188`, spanning `2101c0..2199c0` (512 entries).
 
 The final allocated entry precedes the earlier five in list order.
 N `14d620` changes the insertion point before the call to `14e7c0`.
-The checkpoint has 125,989 bundles, 90,427 commits and trace SHA-256
-`e70db11fd431021b5424b6e57994c483826c1e9a6fd9c42f8dcac5cd276cebaf`.
+The checkpoint has 126,064 bundles, 90,502 commits and trace SHA-256
+`58eb6d9c2ff57c7f3362213a761c08636ce784a56024795da7fde7bad66bd45d`.
 These are intermediate records. The handlers have yet to run generated
 code or produce any additional RTC transactions at this checkpoint.
 
@@ -1044,6 +1051,91 @@ faulting guest IP, immediate port and two possible code references. Before
 reusing the record builder, establish how the scheduler consumes those
 fields, including its exception and restart obligations. The allocation
 contract is separable from that ISA-specific work.
+
+### The first translation executes
+
+**Observed in both emulators.** After the interpreter's fifteenth loop,
+the recovered normal CMS processes the records above, runs the scheduler
+around N `1281d0 → 1437b0` and emits the following little-endian words.
+N `303000+14` points to `302000`. Neither the native backend nor the board
+contains this block as input. Both receive it through native stores.
+
+| Native PC | Words | Effect in the trace |
+|---|---|---|
+| `302000` | `0000361d 18323f00 101a3f70 83b00600` | Set r8 to the guest IP of OUT and r40 to port 70 |
+| `302010` | `83011e88 73d00080` | OR AL with 80, update x86 flags and call N `8f440` with link `302018` |
+| `302018` | `81016a2e 74b00000` | Transfer to exit N `b5170`, then N `b5360` with r41 = 24 hex |
+
+The call target word `83011e88` also occurs at N `17bf80`, `17c6fc`,
+`17ce78` and `17d5f4`. The helper performs the real byte OUT at N
+`8f5d0`. This selects CMOS index `1f` with value `9f` on port `70`.
+Local `530` returns to the translator's last bundle. N `b5380` reads
+special register 59, clears it and calls `b1750`. That routine recovers
+the block at `303000` using the address of the branch at `302018`.
+N `b53a0` adds `24` to this block pointer. N `b53b0` reads the guest
+resume IP `361f` from there. The next guest byte fetched is `86` at
+`f361f`. The input helper reads CMOS byte `47` from index `1f`.
+The BIOS accumulates BL = `fb`, consistent with `b4 + 47`. The next
+backward branch finds and executes the same translation again.
+
+**Evidence for the lookup structures.**
+
+* N `b3c10..b3c30` writes `8000` to `25633c`. The model seeds this
+  value and the 32 KiB zeroed array cleared by `ed948..ed950`. The
+  lookup at `d2f30` uses `base + ((native_pc >> 1) & 7ffc)`, compares
+  page numbers, and calls `e74b0` on a miss. The metadata at `302fec`
+  starts with the size 4 in eight-byte units followed by the three-byte
+  pointer `303000 >> 2`. The helper at `b1848` reverses this packing.
+* N `cccd0` reads a guest-page pointer from `[25626c] + 4 × page`.
+  The fixture places this array at `260000`, a second page array at
+  `284000` and a byte flag array at `27c000`, sized for the observed
+  112 MiB visible RAM. N `f12a8` creates a 64-byte cell at `301000` for
+  page `f3`. The pointer at `2603cc` then refers to this cell. A
+  member of the cell points back to `303000`. N `ccdb8` requires bit
+  3 of the page flags. The ROM-page fixture supplies this bit. Other
+  bits remain unknown. Bit 5 invokes the invalidation path at `ce728`.
+* N `b6a78` calls local `c60`. It reads a bucket from
+  `222a98 + 4 × (((IP >> 12) + linear) & 7fff)`. A match requires
+  the guest IP, linear address, limit and context values to agree.
+  This returns r61 = `303000`. N `b6a90` reads the code pointer and
+  branches to local `b80`, then local `c40` jumps to `302000`.
+* On the next iteration local `ac0` selects between two slots,
+  `161b0` and `161a0`, using a low counter bit and two IP comparisons.
+  Local `b30..b60` stores four words `302000 f361b 1 ffff` and
+  records IP `361b` in a paired array at `5868`. The same code also
+  updates the tag and pointer special registers. The model uses a
+  deterministic counter, one tick per interpreter bundle, and keys tag
+  writes by the IP in special register 35. Physical replacement policy,
+  alias handling and timing remain unknown.
+
+**Inferences and test limits.** LSU `024` at `e8410/e8420` touches each
+32-byte half of an aligned 64-byte range after a fence. The functional
+model copies committed bytes to instruction storage there, refuses
+unpublished fetches and rejects changes to already published lines.
+No hardware cache-line size is assumed. The direct branches with bit 24
+set record their own PC in register 59, consistent with the CMS string
+`%from` and the exit lookup. This detail matters even when the link
+register is unused. The local entry at `c40` uses the indirect variant.
+Local 4[4c] is clear as at `b6194`. The two scratch values 4[6f,70]
+are modeled as zero for the optional match at `14d7f0`. The tag test
+at `ce5c0` models the initial miss only.
+
+ALU1 `740ec08f` at N `e8670` takes input `7f8`. The backing mechanism
+remains unknown. This differs from the native space 6 LSU reads below.
+Both selector fixtures reach local `b70` after the first generated
+execution. The default reaches 133,838 bundles, 97,756 commits,
+SHA-256 `3367a05255621e1b59550baf1ad8eb6ded4b60622f736c8bbb36ee69c61a4ba2`.
+The alternate takes six extra committed bundles with identical generated
+code and port sequence. See `test_first_translation` for both results.
+
+**RISC-V implication.** The native publication and lookup functions
+consume metadata about page ownership, the PC at each guest-visible
+exit, register state, and the code pointer. A different decoder must
+specify these fields even if it bypasses the x86 flag machinery. A
+minimal RV32 emitter should first give its generated block a known
+native exit and explicit guest PC, and check that the metadata maps the
+exit PC back to its owner. The observed x86 segment limit and context
+checks are specific to this dispatch path.
 
 ### Configuration evidence required for reset
 

@@ -152,6 +152,77 @@ class TestTM5(unittest.TestCase):
                 self.assertFalse(c.pending)
                 self.assertEqual(c.mem.read(RAM, 0, 12), bytes(12))
 
+    def test_scheduler_atoms(self):
+        def sony(*words, regs=None):
+            c = cpu(*words, regs=regs or {0: 0, 1: 0x1234FFFF, 2: 0xAABB8000})
+            c.sony = True
+            c.csrs[0x460, 0] = 2
+            return c
+
+        for cmp, select in ((0x136, 0x1A0), (0x172, 0x1A8)):
+            c = sony(alu(ri(cmp, 62, 1, -1)), alu(rr(select, 3, 1, 2) & ~1))
+            c.run((16,))
+            self.assertEqual(c.regs[3], 65535)
+        for value, expected in ((0xFFFF, 0x46), (0, 0x13), (0x7FFF, 0x887)):
+            c = sony(alu(ri(0x136, 62, 1, -1)), regs={1: value})
+            c.step()
+            self.assertEqual(c.csrs[0x460, 0], expected)
+        for value in (7, 8, 9, MASK):
+            c = sony(alu(ri(0x173, 62, 1, 8)), alu(NOP, ri(0x1FB, 2, 1, 8)),
+                     regs={1: value})
+            c.run((16,))
+            self.assertEqual(c.regs[2], value if value == MASK else min(value, 8))
+        for off in range(-16, 16):
+            atom = rr(8 + ((off & 31) >> 2), 3, 1, 2) & ~3 | (off & 3)
+            c = sony(alu(atom), regs={1: 23, 2: 16})
+            c.step()
+            self.assertEqual(c.regs[3], 39 + off)
+        c = sony(alu(NOP, 0x740EC08F), regs={59: 0, 35: 0x7F8})
+        with self.assertRaisesRegex(Stop, "selector"):
+            c.step()
+        c.csrs[0x740, 0x7F8] = 1
+        c.step()
+        self.assertEqual(c.regs[59], 1)
+        c = sony((NOP, 0xA0000000 | rr(0x54, 28, 1, 0)), regs={0: 1, 1: 0x11223344})
+        c.mem.locate(RAM, 0, 4)[0][0] = 0xAA
+        c.step()
+        self.assertEqual(c.mem.read(RAM, 0, 4), bytes.fromhex("aa443322"))
+        for op, lower in ((0x033, 15), (0x03B, 16)):
+            c = sony(alu(ri(op, 31, 0, 15)), regs={0: lower - 1})
+            with self.assertRaisesRegex(Stop, "guest-limit"):
+                c.step()
+            c.regs[0] = lower
+            c.step()
+
+    def test_code_publication(self):
+        from tm5 import PUBLISHED
+        address = 0x302000
+        publish = (NOP, 0xA0000000 | rr(0x024, 12, 0, 1))
+        c = cpu(publish, regs={0: 0x1234001F, 1: address})
+        c.sony = True
+        c.csrs[0x460, 0] = 0x8D7
+        branch = 0x83000000 | (0x8F440 >> 3)
+        raw = struct.pack("<2I", branch, 0x73D00080).ljust(32, b"\0")
+        c.mem.map(RAM, address, raw)
+        c.pc = address
+        with self.assertRaisesRegex(Stop, "uninstalled-code"):
+            c.step()
+        c.pc, c.regs[1] = 0, address + 8
+        with self.assertRaisesRegex(Stop, "code-line"):
+            c.step()
+        c.regs[1] = address
+        c.step()
+        self.assertEqual(c.csrs[PUBLISHED, address], int.from_bytes(raw[:8], "little"))
+        c.pc = address
+        c.step()
+        self.assertEqual((c.pc, c.regs[0]), (0x8F440, 0x1234009F))
+        self.assertEqual(c.csrs[0x460, 0], 0x86)
+        self.assertEqual((c.csrs[LINK], c.csrs[0x460, 59]), (address + 8, address))
+        c.mem.locate(RAM, address, 32)[0][0] ^= 1
+        c.pc = 0
+        with self.assertRaisesRegex(Stop, "code-rewrite"):
+            c.step()
+
     def test_bounds_and_traces(self):
         hashes = []
         for _ in range(2):
@@ -177,14 +248,14 @@ class TestSonyBoot(unittest.TestCase):
             "seed 0011ae10 001164e0 5030 5030",
             "seed 001167e0 000ed300 17999 17999",
             "seed 000b3c48 000ed900 52847 31211",
-            "seed 000ed940 00129e28 52863 31227",
-            "seed 000b3d30 00109b20 105881 79972",
+            "seed 000ed940 00129e28 52938 31302",
+            "seed 000b3d30 00109b20 105956 80047",
         ])
         self.assertEqual(result["pairs"], 1002)
         self.assertEqual(result["path"],
-                         "ac76edc1ba1a211298265ecd9d619ef595c5bf48ff7674366c0509af80b025e3")
+                         "0652ef57cab8124fa4d2fd9d0aeaf36280971cfea7632d54624ecb4d9e75a0f0")
         self.assertEqual((result["stop"], result["pc"]), ("boundary", 0xD8D98))
-        self.assertEqual((result["bundles"], result["commits"]), (116102, 80540))
+        self.assertEqual((result["bundles"], result["commits"]), (116177, 80615))
         fetched = []
         ports = []
         for line in events[5:]:
@@ -219,8 +290,8 @@ class TestSonyBoot(unittest.TestCase):
         from tm5_sony import image, run
         events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xD87A0,))
         self.assertEqual(result["path"],
-                         "ed184941d226e2acd4ca7152feb2fdacbbad85511c29986df92f4c082aa59f2c")
-        self.assertEqual((result["bundles"], result["commits"]), (123393, 87831))
+                         "6ec18ab05d71122bde9d9c854c4c92762f584dee0bd2cb7e0ff0ece9c7c5e209")
+        self.assertEqual((result["bundles"], result["commits"]), (123468, 87906))
         self.assertEqual((result["pending"], result["saved_flags"]), (0, 0x83))
         self.assertEqual(events[-6:], [
             "fetch 000bcb08 000f361b 1 0000000c",
@@ -251,11 +322,12 @@ class TestSonyBoot(unittest.TestCase):
         board = Board(flash[:0x180000])
         c = reset_interpreter(board, flash[0x180000:], install(board))
         classes, pages = setup_allocator(c)
-        self.assertEqual((classes.steps, pages.steps), (34848, 16))
+        self.assertEqual((classes.steps, pages.steps), (34848, 91))
         expected = {4080 // size: size for size in range(36, 2048, 8)}
         expected[1] = 2048
         self.assertEqual(len(expected), 40)
-        for addr, value in ((0x256E28, 40), (0x2563D8, 1), (0x2563DC, 0x300000)):
+        for addr, value in ((0x256E28, 40), (0x2563D8, 4), (0x2563DC, 0x303000),
+                            (0x303FF8, 0x302000), (0x302FF8, 0x301000), (0x301FF8, 0x300000)):
             self.assertEqual(c.mem.read(RAM, addr, 4), struct.pack("<I", value))
         for i, (cells, size) in enumerate(expected.items()):
             self.assertEqual(c.mem.read(RAM, 0x25641C + i * 2, 2), struct.pack("<H", size))
@@ -284,15 +356,15 @@ class TestSonyBoot(unittest.TestCase):
     def test_lowering(self):
         from tm5_sony import image, run
         events, r = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xC9600,))
-        self.assertEqual((r["pc"], r["bundles"], r["commits"]), (0xC9600, 125989, 90427))
+        self.assertEqual((r["pc"], r["bundles"], r["commits"]), (0xC9600, 126064, 90502))
         self.assertEqual(r["path"],
-                         "e70db11fd431021b5424b6e57994c483826c1e9a6fd9c42f8dcac5cd276cebaf")
+                         "58eb6d9c2ff57c7f3362213a761c08636ce784a56024795da7fde7bad66bd45d")
         self.assertEqual(sum(line.startswith("out ") for line in events), 15)
         pool = bytes.fromhex(r["pool"])
         self.assertEqual(struct.unpack_from("<4I", pool, 80), (0, 0x361B, 0xF361B, 1))
         self.assertEqual(struct.unpack_from("<I", pool, 80 + 36), (0x361F,))
         self.assertEqual(struct.unpack_from("<IIIHBB", pool, len(pool) - 16),
-                         (0x300034, 0x300000, 0x300000, 77, 2, 1))
+                         (0x303034, 0x303000, 0x303000, 77, 2, 1))
         ir = bytes.fromhex(r["ir"])
         self.assertEqual(ir[::76], bytes.fromhex("84 0a 08 20 20 31"))
         for i, addr in enumerate((0x21020C, 0x210258, 0x2102A4, 0x2102F0, 0, 0x2101C0)):
@@ -300,6 +372,30 @@ class TestSonyBoot(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<I", ir, 20), (0xFFFFFF80,))
         self.assertEqual(struct.unpack_from("<I", ir, 76 + 20), (0x361D,))
         self.assertEqual(struct.unpack_from("<I", ir, 152 + 20), (0x70,))
+
+    def test_first_translation(self):
+        from tm5_sony import CONFIG, image, run
+        raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        for selector, path in enumerate((
+                "3367a05255621e1b59550baf1ad8eb6ded4b60622f736c8bbb36ee69c61a4ba2",
+                "0649317d61741c8b139528ae4751473480335a67ba8f31c1a4994b838e5ab875")):
+            events, r = run(raw, until=(0x1C0B70,), selector=selector)
+            self.assertEqual((r["stop"], r["pc"]), ("boundary", 0x1C0B70))
+            self.assertEqual((r["bundles"], r["commits"], r["path"]),
+                             (133838 + selector * 6, 97756 + selector * 6, path))
+            self.assertEqual(events[-21:-14], [
+                "publish 000e8410 00302000", "publish 000e8420 00302020",
+                "native 00302000 00302010", "native 00302010 0008f440",
+                "out 0008f5d0 0070 9f", "native 00302018 000b5170",
+                "fetch 0010b5b0 000f361f 1 00000086",
+            ])
+            self.assertIn("in 0008ea60 0071 1f 47", events[-14:])
+            self.assertEqual(r["regs"]["3"], 0x68510000 | (sum(CONFIG[:16]) & 255))
+            self.assertEqual(r["compiled"], "1d360000003f3218703f1a100006b083"
+                                           "881e01838000d0732e6a01810000b074")
+            self.assertEqual(struct.unpack("<I", bytes.fromhex(r["page"])), (0x301000,))
+            self.assertEqual(struct.unpack_from("<4I", bytes.fromhex(r["cache"])),
+                             (0x302000, 0xF361B, 1, 0xFFFF))
 
     def test_compressor(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
