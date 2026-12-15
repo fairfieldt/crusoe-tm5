@@ -15,10 +15,9 @@ and two Sony configurations. The captured CMS interprets and recompiles Phoenix,
 which unpacks four modules and begins executing the decompressed code. All
 four SHA-256s match the independent upstream i386 run. QEMU also runs
 the recovered CMS through Phoenix's SMI setup, VGA mode changes, the
-keyboard interrupt, POST 60 RAM test and IDE identification. Section 8 separates these observations
-from the earlier differential checkpoints.
-**The native TM5 run seeds startup state and
-has not cold-booted or executed a disk sector.** See section 8.
+keyboard interrupt, POST 60 RAM test, IDE identification and LongRun transition.
+**The native TM5 run seeds startup state. Cold boot remains open.** Section 8
+separates the continuous run, the disk replay and the differential checkpoints.
 
 **The separate upstream i386 machine boots a disk through the captured Phoenix
 BIOS.** Two test sectors and a deliberately damaged control exercise real
@@ -769,7 +768,8 @@ adds `tm5-softmmu`, a QOM CPU and a `tm5-test` machine. Upstream is
 The [build script](tm5-qemu/build.sh) checks the archive before extraction.
 It builds `qemu-system-tm5` and `qemu-system-i386`, runs
 [the differential suite](tm5-qemu/compare.py), and, with the evidence directory
-set, runs [both Phoenix boot tests](tm5-qemu/boot_sony.py).
+set, runs the [upstream x86](tm5-qemu/boot_sony.py) and
+[native TM5](tm5-qemu/boot_tm5.py) Phoenix boot tests.
 The release sources, build and temporary fixtures stay under `target/vaio-tm5-qemu`.
 
 ```sh
@@ -2357,6 +2357,81 @@ The replay is diagnostic only. For the cross-engine comparison,
 `compare.py` stops both engines at 295 million bundles after POST 60,
 before QEMU's live IDE path diverges from the standalone model.
 
+### LongRun transition and OEM table read
+
+After POST BA, G `ef6a1` reads MSR `80868003`. The path through N
+`a6b40 → a6b90 → ae0f0 → aacf0 → aa820 → 124b08 → 123c10` reaches
+the LongRun request. At N `123df0` the requested index at `256310`
+goes from 16 to 2, matching `20a630`. N `124bf0` waits for the
+request at `24e210` to clear.
+
+**Inferred timer model.** For this exact pending request, N `124be0`
+reenables events (`5e0[55]` changes from `f81` to `1f81`) with
+`5e0[48] = 6f` and `560[56] = 0`. The device makes the timer negative,
+sets bit `400` in `4e0[49]`, saves the next PC and flags and vectors via
+IRAM+38. This timing and the event source are hypotheses. The response
+is actual CMS code. N `175818 → 11aa70` tests the pending mask, N
+`11ac10` checks the sign and N `11ac28` calls `1197b0`. N `11b980`
+switches stacks via `20e8e4` and enters `118030`. N `117940` runs
+the routines at `1c1968/1c1970/1c19b0` and writes configuration
+`04bc = 002cc16b` and `047c = 00bda03c/00bda000`.
+
+N `117be8..117cf0` adjusts timestamp accounting. N `11ba10..11bab0`
+saves and restores two ten-byte FP registers. Atoms `3b0/320/3d0`
+convert a signed 64-bit input to extended precision, multiply by the
+ratio at N `2225a0` and convert back with nearest-even rounding. The
+QEMU implementation uses SoftFloat. CMS clears its own request and
+acknowledges the timer at N `118908..118910`. N `11aca8` resumes
+`124bf0` only after the event state has cleared.
+
+G `ef6b2` writes MSR `80868000` with EDX `80868003`, EAX `1bcc20`.
+While events are masked, N `aa528/aa550` change the low three bits
+of `560[54]`. N `ab608` reads 128 dwords from native space 17 at
+`fffffe00` into N `1bc724`. This is the bank 0 footer at F `7fe00`,
+magic `a9876543`. After the page checks at N `ade18/ade80`, N
+`abce0` copies 512 dwords from `ffffe200` to G `1bcc20`. The bytes
+match F `7e200`, starting with `OEM `. G `ef6ba` reads MSR
+`80868004`. The x86 reset alias continues to show Phoenix.
+
+### Phoenix prompt and boot sectors on TM5
+
+The generated pair `0233d400 4233d601` checks r20=0 and r22=1.
+On failure, the model rolls back to the last committed output and
+dispatches event 15 via N `11a8a0`. This event number is inferred.
+The boot path also uses 32-bit BSF/BSR at N `984e0/98530` and
+split odd-address REP MOVSW at `179868/179870`. G `f591b` latches
+PIT channel 2 and G `f5921` reads port 42. The mode 3 counter uses
+the bundle count and the current MHz field at N `222230`. This is
+an approximation for the speaker delay. Short generated REP STOSB
+and MOVSB use QEMU VGA at G `a04b0` and the ROM page at G `c7420`.
+
+The machine property `send-f1=on` supplies a key press through QEMU's
+i8042 when CMS fetches the instruction at G `eea83`. IRQ1 and the
+read of scan code `3b` at N `8ea60` trigger release. A continuous
+warm run reached this point at POST B7 and stopped at N `a48e8`
+on PMU offset A8, after 1,438,819,046 bundles and 254,045,860 commits.
+Path SHA-256 was
+`95828064e5dca09e07a23b5df04e07f00c591e1c80bee232a8bd6fd9089610fe`.
+The machine now stores the accessed PMU bytes at `00:11.0` offsets
+`5a/a8/a9` and M1533 bytes at `00:07.0` offsets `6e/6f`.
+At G `f571b`, the GDT at `f573c` supplies the real-mode-sized
+data descriptor `000093000000ffff` at selector 10h.
+
+**Bus master IDE.** The model routes PCI DMA to the first 640 KiB
+of committed x86 RAM. The native TM5 address space is separate.
+QEMU's IDE engine reads the guest PRD at `9b360` via port `1404`.
+The first entry is `00007c00 80000200`, the next transfer uses
+`00007e00 80000200`. Each ATA command C8 transfers one sector and
+raises IRQ14. The narrow model accepts aligned dwords in this window.
+It has no general high-memory DMA support.
+
+A development replay from bundle 1,464,295,176 with reinitialized
+peripherals printed `VAIO INT13 PASS`. The reproducible test starts
+from the six startup seeds, checks the CMS interpreter and generated
+code, compares all 256 DMA dwords against the disk and verifies the
+guest fetches at G `7c00`, `7c1d` (INT 13h), `7c27` and the
+appropriate branch. See section 9 for the two disk variants.
+
 ### Configuration evidence required for reset
 
 The [TM5800 System Design Guide, §6.4, p. 89](https://datasheets.chipdb.org/Transmeta/Crusoe/TM5800/TM5800_SysDesGuide_7-17-02.pdf#page=89)
@@ -2438,17 +2513,17 @@ observations do not establish its reset value.
 The [patch](tm5-qemu/0001-native-tm5.patch) registers `vaio-c1msx` on two
 system targets. The executable selects the CPU. The machines share the
 captured CMOS configuration, BIOS reset bytes and visible memory boundary.
-Only the x86 machine currently completes the disk test.
+The two disk tests use the same generated sectors.
 
 | QEMU executable | CPU and firmware path | Evidence |
 |---|---|---|
 | `qemu-system-i386` | Upstream x86 TCG, 512 KiB Phoenix system ROM, PC devices with VAIO configuration | POST, SMI, VGA ROM, BIOS disk service, guest code in two distinct sectors |
-| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, SMI handling, VGA mode 111h, IRQ1, RAM test and IDE identification. See section 8 |
+| `qemu-system-tm5` | TM5 TCG, 2 MiB combined ROM, recovered CMS interpreter and optimizer | Seeded reset vector through four decompressed Phoenix modules, SMI, VGA, IRQ1, RAM, IDE and LongRun. See section 8 for disk evidence |
 
 No handoff joins these executions. Feeding upstream x86 instructions to
 TCG skips the processor's private CMS translation step. Booting this way
 answers whether the system firmware, memory map and peripheral models can
-cooperate. Run the same disk test on the TM5 path before claiming CMS boot.
+cooperate. The TM5 executable has its own native translation and execution trace.
 
 ### Reproduction
 
@@ -2458,6 +2533,9 @@ the two disk tests without a rebuild, use
 ```sh
 python3 -B dross/vaio/tm5-qemu/boot_sony.py \
     target/vaio-tm5-qemu/qemu-11.1.0/build/qemu-system-i386 \
+    --evidence "$VAIO_CMS_EVIDENCE"
+python3 -B dross/vaio/tm5-qemu/boot_tm5.py \
+    target/vaio-tm5-qemu/qemu-11.1.0/build/qemu-system-tm5 \
     --evidence "$VAIO_CMS_EVIDENCE"
 ```
 
@@ -2472,7 +2550,7 @@ and the two CMOS captures in section 8. The 32 MiB raw disks are generated
 in the build tree, attached in snapshot mode and removed at exit. Neither
 the laptop's disk nor any Windows installation is part of this test.
 
-**Observed trace.** The harness waits for Phoenix's keyboard loop at
+**Upstream x86 trace.** The harness waits for Phoenix's keyboard loop at
 G `eea83` and sends an ordinary F1 through the QEMU monitor. POST reports
 configuration warnings, including CMOS, floppy and IDE resource errors.
 This is an assisted boot. The harness never sets PC, patches guest RAM,

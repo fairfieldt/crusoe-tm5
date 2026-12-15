@@ -174,7 +174,7 @@ def run(qemu, scratch, evidence):
             output.write(disk(True))
             output.truncate(32 << 20)
         # Compare both models immediately after Phoenix POST 60. Further
-        # device tests use QEMU's real IDE/PIC path and boot_sony.py.
+        # device tests use QEMU's real IDE/PIC path and boot_tm5.py.
         budget = 295_000_000
         sony_cmd = [qemu, "-M", f"vaio-c1msx,bundle-limit={budget}", "-accel", "tcg", "-nodefaults",
                     "-nographic", "-L", str(bios_dir), "-bios", str(binary),
