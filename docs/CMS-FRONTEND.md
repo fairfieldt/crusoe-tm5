@@ -1110,8 +1110,10 @@ backward branch finds and executes the same translation again.
 
 **Inferences and test limits.** LSU `024` at `e8410/e8420` touches each
 32-byte half of an aligned 64-byte range after a fence. The functional
-model copies committed bytes to instruction storage there, refuses
-unpublished fetches and rejects changes to already published lines.
+model copies committed bytes to instruction storage there and refuses
+unpublished fetches. Republishing a modified line replaces its executable
+copy. QEMU updates only the native instruction MemoryRegion and invalidates
+cached translations when committed bytes change.
 No hardware cache-line size is assumed. The direct branches with bit 24
 set record their own PC in register 59, consistent with the CMS string
 `%from` and the exit lookup. This detail matters even when the link
@@ -1136,6 +1138,47 @@ minimal RV32 emitter should first give its generated block a known
 native exit and explicit guest PC, and check that the metadata maps the
 exit PC back to its owner. The observed x86 segment limit and context
 checks are specific to this dispatch path.
+
+### Second generated translation and early PCI transactions
+
+**Observed under the same seeds.** The first translation runs 15 times.
+Phoenix ends its CMOS sum with a second translation for G `f361f`,
+`XCHG AL, AH` followed by `IN AL,71h`. This reuses a line at N
+`302020` that was published with the first translation. N `302020`
+sets r8 to `3621`, N `302030` branches to `8e858` with the byte
+exchange and port number in the bundle, and N `302040` exits at
+`b5170`. CMOS inputs are offsets `10..2d` followed by `2f`.
+The low sum is `e6`, matching the byte read back. Phoenix takes
+the success branch at G `f3635` to `f364d` and continues through
+`f5168` and `f6e66` to PCI setup. The test pins the 40 generated
+bytes, both dispatch counts, all CMOS reads and the PCI transactions.
+
+**Inferred PCI mechanism.** N `a26b0..a26c0` maintains the CF8 selector
+at `2220a0`, masked with `80fffffc`. For type 0 cycles, native local
+space 6 index `13` contains `a0` for reads or `b0` for writes, ORed
+with a byte-enable nibble. Index `0b` holds a one-hot device select
+above bit 10 with function and aligned offset below. For example,
+`10000080` means device 17, function 0, offset `80`. Index `1b` at
+N `a48e8` reads and at N `a4ad0` writes enabled data lanes. Unknown
+devices, offsets, selectors and transaction types stop before any
+device effect. The observed synchronization at N `a4840` orders
+this operation with speculative stack stores still pending.
+
+The M7101 PMU fixture starts registers `80,d1,e0..e3` at zero. The
+firmware writes `80=00 e1=80 e0=00 e3=80 e2=40 d1=06`. The resulting
+bases `8000` and `8040` and byte `d1` agree with the later XP
+captures at PCI record offset `c68`. Offset `80` is `76` at XP.
+The captures establish runtime values only. See
+`test_second_translation_and_pmu_setup` for the 165,358-bundle
+checkpoint before N `109c10` and its independent trace digest.
+
+The next guest instruction uses the CS override prefix. N `109c10`
+sets a dispatch address with ALU1 class `5f8`. Branch `00400000`
+at `109c40` reaches N `10aed0` while preserving the link. In the
+observed case dynamic atom `1c002100` with descriptor `04304000`
+checks a byte at the r33 offset against the CS limit in special
+register 25 before the paired guest load. Other segments, faults,
+privilege checks and paging require separate evidence.
 
 ### Configuration evidence required for reset
 

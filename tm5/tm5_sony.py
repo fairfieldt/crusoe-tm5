@@ -14,7 +14,7 @@ from pathlib import Path
 import struct
 
 from cms_frontend import baseline, check
-from tm5 import CMOS, CODE, CPU, GUEST, IO, IRAM, LINK, LOCAL, PUBLISHED, RAM, Stop
+from tm5 import CMOS, CODE, CPU, GUEST, IO, IRAM, LINK, LOCAL, PCI, PUBLISHED, RAM, Stop
 from tm5_boot import Board
 
 # Stable configuration window only. The RTC time differs between the captures.
@@ -62,6 +62,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
             (LOCAL + 5, 0xE0): 1, (LOCAL + 5, 0xE1): 1, (0x460, 8): 0x0A}
     csrs.update((key, v) for key, v in installer.csrs.items() if key[0] == IRAM)
     csrs.update({(CMOS, i): v for i, v in enumerate(CONFIG, 0x10)})
+    csrs.update({(PCI, 0x80008800 + i): 0 for i in (0x80, 0xD1, 0xE0, 0xE1, 0xE2, 0xE3)})
     c = board.cpu(0x109B20, {1: 0, 2: 0x543, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
                              8: 0xFFF0, 9: 0, 10: 0, 11: 0xFFFF0000, 12: 0,
                              13: 0, 14: 0, 15: 0, 17: 0, 22: 1, 23: 0},
@@ -108,6 +109,7 @@ def reset_interpreter(board, bios, installer, trace=None, *, selector=0):
     c.mem.map(RAM, 0x24E240, bytes(0x8000))
     c.mem.map(RAM, 0x25630C, bytes(0x257224 - 0x25630C))
     c.mem.map(RAM, 0x257BA8, bytes(4))
+    c.mem.map(RAM, 0x2220a0, bytes(0x4))
     c.mem.map(RAM, 0x222938, bytes(0x4))
     c.mem.map(RAM, 0x222a48, bytes(0x4))
     c.mem.map(RAM, 0x24bebc, bytes(0x2c))
@@ -191,7 +193,11 @@ def run(flash, trace=None, *, until=(), selector=0):
                 events.append(f'publish {e["pc"]:08x} {index:08x}')
             if key == IO:
                 events.append(f'out {e["pc"]:08x} {index:04x} {value:02x}')
+            if key == PCI:
+                events.append(f'pci-write {e["pc"]:08x} {index:08x} {value:02x}')
         for space, address, value in e["reads"]:
+            if space == "pci":
+                events.append(f'pci-read {e["pc"]:08x} {address:08x} {value:08x}')
             if space == "cmos":
                 events.append(f'in {e["pc"]:08x} 0071 {address:02x} {value:02x}')
             if space == GUEST:
@@ -235,6 +241,8 @@ def run(flash, trace=None, *, until=(), selector=0):
                   ir=c.mem.read(RAM, 0x2101C0, 6 * 76).hex(),
                   compiled=b"".join(struct.pack("<Q", c.csrs.get((PUBLISHED, i), 0))
                                     for i in range(0x302000, 0x302020, 8)).hex(),
+                  compiled2=b"".join(struct.pack("<Q", c.csrs.get((PUBLISHED, i), 0))
+                                     for i in range(0x302020, 0x302048, 8)).hex(),
                   page=c.mem.read(RAM, 0x2603CC, 4).hex(),
                   cache=c.mem.read(RAM, 0x161A0, 32).hex(),
                   saved_flags=c.csrs.get((LOCAL + 5, 0x21)),

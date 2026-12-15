@@ -220,8 +220,12 @@ class TestTM5(unittest.TestCase):
         self.assertEqual((c.csrs[LINK], c.csrs[0x460, 59]), (address + 8, address))
         c.mem.locate(RAM, address, 32)[0][0] ^= 1
         c.pc = 0
-        with self.assertRaisesRegex(Stop, "code-rewrite"):
-            c.step()
+        self.assertEqual(c.csrs[PUBLISHED, address], int.from_bytes(raw[:8], "little"))
+        c.step()
+        self.assertEqual(c.csrs[PUBLISHED, address], int.from_bytes(raw[:8], "little") ^ 1)
+        c.pc = address
+        c.step()
+        self.assertEqual(c.pc, 0x8F448)
 
     def test_bounds_and_traces(self):
         hashes = []
@@ -396,6 +400,34 @@ class TestSonyBoot(unittest.TestCase):
             self.assertEqual(struct.unpack("<I", bytes.fromhex(r["page"])), (0x301000,))
             self.assertEqual(struct.unpack_from("<4I", bytes.fromhex(r["cache"])),
                              (0x302000, 0xF361B, 1, 0xFFFF))
+
+    def test_second_translation_and_pmu_setup(self):
+        from tm5_sony import CONFIG, image, run
+        raw = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        events, r = run(raw, until=(0x109C10,))
+        self.assertEqual((r["stop"], r["pc"], r["bundles"], r["commits"]),
+                         ("boundary", 0x109C10, 165358, 112360))
+        self.assertEqual(r["path"], "3918dcfe571e892990736192e99e06a91a376d74a364b7ba755fd6b3e654f7ff")
+        self.assertEqual(r["compiled2"], "21360000003f3218000080450006b083"
+                                        "0b1d0183713f1a900800a00a0006b0032e6a01810000b074")
+        self.assertEqual(events.count("native 00302000 00302010"), 15)
+        self.assertEqual(events.count("native 00302020 00302030"), 1)
+        self.assertEqual([e for e in events if e.startswith("in ")],
+                         [f"in 0008ea60 0071 {i:02x} {CONFIG[i - 16]:02x}"
+                          for i in (*range(16, 46), 47)])
+        self.assertEqual(sum(CONFIG[:30]) & 255, CONFIG[31])
+        self.assertLess(events.index("fetch 0010b5b0 000f3635 1 00000074"),
+                        events.index("fetch 0010b5b0 000f364d 1 00000066"))
+        self.assertEqual([e for e in events if e.startswith("pci-")], [
+            "pci-read 000a48e8 80008880 00000000",
+            "pci-write 000a4ad0 80008880 00",
+            "pci-write 000a4ad0 800088e1 80",
+            "pci-write 000a4ad0 800088e0 00",
+            "pci-write 000a4ad0 800088e3 80",
+            "pci-write 000a4ad0 800088e2 40",
+            "pci-read 000a48e8 800088d0 00000000",
+            "pci-write 000a4ad0 800088d1 06",
+        ])
 
     def test_compressor(self):
         board = Board(baseline(Path(os.environ["VAIO_CMS_EVIDENCE"])))
