@@ -14,7 +14,7 @@ from pathlib import Path
 import struct
 
 from cms_frontend import baseline, check
-from tm5 import CMOS, CPU, GUEST, IO, IRAM, LINK, LOCAL, RAM, Stop
+from tm5 import CMOS, CODE, CPU, GUEST, IO, IRAM, LINK, LOCAL, RAM, Stop
 from tm5_boot import Board
 
 # Stable configuration window only. The RTC time differs between the captures.
@@ -64,6 +64,8 @@ def reset_interpreter(board, bios, installer, trace=None):
     c.mem.map(RAM, 0, bytes(0x80))
     c.mem.map(RAM, 0x2229F8, bytes(4))
     c.mem.map(RAM, 0x1CA360, bytes(0x2000))
+    c.mem.map(RAM, 0x1AA830, bytes(0x1B0D70 - 0x1AA830))
+    c.mem.map(RAM, 0x1CC360, bytes(0x20A614 - 0x1CC360))
     c.mem.map(RAM, 0x222958, bytes(4))
     c.mem.map(RAM, 0x222104, bytes(0x40))
     c.mem.map(RAM, 0x222208, bytes(4))
@@ -88,6 +90,7 @@ def reset_interpreter(board, bios, installer, trace=None):
     c.mem.map(RAM, 0x222234, bytes(7 * 4))
     c.mem.map(RAM, 0x20A618, bytes(0x4C))
     c.mem.map(RAM, 0x221C2C, bytes(4))
+    c.mem.map(RAM, 0x221C78, bytes(4))
     c.mem.map(RAM, 0x222250, bytes(4))
     c.mem.map(RAM, 0x2199C0, bytes(0x208))
     c.mem.map(RAM, 0x24BDE4, bytes(8 * 8))
@@ -116,6 +119,31 @@ def setup_allocator(c, trace=None):
     pages.run((0xED940,))
     check(not pages.pending, "free page pending stores")
     return classes, pages
+
+
+def fill_return_stubs(c, trace=None):
+    """Create the native return stubs from the template at N11AE30."""
+    stub = CPU(c.mem, 0x1164E0, {}, {}, trace, sony=True)
+    stub.run((0x1167E0,))
+    data = c.mem.read(RAM, 0x1AA830, 0x1B0D70 - 0x1AA830)
+    check(not stub.pending and data == c.mem.read(RAM, 0x11AE30, 8) * (len(data) // 8),
+          "invalid return stub array")
+    c.mem.map(CODE, 0x1AA830, data)
+    return stub
+
+
+def setup_optimizer(c, trace=None, *, copy_policy=0):
+    """Execute the B3D20 call and preserve its scratch-register outputs."""
+    opt = CPU(c.mem, 0x129E28, {**dict.fromkeys(range(11, 19), 0), 47: 0x1CC360, 40: 1},
+              {LINK: 0xB3D30, (0x460, 0): 2, (LOCAL + 6, 0x814): copy_policy},
+              trace, sony=True)
+    opt.csrs.update((k, v) for k, v in c.csrs.items() if k[0] == IRAM)
+    opt.run((0xB3D30,), budget=100000)
+    check(not opt.pending, "optimizer pending stores")
+    for src, dst, length in ((0x1A89E0, 0x1A9900, 0x7C0), (0x1A91A0, 0x1AA0C0, 0x760)):
+        check(c.mem.read(RAM, src, length) == c.mem.read(RAM, dst, length), "optimizer copy")
+    c.csrs.update((k, v) for k, v in opt.csrs.items() if k[0] == LOCAL + 4)
+    return opt
 
 
 def run(flash, trace=None, *, until=()):
@@ -149,14 +177,17 @@ def run(flash, trace=None, *, until=()):
 
     installed = install(board, record)
     c = reset_interpreter(board, flash[0x180000:], installed, record)
+    stubs = fill_return_stubs(c, record)
     classes, pages = setup_allocator(c, record)
+    opt = setup_optimizer(c, record)
     steps = commits = 0
-    for phase, target in ((installed, 0xED300), (classes, 0xED900), (pages, c.pc)):
+    for phase, target in ((installed, 0x1164E0), (stubs, 0xED300), (classes, 0xED900),
+                          (pages, 0x129E28), (opt, c.pc)):
         steps += phase.steps
         commits += phase.commits
         events.append(f"seed {phase.pc:08x} {target:08x} {steps} {commits}")
     try:
-        c.run(end=until, budget=200000 - steps)
+        c.run(end=until, budget=500000 - steps)
     except Stop as exc:
         reason = exc.reason
     else:

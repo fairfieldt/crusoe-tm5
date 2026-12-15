@@ -848,16 +848,30 @@ the same controlled stop in both models.
    instruction-store alias. For example `8280018b` calls byte offset `c58`,
    whose bytes originate at `176438`. CMS itself names these slots from
    `04000000`, as seen in the address conversion at `11c860`.
-2. `seed 0011ae10 000ed300 5030 5030` enters the allocator constructor.
+2. `seed 0011ae10 001164e0 5030 5030` enters a startup routine that
+   reads the image's final byte (zero) and copies the pair from `11ae30`
+   into 3,240 eight-byte slots from `1aa830` to `1b0d70` exclusive.
+   The model validates every copy before exposing the range as code.
+   A later call to `1aca60` really does enter this generated code.
+   The template jumps to local `3e8`, then runs through a return at
+   local `400`. Treating every call past the gzip member as a missing
+   module would misidentify these generated return stubs.
+3. `seed 001167e0 000ed300 17999 17999` enters the allocator constructor.
    Its caller at `b3c40` supplies the link. Use stack top `1cc360`, clear
    r25..r31 as placeholders for preserved registers and set flags to 2.
-3. `seed 000b3c48 000ed900 39878 18242` enters the page loader with
+4. `seed 000b3c48 000ed900 52847 31211` enters the page loader with
    r25 = `256318`, r26 = `300000`, r27 = `256324`, r29 = 1. Supply
    a single zeroed page at `300000..301000` and its two bounds at
    `256320` and `256324`. This placement and count are **model inputs**.
    The real physical range depends on the preceding RAM setup. The call
    at `ed910` links the page into the list at `2563cc` through `ed1e0`.
-4. `seed 000ed940 00109b20 39894 18258` starts a fresh
+5. `seed 000ed940 00129e28 52863 31227` enters the actual optimizer
+   initializer called by `b3d20` with r40 = 1. Its `129660` and
+   `129dd0` calls build tables and save both `1a89e0..1a91a0` and
+   `1a91a0..1a9900` to contiguous backups starting at `1a9900`.
+   It sets local 4[89] to `1cca00`, 4[9c] to `1dca00` and bit 16 of
+   4[8b], later consumed at `12a090`. These outputs survive the seed.
+6. `seed 000b3d30 00109b20 105881 79972` starts a fresh
    interpreter context with the installed code. This **does not execute**
    the intervening CMS initialization. The model supplies real-mode x86 reset
    state, empty translation tables, no pending events, selected special and
@@ -894,9 +908,9 @@ The configuration bytes sum to `0be6`, equal to the big-endian checksum at
 EAX is `d69f`, EDX is `05430000`, EBX is `685100b4` and EFLAGS is `83`,
 consistent with the BIOS instructions and the 15 observed input bytes.
 At `b6910`, CMS calls `d8d30` with r40 = 4, r41 = 100 and r42 = 15.
-The first interpreter checkpoint at `d8d98` follows 50,115 cumulative bundles
+The first interpreter checkpoint at `d8d98` follows 116,102 cumulative bundles
 with trace SHA-256
-`604cbc8a6954a6537d04d9731f7e69f8c38574eec57e282b362bba1ed95ec29f`.
+`ac76edc1ba1a211298265ecd9d619ef595c5bf48ff7674366c0509af80b025e3`.
 
 **Model assumptions.** The Sony profile is experimental. It models alignment
 and segment checks only for the observed real-mode accesses. It assumes a flat
@@ -945,8 +959,8 @@ reads the opcode again. N `d9668` fetches the immediate.
 
 The 36-byte record at `1bd078` begins with pointers to both instructions
 and holds `361b`, `f361b` at +0c, +10. Its +20 word is 2. At N `d87a0`
-the cumulative trace is 57,406 bundles, 26,117 commits, no pending stores,
-SHA-256 `198c4f8c5c2b71dbe9893bc150f7aea79a0fa3b3e4cdc2c0a56e2ccbaa8baffa`.
+the cumulative trace is 123,393 bundles, 87,831 commits, no pending stores,
+SHA-256 `ed184941d226e2acd4ca7152feb2fdacbbad85511c29986df92f4c082aa59f2c`.
 The optimization decoder has **not** issued another port write. Its output
 is a pair of linked instruction descriptions, not yet executable code.
 
@@ -1012,8 +1026,8 @@ and limit at `182188`, spanning `2101c0..2199c0` (512 entries).
 
 The final allocated entry precedes the earlier five in list order.
 N `14d620` changes the insertion point before the call to `14e7c0`.
-The checkpoint has 60,002 bundles, 28,713 commits and trace SHA-256
-`200bbf388e2577cee6310fe782f012b2ef06cca27986c38a8836495530b11562`.
+The checkpoint has 125,989 bundles, 90,427 commits and trace SHA-256
+`e70db11fd431021b5424b6e57994c483826c1e9a6fd9c42f8dcac5cd276cebaf`.
 These are intermediate records. The handlers have yet to run generated
 code or produce any additional RTC transactions at this checkpoint.
 
@@ -1065,3 +1079,13 @@ is captured, retain two full reads in device order (128 × 16-bit words),
 explicit byte order, original data and separate SHA-256 digests. Agreement
 of reads is necessary for reproducibility. A mapping from that device
 to the three native cells remains to be demonstrated.
+
+N `129b60` also reads native space 6 at byte address `0814`, one
+aligned 32-bit word, during optimizer startup. Bit 0 selects between
+the loops at `129b98` and `129c20`. Both move four 64-bit pairs per
+iteration. The first also issues `060004a3` before storing to the
+destination. The functional model checks the destination range only.
+The default fixture uses bit 0 clear. Python tests both paths. With
+bit 0 set the initializer takes 53,020 bundles instead of 53,018,
+producing identical backup tables. Record this space-6 value separately
+if available. These observations do not establish its reset value.

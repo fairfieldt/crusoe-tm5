@@ -173,19 +173,21 @@ class TestSonyBoot(unittest.TestCase):
     def test_reset_interpreter(self):
         from tm5_sony import CONFIG, image, run
         events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xD8D98,))
-        self.assertEqual(events[:3], [
-            "seed 0011ae10 000ed300 5030 5030",
-            "seed 000b3c48 000ed900 39878 18242",
-            "seed 000ed940 00109b20 39894 18258",
+        self.assertEqual(events[:5], [
+            "seed 0011ae10 001164e0 5030 5030",
+            "seed 001167e0 000ed300 17999 17999",
+            "seed 000b3c48 000ed900 52847 31211",
+            "seed 000ed940 00129e28 52863 31227",
+            "seed 000b3d30 00109b20 105881 79972",
         ])
         self.assertEqual(result["pairs"], 1002)
         self.assertEqual(result["path"],
-                         "604cbc8a6954a6537d04d9731f7e69f8c38574eec57e282b362bba1ed95ec29f")
+                         "ac76edc1ba1a211298265ecd9d619ef595c5bf48ff7674366c0509af80b025e3")
         self.assertEqual((result["stop"], result["pc"]), ("boundary", 0xD8D98))
-        self.assertEqual((result["bundles"], result["commits"]), (50115, 18826))
+        self.assertEqual((result["bundles"], result["commits"]), (116102, 80540))
         fetched = []
         ports = []
-        for line in events[3:]:
+        for line in events[5:]:
             if not line.startswith("fetch"):
                 ports.append(line)
                 continue
@@ -217,8 +219,8 @@ class TestSonyBoot(unittest.TestCase):
         from tm5_sony import image, run
         events, result = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xD87A0,))
         self.assertEqual(result["path"],
-                         "198c4f8c5c2b71dbe9893bc150f7aea79a0fa3b3e4cdc2c0a56e2ccbaa8baffa")
-        self.assertEqual((result["bundles"], result["commits"]), (57406, 26117))
+                         "ed184941d226e2acd4ca7152feb2fdacbbad85511c29986df92f4c082aa59f2c")
+        self.assertEqual((result["bundles"], result["commits"]), (123393, 87831))
         self.assertEqual((result["pending"], result["saved_flags"]), (0, 0x83))
         self.assertEqual(events[-6:], [
             "fetch 000bcb08 000f361b 1 0000000c",
@@ -259,12 +261,32 @@ class TestSonyBoot(unittest.TestCase):
             self.assertEqual(c.mem.read(RAM, 0x25641C + i * 2, 2), struct.pack("<H", size))
             self.assertEqual(c.mem.read(RAM, 0x256620 + i * 8, 2), struct.pack("<H", cells))
 
+    def test_optimizer_initialization(self):
+        from tm5_sony import image, install, reset_interpreter, fill_return_stubs, setup_optimizer
+        from tm5 import LOCAL
+        flash = image(Path(os.environ["VAIO_CMS_EVIDENCE"]))
+        board = Board(flash[:0x180000])
+        code = install(board)
+        tables = []
+        for policy in (0, 1):
+            c = reset_interpreter(board, flash[0x180000:], code)
+            stub = fill_return_stubs(c)
+            self.assertEqual(stub.steps, 12969)
+            self.assertEqual(c.mem.read(RAM, 0x1AA830, 0x6540),
+                             struct.pack("<II", 0x8080007D, 0x74800003) * 3240)
+            opt = setup_optimizer(c, copy_policy=policy)
+            self.assertEqual((opt.steps, opt.commits), (53018 + 2 * policy, 48745 + 2 * policy))
+            self.assertEqual(opt.pcs[0x1ACA60], 1)
+            self.assertEqual(c.csrs[LOCAL + 4, 0x8B], 0x10000)
+            tables.append(c.mem.read(RAM, 0x1A9900, 0xF20))
+        self.assertEqual(tables[0], tables[1])
+
     def test_lowering(self):
         from tm5_sony import image, run
         events, r = run(image(Path(os.environ["VAIO_CMS_EVIDENCE"])), until=(0xC9600,))
-        self.assertEqual((r["pc"], r["bundles"], r["commits"]), (0xC9600, 60002, 28713))
+        self.assertEqual((r["pc"], r["bundles"], r["commits"]), (0xC9600, 125989, 90427))
         self.assertEqual(r["path"],
-                         "200bbf388e2577cee6310fe782f012b2ef06cca27986c38a8836495530b11562")
+                         "e70db11fd431021b5424b6e57994c483826c1e9a6fd9c42f8dcac5cd276cebaf")
         self.assertEqual(sum(line.startswith("out ") for line in events), 15)
         pool = bytes.fromhex(r["pool"])
         self.assertEqual(struct.unpack_from("<4I", pool, 80), (0, 0x361B, 0xF361B, 1))
