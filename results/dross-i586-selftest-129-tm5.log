@@ -1,0 +1,938 @@
+ninja: Entering directory `/Users/fairfieldt/.local/state/dross/worktrees/vaio-tm5-os-boot/target/vaio-tm5-qemu/qemu-11.1.0/build'
+[1/7] Generating qemu-version.h with a custom command (wrapped by meson to capture output)
+[2/4] Compiling C object libqemu-tm5-softmmu.a.p/target_tm5_execute.c.o
+[3/4] Linking target qemu-system-tm5-unsigned
+[4/4] Generating qemu-system-tm5 with a custom command
+Disk built: kernel=0x100000+0xfae10 (bss 0x200a60) entry=0x100030 mod=0x3fc000+0xd9000 total_secs=3760
+[  64.4s] dross 0.1.0 (32-bit x86)
+[  64.6s] cpu: GenuineTMx86 family 5 model 4 stepping 3, +cx8 +pse +msr -apic +sep -pge +cmov +mmx -fxsr -sse -sse2 +longrun -hypervisor 
+[  64.6s] boot: loader "", command line ""
+[  64.6s] memory: 3 regions, 107 MiB usable, 3924 KiB handed over by the loader, RAM up to 0x7000000, direct map 0 GiB
+[  64.6s] memory: frame bitmap 3 KiB at 0x4d5000, 107 MiB free
+[  64.8s] heap: 1 MiB initial reserve, growing by at least that
+[  64.8s] memory: 0x7000000 to 0x8000000 is taken as the Code Morphing Software's
+[  65.0s] cpu0: gdt, tss, idt loaded; x87 state by fnsave; cr0 0x80010033 cr4 0x10
+[  65.0s] cpu: tried instructions recover; the counter's register reads 0x1ecca26a9a at 0x1ecca492f2, one no CPU has None
+[  65.0s] paging: identity map gone; direct map 112 MiB; kernel text 820 KiB and read-only data 168 KiB write-protected
+[  65.0s] irq: two 8259s at vectors 0x20..0x2f; level-triggered lines 0x0000
+[  65.0s] longrun: 5 speeds: 867 MHz 1300 mV 100%, 800 MHz 1250 mV 86%, 667 MHz 1200 mV 60%, 533 MHz 1100 mV 33%, 367 MHz 950 mV 0%, nominal 867 MHz
+[  65.2s] longrun: the time stamp counter counts 2048815 kHz at 367 MHz and 2048917 kHz at 867 MHz
+[  65.2s] longrun: the firmware's window was 0-100% performance; now 0-100% performance; 867 MHz 1300 mV (100%)
+[  65.4s] time: fixed-point conversions agree with 128-bit arithmetic at 2048405486 Hz
+[  65.4s] time: time stamp counter 2048.405 MHz against the 8254 (three 20 ms measurements within 205 kHz)
+[  65.4s] time: battery clock read
+[  65.4s] acpi: rev 0 oem PTLTD  at 0xf7bc0, tables FACP SSDT DSDT 
+[  65.6s] acpi: sci 9, pm1a control 0x8086, s5 Some((5, 5)), s4 Some((4, 4))
+[  65.6s] irq: line 9, ACPI's event interrupt, made level-triggered as ACPI has it; level-triggered lines now 0x0200
+[  71.0s] heap: growth beyond 64 MiB and empty-segment reclaim passed
+[  71.3s] memory: stack allocation failure rollback passed
+[  71.3s] memory: stack table reclamation preserves neighbors and retries all 5 allocation failures
+[  71.3s] memory: stack slots are reused only after their shootdown
+[  71.3s] paging: page-table allocation rollback and retry passed
+[  71.3s] paging: reserved backing obeys controlled task account quota
+[  71.7s] paging: native reservation decommit, shared-copy rejection and accounting passed
+[  71.7s] paging: automatic mappings reuse holes after wrap, preserve failed cursors and reject full spaces
+[  72.5s] paging: Unix range, composed pages, fork/vfork, permissions and atomic replacement passed
+[  72.7s] paging: CoW completion respects concurrent protection revocation
+[  72.7s] paging: resident copy offsets, permissions, no partial writes and pager fallback passed
+[  72.9s] recovery: all 2 page-table allocation failures roll back and retry
+[  73.1s] paging: fixed replacement allocation failures preserve mappings and retry
+[  73.9s] paging: exec replacement retains live table ownership
+[  73.9s] paging: physical overhead charged and empty branches reclaimed
+[  73.9s] paging: partial anonymous unmap reclamation tests passed
+[  74.2s] paging: delegated mapping permission checks passed
+[  74.2s] paging: allocation failure rollback tests passed
+[  90.1s] paging: mappings charged to their space, limit 65530 and quota refuse cleanly
+[  90.1s] memory: ancestor budget reservation and rollback passed
+[  90.6s] recovery: all 4 partial ELF preparation failures reclaim account and retry
+[  91.0s] recovery: a boot module's read-only segm
+[  91.2s] ent is shared; writable, zero-filled, misaligned, off-page and writable-image segments are copied
+[  91.4s] recovery: a program's stated main stack is what it gets, in pages, at least the least; 1 MiB otherwise
+[  91.8s] recovery: a program starts with the toolkit it names, shared from its module, and with no other
+[  92.2s] memory: page array views release exactly the pages no view covers
+[  97.4s] memory: demand-zero memory charges touched pages only, and fork copies only those
+[  97.6s] memory: copy-on-write fork shares, copies on write, charges the writer and gives everything back
+[  97.6s] memory: fork copies the mapped window and charges before it allocates
+[  97.6s] memory: charged bounded views and RAM range confinement passed
+[  97.6s] recovery: all 4 partial thread failures reclaim account and scheduler count
+[  97.6s] sched: stopped process rejects thread publication
+[  97.8s] ipc: collector wait storage reclaimed after wake and cancellation
+[  98.0s] park: registry lifetime tests passed
+[  98.0s] handles: bounded fallible storage charges and rollback passed
+[  98.0s] handles: transfer reservation tests passed
+[ 100.1s] dma: physical DMA pin, rollback and quiescent reclamation passed
+[ 100.3s] dma: private u64 physical base 0x5610000
+[ 102.1s] dma: fixed M2 1GiB quota boundary/overflow rollback passed; default/legacy limits unchanged
+[ 102.3s] dma: composed private spans, exact boundaries, scope guard and ordinary-reference lifetime passed
+[ 102.3s] dma: private 16 KiB zeroed granules, failure rollback, crash pins, scope reclaim and quota passed
+[ 102.3s] dma: private import pins whole contiguous granules and reclaims without private bytes
+[ 102.3s] dma: private output/publication rollback and exact-scope authority passed
+[ 102.3s] device maintenance: exact-scope authority and fixed operands passed
+[ 102.3s] device timestamp: readonly exact-scope authority, fixed operands and checked 24MHz nanoseconds passed
+[ 102.3s] dma: audit handoff pending (heap, stack, IPC) before (true, true, false), after (true, true, false); private pins/bytes zero
+[ 102.6s] dma: audit handoff heap, stack and IPC reclamation settled
+[ 102.6s] boot ok: 1 cpu, 105 MiB free of 111 MiB, 37285.0 ms since the kernel's clock started
+[ 102.6s] random: module seed, no hardware entropy
+[ 102.8s] init started
+[ 103.6s] ini
+[ 103.8s] t: s
+[ 104.0s] t
+[ 104.2s] art
+[ 104.4s] e
+[ 104.6s] d
+[ 105.3s]  w
+[ 108.0s] i
+[ 108.2s] th 
+[ 109.8s] mo
+[ 110.3s] dule/sel
+[ 110.5s] ftest mod
+[ 110.7s] ule/serviced reso
+[ 110.9s] urce/system resource/physic
+[ 111.1s] al resource/ioport resource/gsi resource/dma-physical 
+[ 111.3s] resource/cpu-performance acpi/0 acpi/1 acpi/2
+[ 111.3s] s
+[ 111.5s] elftest: ok   channel progress counts what the peer has read and hasn't
+[ 111.5s] s
+[ 111.7s] elftest: ok   event register-
+[ 111.9s] ready and on
+[ 112.1s] e-shot rearm
+[ 112.1s] selftest: ok   event timeout preserves 
+[ 112.5s] subscription; cancel removes packets
+[ 112.5s] selftest: ok   event source identi
+[ 112.8s] ty, close and slot reuse
+[ 112.8s] selftest: ok   event WAIT authority grants no 
+[ 113.0s] operation rights
+[ 113.0s] selftest: ok   event bounded resources and stable subscription IDs
+[ 113.0s] selftest: ok  
+[ 113.2s]  event wait arms and takes batches
+[ 113.2s] selftest: ok   event post is bounded and takes a registration's place
+[ 113.2s] selftest: ok   event channel peers publish user bits only
+[ 113.4s] selftest: ok   event saturation delivers every reserved packet
+[ 113.4s] selftest: ok   event subscriptions fol
+[ 113.6s] low transferred handle identity
+[ 113.6s] sched: cpu0 rescheduled 23.5 ms after its timer (selftest, last system call 1073741839)
+[ 113.6s] sched: cpu0 rescheduled 15.1 ms after i
+[ 113.8s] ts timer (selftest, last system call 1073741843)
+[ 113.8s] selftest: ok   event register/cancel races and thread exit
+[ 113.8s] selftest: ok   event process exit keeps status in process API
+[ 114.0s] selftest: ok   event source-close/rear
+[ 114.2s] m and queue-close/signal races
+[ 114.2s] selftest: ok   event writable readiness follows channel capacity
+[ 114.2s] selftest: race: seed=340699332946 iteration=0 operation=close/send schedule=1 begin
+[ 114.2s] selftest: race: 
+[ 114.4s] seed=340699332946 iteration=0 operation=close/send complete
+[ 114.4s] selftest: race: seed=340699332946 iteration=1 operation=close/send schedule=2 begin
+[ 114.4s] selftest: race: seed=340699332946 iteration=1 operation
+[ 114.6s] =close/send complete
+[ 114.6s] selftest: race: s
+[ 114.8s] eed=340699332946 iteration=2 operation=close/send schedule=0 begin
+[ 114.8s] selftest:
+[ 115.0s]  race: seed=340699332946 iteration=2 op
+[ 115.3s] eration=close/send complete
+[ 115.3s] selftest: race: seed=3406993
+[ 115.5s] 32946 iteration=3 operation=close/send schedule=1 begin
+[ 115.5s] s
+[ 115.7s] elftest: race: seed=340699332946 iteration=3 operation=close/send complete
+[ 115.7s] se
+[ 115.9s] lftest: race: seed=340699332946 itera
+[ 116.1s] tion=4 operation=close/send schedule=
+[ 116.3s] 2 begin
+[ 116.3s] sched: cpu0
+[ 116.7s]  rescheduled 6.2 ms after its timer (
+[ 116.9s] selftest, last system call 107374182
+[ 117.1s] 6)
+[ 117.1s] selftest: race: seed=340699332946 iteration=4 operation=close/send complet
+[ 117.3s] e
+[ 117.3s] selftest: race: seed=340699332946 iteration=5 operation=close/send schedule=0 begin
+[ 117.3s] selftest: race: seed=340699332946 
+[ 117.5s] iteration=5 operation=close/send complete
+[ 117.5s] selftest: race: seed=340699332946 it
+[ 117.7s] eration=6 operation=close/send schedule=1 begin
+[ 117.7s] selftest: race: seed=340699332946 iteration=6 operation=close/send complete
+[ 117.7s] selftest: r
+[ 117.9s] ace: seed=
+[ 118.1s] 340699332946 iteration=7 operat
+[ 118.3s] ion=close/send schedule=2 begin
+[ 118.3s] selftest: race: seed=340699332946 iteration=7 operation=close/send complete
+[ 118.3s] selftest: race: seed=340699332946 iteration=8 operation=close/send schedule=0 begin
+[ 118.3s] selftest: race: seed=340699332946 iteration=8 operation=close/sen
+[ 118.6s] d complete
+[ 118.6s] selftest: race: seed=340699332946 iteration=9 operation=close/send schedule=1 begin
+[ 118.6s] selftest: race: seed=340699332946 iteration=9 operation=close/send complete
+[ 118.6s] selftest: race: seed=340699332946 iteration=10 operation=close/send schedule=2 begin
+[ 118.6s] sched: cpu0 rescheduled 7.6 ms after its timer (selftest, last system call 1073741826)
+[ 118.6s] selftest: race: seed=340699332946 iteration=10 operation=close
+[ 118.8s] /send complete
+[ 118.8s] selftest: race: seed=340699332946 iteration=11 operation=close/send schedule=0 begin
+[ 118.8s] sched: cpu0 rescheduled 34.3 ms after its timer (selftest, last system call
+[ 119.0s]  1073741826)
+[ 119.0s] self
+[ 119.2s] test: race: seed=340699332946 iteration=11 operation=close/send complete
+[ 119.2s] selftest: race: seed=340699332946 iteration=12 operation=close/send schedule=1 begin
+[ 119.2s] selftest: ra
+[ 119.4s] ce: seed=3406993329
+[ 122.3s] 46 iteration=12 operation=close/send complete
+[ 122.3s] selftest: race: seed=340699332946 iteration=13 operation=close/send schedule=2 begin
+[ 122.3s] selftest: race: seed=340699332946 iteration=1
+[ 128.9s] 3 operation=clo
+[ 129.2s] se/send complete
+[ 129.2s] selftest: race: seed=340699332946 iteration=14 operation=close/send schedule=0 begin
+[ 129.2s] sched: cpu0 rescheduled 6.1 ms after its timer (selftest, last system call 1073741826)
+[ 144.8s] selftest: race: se
+[ 151.6s] ed=340699332946 iteration=14 operation=
+[ 191.0s] close/send complete
+[ 191.8s] selftest: race: se
+[ 192.0s] ed=340699332946 iteration=15 operation=close/send schedule=1 begin
+[ 192.0s] sched: cpu0 rescheduled 7.0 ms after its timer (selftest, last system call 1073741826)
+[ 192.0s] selftest: race: seed=340699332946 iteration=15 operation=close/send complete
+[ 192.0s] selftest: race: seed=340699332946 iteration=16 operation=close/send schedule=2 begin
+[ 192.0s] selftest: race: seed=340699332946 iteration=16 operation=close/send complete
+[ 192.0s] selftest: race: seed=340699332946 iteration=17 operation=close/send schedule=0 begin
+[ 192.0s] selftest: race: seed=340699332946 iteration=17 operation=close/send complete
+[ 192.0s] selftest: race: seed=340699332946 iteration=18 operation=close/send schedule=1 begin
+[ 192.0s] selftest: race: seed=340699332946 iteration=18 operation=close/send complete
+[ 192.0s] selftest: race: seed=340699332946 iteration=19 
+[ 192.2s] operation=close/send schedule=2 begin
+[ 192.2s] selftest: race: seed=340699332946 iteration=19 operation=close/send complete
+[ 192.2s] selftest: race: seed=340699332946 iteration=20 operation=close/send schedule=0 begin
+[ 192.2s] selftest: race: seed=340699332946 iteration=20 operation=close/send complete
+[ 192.2s] selftest: race: seed=340699332946 iteration=21 operation=close/send schedule=1 begin
+[ 192.2s] selftest: race: seed=340699332946 iteration=21 operation=close/send complete
+[ 192.2s] selftest: race: seed=340699332946 iteration=22 operation=close/send schedule=2 begin
+[ 192.2s] selftest: race: seed=340699332946 iteration=22 operation=close/send complete
+[ 192.2s] selftest: race: seed=340699332946 iteration=23 operation=close/send schedule=0 begin
+[ 192.2s] selftest: race: seed=340699332946 iteration=23 operation=close/send complete
+[ 192.2s] selftest: ok   race: controlled close/send schedules preserve attachment ownership
+[ 192.2s] selftest: race: seed=340699332946 iteration=0 operation=rearm/signal schedule=1 be
+[ 192.4s] gin
+[ 192.4s] selftest: race: see
+[ 192.6s] d=340699332946 it
+[ 192.8s] eration=0 operation=rearm/signal complete
+[ 192.8s] selft
+[ 193.0s] est: race: seed=340699332946 iteration=1 operation=rearm/signal schedule=2 begin
+[ 193.0s] selftest: race: seed=340699332946 iteration=1 operation=rearm/signal complete
+[ 193.0s] selftest: race: seed=340699332946 iteration=2 operation=rearm/signal schedule=0 begin
+[ 193.0s] selftest: race: seed=340699332946 iteration=2 operation=rearm/signal complete
+[ 193.0s] selftest: race: seed=340699332946 iteration=3 oper
+[ 193.2s] ation=rearm/signal schedule=1 begin
+[ 193.2s] selftest: race: seed=340699332946 iteration=3 operation=rearm/signal complete
+[ 193.2s] selftest: race: seed=340699332946 iteration=4 operation=rearm/signal s
+[ 194.7s] chedule=2 begin
+[ 194.7s] s
+[ 194.9s] elftest: race: se
+[ 213.9s] ed=340699332946 iteration=4 operation=rearm/
+[ 214.1s] signal complete
+[ 214.1s] selftest: race: seed=340699332946 iteration=5 operation=rearm
+[ 214.3s] /signal schedule=0 begin
+[ 214.3s] selftest: race: se
+[ 214.6s] ed=340699332946 iteration=5 operation=rearm/signal complete
+[ 214.6s] selftest: race: seed=34069933294
+[ 214.8s] 6 iteration=6 operation=rearm/signal schedule=1 begin
+[ 215.4s] selftest: race: 
+[ 219.7s] seed=340699332946 iteration=6 operation=rearm/signal complete
+[ 219.7s] selftest: ra
+[ 220.1s] ce: seed=340699332946 iteration=7 operation=rearm/signal sc
+[ 220.4s] hedule=2 begin
+[ 220.4s] selftest: race: seed=340699332946 iteration
+[ 220.8s] =7 operation=rearm/signal complete
+[ 220.8s] selftest: race: seed=34
+[ 223.7s] 0699332946 iteration=8 operation=rearm/sign
+[ 223.9s] al schedule=0 begin
+[ 223.9s] selftest: race: seed=340699332946 iteration=8 operation=rearm/signal complete
+[ 223.9s] selftest: race: seed=340699332946 iterat
+[ 224.1s] ion=9 operation=rearm/signal schedule
+[ 224.3s] =1 begin
+[ 224.3s] selftest: race: seed=340699332946 iteration=9 operation=rearm/signal complete
+[ 224.3s] selftest: race: seed=340699332946 iteration=10 operation=rearm/signal schedule=2 begin
+[ 224.3s] selftest: race: seed=340699332946 iteration=10 operation=rearm/signal complete
+[ 224.3s] selftest: race: seed=340699332946 iteration=11 operation=rearm/signal schedule=0 begin
+[ 224.3s] selftest: race: seed=340699332946 iteration=11 operation=rearm/signal complete
+[ 224.3s] selftest: race: seed=340699332946 iteration=12 operation=rearm/signal schedule=1 begin
+[ 224.3s] selftest: race: seed=340699332946 itera
+[ 224.5s] tion=12 operation=rearm/signal complete
+[ 224.5s] selftest: race
+[ 224.7s] : seed=340699332946 iteration=13 operation=rearm/signal sche
+[ 224.9s] dule=2 begin
+[ 224.9s] selftest: race: seed=34
+[ 225.1s] 0699332946 iteration=13 operation=rearm/signal complete
+[ 225.1s] selftest: race: see
+[ 225.3s] d=340699332946 iteration=14 operation=rearm/signal schedu
+[ 225.5s] le=0 begin
+[ 225.5s] sched: cpu0 rescheduled 7
+[ 225.8s] .2 ms after its timer (selftest, last 
+[ 226.2s] system call 1073741839)
+[ 226.2s] selftest: race: seed=340699332946 itera
+[ 226.8s] tion=14 operation=rearm/signal complete
+[ 226.8s] selftest: race:
+[ 227.0s]  seed=340699332946 iteration=15 operation=rearm/si
+[ 227.2s] gnal schedule=1 begin
+[ 227.2s] selftest: race: seed=3406993
+[ 227.4s] 32946 iteration=15 operation=rearm/signal
+[ 227.8s] compl
+[ 228.0s] ete
+[ 228.0s] self
+[ 228.3s] test: race: seed=340
+[ 228.5s] 699332946 iterati
+[ 228.7s] on=16 operation=rearm/sig
+[ 228.9s] nal schedu
+[ 229.1s] le=2 begin
+[ 229.3s] selftest: race: 
+[ 229.5s] seed=34
+[ 229.7s] 06993329
+[ 229.9s] 46 iteration=16 operation=rearm/signal complete
+[ 229.9s] selftest: race: seed=340699332946 iteration=17 operation=rear
+[ 230.5s] m/signal schedule=0 begin
+[ 230.5s] selftest: race: seed=340699332946 iteration=17 operation=rearm/signal complete
+[ 230.5s] selftest: race: seed=340699332946 iteration=18 ope
+[ 230.7s] ration=rearm/signal schedule=1 begin
+[ 230.7s] selftest: race: seed
+[ 231.2s] =340699332946 iteration=18 operation=rearm/signal complete
+[ 231.2s] selftest: race: seed=340699332946 iteration=19 operation=rearm/signal schedule=2 begin
+[ 231.2s] selftest: race: seed=340699332946 iteration=19 operation=rearm/signal complete
+[ 231.2s] selftest: race: seed=340699332946 iteration=20 
+[ 231.4s] operation=rearm/signal schedule=0 begin
+[ 231.4s] selftest: race: seed=340699332946 iteration=20 operation=rearm/signal complete
+[ 231.4s] selftest: race: seed=340699332946 iteration=21 operation=rearm/signal schedule=1 begin
+[ 231.4s] selftest: race: seed=340699332946 iteration=21 operation=rearm/signal complete
+[ 231.4s] selftest: race: seed=340699332946 iteration=22 operation=rearm/signal schedule=2 begin
+[ 231.4s] selftest: race: seed=340699332946 iteration=22 operation=rearm/signal complete
+[ 231.4s] selftest: race: seed=340699332946 iteration=23 operation=rearm/signal schedule=0 begin
+[ 231.4s] selftest: race: seed=340699332946 iteration=23 operation=rearm/signal complete
+[ 231.4s] selftest: ok   race: controlled event-rearm schedules deliver exactly once
+[ 231.4s] selftest: race: seed=340699332946 iteration=0 operation=exit/wait schedule=1 begin
+[ 231.4s] selftest: race: seed=340699332946 iteration=0 operation=exit/wait complete
+[ 231.4s] selftest: race: seed=340699332946 iteration=1 operation=exit/wait schedule=2 begin
+[ 231.4s] selftest: race: seed=340699332946 iteration=1 operation=exit/wait complete
+[ 231.4s] selftest: race: seed=340699332946 iteration=2 operation=exit/wait schedule=0 begin
+[ 231.4s] selftest: race: seed=340699332946 iteration=2 operation=exit/wait complete
+[ 231.4s] selftest: race: seed=340699332946 iteration=3 operation=exit/wait schedule=1 begin
+[ 231.4s] selftest: race:
+[ 231.6s]  seed=340699332946 iteration=3 operation=exit/wait complete
+[ 231.6s] selftest: race: seed=340699332946 iteration=4 operation=exit/wait schedule=2 begin
+[ 231.6s] selftest: race: seed=340699332946 iteration=4 operation=exit/wait complete
+[ 231.6s] selftest: race: see
+[ 231.8s] d=340699332946 iteration=5 operation=exit/wait schedule=0 begin
+[ 231.8s] selftest: race: seed=340699332946 iteration=5 operation=exit/wait complete
+[ 231.8s] selftest: race: seed=340699332946 iteration=6 operation=exit/wait schedule=1 begin
+[ 231.8s] selftest: race: seed=340699332946 iteration=6 operation=exit/wait complete
+[ 231.8s] selftest: race: seed=340699332946 iterat
+[ 232.0s] ion=7 operation=exit/wait schedule=2 begin
+[ 232.0s] selftest: race: seed=
+[ 287.1s] 340699332946 itera
+[ 294.8s] tion=7 operation=ex
+[ 295.2s] it/wait complete
+[ 295.2s] sel
+[ 295.4s] ftest: race: seed=34
+[ 295.6s] 0699332946 iteration=8 operation=exit/wa
+[ 295.8s] it schedule=0 begin
+[ 295.8s] selftest: race: seed=3selftest: this line went straight to COM1 from user mode
+[ 296.0s] 40699332946 iteration=8 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=9 operation=exit/wait schedule=1 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=9 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=10 operation=exit/wait schedule=2 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=10 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=11 operation=exit/wait schedule=0 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=11 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=12 operation=exit/wait schedule=1 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=12 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=13 operation=exit/wait schedule=2 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=13 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=14 operation=exit/wait schedule=0 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=14 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=15 operation=exit/wait schedule=1 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=15 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=16 operation=exit/wait schedule=2 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=16 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=17 operation=exit/wait schedule=0 begin
+[ 296.0s] sched: cpu0 rescheduled 6.8 ms after its timer (selftest, last system call 1073741825)
+[ 296.0s] selftest: race: seed=340699332946 iteration=17 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=18 operation=exit/wait schedule=1 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=18 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=19 operation=exit/wait schedule=2 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=19 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=20 operation=exit/wait schedule=0 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=20 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=21 operation=exit/wait schedule=1 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=21 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=22 operation=exit/wait schedule=2 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=22 operation=exit/wait complete
+[ 296.0s] selftest: race: seed=340699332946 iteration=23 operation=exit/wait schedule=0 begin
+[ 296.0s] selftest: race: seed=340699332946 iteration=23 operation=exit/wait complete
+[ 296.0s] selftest: ok   race: controlled exit/wait schedules retain exit status
+[ 296.0s] selftest: ok   timer IRQ expiry, absolute deadline and expired latch
+[ 296.0s] selftest: ok   timer reset and cancel suppress stale expiry generations
+[ 296.0s] sched: cpu0 rescheduled 9.1 ms after its timer (idle, last system call 1073741868)
+[ 296.0s] sched: cpu0 rescheduled
+[ 296.3s]  9.6 ms after its timer (idle, last system call 1073741868)
+[ 296.3s] selftest: ok   timer cross-CPU reset/cancel races and WAIT authority
+[ 296.3s] selftest: ok   timer close cancels deadlines and releases bounded slots
+[ 296.3s] selftest: ok   park and unpark
+[ 296.3s] selftest: ok   mutex excludes under contention
+[ 296.3s] selftest: ok   condvar alternates and times out
+[ 296.3s] selftest: ok   channel keeps each sender's order and reports closure
+[ 296.3s] selftest: ok   thread stack size and sleep
+[ 296.3s] selftest: ok   heap grows past one arena
+[ 296.3s] selftest: ok   large block returns to the account
+[ 296.3s] selftest: ok   large allocation is zeroed and fails without ending the program
+[ 296.3s] vitals: up 98 s; free memory 95 MiB; kernel heap 0/1 MiB used/committed; 6 threads; cpus busy 99%; cpu 867 MHz 1300 mV (100%) in 0-100% performance; at MHz:; 0 changes; floor held 0.0%, 0 sets; idle: 0.0 wakes/s from halt; interrupts/s: timer 20.0 (stretches 0.2)
+[ 296.3s] selftest: ok   heap under concurrent use
+[ 296.3s] selftest: ok   native join retries deadline and reaps user stacks
+[ 296.3s] selftest: ok   detached native thread stack is reclaimed with retained status
+[ 296.3s] selftest: ok   native self-join is rejected
+[ 296.3s] selftest: ok   sched: affinity moves a parked thread and its deadline
+[ 296.3s] sched: cpu0 rescheduled 8.4 ms after its timer (selftest, last system call 1073741868)
+[ 296.3s] selftest: ok   sched: join wakes a thread on a CPU busy in user mode (cpu 0: the spinner ran 0 loops first)
+[ 296.3s] selftest: ok   sched: kill ends a thread switched out on its way to user mode (cpu 0: it ran 0 loops after the kill)
+[ 296.3s] selftest: ok   derived resources preserve discarded rights through further derivation
+[ 296.3s] selftest: ok   ancestor budgets reserve atomically and roll back siblings
+[ 296.3s] sched: cpu0 rescheduled 1087.6 ms after its timer (budget-probe, last system call 1073741832)
+[ 296.3s] sched: cpu0 rescheduled 52.7 ms after its timer (budget-probe, last system call 1073741830)
+[ 296.3s] selftest: ok   selected default budget cannot be escaped by native spawn
+[ 296.3s] selftest: ok   supervisor-selected shared accounts fund multiple applications
+[ 296.3s] paging: out of memory for a page of pid 260 (oom-touch) at 0x41ea9000; killed
+[ 296.3s] selftest: ok   out of memory at a fault ends only a native process (exit Ok(137), logged true, 0 bytes left on its account, a new process there exits Ok(42))
+[ 296.3s] selftest: ok   a process on another account goes on through out-of-memory kills (answered true, exit Ok(0))
+[ 296.3s] selftest: ok   system memory sampling requires supervisor read authority
+[ 296.3s] selftest: ok   recovery: 32 quota, peer-close, timeout and mapping retries reclaim backing
+[ 296.3s] sched: cpu0 rescheduled 11.9 ms after its timer (selftest, last system call 1073741825)
+[ 296.3s] selftest: ok   recovery: 8 failed launches preserve bootstrap and successful children reclaim account
+[ 296.3s] sched: cpu0 rescheduled 793.3 ms after its timer (selftest, last system call 1073741863)
+[ 296.3s] sched: cpu0 rescheduled 42.2 ms after its timer (selftest, last system call 1073741830)
+[ 296.3s] sched: cpu0 rescheduled 794.7 ms after its timer (selftest, last system call 1073741863)
+[ 296.3s] sched: cpu0 rescheduled 774.7 ms after its timer (selftest, last system call 1073741863)
+[ 296.3s] sched: cpu0 rescheduled 758.8 ms after its timer (selftest, last system call 1073741863)
+[ 296.3s] sched: cpu0 rescheduled 39.2 ms after its timer (selftest, last system call 1073741830)
+[ 296.3s] selftest: ok   recovery: 4 exhausted IPC admission cycles preserve ownership and recover
+[ 296.3s] selftest: ok   unreachable self-queued channel releases backing with live peer
+[ 296.3s] selftest: ok   mutual queued capability cycles reclaim memory
+[ 296.3s] selftest: ok   collector preserves reachable cycles and ordinary endpoint transfer
+[ 296.3s] selftest: ok   concurrent channel close and collection preserve authority and reclaim
+[ 296.3s] selftest: ok   an unstarted process queued on its own supervisor channel is freed (after 5 ms; 0 bytes left)
+[ 296.3s] selftest: ok   owned process launch and bootstrap recovery
+[ 296.3s] selftest: ok   SDK owned drop, borrowed duplication and raw roundtrip
+[ 296.3s] selftest: ok   SDK failed send returns ownership and successful send transfers it
+[ 296.3s] selftest: ok   SDK rejected input and failed type checks own every attachment
+[ 296.3s] selftest: ok   SDK channel backpressure preserves the retry message
+[ 296.3s] selftest: ok   SDK message bounds preserve bytes and rejected handle ownership
+[ 296.3s] selftest: ok   SDK mappings outlive handles and expose no safe shared references
+[ 296.3s] selftest: ok   SDK receive allocation failure leaves queued attachments intact
+[ 296.3s] selftest: ok   SDK absolute deadlines, timer latch and registration cleanup
+[ 296.3s] selftest: ok   SDK events watch, hold, forget and call
+[ 296.3s] selftest: ok   SDK events posted across threads and a shared queue
+[ 296.3s] selftest: ok   SDK untyped transports retain kernel type checking
+[ 296.3s] selftest: ok   native network admitted connect never reports a follow-up as unsent
+[ 296.3s] selftest: ok   native network expired deadline submits no request
+[ 296.3s] selftest: ok   native network wrong reply retires connection and closes attachments
+[ 296.3s] selftest: ok   native network ambiguous write preserves confirmed progress without replay
+[ 296.3s] selftest: ok   native network 
+[ 296.5s] write_all waits and retries only the unaccepted suffix
+[ 296.5s] selftest: ok   native network explicit EOF differs from service loss
+[ 296.5s] vitals: up 159 s; free memory 103 MiB; kernel heap 0/1 MiB used/committed; 3 threads; cpus busy 98%; cpu 867 MHz 1300 mV (100%) in 0-100% performance; at MHz:; 0 changes; floor held 0.0%, 0 sets; idle: 0.0 wakes/s from halt; interrupts/s: timer 36.9 (stretches 5.6)
+[ 296.5s] selftest: ok   native network zero DATA cannot masquerade as EOF
+[ 296.5s] selftest: ok   native network rejects broader logical grants and closes returned object
+[ 296.5s] selftest: ok   native network observer timeout, revision rearm and source identity
+[ 296.5s] selftest: ok   native UDP empty packets and truncation preserve boundaries
+[ 296.5s] selftest: ok   native UDP deadlines submit nothing and partial sends retire
+[ 296.5s] selftest: ok   native UDP malformed attached replies close every capability
+[ 296.5s] selftest: ok   native DNS cancel retains repeatable terminal query status
+[ 296.5s] selftest: ok   native DNS jobs transfer ownership and keep fixed result expiry
+[ 296.5s] selftest: ok   native DNS malformed results close attachments and retire
+[ 296.5s] selftest: ok   native DNS one-shot observations rearm and cancel separately
+[ 296.5s] selftest: ok   native file deadlines, denial and uncertain write
+[ 296.5s] selftest: broker: refused provider unbindable: endpoint could not be bound (64 registered)
+[ 296.5s] selftest: ok   service broker registers 64 providers and reports a refused one to init
+[ 296.5s] selftest: ok   service saturated retirement closed-client cleanup and uncertain timeout
+[ 296.5s] selftest: ok   owned bootstrap v2 takes once and closes rejected attachments
+[ 296.5s] selftest: ok   service directory fresh restricted connect and binary roundtrip
+[ 296.5s] selftest: ok   service delegation cannot widen names rights or registration authority
+[ 296.5s] selftest: ok   service malformed view isolation and Unsupported reply
+[ 296.5s] selftest: ok   service explicit reconnect replacement keeps existing connections
+[ 296.5s] selftest: ok   service unresponsive provider setup deadline and closure cleanup
+[ 296.5s] selftest: ok   service all directory views close and broker exits cleanly
+[ 296.5s] selftest: ok   service directory process acceptance
+[ 296.5s] selftest: ok   backing budget failure and recovery
+[ 296.5s] selftest: ok   shared backing charged once through creator exit
+[ 296.5s] selftest: ok   exited process releases backing with retained handles
+[ 296.5s] selftest: ok   memory
+[ 296.5s] selftest: ok   native mapping rights and exact VM_MEMORY authority
+[ 296.5s] selftest: ok   VM_MEMORY gives only the mapping's window and the mapper's rights (child exit Ok(0))
+[ 296.5s] selftest: ok   physical read-only authority survives duplicate and transfer
+[ 296.5s] selftest: ok   physical memory preserves delegation restrictions
+[ 296.5s] selftest: ok   physical resource requires read or write authority
+[ 296.5s] selftest: ok   physical full authority remains writable and non-executable
+[ 296.5s] selftest: ok   IOPORT_ENABLE and SYSTEM_EXIT need WRITE
+[ 296.5s] selftest: log line escapes \x1b[31m and \x0a[    0.000000] end
+[ 296.5s] selftest: log stream: CRTC0 ends at frame1357, 482 completed flips
+[ 296.5s] selftest: partial line
+[ 296.5s] selftest: ok   log stream pieces make whole lines (whole true, pieces false, waiting true, after the limit true)
+[ 296.5s] selftest: ok   a read into a bad buffer keeps the message
+[ 296.5s] selftest: ok   malformed ELF ranges
+[ 296.5s] selftest: ok   oversized spawn CPU rejected
+[ 296.5s] selftest: ok   failed native spawn preserves bootstrap
+[ 296.5s] selftest: ok   failed thread creation cleanup
+[ 296.5s] selftest: ok   channel
+[ 296.5s] selftest: ok   peer closed
+[ 296.5s] selftest: ok   sized channel read
+[ 296.5s] selftest: ok   personality next keeps a long request
+[ 296.5s] selftest: ok   paged memory asks for the page that faulted
+[ 296.5s] selftest: ok   failed transfer preserves handles
+[ 296.5s] selftest: ok   channel read invalid handle output
+[ 296.5s] selftest: ok   rights
+[ 296.5s] selftest: ok   deadline (20 ms wait took 22303 us)
+[ 296.5s] selftest: ok   threads (1 cpus in 17750 us)
+[ 296.5s] selftest: ok   timers (10 ms on each cpu took [14495] us; 0 = never woke)
+[ 296.5s] selftest: ok   null system call (median 131503.7 ns per call, 129544.8 to 134484.9 over 21 runs of 20000)
+[ 296.5s] selftest: ok   dup and close (381349 ns per pair over 20000)
+[ 296.5s] vitals: up 229 s; free memory 103 MiB; kernel heap 0/1 MiB used/committed; 4 threads; cpus busy 99%; cpu 867 MHz 1300 mV (100%) in 0-100% performance; at MHz:; 0 changes; floor held 0.0%, 0 sets; idle: 0.0 wakes/s from halt; interrupts/s: timer 13.3 (stretches 0.0)
+[ 296.5s] selftest: ok   extended state
+[ 296.5s] selftest: ok   preemption (890 and 977 loops)
+[ 296.5s] selftest: ok   child exit42 (exit Ok(42))
+[ 296.5s] page-fault: page fault (vector 14, error 0x6) at 0x40d81f, cr2 0x14, esp 0xbffeff30: process killed
+[ 296.5s] crash: pid 314 page-fault tid 314: page fault at pc 0x40d81f, address 0x14; process killed
+[ 296.5s] crash:   registers eax 0x0 ebx 0xbffeff60 ecx 0xa edx 0x46d5f0 esi 0x40000010 edi 0xbffeff40 ebp 0xbffeff90 esp 0xbffeff30
+[ 296.5s] crash:   registers eflags 0x10246 error 0x6
+[ 296.5s] crash:   frames: 0x40d81f 0x1
+[ 296.5s] crash:   code on its stack (0):
+[ 296.5s] crash:   code mapped: 0x400000-0x46a000@0x1000
+[ 296.5s] sched: cpu0 rescheduled 30.6 ms after its timer (selftest, last system call 107374183
+[ 296.7s] 9)
+[ 296.7s] selftest: ok   child page-fault (exit Ok(-1014))
+[ 296.7s] port-denied: general protection (vector 13, error 0x0) at 0x40d98f, cr2 0x14, esp 0xbffeff30: process killed
+[ 296.7s] crash: pid 315 port-denied tid 315: general protection at pc 0x40d98f, address 0x14; process killed
+[ 296.7s] crash:   registers eax 0x0 ebx 0x0 ecx 0xb edx 0x460080 esi 0x40000010 edi 0xbffeff40 ebp 0xbffeff90 esp 0xbffeff30
+[ 296.7s] crash:   registers eflags 0x10246 error 0x0
+[ 296.7s] crash:   frames: 0x40d98f 0x1
+[ 296.7s] crash:   code on its stack (0):
+[ 296.7s] crash:   code mapped: 0x400000-0x46a000@0x1000
+[ 296.7s] selftest: ok   child port-denied (exit Ok(-1013))
+[ 296.7s] read-only: page fault (vector 14, error 0x7) at 0x40dca0, cr2 0x40011004, esp 0xbffeff30: process killed
+[ 296.7s] crash: pid 316 read-only tid 316: page fault at pc 0x40dca0, address 0x40011004; process killed
+[ 296.7s] crash:   registers eax 0x40011000 ebx 0xbffeff60 ecx 0x40011000 edx 0x0 esi 0x3 edi 0xbffeff40 ebp 0xbffeff90 esp 0xbffeff30
+[ 296.7s] crash:   registers eflags 0x10297 error 0x7
+[ 296.7s] crash:   frames: 0x40dca0 0x1
+[ 296.7s] crash:   code on its stack (0):
+[ 296.7s] crash:   code mapped: 0x400000-0x46a000@0x1000
+[ 296.7s] selftest: ok   child read-only (exit Ok(-1014))
+[ 296.7s] selftest: ok   child serial (exit Ok(0))
+[ 296.7s] log-wait: log wait: partial line
+[ 296.7s] sched: cpu0 rescheduled 654.1 ms after its timer (log-wait, last system call 1073741824)
+[ 296.7s] log wait returned
+[ 297.3s] selftest: ok   child log-wait (exit Ok(0))
+[ 297.3s] memory: census: 107 init: private 136 KiB, shared 0, bundle 284, page tables 16, kernel s
+[ 297.5s] tacks 32 (1 threads), charged 1671; largest private mappings 64 rw-, 64 rw-; user stacks 64 KiB (1), the deepest 5667 bytes of 64 KiB
+[ 297.5s] memory: census: 108 selftest: private 1352 KiB, shared 0, bundle 504, page tables 24, kernel stacks 32 (1 threads), charged 1476; largest private mappings 1024 rw-, 128 rw-, 64 rw-; user stacks 2560 KiB (7), the deepest 72987 bytes of 1024 KiB
+[ 297.5s] memory: census: kernel stacks of 32 KiB: the deepest now 7564 bytes (selftest), of any thread gone 7564 bytes
+[ 297.5s] memory: census: 2 processes in 113664 KiB: free 106472, boot bundle 868 (788 mapped), private 1488, shared 0, page tables 40, kernel stacks 64, kernel heap 1024 (549 used), the rest 3708 (the kernel's image and tables, memory no process maps)
+[ 297.5s] selftest: 129 passed, 0 failed
+[ 297.5s] init: selftest exited with Ok(0)
+[ 297.5s] init: all checks passed
+tm5 PASSED dt=297.73s
+debugcon: b'S2\n..............................GO\n'
+--- SERIAL ---
+dross 0.1.0 (32-bit x86)
+cpu: GenuineTMx86 family 5 model 4 stepping 3, +cx8 +pse +msr -apic +sep -pge +cmov +mmx -fxsr -sse -sse2 +longrun -hypervisor 
+boot: loader "", command line ""
+memory: 3 regions, 107 MiB usable, 3924 KiB handed over by the loader, RAM up to 0x7000000, direct map 0 GiB
+memory: frame bitmap 3 KiB at 0x4d5000, 107 MiB free
+heap: 1 MiB initial reserve, growing by at least that
+memory: 0x7000000 to 0x8000000 is taken as the Code Morphing Software's
+cpu0: gdt, tss, idt loaded; x87 state by fnsave; cr0 0x80010033 cr4 0x10
+cpu: tried instructions recover; the counter's register reads 0x1ecca26a9a at 0x1ecca492f2, one no CPU has None
+paging: identity map gone; direct map 112 MiB; kernel text 820 KiB and read-only data 168 KiB write-protected
+irq: two 8259s at vectors 0x20..0x2f; level-triggered lines 0x0000
+longrun: 5 speeds: 867 MHz 1300 mV 100%, 800 MHz 1250 mV 86%, 667 MHz 1200 mV 60%, 533 MHz 1100 mV 33%, 367 MHz 950 mV 0%, nominal 867 MHz
+longrun: the time stamp counter counts 2048815 kHz at 367 MHz and 2048917 kHz at 867 MHz
+longrun: the firmware's window was 0-100% performance; now 0-100% performance; 867 MHz 1300 mV (100%)
+time: fixed-point conversions agree with 128-bit arithmetic at 2048405486 Hz
+time: time stamp counter 2048.405 MHz against the 8254 (three 20 ms measurements within 205 kHz)
+time: battery clock read
+acpi: rev 0 oem PTLTD  at 0xf7bc0, tables FACP SSDT DSDT 
+acpi: sci 9, pm1a control 0x8086, s5 Some((5, 5)), s4 Some((4, 4))
+irq: line 9, ACPI's event interrupt, made level-triggered as ACPI has it; level-triggered lines now 0x0200
+heap: growth beyond 64 MiB and empty-segment reclaim passed
+memory: stack allocation failure rollback passed
+memory: stack table reclamation preserves neighbors and retries all 5 allocation failures
+memory: stack slots are reused only after their shootdown
+paging: page-table allocation rollback and retry passed
+paging: reserved backing obeys controlled task account quota
+paging: native reservation decommit, shared-copy rejection and accounting passed
+paging: automatic mappings reuse holes after wrap, preserve failed cursors and reject full spaces
+paging: Unix range, composed pages, fork/vfork, permissions and atomic replacement passed
+paging: CoW completion respects concurrent protection revocation
+paging: resident copy offsets, permissions, no partial writes and pager fallback passed
+recovery: all 2 page-table allocation failures roll back and retry
+paging: fixed replacement allocation failures preserve mappings and retry
+paging: exec replacement retains live table ownership
+paging: physical overhead charged and empty branches reclaimed
+paging: partial anonymous unmap reclamation tests passed
+paging: delegated mapping permission checks passed
+paging: allocation failure rollback tests passed
+paging: mappings charged to their space, limit 65530 and quota refuse cleanly
+memory: ancestor budget reservation and rollback passed
+recovery: all 4 partial ELF preparation failures reclaim account and retry
+recovery: a boot module's read-only segment is shared; writable, zero-filled, misaligned, off-page and writable-image segments are copied
+recovery: a program's stated main stack is what it gets, in pages, at least the least; 1 MiB otherwise
+recovery: a program starts with the toolkit it names, shared from its module, and with no other
+memory: page array views release exactly the pages no view covers
+memory: demand-zero memory charges touched pages only, and fork copies only those
+memory: copy-on-write fork shares, copies on write, charges the writer and gives everything back
+memory: fork copies the mapped window and charges before it allocates
+memory: charged bounded views and RAM range confinement passed
+recovery: all 4 partial thread failures reclaim account and scheduler count
+sched: stopped process rejects thread publication
+ipc: collector wait storage reclaimed after wake and cancellation
+park: registry lifetime tests passed
+handles: bounded fallible storage charges and rollback passed
+handles: transfer reservation tests passed
+dma: physical DMA pin, rollback and quiescent reclamation passed
+dma: private u64 physical base 0x5610000
+dma: fixed M2 1GiB quota boundary/overflow rollback passed; default/legacy limits unchanged
+dma: composed private spans, exact boundaries, scope guard and ordinary-reference lifetime passed
+dma: private 16 KiB zeroed granules, failure rollback, crash pins, scope reclaim and quota passed
+dma: private import pins whole contiguous granules and reclaims without private bytes
+dma: private output/publication rollback and exact-scope authority passed
+device maintenance: exact-scope authority and fixed operands passed
+device timestamp: readonly exact-scope authority, fixed operands and checked 24MHz nanoseconds passed
+dma: audit handoff pending (heap, stack, IPC) before (true, true, false), after (true, true, false); private pins/bytes zero
+dma: audit handoff heap, stack and IPC reclamation settled
+boot ok: 1 cpu, 105 MiB free of 111 MiB, 37285.0 ms since the kernel's clock started
+random: module seed, no hardware entropy
+init started
+init: started with module/selftest module/serviced resource/system resource/physical resource/ioport resource/gsi resource/dma-physical resource/cpu-performance acpi/0 acpi/1 acpi/2
+selftest: ok   channel progress counts what the peer has read and hasn't
+selftest: ok   event register-ready and one-shot rearm
+selftest: ok   event timeout preserves subscription; cancel removes packets
+selftest: ok   event source identity, close and slot reuse
+selftest: ok   event WAIT authority grants no operation rights
+selftest: ok   event bounded resources and stable subscription IDs
+selftest: ok   event wait arms and takes batches
+selftest: ok   event post is bounded and takes a registration's place
+selftest: ok   event channel peers publish user bits only
+selftest: ok   event saturation delivers every reserved packet
+selftest: ok   event subscriptions follow transferred handle identity
+sched: cpu0 rescheduled 23.5 ms after its timer (selftest, last system call 1073741839)
+sched: cpu0 rescheduled 15.1 ms after its timer (selftest, last system call 1073741843)
+selftest: ok   event register/cancel races and thread exit
+selftest: ok   event process exit keeps status in process API
+selftest: ok   event source-close/rearm and queue-close/signal races
+selftest: ok   event writable readiness follows channel capacity
+selftest: race: seed=340699332946 iteration=0 operation=close/send schedule=1 begin
+selftest: race: seed=340699332946 iteration=0 operation=close/send complete
+selftest: race: seed=340699332946 iteration=1 operation=close/send schedule=2 begin
+selftest: race: seed=340699332946 iteration=1 operation=close/send complete
+selftest: race: seed=340699332946 iteration=2 operation=close/send schedule=0 begin
+selftest: race: seed=340699332946 iteration=2 operation=close/send complete
+selftest: race: seed=340699332946 iteration=3 operation=close/send schedule=1 begin
+selftest: race: seed=340699332946 iteration=3 operation=close/send complete
+selftest: race: seed=340699332946 iteration=4 operation=close/send schedule=2 begin
+sched: cpu0 rescheduled 6.2 ms after its timer (selftest, last system call 1073741826)
+selftest: race: seed=340699332946 iteration=4 operation=close/send complete
+selftest: race: seed=340699332946 iteration=5 operation=close/send schedule=0 begin
+selftest: race: seed=340699332946 iteration=5 operation=close/send complete
+selftest: race: seed=340699332946 iteration=6 operation=close/send schedule=1 begin
+selftest: race: seed=340699332946 iteration=6 operation=close/send complete
+selftest: race: seed=340699332946 iteration=7 operation=close/send schedule=2 begin
+selftest: race: seed=340699332946 iteration=7 operation=close/send complete
+selftest: race: seed=340699332946 iteration=8 operation=close/send schedule=0 begin
+selftest: race: seed=340699332946 iteration=8 operation=close/send complete
+selftest: race: seed=340699332946 iteration=9 operation=close/send schedule=1 begin
+selftest: race: seed=340699332946 iteration=9 operation=close/send complete
+selftest: race: seed=340699332946 iteration=10 operation=close/send schedule=2 begin
+sched: cpu0 rescheduled 7.6 ms after its timer (selftest, last system call 1073741826)
+selftest: race: seed=340699332946 iteration=10 operation=close/send complete
+selftest: race: seed=340699332946 iteration=11 operation=close/send schedule=0 begin
+sched: cpu0 rescheduled 34.3 ms after its timer (selftest, last system call 1073741826)
+selftest: race: seed=340699332946 iteration=11 operation=close/send complete
+selftest: race: seed=340699332946 iteration=12 operation=close/send schedule=1 begin
+selftest: race: seed=340699332946 iteration=12 operation=close/send complete
+selftest: race: seed=340699332946 iteration=13 operation=close/send schedule=2 begin
+selftest: race: seed=340699332946 iteration=13 operation=close/send complete
+selftest: race: seed=340699332946 iteration=14 operation=close/send schedule=0 begin
+sched: cpu0 rescheduled 6.1 ms after its timer (selftest, last system call 1073741826)
+selftest: race: seed=340699332946 iteration=14 operation=close/send complete
+selftest: race: seed=340699332946 iteration=15 operation=close/send schedule=1 begin
+sched: cpu0 rescheduled 7.0 ms after its timer (selftest, last system call 1073741826)
+selftest: race: seed=340699332946 iteration=15 operation=close/send complete
+selftest: race: seed=340699332946 iteration=16 operation=close/send schedule=2 begin
+selftest: race: seed=340699332946 iteration=16 operation=close/send complete
+selftest: race: seed=340699332946 iteration=17 operation=close/send schedule=0 begin
+selftest: race: seed=340699332946 iteration=17 operation=close/send complete
+selftest: race: seed=340699332946 iteration=18 operation=close/send schedule=1 begin
+selftest: race: seed=340699332946 iteration=18 operation=close/send complete
+selftest: race: seed=340699332946 iteration=19 operation=close/send schedule=2 begin
+selftest: race: seed=340699332946 iteration=19 operation=close/send complete
+selftest: race: seed=340699332946 iteration=20 operation=close/send schedule=0 begin
+selftest: race: seed=340699332946 iteration=20 operation=close/send complete
+selftest: race: seed=340699332946 iteration=21 operation=close/send schedule=1 begin
+selftest: race: seed=340699332946 iteration=21 operation=close/send complete
+selftest: race: seed=340699332946 iteration=22 operation=close/send schedule=2 begin
+selftest: race: seed=340699332946 iteration=22 operation=close/send complete
+selftest: race: seed=340699332946 iteration=23 operation=close/send schedule=0 begin
+selftest: race: seed=340699332946 iteration=23 operation=close/send complete
+selftest: ok   race: controlled close/send schedules preserve attachment ownership
+selftest: race: seed=340699332946 iteration=0 operation=rearm/signal schedule=1 begin
+selftest: race: seed=340699332946 iteration=0 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=1 operation=rearm/signal schedule=2 begin
+selftest: race: seed=340699332946 iteration=1 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=2 operation=rearm/signal schedule=0 begin
+selftest: race: seed=340699332946 iteration=2 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=3 operation=rearm/signal schedule=1 begin
+selftest: race: seed=340699332946 iteration=3 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=4 operation=rearm/signal schedule=2 begin
+selftest: race: seed=340699332946 iteration=4 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=5 operation=rearm/signal schedule=0 begin
+selftest: race: seed=340699332946 iteration=5 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=6 operation=rearm/signal schedule=1 begin
+selftest: race: seed=340699332946 iteration=6 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=7 operation=rearm/signal schedule=2 begin
+selftest: race: seed=340699332946 iteration=7 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=8 operation=rearm/signal schedule=0 begin
+selftest: race: seed=340699332946 iteration=8 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=9 operation=rearm/signal schedule=1 begin
+selftest: race: seed=340699332946 iteration=9 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=10 operation=rearm/signal schedule=2 begin
+selftest: race: seed=340699332946 iteration=10 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=11 operation=rearm/signal schedule=0 begin
+selftest: race: seed=340699332946 iteration=11 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=12 operation=rearm/signal schedule=1 begin
+selftest: race: seed=340699332946 iteration=12 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=13 operation=rearm/signal schedule=2 begin
+selftest: race: seed=340699332946 iteration=13 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=14 operation=rearm/signal schedule=0 begin
+sched: cpu0 rescheduled 7.2 ms after its timer (selftest, last system call 1073741839)
+selftest: race: seed=340699332946 iteration=14 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=15 operation=rearm/signal schedule=1 begin
+selftest: race: seed=340699332946 iteration=15 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=16 operation=rearm/signal schedule=2 begin
+selftest: race: seed=340699332946 iteration=16 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=17 operation=rearm/signal schedule=0 begin
+selftest: race: seed=340699332946 iteration=17 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=18 operation=rearm/signal schedule=1 begin
+selftest: race: seed=340699332946 iteration=18 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=19 operation=rearm/signal schedule=2 begin
+selftest: race: seed=340699332946 iteration=19 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=20 operation=rearm/signal schedule=0 begin
+selftest: race: seed=340699332946 iteration=20 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=21 operation=rearm/signal schedule=1 begin
+selftest: race: seed=340699332946 iteration=21 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=22 operation=rearm/signal schedule=2 begin
+selftest: race: seed=340699332946 iteration=22 operation=rearm/signal complete
+selftest: race: seed=340699332946 iteration=23 operation=rearm/signal schedule=0 begin
+selftest: race: seed=340699332946 iteration=23 operation=rearm/signal complete
+selftest: ok   race: controlled event-rearm schedules deliver exactly once
+selftest: race: seed=340699332946 iteration=0 operation=exit/wait schedule=1 begin
+selftest: race: seed=340699332946 iteration=0 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=1 operation=exit/wait schedule=2 begin
+selftest: race: seed=340699332946 iteration=1 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=2 operation=exit/wait schedule=0 begin
+selftest: race: seed=340699332946 iteration=2 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=3 operation=exit/wait schedule=1 begin
+selftest: race: seed=340699332946 iteration=3 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=4 operation=exit/wait schedule=2 begin
+selftest: race: seed=340699332946 iteration=4 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=5 operation=exit/wait schedule=0 begin
+selftest: race: seed=340699332946 iteration=5 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=6 operation=exit/wait schedule=1 begin
+selftest: race: seed=340699332946 iteration=6 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=7 operation=exit/wait schedule=2 begin
+selftest: race: seed=340699332946 iteration=7 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=8 operation=exit/wait schedule=0 begin
+selftest: race: seed=3selftest: this line went straight to COM1 from user mode
+40699332946 iteration=8 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=9 operation=exit/wait schedule=1 begin
+selftest: race: seed=340699332946 iteration=9 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=10 operation=exit/wait schedule=2 begin
+selftest: race: seed=340699332946 iteration=10 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=11 operation=exit/wait schedule=0 begin
+selftest: race: seed=340699332946 iteration=11 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=12 operation=exit/wait schedule=1 begin
+selftest: race: seed=340699332946 iteration=12 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=13 operation=exit/wait schedule=2 begin
+selftest: race: seed=340699332946 iteration=13 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=14 operation=exit/wait schedule=0 begin
+selftest: race: seed=340699332946 iteration=14 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=15 operation=exit/wait schedule=1 begin
+selftest: race: seed=340699332946 iteration=15 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=16 operation=exit/wait schedule=2 begin
+selftest: race: seed=340699332946 iteration=16 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=17 operation=exit/wait schedule=0 begin
+sched: cpu0 rescheduled 6.8 ms after its timer (selftest, last system call 1073741825)
+selftest: race: seed=340699332946 iteration=17 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=18 operation=exit/wait schedule=1 begin
+selftest: race: seed=340699332946 iteration=18 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=19 operation=exit/wait schedule=2 begin
+selftest: race: seed=340699332946 iteration=19 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=20 operation=exit/wait schedule=0 begin
+selftest: race: seed=340699332946 iteration=20 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=21 operation=exit/wait schedule=1 begin
+selftest: race: seed=340699332946 iteration=21 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=22 operation=exit/wait schedule=2 begin
+selftest: race: seed=340699332946 iteration=22 operation=exit/wait complete
+selftest: race: seed=340699332946 iteration=23 operation=exit/wait schedule=0 begin
+selftest: race: seed=340699332946 iteration=23 operation=exit/wait complete
+selftest: ok   race: controlled exit/wait schedules retain exit status
+selftest: ok   timer IRQ expiry, absolute deadline and expired latch
+selftest: ok   timer reset and cancel suppress stale expiry generations
+sched: cpu0 rescheduled 9.1 ms after its timer (idle, last system call 1073741868)
+sched: cpu0 rescheduled 9.6 ms after its timer (idle, last system call 1073741868)
+selftest: ok   timer cross-CPU reset/cancel races and WAIT authority
+selftest: ok   timer close cancels deadlines and releases bounded slots
+selftest: ok   park and unpark
+selftest: ok   mutex excludes under contention
+selftest: ok   condvar alternates and times out
+selftest: ok   channel keeps each sender's order and reports closure
+selftest: ok   thread stack size and sleep
+selftest: ok   heap grows past one arena
+selftest: ok   large block returns to the account
+selftest: ok   large allocation is zeroed and fails without ending the program
+vitals: up 98 s; free memory 95 MiB; kernel heap 0/1 MiB used/committed; 6 threads; cpus busy 99%; cpu 867 MHz 1300 mV (100%) in 0-100% performance; at MHz:; 0 changes; floor held 0.0%, 0 sets; idle: 0.0 wakes/s from halt; interrupts/s: timer 20.0 (stretches 0.2)
+selftest: ok   heap under concurrent use
+selftest: ok   native join retries deadline and reaps user stacks
+selftest: ok   detached native thread stack is reclaimed with retained status
+selftest: ok   native self-join is rejected
+selftest: ok   sched: affinity moves a parked thread and its deadline
+sched: cpu0 rescheduled 8.4 ms after its timer (selftest, last system call 1073741868)
+selftest: ok   sched: join wakes a thread on a CPU busy in user mode (cpu 0: the spinner ran 0 loops first)
+selftest: ok   sched: kill ends a thread switched out on its way to user mode (cpu 0: it ran 0 loops after the kill)
+selftest: ok   derived resources preserve discarded rights through further derivation
+selftest: ok   ancestor budgets reserve atomically and roll back siblings
+sched: cpu0 rescheduled 1087.6 ms after its timer (budget-probe, last system call 1073741832)
+sched: cpu0 rescheduled 52.7 ms after its timer (budget-probe, last system call 1073741830)
+selftest: ok   selected default budget cannot be escaped by native spawn
+selftest: ok   supervisor-selected shared accounts fund multiple applications
+paging: out of memory for a page of pid 260 (oom-touch) at 0x41ea9000; killed
+selftest: ok   out of memory at a fault ends only a native process (exit Ok(137), logged true, 0 bytes left on its account, a new process there exits Ok(42))
+selftest: ok   a process on another account goes on through out-of-memory kills (answered true, exit Ok(0))
+selftest: ok   system memory sampling requires supervisor read authority
+selftest: ok   recovery: 32 quota, peer-close, timeout and mapping retries reclaim backing
+sched: cpu0 rescheduled 11.9 ms after its timer (selftest, last system call 1073741825)
+selftest: ok   recovery: 8 failed launches preserve bootstrap and successful children reclaim account
+sched: cpu0 rescheduled 793.3 ms after its timer (selftest, last system call 1073741863)
+sched: cpu0 rescheduled 42.2 ms after its timer (selftest, last system call 1073741830)
+sched: cpu0 rescheduled 794.7 ms after its timer (selftest, last system call 1073741863)
+sched: cpu0 rescheduled 774.7 ms after its timer (selftest, last system call 1073741863)
+sched: cpu0 rescheduled 758.8 ms after its timer (selftest, last system call 1073741863)
+sched: cpu0 rescheduled 39.2 ms after its timer (selftest, last system call 1073741830)
+selftest: ok   recovery: 4 exhausted IPC admission cycles preserve ownership and recover
+selftest: ok   unreachable self-queued channel releases backing with live peer
+selftest: ok   mutual queued capability cycles reclaim memory
+selftest: ok   collector preserves reachable cycles and ordinary endpoint transfer
+selftest: ok   concurrent channel close and collection preserve authority and reclaim
+selftest: ok   an unstarted process queued on its own supervisor channel is freed (after 5 ms; 0 bytes left)
+selftest: ok   owned process launch and bootstrap recovery
+selftest: ok   SDK owned drop, borrowed duplication and raw roundtrip
+selftest: ok   SDK failed send returns ownership and successful send transfers it
+selftest: ok   SDK rejected input and failed type checks own every attachment
+selftest: ok   SDK channel backpressure preserves the retry message
+selftest: ok   SDK message bounds preserve bytes and rejected handle ownership
+selftest: ok   SDK mappings outlive handles and expose no safe shared references
+selftest: ok   SDK receive allocation failure leaves queued attachments intact
+selftest: ok   SDK absolute deadlines, timer latch and registration cleanup
+selftest: ok   SDK events watch, hold, forget and call
+selftest: ok   SDK events posted across threads and a shared queue
+selftest: ok   SDK untyped transports retain kernel type checking
+selftest: ok   native network admitted connect never reports a follow-up as unsent
+selftest: ok   native network expired deadline submits no request
+selftest: ok   native network wrong reply retires connection and closes attachments
+selftest: ok   native network ambiguous write preserves confirmed progress without replay
+selftest: ok   native network write_all waits and retries only the unaccepted suffix
+selftest: ok   native network explicit EOF differs from service loss
+vitals: up 159 s; free memory 103 MiB; kernel heap 0/1 MiB used/committed; 3 threads; cpus busy 98%; cpu 867 MHz 1300 mV (100%) in 0-100% performance; at MHz:; 0 changes; floor held 0.0%, 0 sets; idle: 0.0 wakes/s from halt; interrupts/s: timer 36.9 (stretches 5.6)
+selftest: ok   native network zero DATA cannot masquerade as EOF
+selftest: ok   native network rejects broader logical grants and closes returned object
+selftest: ok   native network observer timeout, revision rearm and source identity
+selftest: ok   native UDP empty packets and truncation preserve boundaries
+selftest: ok   native UDP deadlines submit nothing and partial sends retire
+selftest: ok   native UDP malformed attached replies close every capability
+selftest: ok   native DNS cancel retains repeatable terminal query status
+selftest: ok   native DNS jobs transfer ownership and keep fixed result expiry
+selftest: ok   native DNS malformed results close attachments and retire
+selftest: ok   native DNS one-shot observations rearm and cancel separately
+selftest: ok   native file deadlines, denial and uncertain write
+selftest: broker: refused provider unbindable: endpoint could not be bound (64 registered)
+selftest: ok   service broker registers 64 providers and reports a refused one to init
+selftest: ok   service saturated retirement closed-client cleanup and uncertain timeout
+selftest: ok   owned bootstrap v2 takes once and closes rejected attachments
+selftest: ok   service directory fresh restricted connect and binary roundtrip
+selftest: ok   service delegation cannot widen names rights or registration authority
+selftest: ok   service malformed view isolation and Unsupported reply
+selftest: ok   service explicit reconnect replacement keeps existing connections
+selftest: ok   service unresponsive provider setup deadline and closure cleanup
+selftest: ok   service all directory views close and broker exits cleanly
+selftest: ok   service directory process acceptance
+selftest: ok   backing budget failure and recovery
+selftest: ok   shared backing charged once through creator exit
+selftest: ok   exited process releases backing with retained handles
+selftest: ok   memory
+selftest: ok   native mapping rights and exact VM_MEMORY authority
+selftest: ok   VM_MEMORY gives only the mapping's window and the mapper's rights (child exit Ok(0))
+selftest: ok   physical read-only authority survives duplicate and transfer
+selftest: ok   physical memory preserves delegation restrictions
+selftest: ok   physical resource requires read or write authority
+selftest: ok   physical full authority remains writable and non-executable
+selftest: ok   IOPORT_ENABLE and SYSTEM_EXIT need WRITE
+selftest: log line escapes \x1b[31m and \x0a[    0.000000] end
+selftest: log stream: CRTC0 ends at frame1357, 482 completed flips
+selftest: partial line
+selftest: ok   log stream pieces make whole lines (whole true, pieces false, waiting true, after the limit true)
+selftest: ok   a read into a bad buffer keeps the message
+selftest: ok   malformed ELF ranges
+selftest: ok   oversized spawn CPU rejected
+selftest: ok   failed native spawn preserves bootstrap
+selftest: ok   failed thread creation cleanup
+selftest: ok   channel
+selftest: ok   peer closed
+selftest: ok   sized channel read
+selftest: ok   personality next keeps a long request
+selftest: ok   paged memory asks for the page that faulted
+selftest: ok   failed transfer preserves handles
+selftest: ok   channel read invalid handle output
+selftest: ok   rights
+selftest: ok   deadline (20 ms wait took 22303 us)
+selftest: ok   threads (1 cpus in 17750 us)
+selftest: ok   timers (10 ms on each cpu took [14495] us; 0 = never woke)
+selftest: ok   null system call (median 131503.7 ns per call, 129544.8 to 134484.9 over 21 runs of 20000)
+selftest: ok   dup and close (381349 ns per pair over 20000)
+vitals: up 229 s; free memory 103 MiB; kernel heap 0/1 MiB used/committed; 4 threads; cpus busy 99%; cpu 867 MHz 1300 mV (100%) in 0-100% performance; at MHz:; 0 changes; floor held 0.0%, 0 sets; idle: 0.0 wakes/s from halt; interrupts/s: timer 13.3 (stretches 0.0)
+selftest: ok   extended state
+selftest: ok   preemption (890 and 977 loops)
+selftest: ok   child exit42 (exit Ok(42))
+page-fault: page fault (vector 14, error 0x6) at 0x40d81f, cr2 0x14, esp 0xbffeff30: process killed
+crash: pid 314 page-fault tid 314: page fault at pc 0x40d81f, address 0x14; process killed
+crash:   registers eax 0x0 ebx 0xbffeff60 ecx 0xa edx 0x46d5f0 esi 0x40000010 edi 0xbffeff40 ebp 0xbffeff90 esp 0xbffeff30
+crash:   registers eflags 0x10246 error 0x6
+crash:   frames: 0x40d81f 0x1
+crash:   code on its stack (0):
+crash:   code mapped: 0x400000-0x46a000@0x1000
+sched: cpu0 rescheduled 30.6 ms after its timer (selftest, last system call 1073741839)
+selftest: ok   child page-fault (exit Ok(-1014))
+port-denied: general protection (vector 13, error 0x0) at 0x40d98f, cr2 0x14, esp 0xbffeff30: process killed
+crash: pid 315 port-denied tid 315: general protection at pc 0x40d98f, address 0x14; process killed
+crash:   registers eax 0x0 ebx 0x0 ecx 0xb edx 0x460080 esi 0x40000010 edi 0xbffeff40 ebp 0xbffeff90 esp 0xbffeff30
+crash:   registers eflags 0x10246 error 0x0
+crash:   frames: 0x40d98f 0x1
+crash:   code on its stack (0):
+crash:   code mapped: 0x400000-0x46a000@0x1000
+selftest: ok   child port-denied (exit Ok(-1013))
+read-only: page fault (vector 14, error 0x7) at 0x40dca0, cr2 0x40011004, esp 0xbffeff30: process killed
+crash: pid 316 read-only tid 316: page fault at pc 0x40dca0, address 0x40011004; process killed
+crash:   registers eax 0x40011000 ebx 0xbffeff60 ecx 0x40011000 edx 0x0 esi 0x3 edi 0xbffeff40 ebp 0xbffeff90 esp 0xbffeff30
+crash:   registers eflags 0x10297 error 0x7
+crash:   frames: 0x40dca0 0x1
+crash:   code on its stack (0):
+crash:   code mapped: 0x400000-0x46a000@0x1000
+selftest: ok   child read-only (exit Ok(-1014))
+selftest: ok   child serial (exit Ok(0))
+log-wait: log wait: partial line
+sched: cpu0 rescheduled 654.1 ms after its timer (log-wait, last system call 1073741824)
+
+log wait returned
+selftest: ok   child log-wait (exit Ok(0))
+memory: census: 107 init: private 136 KiB, shared 0, bundle 284, page tables 16, kernel stacks 32 (1 threads), charged 1671; largest private mappings 64 rw-, 64 rw-; user stacks 64 KiB (1), the deepest 5667 bytes of 64 KiB
+memory: census: 108 selftest: private 1352 KiB, shared 0, bundle 504, page tables 24, kernel stacks 32 (1 threads), charged 1476; largest private mappings 1024 rw-, 128 rw-, 64 rw-; user stacks 2560 KiB (7), the deepest 72987 bytes of 1024 KiB
+memory: census: kernel stacks of 32 KiB: the deepest now 7564 bytes (selftest), of any thread gone 7564 bytes
+memory: census: 2 processes in 113664 KiB: free 106472, boot bundle 868 (788 mapped), private 1488, shared 0, page tables 40, kernel stacks 64, kernel heap 1024 (549 used), the rest 3708 (the kernel's image and tables, memory no process maps)
+selftest: 129 passed, 0 failed
+init: selftest exited with Ok(0)
+init: all checks passed
+

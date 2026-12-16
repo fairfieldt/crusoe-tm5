@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -109,7 +110,9 @@ ERR_BAD_FLAGS = 0xBAD00007
 VERSION_OFFSET = 0x30
 HEADER_BYTES = 0x70
 DEFAULT_VERSION = "20020207 23:55 dross mod1 4.3.0#7"
-DEFAULT_EVIDENCE_DIR = Path("/Users/fairfieldt/dev/dross/results/vaio-cms-software-20261213")
+DEFAULT_EVIDENCE_DIR = Path(
+    os.environ.get("VAIO_CMS_EVIDENCE", str(Path(__file__).resolve().parents[1] / "evidence"))
+)
 
 # TM5 VLIW constants & condition codes
 TM5_NOP = 0x14B00000

@@ -490,7 +490,7 @@ class TestRV32GCAndCMS(unittest.TestCase):
 
         qemu = os.environ.get("TM5_QEMU")
         if not qemu:
-            cand = Path(__file__).resolve().parents[2] / "target/vaio-tm5-qemu/qemu-11.1.0/build/qemu-system-tm5"
+            cand = Path(os.environ.get("QEMU_TM5", str(Path(__file__).resolve().parents[1] / "qemu/build/qemu-system-tm5")))
             if cand.exists():
                 qemu = str(cand)
         if not qemu or not Path(qemu).exists():

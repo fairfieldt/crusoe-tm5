@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import struct
 import subprocess
 import sys
@@ -40,13 +41,8 @@ from cms_mod_loader import (
     evidence_paths,
 )
 
-DEFAULT_QEMU = (
-    Path(__file__).resolve().parents[2]
-    / "target"
-    / "vaio-tm5-qemu"
-    / "qemu-11.1.0"
-    / "build"
-    / "qemu-system-tm5"
+DEFAULT_QEMU = Path(
+    os.environ.get("QEMU_TM5", str(Path(__file__).resolve().parents[1] / "qemu" / "build" / "qemu-system-tm5"))
 )
 
 STAGE2_DEST_ADDR = 0x00E00000
@@ -364,6 +360,8 @@ def run_cold_reset_e2e(
 
 class TestCmsModLoader(unittest.TestCase):
     def test_stage1_build_and_flash_plan_invariants(self) -> None:
+        if not DEFAULT_EVIDENCE_DIR.exists():
+            self.skipTest(f"VAIO_CMS_EVIDENCE directory not found at {DEFAULT_EVIDENCE_DIR}")
         modded_flash, container, report = build_modded_flash(DEFAULT_EVIDENCE_DIR)
         self.assertEqual(len(modded_flash), FULL_FLASH_BYTES)
         self.assertLessEqual(len(container), NORMAL_SLOT_BYTES)
@@ -399,6 +397,8 @@ class TestCmsModLoader(unittest.TestCase):
         self.assertEqual(modded_flash[NORMAL_SLOT_END:], stock_flash[NORMAL_SLOT_END:])
 
     def test_cold_reset_qemu_stage1_and_stage2(self) -> None:
+        if not DEFAULT_EVIDENCE_DIR.exists():
+            self.skipTest(f"VAIO_CMS_EVIDENCE directory not found at {DEFAULT_EVIDENCE_DIR}")
         if not DEFAULT_QEMU.exists():
             self.skipTest(f"qemu-system-tm5 binary not found at {DEFAULT_QEMU}")
         res = run_cold_reset_e2e(qemu=DEFAULT_QEMU, evidence_dir=DEFAULT_EVIDENCE_DIR)

@@ -297,7 +297,7 @@ def main() -> None:
                 "-qmp", f"unix:{qmp_sock},server=on,wait=off",
             ]
         else:
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tm5"))
             from tm5_sony import image
             bios = td / "sony.rom"
             bios.write_bytes(image(ev))

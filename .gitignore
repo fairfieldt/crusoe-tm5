@@ -1,0 +1,31 @@
+# Proprietary firmware / ROM dumps & OS media (never commit)
+evidence/
+*.bin
+*.rom
+*.cru
+*.iso
+*.raw
+*.hdd
+*.img
+*.qcow2
+*.mig
+*.snap
+*.cpio
+vmlinux*
+bzImage*
+*.kernel
+*.bundle
+
+# Build outputs and temporary artifacts
+build/
+target/
+qemu/build/
+ocr
+winxp-shots*/
+*.log.tmp
+
+# Python / OS noise
+__pycache__/
+*.py[cod]
+.DS_Store
+.pytest_cache/

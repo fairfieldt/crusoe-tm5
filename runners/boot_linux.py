@@ -410,7 +410,7 @@ def main() -> None:
                     stopped = "PASSED"
             print(f"i386 {stopped or proc.returncode} dt={time.monotonic()-t0:.2f}s debugcon={con.read_bytes() if con.exists() else b''!r}")
         else:
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tm5"))
             from tm5_sony import image
             bios = td / "sony.rom"
             bios.write_bytes(image(ev))

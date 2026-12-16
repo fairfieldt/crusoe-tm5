@@ -1,0 +1,4 @@
+[submodule "qemu"]
+	path = qemu
+	url = https://github.com/fairfieldt/qemu-tm5.git
+	branch = tm5-11.1

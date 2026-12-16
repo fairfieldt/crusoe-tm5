@@ -14,7 +14,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tm5"))
 
 from cms_frontend import baseline
 from tm5 import CODE, LINK, RAM, ROM, CPU, Memory, NOP, Stop

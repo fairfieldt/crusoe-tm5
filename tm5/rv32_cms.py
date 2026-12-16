@@ -637,7 +637,7 @@ def main() -> int:
     backend = "blocks" if args.backend == "tm5" else args.backend
     qemu_path = args.qemu
     if args.backend == "tm5" and qemu_path is None:
-        cand = Path(__file__).resolve().parents[2] / "target/vaio-tm5-qemu/qemu-11.1.0/build/qemu-system-tm5"
+        cand = Path(os.environ.get("QEMU_TM5", str(Path(__file__).resolve().parents[1] / "qemu/build/qemu-system-tm5")))
         if not cand.exists():
             parser.error(f"default qemu-system-tm5 not found at {cand}; pass --qemu")
         qemu_path = cand

@@ -13,6 +13,7 @@ Zero host Python runs during RV32 execution:
 from __future__ import annotations
 
 import argparse
+import os
 import struct
 import subprocess
 import sys
@@ -39,12 +40,12 @@ from rv32_stage2_cms import (
     build_rv32_stage2,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_QEMU = REPO_ROOT / "target" / "vaio-tm5-qemu" / "qemu-11.1.0" / "build" / "qemu-system-tm5"
-DEFAULT_DROSS_KERNEL = REPO_ROOT / "dross" / "target" / "rv32" / "rv32-check.kernel"
-DEFAULT_DROSS_BUNDLE = REPO_ROOT / "dross" / "target" / "rv32" / "rv32-check.bundle"
-DEFAULT_LINUX_KERNEL = REPO_ROOT / "target" / "vaio-tm5-qemu" / "vmlinux-rv32"
-DEFAULT_LINUX_INITRD = REPO_ROOT / "target" / "vaio-tm5-qemu" / "initramfs-rv32.cpio"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_QEMU = Path(os.environ.get("QEMU_TM5", str(REPO_ROOT / "qemu" / "build" / "qemu-system-tm5")))
+DEFAULT_DROSS_KERNEL = Path(os.environ.get("RV32_DROSS_KERNEL", str(REPO_ROOT / "build" / "rv32-check.kernel")))
+DEFAULT_DROSS_BUNDLE = Path(os.environ.get("RV32_DROSS_BUNDLE", str(REPO_ROOT / "build" / "rv32-check.bundle")))
+DEFAULT_LINUX_KERNEL = Path(os.environ.get("RV32_LINUX_KERNEL", str(REPO_ROOT / "build" / "vmlinux-rv32")))
+DEFAULT_LINUX_INITRD = Path(os.environ.get("RV32_LINUX_INITRD", str(REPO_ROOT / "build" / "initramfs-rv32.cpio")))
 
 STAGE2_DESC_GUEST_ADDR = 0x00020000
 LOAD_TABLE_GUEST_ADDR = 0x00009000
@@ -511,6 +512,8 @@ class TestRv32Stage2Cms(unittest.TestCase):
             self.assertEqual(info["entry_pa"], "0x80400000")
 
     def test_cold_reset_boot_rv32_dross(self) -> None:
+        if not DEFAULT_EVIDENCE_DIR.exists():
+            self.skipTest(f"VAIO_CMS_EVIDENCE directory not found at {DEFAULT_EVIDENCE_DIR}")
         if not DEFAULT_QEMU.exists():
             self.skipTest(f"qemu-system-tm5 not found at {DEFAULT_QEMU}")
         if not DEFAULT_DROSS_KERNEL.exists() or not DEFAULT_DROSS_BUNDLE.exists():
@@ -532,6 +535,8 @@ class TestRv32Stage2Cms(unittest.TestCase):
         )
 
     def test_cold_reset_boot_rv32_linux(self) -> None:
+        if not DEFAULT_EVIDENCE_DIR.exists():
+            self.skipTest(f"VAIO_CMS_EVIDENCE directory not found at {DEFAULT_EVIDENCE_DIR}")
         if not DEFAULT_QEMU.exists():
             self.skipTest(f"qemu-system-tm5 not found at {DEFAULT_QEMU}")
         if not DEFAULT_LINUX_KERNEL.exists() or not DEFAULT_LINUX_INITRD.exists():

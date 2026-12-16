@@ -15,7 +15,7 @@ import tempfile
 
 from boot_sony import BAD, OK, VGABIOS_SHA256, check, disk, ordered
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tm5"))
 from tm5_sony import image
 
 ROM_SHA256 = "17b19a5ec90c75675c1a6fa3cf39b91c160acf1fd1ee91c20a010227b5d85a73"
