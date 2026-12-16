@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Verilator testbench for tm5_core implementing the TM5T fixture ABI
-// (identical JSON output and exit codes to qemu-system-tm5 -M tm5-test),
-// plus a dedicated hardware 1-cycle shadow-register & GSB rollback test.
+// Verilator testbench for tm5_core supporting:
+//   1. Strict TM5T fixture ABI (exact JSON output matching qemu-system-tm5 -M tm5-test)
+//   2. Dedicated 1-cycle hardware shadow RF & GSB rollback self-test (--test-rollback)
+//   3. Stage-2 native TM5 VLIW RV32GC+Sv32+OpenSBI CMS execution (--stage2)
 
 #include "Vtm5_core.h"
 #include "verilated.h"
 #include "verilated_vcd_c.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,14 +64,33 @@ uint64_t rd64_le(const std::vector<uint8_t> &buf, size_t off) {
          | (static_cast<uint64_t>(rd32_le(buf, off + 4)) << 32);
 }
 
-void wr32_le(std::vector<uint8_t> &buf, size_t off, uint32_t v) {
+void wr32_le_strb(std::vector<uint8_t> &buf, size_t off, uint32_t v, uint8_t strb) {
     if (off + 4 > buf.size()) {
         return;
     }
-    buf[off + 0] = static_cast<uint8_t>(v & 0xFFU);
-    buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
-    buf[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFU);
-    buf[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFU);
+    for (int b = 0; b < 4; b++) {
+        if (strb & (1U << b)) {
+            buf[off + b] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFU);
+        }
+    }
+}
+
+void wr32_le(std::vector<uint8_t> &buf, size_t off, uint32_t v) {
+    wr32_le_strb(buf, off, v, 0x0F);
+}
+
+bool read_file_bytes(const std::string &path, std::vector<uint8_t> &out) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) {
+        return false;
+    }
+    std::streamsize sz = in.tellg();
+    in.seekg(0, std::ios::beg);
+    if (sz < 0) {
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz));
+    return sz == 0 || static_cast<bool>(in.read(reinterpret_cast<char *>(out.data()), sz));
 }
 
 struct SimHarness {
@@ -80,6 +101,7 @@ struct SimHarness {
     std::vector<uint8_t> code;
     std::vector<uint8_t> rom;
     std::vector<uint8_t> ram;
+    std::vector<uint8_t> guest;
 
     // Synchronous 1-cycle BRAM response registers
     bool     imem_rv = false;
@@ -88,6 +110,12 @@ struct SimHarness {
     uint32_t rom_d = 0;
     bool     dmem_rv = false;
     uint32_t dmem_d = 0;
+
+    // Stage-2 ISA I/O state
+    bool        io_exit_seen = false;
+    uint8_t     io_exit_code = 0;
+    std::string uart_out;
+    bool        echo_uart = false;
 
     ~SimHarness() {
         if (vcd) {
@@ -108,8 +136,8 @@ struct SimHarness {
         for (int i = 0; i < 4; i++) {
             dut.imem_rdata_i[i] = imem_d[i];
         }
-        dut.rom_rd_rvalid_i = rom_rv ? 1 : 0;
-        dut.rom_rd_rdata_i  = rom_d;
+        dut.rom_rd_rvalid_i  = rom_rv ? 1 : 0;
+        dut.rom_rd_rdata_i   = rom_d;
         dut.dmem_rd_rvalid_i = dmem_rv ? 1 : 0;
         dut.dmem_rd_rdata_i  = dmem_d;
         dut.dmem_wr_ready_i  = 1;
@@ -124,15 +152,21 @@ struct SimHarness {
         }
 
         // Sample core requests right before rising edge
-        const bool     do_imem = dut.imem_req_o && !imem_rv;
-        const uint32_t imem_off = dut.imem_off_o;
-        const bool     do_rom  = dut.rom_rd_req_o && !rom_rv;
-        const uint32_t rom_off = dut.rom_rd_off_o;
-        const bool     do_dmem = dut.dmem_rd_req_o && !dmem_rv;
-        const uint32_t dmem_off = dut.dmem_rd_off_o;
-        const bool     do_wr   = dut.dmem_wr_valid_o && dut.dmem_wr_ready_i;
-        const uint32_t wr_off  = dut.dmem_wr_off_o;
-        const uint32_t wr_data = dut.dmem_wr_data_o;
+        const bool     do_imem   = dut.imem_req_o && !imem_rv;
+        const uint32_t imem_off  = dut.imem_off_o;
+        const bool     do_rom    = dut.rom_rd_req_o && !rom_rv;
+        const uint32_t rom_off   = dut.rom_rd_off_o;
+        const bool     do_dmem   = dut.dmem_rd_req_o && !dmem_rv;
+        const bool     dmem_g    = dut.dmem_rd_is_guest_o != 0;
+        const uint32_t dmem_off  = dut.dmem_rd_off_o;
+        const bool     do_wr     = dut.dmem_wr_valid_o && dut.dmem_wr_ready_i;
+        const bool     wr_g      = dut.dmem_wr_is_guest_o != 0;
+        const uint32_t wr_off    = dut.dmem_wr_off_o;
+        const uint32_t wr_data   = dut.dmem_wr_data_o;
+        const uint8_t  wr_strb   = dut.dmem_wr_strb_o;
+        const bool     do_io     = dut.io_wr_valid_o != 0;
+        const uint16_t io_port   = dut.io_wr_port_o;
+        const uint8_t  io_data   = dut.io_wr_data_o;
 
         dut.clk_i = 1;
         dut.eval();
@@ -140,11 +174,24 @@ struct SimHarness {
             vcd->dump(sim_time++);
         }
 
-        // Commit synchronous memory write and latch 1-cycle read responses
+        // Commit synchronous memory write and ISA I/O
         if (do_wr) {
-            wr32_le(ram, wr_off, wr_data);
+            wr32_le_strb(wr_g ? guest : ram, wr_off, wr_data, wr_strb);
+        }
+        if (do_io) {
+            if (io_port == 0x03F8U) {
+                uart_out.push_back(static_cast<char>(io_data));
+                if (echo_uart) {
+                    std::fputc(io_data, stdout);
+                    std::fflush(stdout);
+                }
+            } else if (io_port == 0x00F4U) {
+                io_exit_seen = true;
+                io_exit_code = io_data;
+            }
         }
 
+        // Latch 1-cycle synchronous read responses
         imem_rv = do_imem;
         if (do_imem) {
             for (int i = 0; i < 4; i++) {
@@ -157,7 +204,7 @@ struct SimHarness {
         }
         dmem_rv = do_dmem;
         if (do_dmem) {
-            dmem_d = rd32_le(ram, dmem_off);
+            dmem_d = rd32_le(dmem_g ? guest : ram, dmem_off);
         }
     }
 
@@ -166,12 +213,14 @@ struct SimHarness {
         dut.start_i         = 0;
         dut.rollback_i      = 0;
         dut.rollback_halt_i = 0;
+        dut.cfg_stage2_en_i = 0;
         dut.seed_we_i       = 0;
         dut.seed_idx_i      = 0;
         dut.seed_val_i      = 0;
         dut.seed_init_i     = 0;
         dut.dbg_reg_idx_i   = 0;
         imem_rv = rom_rv = dmem_rv = false;
+        io_exit_seen = false;
         for (int i = 0; i < 4; i++) {
             tick();
         }
@@ -194,21 +243,23 @@ struct SimHarness {
         return dut.dbg_reg_val_o;
     }
 
-    void pulse_start(uint32_t start, uint32_t code_len, uint32_t entry, uint32_t stop,
+    void pulse_start(bool stage2, uint32_t start, uint32_t code_len, uint32_t entry, uint32_t stop,
                      uint64_t budget, uint32_t rom_base, uint32_t rom_len,
-                     uint32_t ram_base, uint32_t ram_len) {
-        dut.entry_pc_i   = entry;
-        dut.stop_pc_i    = stop;
-        dut.budget_i     = budget;
-        dut.code_start_i = start;
-        dut.code_end_i   = start + code_len;
-        dut.rom_base_i   = rom_base;
-        dut.rom_len_i    = rom_len;
-        dut.ram_base_i   = ram_base;
-        dut.ram_len_i    = ram_len;
-        dut.start_i      = 1;
+                     uint32_t ram_base, uint32_t ram_len, uint32_t guest_len) {
+        dut.cfg_stage2_en_i = stage2 ? 1 : 0;
+        dut.entry_pc_i      = entry;
+        dut.stop_pc_i       = stop;
+        dut.budget_i        = budget;
+        dut.code_start_i    = start;
+        dut.code_end_i      = start + code_len;
+        dut.rom_base_i      = rom_base;
+        dut.rom_len_i       = rom_len;
+        dut.ram_base_i      = ram_base;
+        dut.ram_len_i       = ram_len;
+        dut.guest_len_i     = guest_len;
+        dut.start_i         = 1;
         tick();
-        dut.start_i      = 0;
+        dut.start_i         = 0;
     }
 
     void pulse_rollback(bool halt_after) {
@@ -241,25 +292,6 @@ int run_rollback_selftest(const std::string &vcd_path) {
         return (op << 20) | (d << 14) | (x << 8) | (y << 2) | 3U;
     };
 
-    // Bundle 0 (PC 0x00, commit=1): r0 = 0x11112222 (long literal, form 2)
-    emit_pair(0x11112222U, 0xC0000000U | imm_atom(0x183, 0, 63, 0));
-    // Bundle 1 (PC 0x08, commit=1): store r0 to RAM[0], ALU1 sets r1 = 0x10 (form 1)
-    emit_pair(imm_atom(0x103, 1, 63, 0x10), 0xA0000000U | rr_atom(0x044, 28, 0, 63));
-    // Bundle 2 (PC 0x10, commit=1): bl 0x18 (sets link=0x18), ALU0 cmp r1 - 0x10 (sets Z=1)
-    emit_pair(0x82000003U, 0xE0000000U | imm_atom(0x173, 62, 1, 0x10));
-
-    // --- Speculative region (commit=0) starting at PC 0x18 ---
-    // Bundle 3 (PC 0x18, commit=0): clobber r0 = 0xBAD00001
-    emit_pair(0xBAD00001U, 0x40000000U | imm_atom(0x183, 0, 63, 0));
-    // Bundle 4 (PC 0x20, commit=0): speculative store RAM[0] = r0; ALU1 clobbers r1 = 99
-    emit_pair(imm_atom(0x103, 1, 63, 99), 0x20000000U | rr_atom(0x044, 28, 0, 63));
-    // Bundle 5 (PC 0x28, commit=0): speculative store RAM[4] = r1; ALU1 r3 = 4
-    emit_pair(imm_atom(0x103, 3, 63, 4), 0x20000000U | rr_atom(0x044, 28, 1, 3));
-    // Wait: bundle 5 reads old r3! Seed r3=4 before start or compute r3 in bundle 4.
-    // Let's keep it crystal clear: bundle 3 sets r0, bundle 4 stores RAM[0]=r0 & sets r3=4,
-    // bundle 5 stores RAM[4]=r0 & sets r1=99, bundle 6 loads RAM[0] into r2 (tests GSB forward!),
-    // bundle 7 faults with unknown-alu!
-    sim.code.clear();
     // PC 0x00 (commit=1): r0 = 0x11112222
     emit_pair(0x11112222U, 0xC0000000U | imm_atom(0x183, 0, 63, 0));
     // PC 0x08 (commit=1): store RAM[0] = r0; ALU1 r1 = 0x10
@@ -280,15 +312,14 @@ int run_rollback_selftest(const std::string &vcd_path) {
 
     sim.ram.assign(16, 0);
     sim.reset();
-    sim.pulse_start(0, static_cast<uint32_t>(sim.code.size()), 0,
-                    static_cast<uint32_t>(sim.code.size()), 100, 0, 0, 0, 16);
+    sim.pulse_start(false, 0, static_cast<uint32_t>(sim.code.size()), 0,
+                    static_cast<uint32_t>(sim.code.size()), 100, 0, 0, 0, 16, 0);
 
     uint64_t guard = 0;
     while (!sim.dut.halted_o && guard++ < 1000) {
         sim.tick();
     }
 
-    // Check pre-rollback speculative state
     bool ok = true;
     auto expect = [&](bool cond, const char *msg) {
         if (!cond) {
@@ -309,7 +340,6 @@ int run_rollback_selftest(const std::string &vcd_path) {
     expect(rd32_le(sim.ram, 0) == 0x11112222U, "backing RAM[0] must remain committed 0x11112222");
     expect(rd32_le(sim.ram, 4) == 0x00000000U, "backing RAM[4] must remain untouched 0");
 
-    // Pulse 1-cycle hardware rollback and hold halted to inspect checkpoint
     sim.pulse_rollback(true);
     sim.dut.eval();
 
@@ -332,6 +362,115 @@ int run_rollback_selftest(const std::string &vcd_path) {
     return 1;
 }
 
+int run_stage2(const std::string &cms_path, const std::string &rv32_path,
+               const std::string &fdt_path, uint32_t rv32_load, uint32_t rv32_entry,
+               uint32_t rv32_fdt_pa, uint64_t budget, const std::string &vcd_path,
+               bool echo_uart) {
+    constexpr uint32_t STAGE2_CODE_BASE = 0x00400000U;
+    constexpr uint32_t CMS_RAM_SIZE     = 0x00600000U; // 6 MiB CMS RAM (code, stack, state, TLBs)
+    constexpr uint32_t GUEST_RAM_SIZE   = 0x04000000U; // 64 MiB guest DRAM (VGA + 32 MiB RV32 RAM)
+    constexpr uint32_t RV_RAM_OFF       = 0x7F000000U; // rv_phys 0x80000000 -> guest_phys 0x01000000
+
+    SimHarness sim;
+    sim.echo_uart = echo_uart;
+    if (!vcd_path.empty()) {
+        sim.enable_vcd(vcd_path);
+    }
+
+    if (!read_file_bytes(cms_path, sim.code) || sim.code.empty()) {
+        std::fprintf(stderr, "stage2: cannot read CMS binary: %s\n", cms_path.c_str());
+        return 1;
+    }
+
+    std::vector<uint8_t> rv_img;
+    if (!read_file_bytes(rv32_path, rv_img) || rv_img.empty()) {
+        std::fprintf(stderr, "stage2: cannot read RV32 binary: %s\n", rv32_path.c_str());
+        return 1;
+    }
+
+    sim.ram.assign(CMS_RAM_SIZE, 0);
+    sim.guest.assign(GUEST_RAM_SIZE, 0);
+
+    uint32_t guest_load = rv32_load - RV_RAM_OFF;
+    if (static_cast<uint64_t>(guest_load) + rv_img.size() > sim.guest.size()) {
+        std::fprintf(stderr, "stage2: RV32 image exceeds guest RAM\n");
+        return 1;
+    }
+    std::memcpy(sim.guest.data() + guest_load, rv_img.data(), rv_img.size());
+
+    if (!fdt_path.empty()) {
+        std::vector<uint8_t> fdt_img;
+        if (!read_file_bytes(fdt_path, fdt_img)) {
+            std::fprintf(stderr, "stage2: cannot read FDT: %s\n", fdt_path.c_str());
+            return 1;
+        }
+        uint32_t fdt_off = rv32_fdt_pa - RV_RAM_OFF;
+        if (static_cast<uint64_t>(fdt_off) + fdt_img.size() > sim.guest.size()) {
+            std::fprintf(stderr, "stage2: FDT exceeds guest RAM\n");
+            return 1;
+        }
+        std::memcpy(sim.guest.data() + fdt_off, fdt_img.data(), fdt_img.size());
+    }
+
+    sim.reset();
+    sim.seed_reg(40, rv32_entry, true);
+    sim.seed_reg(41, rv32_fdt_pa, true);
+
+    sim.pulse_start(true, STAGE2_CODE_BASE, static_cast<uint32_t>(sim.code.size()),
+                    STAGE2_CODE_BASE, 0xFFFFF000U, budget,
+                    0, 0, 0, CMS_RAM_SIZE, GUEST_RAM_SIZE);
+
+    auto t0 = std::chrono::steady_clock::now();
+    while (!sim.dut.halted_o && !sim.io_exit_seen) {
+        sim.tick();
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double secs = std::chrono::duration<double>(t1 - t0).count();
+
+    // Extract first 80 chars of VGA text row 0 (0x000B8000) for verification
+    std::string vga_row0;
+    for (int c = 0; c < 80; c++) {
+        uint8_t ch = sim.guest[0x000B8000U + 2U * c];
+        if (ch >= 0x20 && ch < 0x7F) {
+            vga_row0.push_back(static_cast<char>(ch));
+        }
+    }
+    while (!vga_row0.empty() && vga_row0.back() == ' ') {
+        vga_row0.pop_back();
+    }
+
+    const uint64_t bundles = sim.dut.bundles_o;
+    const uint64_t commits = sim.dut.commits_o;
+    const uint64_t cycles  = sim.dut.cycles_o;
+    const double   cpb     = bundles ? static_cast<double>(cycles) / static_cast<double>(bundles) : 0.0;
+    const double   kcps    = secs > 0.0 ? (static_cast<double>(cycles) / 1e3) / secs : 0.0;
+
+    std::fprintf(stderr,
+                 "stage2-rtl: exit=%s code=%u pc=0x%08x rv_pc=0x%08x scause=0x%08x stval=0x%08x "
+                 "sepc=0x%08x bundles=%llu commits=%llu cycles=%llu "
+                 "cpb=%.3f wall=%.3fs (%.1f kcyc/s)\n",
+                 sim.io_exit_seen ? "io-0xf4" : stop_name(sim.dut.stop_code_o),
+                 sim.io_exit_seen ? sim.io_exit_code : sim.dut.stop_code_o,
+                 sim.dut.pc_o,
+                 sim.read_reg(16),
+                 rd32_le(sim.ram, 0x00440098U),
+                 rd32_le(sim.ram, 0x0044009CU),
+                 rd32_le(sim.ram, 0x00440094U),
+                 static_cast<unsigned long long>(bundles),
+                 static_cast<unsigned long long>(commits),
+                 static_cast<unsigned long long>(cycles),
+                 cpb, secs, kcps);
+    if (!vga_row0.empty()) {
+        std::fprintf(stderr, "stage2-vga0: \"%s\"\n", vga_row0.c_str());
+    }
+    if (!echo_uart) {
+        std::fwrite(sim.uart_out.data(), 1, sim.uart_out.size(), stdout);
+        std::fflush(stdout);
+    }
+
+    return (sim.io_exit_seen && sim.io_exit_code == 0) ? 0 : 2;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -339,8 +478,17 @@ int main(int argc, char **argv) {
 
     bool        show_stats = false;
     bool        test_rollback = false;
+    bool        stage2_mode = false;
+    bool        echo_uart = false;
     std::string fixture_path;
+    std::string stage2_cms_path;
+    std::string rv32_path;
+    std::string fdt_path;
     std::string vcd_path;
+    uint32_t    rv32_load   = 0x80400000U;
+    uint32_t    rv32_entry  = 0x80400000U;
+    uint32_t    rv32_fdt_pa = 0x81F00000U;
+    uint64_t    budget      = 50000000ULL;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -348,13 +496,29 @@ int main(int argc, char **argv) {
             show_stats = true;
         } else if (arg == "--test-rollback") {
             test_rollback = true;
+        } else if (arg == "--echo-uart") {
+            echo_uart = true;
+        } else if (arg == "--stage2" && i + 1 < argc) {
+            stage2_mode = true;
+            stage2_cms_path = argv[++i];
+        } else if (arg == "--rv32" && i + 1 < argc) {
+            rv32_path = argv[++i];
+        } else if (arg == "--fdt" && i + 1 < argc) {
+            fdt_path = argv[++i];
+        } else if (arg == "--rv32-load" && i + 1 < argc) {
+            rv32_load = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
+        } else if (arg == "--rv32-entry" && i + 1 < argc) {
+            rv32_entry = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
+        } else if (arg == "--rv32-fdt" && i + 1 < argc) {
+            rv32_fdt_pa = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
+        } else if (arg == "--budget" && i + 1 < argc) {
+            budget = std::stoull(argv[++i], nullptr, 0);
         } else if (arg == "--vcd" && i + 1 < argc) {
             vcd_path = argv[++i];
         } else if (arg[0] != '-') {
             fixture_path = arg;
         } else {
-            std::fprintf(stderr, "usage: %s <fixture.bin> [--stats] [--vcd trace.vcd] | --test-rollback\n",
-                         argv[0]);
+            std::fprintf(stderr, "unknown option: %s\n", arg.c_str());
             return 1;
         }
     }
@@ -362,25 +526,18 @@ int main(int argc, char **argv) {
     if (test_rollback) {
         return run_rollback_selftest(vcd_path);
     }
+    if (stage2_mode) {
+        return run_stage2(stage2_cms_path, rv32_path, fdt_path,
+                          rv32_load, rv32_entry, rv32_fdt_pa, budget, vcd_path, echo_uart);
+    }
     if (fixture_path.empty()) {
-        std::fprintf(stderr, "tm5-rtl-sim requires a TM5T fixture path\n");
+        std::fprintf(stderr, "tm5-rtl-sim requires a TM5T fixture path, --stage2, or --test-rollback\n");
         return 1;
     }
 
-    std::ifstream in(fixture_path, std::ios::binary | std::ios::ate);
-    if (!in) {
-        std::fprintf(stderr, "cannot open fixture: %s\n", fixture_path.c_str());
-        return 1;
-    }
-    std::streamsize fsize = in.tellg();
-    in.seekg(0, std::ios::beg);
-    if (fsize < static_cast<std::streamsize>(TM5_HEADER_BYTES)) {
-        std::fprintf(stderr, "fixture shorter than TM5T header\n");
-        return 1;
-    }
-    std::vector<uint8_t> image(static_cast<size_t>(fsize));
-    if (!in.read(reinterpret_cast<char *>(image.data()), fsize)) {
-        std::fprintf(stderr, "failed reading fixture\n");
+    std::vector<uint8_t> image;
+    if (!read_file_bytes(fixture_path, image) || image.size() < TM5_HEADER_BYTES) {
+        std::fprintf(stderr, "cannot read TM5T fixture: %s\n", fixture_path.c_str());
         return 1;
     }
     if (std::memcmp(image.data(), "TM5T", 4) != 0) {
@@ -392,7 +549,7 @@ int main(int argc, char **argv) {
     uint32_t code_len  = rd32_le(image, 8);
     uint32_t entry     = rd32_le(image, 12);
     uint32_t stop      = rd32_le(image, 16);
-    uint32_t budget    = rd32_le(image, 20);
+    uint32_t fix_bud   = rd32_le(image, 20);
     uint32_t rom_base  = rd32_le(image, 24);
     uint32_t rom_len   = rd32_le(image, 28);
     uint32_t ram_base  = rd32_le(image, 32);
@@ -406,7 +563,7 @@ int main(int argc, char **argv) {
         entry < start || entry >= start + code_len ||
         ((start | code_len | entry | stop) & 7U) ||
         ((rom_base | rom_len | ram_base | ram_len) & 3U) ||
-        !budget || budget > 1000000U || (init_mask >> 62) ||
+        !fix_bud || fix_bud > 1000000U || (init_mask >> 62) ||
         image.size() != static_cast<size_t>(TM5_HEADER_BYTES) + code_len + rom_len + ram_len) {
         std::fprintf(stderr, "invalid TM5T bounds or size\n");
         return 1;
@@ -432,10 +589,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    sim.pulse_start(start, code_len, entry, stop, budget, rom_base, rom_len, ram_base, ram_len);
+    sim.pulse_start(false, start, code_len, entry, stop, fix_bud,
+                    rom_base, rom_len, ram_base, ram_len, 0);
 
-    // Cycle budget guard (generous headroom for multi-cycle loads and drains)
-    const uint64_t max_cycles = static_cast<uint64_t>(budget) * 16ULL + 1024ULL;
+    const uint64_t max_cycles = static_cast<uint64_t>(fix_bud) * 16ULL + 1024ULL;
     uint64_t cyc = 0;
     while (!sim.dut.halted_o && cyc < max_cycles) {
         sim.tick();

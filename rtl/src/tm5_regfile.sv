@@ -11,6 +11,7 @@ module tm5_regfile #(
 ) (
     input  logic        clk_i,
     input  logic        rst_ni,
+    input  logic        strict_init_en_i,
 
     // Seed / debug load interface (active when core is idle/loading fixture)
     input  logic        seed_we_i,
@@ -85,7 +86,7 @@ module tm5_regfile #(
             return 1'b1;
         end else if (idx == 6'd62) begin
             return 1'b0;
-        end else if (!STRICT_INIT_CHECK) begin
+        end else if (!STRICT_INIT_CHECK || !strict_init_en_i) begin
             return 1'b1;
         end else begin
             return work_init[idx];

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // TM5 32-bit integer ALU slot (instantiated twice: SLOT1=0 for ALU0, SLOT1=1 for ALU1).
+// Supports both Stage-1 strict TM5T ISA and Stage-2 native RV32GC CMS extensions
+// (sh1/2/3add, sll/srl/sra, srai, not).
 
 module tm5_alu
     import tm5_pkg::*;
@@ -7,6 +9,7 @@ module tm5_alu
     parameter bit SLOT1 = 1'b0
 ) (
     input  logic        en_i,
+    input  logic        cfg_stage2_en_i,
     input  logic [31:0] word_i,
     input  logic        has_literal_i,
     input  logic [31:0] literal_i,
@@ -128,6 +131,42 @@ module tm5_alu
                         end
                     end
 
+                    // Stage-2 scaled adds & register shifts: sh1add, sh2add, sh3add, sra, sll, srl
+                    12'h048, 12'h050, 12'h058, 12'h088, 12'h090, 12'h098: begin
+                        if (!cfg_stage2_en_i || (word_i[1:0] != 2'b11)) begin
+                            fault_valid_o = 1'b1;
+                            fault_code_o  = STOP_UNKNOWN_ALU;
+                        end else if (!rs1_init_i || !rs2_init_i) begin
+                            fault_valid_o = 1'b1;
+                            fault_code_o  = STOP_UNINIT_REG;
+                        end else begin
+                            write_rd = 1'b1;
+                            unique case (op)
+                                12'h048: res = (rs1_val_i << 1) + rs2_val_i;
+                                12'h050: res = (rs1_val_i << 2) + rs2_val_i;
+                                12'h058: res = (rs1_val_i << 3) + rs2_val_i;
+                                12'h088: res = $unsigned($signed(rs1_val_i) >>> rs2_val_i[4:0]);
+                                12'h090: res = rs1_val_i << rs2_val_i[4:0];
+                                12'h098: res = rs1_val_i >> rs2_val_i[4:0];
+                                default: res = 32'd0;
+                            endcase
+                        end
+                    end
+
+                    // Stage-2 bitwise NOT (0x0E0, y=63, k=3)
+                    12'h0E0: begin
+                        if (!cfg_stage2_en_i || (word_i[1:0] != 2'b11) || (y != 6'd63)) begin
+                            fault_valid_o = 1'b1;
+                            fault_code_o  = STOP_UNKNOWN_ALU;
+                        end else if (!rs1_init_i) begin
+                            fault_valid_o = 1'b1;
+                            fault_code_o  = STOP_UNINIT_REG;
+                        end else begin
+                            res      = ~rs1_val_i;
+                            write_rd = 1'b1;
+                        end
+                    end
+
                     // Signed 8-bit immediate ops
                     12'h103: begin
                         if (!rs1_init_i) begin
@@ -187,6 +226,20 @@ module tm5_alu
                             flags_we_o  = 1'b1;
                             flags_val_o = tm5_sub_flags(rs1_val_i, imm_sext);
                             write_rd    = 1'b1;
+                        end
+                    end
+
+                    // Immediate arithmetic right shift (Stage-2: 0x08B, count 0..31)
+                    12'h08B: begin
+                        if (!cfg_stage2_en_i || (word_i[7:5] != 3'b000)) begin
+                            fault_valid_o = 1'b1;
+                            fault_code_o  = STOP_UNKNOWN_ALU;
+                        end else if (!rs1_init_i) begin
+                            fault_valid_o = 1'b1;
+                            fault_code_o  = STOP_UNINIT_REG;
+                        end else begin
+                            res      = $unsigned($signed(rs1_val_i) >>> shamt);
+                            write_rd = 1'b1;
                         end
                     end
 
