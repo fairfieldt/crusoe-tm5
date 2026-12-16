@@ -132,7 +132,8 @@ struct SimHarness {
     }
 
     void drive_bram_inputs() {
-        dut.imem_rvalid_i = imem_rv ? 1 : 0;
+        dut.imem_req_ready_i = 1;
+        dut.imem_rvalid_i    = imem_rv ? 1 : 0;
         for (int i = 0; i < 4; i++) {
             dut.imem_rdata_i[i] = imem_d[i];
         }
@@ -151,12 +152,12 @@ struct SimHarness {
             vcd->dump(sim_time++);
         }
 
-        // Sample core requests right before rising edge
-        const bool     do_imem   = dut.imem_req_o && !imem_rv;
+        // Sample pipelined core requests right before rising edge
+        const bool     do_imem   = dut.imem_req_o != 0;
         const uint32_t imem_off  = dut.imem_off_o;
-        const bool     do_rom    = dut.rom_rd_req_o && !rom_rv;
+        const bool     do_rom    = dut.rom_rd_req_o != 0;
         const uint32_t rom_off   = dut.rom_rd_off_o;
-        const bool     do_dmem   = dut.dmem_rd_req_o && !dmem_rv;
+        const bool     do_dmem   = dut.dmem_rd_req_o != 0;
         const bool     dmem_g    = dut.dmem_rd_is_guest_o != 0;
         const uint32_t dmem_off  = dut.dmem_rd_off_o;
         const bool     do_wr     = dut.dmem_wr_valid_o && dut.dmem_wr_ready_i;
@@ -174,7 +175,7 @@ struct SimHarness {
             vcd->dump(sim_time++);
         }
 
-        // Commit synchronous memory write and ISA I/O
+        // Write-first BRAM semantics: commit write before latching same-cycle read
         if (do_wr) {
             wr32_le_strb(wr_g ? guest : ram, wr_off, wr_data, wr_strb);
         }

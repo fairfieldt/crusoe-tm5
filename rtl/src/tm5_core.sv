@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Synthesizable Transmeta Crusoe TM5 native VLIW processor core.
+// Stage-3 Pipelined Synthesizable Transmeta Crusoe TM5 Native VLIW Processor Core.
 //
-// Microarchitecture (Stage 2):
-//   - 128-bit instruction fetch port (fetches 64-bit and 128-bit bundles in 1 cycle)
-//   - 4 parallel execution units: ALU0, ALU1, LSU, BRU
-//   - Full Stage-1 strict TM5T ISA + Stage-2 native RV32GC+Sv32 CMS ISA
-//     (sh1/2/3add, sll/srl/sra/srai, not, byte/halfword/word unaligned guest DRAM
-//     loads/stores, ISA I/O port OUT8)
+// Microarchitecture:
+//   - 2-stage overlapped IF + EX pipeline (1.00 bundle/cycle peak throughput)
+//   - 256-entry Branch Target Buffer + 2-bit predictor + 64/128-bit length cache
+//   - 1-entry IF->EX skid buffer (zero-bubble streaming on 1-cycle BRAM/L1I hits,
+//     clean stall/drop support for multi-cycle L1I misses)
+//   - 4 parallel execution units: ALU0, ALU1, LSU, BRU (Stage-1 TM5T + Stage-2 RV32GC CMS)
 //   - 64x32 shadowed integer register file with 1-cycle parallel commit & rollback
-//   - 64-entry byte-lane Gated Store Buffer (GSB) with per-byte forwarding,
-//     address coalescing, in-order commit drain, and 1-cycle rollback flush
-//   - Clean ready/valid memory ports ready for BRAM/URAM or AXI4 bridge wrappers
+//   - Non-blocking 3-pointer byte-lane Gated Store Buffer (GSB):
+//       * Zero stall cycles on commit (committed tail drains to L1D/RAM in background)
+//       * Exact 1-cycle hardware rollback preserving prior committed stores
+//       * Oldest-to-newest per-byte forwarding across committed + speculative zones
+//   - Clean ready/valid memory ports ready for BRAM L1 caches & AXI4 FPGA wrappers.
 
 module tm5_core
     import tm5_pkg::*;
 #(
     parameter int GSB_DEPTH         = 64,
+    parameter int BTB_ENTRIES       = 256,
     parameter bit STRICT_INIT_CHECK = 1'b1,
     parameter int SHADOW_COUNT      = 62
 ) (
@@ -26,7 +29,7 @@ module tm5_core
     input  logic        start_i,
     input  logic        rollback_i,
     input  logic        rollback_halt_i,
-    input  logic        cfg_stage2_en_i,   // 0 = strict TM5T mode, 1 = Stage-2 CMS mode
+    input  logic        cfg_stage2_en_i,
     input  logic [31:0] entry_pc_i,
     input  logic [31:0] stop_pc_i,
     input  logic [63:0] budget_i,
@@ -47,10 +50,11 @@ module tm5_core
     output logic [31:0] dbg_reg_val_o,
     output logic [63:0] init_mask_o,
 
-    // Instruction memory port (128-bit wide, byte offset from code_start_i)
-    output logic        imem_req_o,
-    output logic [31:0] imem_off_o,
-    input  logic        imem_rvalid_i,
+    // Pipelined 128-bit Instruction Memory / L1I port (byte offset from code_start_i)
+    output logic         imem_req_o,
+    output logic [31:0]  imem_off_o,
+    input  logic         imem_req_ready_i,
+    input  logic         imem_rvalid_i,
     input  logic [127:0] imem_rdata_i,
 
     // ROM read port (32-bit aligned byte offset from rom_base_i)
@@ -59,14 +63,14 @@ module tm5_core
     input  logic        rom_rd_rvalid_i,
     input  logic [31:0] rom_rd_rdata_i,
 
-    // Data RAM / Guest DRAM read port (word-aligned offset; is_guest selects CMS vs Guest RAM)
+    // Data RAM / Guest DRAM read port (word-aligned offset)
     output logic        dmem_rd_req_o,
     output logic        dmem_rd_is_guest_o,
     output logic [31:0] dmem_rd_off_o,
     input  logic        dmem_rd_rvalid_i,
     input  logic [31:0] dmem_rd_rdata_i,
 
-    // Committed Data RAM / Guest DRAM write port (AXI4-compatible 4-bit byte strobe)
+    // Committed Data RAM / Guest DRAM write port (non-blocking background drain)
     output logic        dmem_wr_valid_o,
     output logic        dmem_wr_is_guest_o,
     output logic [31:0] dmem_wr_off_o,
@@ -74,7 +78,7 @@ module tm5_core
     output logic [3:0]  dmem_wr_strb_o,
     input  logic        dmem_wr_ready_i,
 
-    // Stage-2 ISA I/O 8-bit port write strobe (e.g. 0x03F8 COM1 UART, 0x00F4 debug exit)
+    // Stage-2 ISA I/O 8-bit port write strobe
     output logic        io_wr_valid_o,
     output logic [15:0] io_wr_port_o,
     output logic [7:0]  io_wr_data_o,
@@ -92,19 +96,16 @@ module tm5_core
     output logic        link_valid_o
 );
 
-    typedef enum logic [2:0] {
-        S_IDLE,
-        S_FETCH,
-        S_EXEC,
-        S_MEM_RD,
-        S_ST_HI,
-        S_DRAIN,
-        S_HALT
-    } state_e;
+    typedef enum logic [1:0] {
+        P_IDLE,
+        P_RUN,
+        P_FLUSH_DRAIN,
+        P_HALT
+    } pipe_state_e;
 
     localparam int GSB_CNT_W = $clog2(GSB_DEPTH + 1);
 
-    state_e      state_q;
+    pipe_state_e pstate_q;
     tm5_stop_e   stop_code_q;
 
     // Configuration registers
@@ -116,13 +117,13 @@ module tm5_core
     logic [31:0] ram_base_q, ram_len_q;
     logic [31:0] guest_len_q;
 
-    // Working architectural state
+    // Architectural committed/working state (as of EX boundary)
     logic [31:0] pc_q;
     logic [4:0]  flags_q;
     logic [31:0] link_q;
     logic        link_valid_q;
 
-    // Shadow architectural checkpoint state (restored in 1 cycle on rollback_i)
+    // Shadow architectural checkpoint state (1-cycle rollback)
     logic [31:0] shadow_pc_q;
     logic [4:0]  shadow_flags_q;
     logic [31:0] shadow_link_q;
@@ -133,41 +134,92 @@ module tm5_core
     logic [63:0] commits_q;
     logic [63:0] cycles_q;
 
-    // Fetched bundle latch
-    logic [31:0] w0_q, w1_q, w2_q, w3_q;
+    // -------------------------------------------------------------------------
+    // IF stage & 1-entry IF->EX skid buffer
+    // -------------------------------------------------------------------------
+    logic        if_active_q;       // IF is allowed to issue fetches
+    logic [31:0] if_pc_q;           // Next fetch PC to issue
+    logic        if_inflight_q;     // One imem request currently in flight
+    logic        if_drop_q;         // In-flight response belongs to a flushed path
+    logic [31:0] if_req_pc_q;       // PC of in-flight request
+    logic [31:0] if_req_pred_pc_q;  // Predicted next PC of in-flight request
 
-    // Load data latches (supports 1-word and unaligned 2-word straddling reads)
-    logic        mem_rd_done_q;
-    logic        mem_rd_is_rom_q;
-    logic        mem_rd_is_guest_q;
-    logic        mem_rd_split_q;
-    logic        mem_rd_phase_hi_q;
-    logic [31:0] mem_rd_w0_off_q;
-    logic [31:0] mem_rd_w1_off_q;
-    logic [31:0] mem_lo_word_q;
-    logic [23:0] mem_hi_word_q;
+    // Skid buffer (holds 1 fetched bundle or fault token if EX is stalled)
+    logic        skid_valid_q;
+    logic [31:0] skid_pc_q;
+    logic [31:0] skid_pred_pc_q;
+    logic [31:0] skid_w0_q, skid_w1_q, skid_w2_q, skid_w3_q;
+    tm5_stop_e   skid_fault_q;
 
-    // Split store high-word pending latch
-    logic        st_hi_commit_q;
-    logic        st_hi_is_guest_q;
-    logic [31:0] st_hi_off_q;
-    logic [31:0] st_hi_data_q;
-    logic [3:0]  st_hi_strb_q;
+    // EX stage pipeline register
+    logic        ex_valid_q;
+    logic [31:0] ex_pc_q;
+    logic [31:0] ex_pred_pc_q;
+    logic [31:0] ex_w0_q, ex_w1_q, ex_w2_q, ex_w3_q;
+    tm5_stop_e   ex_fetch_fault_q;
 
-    // Decoder wires
-    logic [1:0]  dec_form;
+    // EX sub-state for multi-cycle loads and unaligned split stores
+    logic        ex_mem_busy_q;
+    logic        ex_mem_done_q;
+    logic        ex_mem_is_rom_q;
+    logic        ex_mem_is_guest_q;
+    logic        ex_mem_split_q;
+    logic        ex_mem_phase_hi_q;
+    logic [31:0] ex_mem_w0_off_q;
+    logic [31:0] ex_mem_w1_off_q;
+    logic [31:0] ex_mem_lo_q;
+    logic [23:0] ex_mem_hi_q;
+
+    logic        ex_st_hi_q;
+    logic        ex_st_hi_commit_q;
+    logic        ex_st_hi_is_guest_q;
+    logic [31:0] ex_st_hi_off_q;
+    logic [31:0] ex_st_hi_data_q;
+    logic [3:0]  ex_st_hi_strb_q;
+
+    // -------------------------------------------------------------------------
+    // Branch Target Buffer (BTB)
+    // -------------------------------------------------------------------------
+    logic        btb_hit_unused;
+    logic        btb_pred_taken_unused;
+    logic [31:0] btb_pred_pc;
+    logic        retire_bundle;
     logic        dec_is_128;
+    logic        dec_bru_en;
+    logic [31:0] fallthrough_pc;
+    logic [31:0] next_pc;
+
+    tm5_btb #(.ENTRIES(BTB_ENTRIES)) u_btb (
+        .clk_i           (clk_i),
+        .rst_ni          (rst_ni),
+        .flush_i         (start_i),
+        .pc_i            (if_pc_q),
+        .hit_o           (btb_hit_unused),
+        .pred_taken_o    (btb_pred_taken_unused),
+        .pred_pc_o       (btb_pred_pc),
+        .upd_valid_i     (retire_bundle),
+        .upd_pc_i        (ex_pc_q),
+        .upd_is_128_i    (dec_is_128),
+        .upd_is_branch_i (dec_bru_en),
+        .upd_taken_i     (dec_bru_en && (next_pc != fallthrough_pc)),
+        .upd_target_i    (next_pc)
+    );
+
+    // -------------------------------------------------------------------------
+    // Bundle Decoder & Execution Units (operating on EX latch)
+    // -------------------------------------------------------------------------
+    logic [1:0]  dec_form;
     logic        dec_commit;
     logic        dec_has_literal;
     logic [31:0] dec_literal;
-    logic        dec_alu0_en, dec_alu1_en, dec_lsu_en, dec_bru_en;
+    logic        dec_alu0_en, dec_alu1_en, dec_lsu_en;
     logic [31:0] dec_alu0_word, dec_alu1_word, dec_lsu_word, dec_bru_word;
 
     tm5_decode u_decode (
-        .word0_i       (w0_q),
-        .word1_i       (w1_q),
-        .word2_i       (w2_q),
-        .word3_i       (w3_q),
+        .word0_i       (ex_w0_q),
+        .word1_i       (ex_w1_q),
+        .word2_i       (ex_w2_q),
+        .word3_i       (ex_w3_q),
         .form_o        (dec_form),
         .is_128_o      (dec_is_128),
         .commit_o      (dec_commit),
@@ -183,7 +235,7 @@ module tm5_core
         .bru_word_o    (dec_bru_word)
     );
 
-    // Register file wires
+    // Register File
     logic [5:0]  alu0_rs1_idx, alu0_rs2_idx, alu1_rs1_idx, alu1_rs2_idx, lsu_rx_idx, lsu_ry_idx;
     logic [31:0] alu0_rs1_val, alu0_rs2_val, alu1_rs1_val, alu1_rs2_val, lsu_rx_val, lsu_ry_val;
     logic        alu0_rs1_init, alu0_rs2_init, alu1_rs1_init, alu1_rs2_init, lsu_rx_init, lsu_ry_init;
@@ -200,16 +252,7 @@ module tm5_core
     logic        alu0_fault_valid, alu1_fault_valid, lsu_fault_valid, bru_fault_valid;
     tm5_stop_e   alu0_fault_code, alu1_fault_code, lsu_fault_code, bru_fault_code;
 
-    // Retire & control strobes
-    logic        retire_bundle;
     logic        rf_commit;
-    logic        gsb_enq_valid;
-    logic        gsb_enq_is_guest;
-    logic [31:0] gsb_enq_off;
-    logic [31:0] gsb_enq_data;
-    logic [3:0]  gsb_enq_strb;
-    logic        gsb_drain_pop;
-    logic        gsb_flush;
 
     tm5_regfile #(
         .STRICT_INIT_CHECK (STRICT_INIT_CHECK),
@@ -257,7 +300,6 @@ module tm5_core
         .rollback_i       (rollback_i)
     );
 
-    // ALU0 (slot 0)
     tm5_alu #(.SLOT1(1'b0)) u_alu0 (
         .en_i            (dec_alu0_en),
         .cfg_stage2_en_i (cfg_stage2_q),
@@ -284,7 +326,6 @@ module tm5_core
         .fault_code_o    (alu0_fault_code)
     );
 
-    // ALU1 (slot 1)
     tm5_alu #(.SLOT1(1'b1)) u_alu1 (
         .en_i            (dec_alu1_en),
         .cfg_stage2_en_i (cfg_stage2_q),
@@ -311,23 +352,33 @@ module tm5_core
         .fault_code_o    (alu1_fault_code)
     );
 
-    // Gated Store Buffer wires
+    // -------------------------------------------------------------------------
+    // Non-blocking 3-pointer Gated Store Buffer (GSB) & LSU
+    // -------------------------------------------------------------------------
+    logic                 gsb_enq_valid;
+    logic                 gsb_enq_is_guest;
+    logic [31:0]          gsb_enq_off;
+    logic [31:0]          gsb_enq_data;
+    logic [3:0]           gsb_enq_strb;
+    logic                 gsb_commit;
     logic                 gsb_fwd_is_guest;
     logic [31:0]          gsb_fwd_off;
     logic [3:0]           gsb_fwd_be;
     logic [31:0]          gsb_fwd_data;
     logic                 gsb_enq_matches;
+    logic                 gsb_drain_pop;
     logic                 gsb_drain_valid;
-    logic                 gsb_drain_last;
     logic                 gsb_drain_is_guest;
     logic [31:0]          gsb_drain_off;
     logic [31:0]          gsb_drain_data;
     logic [3:0]           gsb_drain_strb;
-    logic [GSB_CNT_W-1:0] gsb_count;
-    logic                 gsb_full;
-    logic                 gsb_near_full;
+    logic [GSB_CNT_W-1:0] gsb_spec_count;
+    logic                 gsb_spec_full;
+    logic                 gsb_spec_near_full;
+    logic                 gsb_buf_full;
+    logic                 gsb_buf_near_full;
+    logic                 gsb_drain_empty;
 
-    // LSU wires
     logic        lsu_is_rom_load, lsu_is_ram_load, lsu_is_guest, lsu_is_split_ld, lsu_needs_mem_rd;
     logic [31:0] lsu_mem_w0_off, lsu_mem_w1_off;
     logic [3:0]  lsu_ld_be0;
@@ -338,20 +389,22 @@ module tm5_core
     logic [15:0] lsu_io_wr_port;
     logic [7:0]  lsu_io_wr_data;
 
-    // Route GSB lookup to active memory-read word during S_MEM_RD, else LSU w0
-    assign gsb_fwd_is_guest = (state_q == S_MEM_RD) ? mem_rd_is_guest_q : lsu_is_guest;
-    assign gsb_fwd_off      = (state_q == S_MEM_RD)
-                            ? (mem_rd_phase_hi_q ? mem_rd_w1_off_q : mem_rd_w0_off_q)
+    assign gsb_fwd_is_guest = ex_mem_busy_q ? ex_mem_is_guest_q : lsu_is_guest;
+    assign gsb_fwd_off      = ex_mem_busy_q
+                            ? (ex_mem_phase_hi_q ? ex_mem_w1_off_q : ex_mem_w0_off_q)
                             : lsu_mem_w0_off;
 
     tm5_gsb #(.DEPTH(GSB_DEPTH)) u_gsb (
         .clk_i            (clk_i),
         .rst_ni           (rst_ni),
+        .clear_all_i      (start_i),
         .enq_valid_i      (gsb_enq_valid),
         .enq_is_guest_i   (gsb_enq_is_guest),
         .enq_off_i        (gsb_enq_off),
         .enq_data_i       (gsb_enq_data),
         .enq_strb_i       (gsb_enq_strb),
+        .commit_i         (gsb_commit),
+        .rollback_i       (rollback_i),
         .fwd_is_guest_i   (gsb_fwd_is_guest),
         .fwd_off_i        (gsb_fwd_off),
         .fwd_be_o         (gsb_fwd_be),
@@ -359,15 +412,16 @@ module tm5_core
         .enq_matches_o    (gsb_enq_matches),
         .drain_pop_i      (gsb_drain_pop),
         .drain_valid_o    (gsb_drain_valid),
-        .drain_last_o     (gsb_drain_last),
         .drain_is_guest_o (gsb_drain_is_guest),
         .drain_off_o      (gsb_drain_off),
         .drain_data_o     (gsb_drain_data),
         .drain_strb_o     (gsb_drain_strb),
-        .flush_i          (gsb_flush),
-        .count_o          (gsb_count),
-        .full_o           (gsb_full),
-        .near_full_o      (gsb_near_full)
+        .spec_count_o     (gsb_spec_count),
+        .spec_full_o      (gsb_spec_full),
+        .spec_near_full_o (gsb_spec_near_full),
+        .buf_full_o       (gsb_buf_full),
+        .buf_near_full_o  (gsb_buf_near_full),
+        .drain_empty_o    (gsb_drain_empty)
     );
 
     tm5_lsu u_lsu (
@@ -387,11 +441,11 @@ module tm5_core
         .guest_len_i       (guest_len_q),
         .gsb_fwd_be_i      (gsb_fwd_be),
         .gsb_fwd_data_i    (gsb_fwd_data),
-        .gsb_full_i        (gsb_full),
-        .gsb_near_full_i   (gsb_near_full),
+        .gsb_full_i        (gsb_spec_full),
+        .gsb_near_full_i   (gsb_spec_near_full),
         .gsb_enq_matches_i (gsb_enq_matches),
-        .mem_lo_word_i     (mem_lo_word_q),
-        .mem_hi_word_i     (mem_hi_word_q),
+        .mem_lo_word_i     (lsu_mem_lo_mux),
+        .mem_hi_word_i     (lsu_mem_hi_mux),
         .is_rom_load_o     (lsu_is_rom_load),
         .is_ram_load_o     (lsu_is_ram_load),
         .is_guest_o        (lsu_is_guest),
@@ -418,13 +472,12 @@ module tm5_core
         .fault_code_o      (lsu_fault_code)
     );
 
-    // Fallthrough PC and BRU
+    // Fallthrough PC & BRU
     logic [32:0] fallthrough_ext;
-    logic [31:0] fallthrough_pc;
     logic        fallthrough_ovf;
     logic [31:0] bru_next_pc;
 
-    assign fallthrough_ext = {1'b0, pc_q} + (dec_is_128 ? 33'd16 : 33'd8);
+    assign fallthrough_ext = {1'b0, ex_pc_q} + (dec_is_128 ? 33'd16 : 33'd8);
     assign fallthrough_pc  = fallthrough_ext[31:0];
     assign fallthrough_ovf = fallthrough_ext[32];
 
@@ -442,15 +495,14 @@ module tm5_core
         .fault_code_o     (bru_fault_code)
     );
 
-    // Bundle-level fault priority (matches execute.c / tm5.py exact ordering)
+    // -------------------------------------------------------------------------
+    // EX bundle fault checks, stall logic, and retire control
+    // -------------------------------------------------------------------------
     logic      any_fault;
     tm5_stop_e exec_fault_code;
 
-    logic alu_rd_collision;
-    logic alu_flags_collision;
-    logic unconsumed_lit_fault;
-    logic lsu_rd_collision;
-    logic link_collision;
+    logic alu_rd_collision, alu_flags_collision, unconsumed_lit_fault;
+    logic lsu_rd_collision, link_collision;
 
     always_comb begin
         alu_rd_collision     = alu0_rd_we && alu1_rd_we && (alu0_rd_idx == alu1_rd_idx);
@@ -498,8 +550,6 @@ module tm5_core
         end
     end
 
-    // Next architectural values on successful bundle retirement
-    logic [31:0] next_pc;
     logic [4:0]  next_flags;
     logic [31:0] next_link;
     logic        next_link_valid;
@@ -513,81 +563,100 @@ module tm5_core
                            : link_q;
     assign next_link_valid = link_valid_q || bru_link_we || alu1_link_we;
 
-    // Fetch pre-checks (boundary -> budget -> alignment -> bounds)
-    logic fetch_hit_stop;
-    logic fetch_hit_budget;
-    logic fetch_pc_unaligned;
-    logic fetch_pc_unmapped;
-    logic fetch_can_req;
+    // EX active checks (in strict architectural order)
+    logic ex_active;
+    logic ex_hit_stop;
+    logic ex_hit_budget;
+    logic ex_has_fetch_fault;
+    logic ex_gsb_backpressure;
+    logic ex_start_mem_rd;
+    logic ex_halt_now;
+    tm5_stop_e ex_halt_code;
+    logic ex_stall;
+    logic ex_retire_hits_stop;
+    logic ex_retire_hits_budget;
+    logic ex_mispredict;
+    logic ex_redirect;
 
-    assign fetch_hit_stop     = (pc_q == stop_pc_q);
-    assign fetch_hit_budget   = (bundles_q >= budget_q);
-    assign fetch_pc_unaligned = (pc_q[2:0] != 3'b000);
-    assign fetch_pc_unmapped  = (pc_q < code_start_q) || ({1'b0, pc_q} + 33'd8 > {1'b0, code_end_q});
-    assign fetch_can_req      = !fetch_hit_stop && !fetch_hit_budget
-                             && !fetch_pc_unaligned && !fetch_pc_unmapped;
-
-    // Merge synchronous RAM read word with GSB forwarding bytes
-    logic [31:0] mem_rd_merged;
-    always_comb begin
-        for (int b = 0; b < 4; b++) begin
-            if (!mem_rd_is_rom_q && gsb_fwd_be[b]) begin
-                mem_rd_merged[b*8 +: 8] = gsb_fwd_data[b*8 +: 8];
-            end else begin
-                mem_rd_merged[b*8 +: 8] = mem_rd_is_rom_q
-                                        ? rom_rd_rdata_i[b*8 +: 8]
-                                        : dmem_rd_rdata_i[b*8 +: 8];
-            end
-        end
-    end
-
-    // Direct 1-cycle write bypass when committing a single non-split store with empty GSB
+    // Direct 1-cycle committed store bypass (when GSB is completely empty)
     logic direct_commit_store;
 
     always_comb begin
-        retire_bundle       = (state_q == S_EXEC) && !any_fault
-                           && (!lsu_needs_mem_rd || mem_rd_done_q);
-        rf_commit           = retire_bundle && dec_commit;
-        direct_commit_store = retire_bundle && dec_commit && (gsb_count == '0)
-                           && lsu_st_valid && !lsu_st_split && dmem_wr_ready_i;
+        ex_active          = (pstate_q == P_RUN) && ex_valid_q && !ex_st_hi_q;
+        ex_hit_stop        = ex_active && (ex_pc_q == stop_pc_q);
+        ex_hit_budget      = ex_active && !ex_hit_stop && (bundles_q >= budget_q);
+        ex_has_fetch_fault = ex_active && !ex_hit_stop && !ex_hit_budget
+                          && (ex_fetch_fault_q != STOP_NONE);
 
-        // Enqueue into GSB from S_EXEC (word 0) or S_ST_HI (word 1 of unaligned split store)
-        if (state_q == S_ST_HI) begin
+        // Stall if total GSB FIFO is full of draining committed stores (not speculative limit)
+        ex_gsb_backpressure = ex_active && !ex_hit_stop && !ex_hit_budget
+                           && !ex_has_fetch_fault && !any_fault && lsu_st_valid
+                           && (lsu_st_split ? gsb_buf_near_full
+                                            : (gsb_buf_full && !gsb_enq_matches));
+
+        ex_start_mem_rd = ex_active && !ex_hit_stop && !ex_hit_budget && !ex_has_fetch_fault
+                       && !any_fault && lsu_needs_mem_rd && !ex_mem_done_q && !ex_mem_busy_q;
+
+        ex_halt_now  = ex_hit_stop || ex_hit_budget || ex_has_fetch_fault
+                    || (ex_active && !ex_mem_busy_q && any_fault);
+        ex_halt_code = ex_hit_stop        ? STOP_BOUNDARY
+                     : ex_hit_budget      ? STOP_BUDGET
+                     : ex_has_fetch_fault ? ex_fetch_fault_q
+                     : exec_fault_code;
+
+        retire_bundle = ex_active && !ex_halt_now
+                     && ((!lsu_needs_mem_rd && !ex_mem_busy_q) || ex_mem_done_q || mem_rd_finishing)
+                     && !ex_gsb_backpressure;
+
+        ex_retire_hits_stop   = retire_bundle && ((next_pc == stop_pc_q) ||
+                                (cfg_stage2_q && lsu_io_wr_valid && (lsu_io_wr_port == 16'h00F4)));
+        ex_retire_hits_budget = retire_bundle && !ex_retire_hits_stop
+                             && ((bundles_q + 64'd1) >= budget_q);
+        ex_mispredict         = retire_bundle && !ex_retire_hits_stop && !ex_retire_hits_budget
+                             && (next_pc != ex_pred_pc_q);
+
+        // Stall EX intake while performing multi-cycle mem read, split store, or GSB wait
+        ex_stall = ex_st_hi_q || (ex_mem_busy_q && !mem_rd_finishing) || ex_start_mem_rd
+                || ex_gsb_backpressure || (retire_bundle && lsu_st_valid && lsu_st_split);
+
+        ex_redirect = ex_mispredict || ex_halt_now || ex_retire_hits_stop || ex_retire_hits_budget;
+
+        rf_commit = retire_bundle && dec_commit;
+
+        // Direct store bypass if GSB has zero committed AND zero speculative entries
+        direct_commit_store = retire_bundle && dec_commit && gsb_drain_empty
+                           && (gsb_spec_count == '0) && lsu_st_valid && !lsu_st_split
+                           && dmem_wr_ready_i;
+
+        // GSB enqueue & commit strobes
+        if (ex_st_hi_q) begin
             gsb_enq_valid    = 1'b1;
-            gsb_enq_is_guest = st_hi_is_guest_q;
-            gsb_enq_off      = st_hi_off_q;
-            gsb_enq_data     = st_hi_data_q;
-            gsb_enq_strb     = st_hi_strb_q;
+            gsb_enq_is_guest = ex_st_hi_is_guest_q;
+            gsb_enq_off      = ex_st_hi_off_q;
+            gsb_enq_data     = ex_st_hi_data_q;
+            gsb_enq_strb     = ex_st_hi_strb_q;
+            gsb_commit       = ex_st_hi_commit_q;
         end else begin
             gsb_enq_valid    = retire_bundle && lsu_st_valid && !direct_commit_store;
             gsb_enq_is_guest = lsu_is_guest;
             gsb_enq_off      = lsu_st_w0_off;
             gsb_enq_data     = lsu_st_w0_data;
             gsb_enq_strb     = lsu_st_w0_strb;
+            gsb_commit       = retire_bundle && dec_commit && !(lsu_st_valid && lsu_st_split);
         end
 
-        gsb_drain_pop = (state_q == S_DRAIN) && gsb_drain_valid && dmem_wr_ready_i;
-        gsb_flush     = start_i || rollback_i;
+        // Background committed drain runs EVERY cycle in P_RUN and P_FLUSH_DRAIN!
+        // Note: on direct_commit_store, GSB is empty so gsb_drain_valid == 0 (zero conflict).
+        gsb_drain_pop = gsb_drain_valid && dmem_wr_ready_i
+                     && ((pstate_q == P_RUN) || (pstate_q == P_FLUSH_DRAIN));
 
-        // Instruction memory bus
-        imem_req_o = (state_q == S_FETCH) && fetch_can_req;
-        imem_off_o = pc_q - code_start_q;
-
-        // Synchronous ROM / RAM read ports
-        rom_rd_req_o       = (state_q == S_MEM_RD) && mem_rd_is_rom_q;
-        rom_rd_off_o       = mem_rd_w0_off_q;
-        dmem_rd_req_o      = (state_q == S_MEM_RD) && !mem_rd_is_rom_q;
-        dmem_rd_is_guest_o = mem_rd_is_guest_q;
-        dmem_rd_off_o      = mem_rd_phase_hi_q ? mem_rd_w1_off_q : mem_rd_w0_off_q;
-
-        // Committed Data RAM / Guest DRAM write port
         if (direct_commit_store) begin
             dmem_wr_valid_o    = 1'b1;
             dmem_wr_is_guest_o = lsu_is_guest;
             dmem_wr_off_o      = lsu_st_w0_off;
             dmem_wr_data_o     = lsu_st_w0_data;
             dmem_wr_strb_o     = lsu_st_w0_strb;
-        end else if (state_q == S_DRAIN && gsb_drain_valid) begin
+        end else if (gsb_drain_valid && ((pstate_q == P_RUN) || (pstate_q == P_FLUSH_DRAIN))) begin
             dmem_wr_valid_o    = 1'b1;
             dmem_wr_is_guest_o = gsb_drain_is_guest;
             dmem_wr_off_o      = gsb_drain_off;
@@ -601,24 +670,113 @@ module tm5_core
             dmem_wr_strb_o     = 4'b0000;
         end
 
-        // ISA I/O port write strobe (fires once on bundle retirement)
+        // Synchronous ROM / RAM read ports (single-pulse per word, zero extra cycle)
+        rom_rd_req_o       = ex_start_mem_rd && lsu_is_rom_load;
+        rom_rd_off_o       = lsu_mem_w0_off;
+        if (ex_start_mem_rd && !lsu_is_rom_load) begin
+            dmem_rd_req_o      = 1'b1;
+            dmem_rd_is_guest_o = lsu_is_guest;
+            dmem_rd_off_o      = lsu_mem_w0_off;
+        end else if (ex_mem_busy_q && !ex_mem_is_rom_q && !ex_mem_phase_hi_q &&
+                     ex_mem_split_q && dmem_rd_rvalid_i) begin
+            // Immediately launch word 1 on the same cycle word 0 arrives
+            dmem_rd_req_o      = 1'b1;
+            dmem_rd_is_guest_o = ex_mem_is_guest_q;
+            dmem_rd_off_o      = ex_mem_w1_off_q;
+        end else begin
+            dmem_rd_req_o      = 1'b0;
+            dmem_rd_is_guest_o = 1'b0;
+            dmem_rd_off_o      = 32'd0;
+        end
+
+        // ISA I/O port write strobe
         io_wr_valid_o = retire_bundle && lsu_io_wr_valid;
         io_wr_port_o  = lsu_io_wr_port;
         io_wr_data_o  = lsu_io_wr_data;
     end
 
-    // Unused combinational signals (explicitly silenced for clean -Wall lint)
+    // Merge synchronous RAM read response with GSB per-byte forwarding
+    logic        mem_rd_rvalid_now;
+    logic        mem_rd_finishing;
+    logic [31:0] mem_rd_merged;
+    logic [31:0] lsu_mem_lo_mux;
+    logic [23:0] lsu_mem_hi_mux;
+
+    assign mem_rd_rvalid_now = ex_mem_busy_q && (ex_mem_is_rom_q ? rom_rd_rvalid_i : dmem_rd_rvalid_i);
+    assign mem_rd_finishing  = mem_rd_rvalid_now && (!ex_mem_split_q || ex_mem_phase_hi_q);
+
+    always_comb begin
+        for (int b = 0; b < 4; b++) begin
+            if (!ex_mem_is_rom_q && gsb_fwd_be[b]) begin
+                mem_rd_merged[b*8 +: 8] = gsb_fwd_data[b*8 +: 8];
+            end else begin
+                mem_rd_merged[b*8 +: 8] = ex_mem_is_rom_q
+                                        ? rom_rd_rdata_i[b*8 +: 8]
+                                        : dmem_rd_rdata_i[b*8 +: 8];
+            end
+        end
+        lsu_mem_lo_mux = (mem_rd_rvalid_now && !ex_mem_phase_hi_q) ? mem_rd_merged : ex_mem_lo_q;
+        lsu_mem_hi_mux = (mem_rd_rvalid_now &&  ex_mem_phase_hi_q) ? mem_rd_merged[23:0] : ex_mem_hi_q;
+    end
+
+    // -------------------------------------------------------------------------
+    // IF stage request generation
+    // -------------------------------------------------------------------------
+    logic if_pc_unaligned;
+    logic if_pc_unmapped;
+    logic if_pc_is_stop;
+    logic if_resp_arriving;
+    logic if_can_issue_next;
+    logic if_issue_imem;
+    logic if_issue_fault_token;
+    tm5_stop_e if_token_fault;
+    tm5_stop_e imem_resp_fault;
+
+    always_comb begin
+        if_pc_is_stop   = (if_pc_q == stop_pc_q);
+        if_pc_unaligned = (if_pc_q[2:0] != 3'b000);
+        if_pc_unmapped  = (if_pc_q < code_start_q) || ({1'b0, if_pc_q} + 33'd8 > {1'b0, code_end_q});
+
+        if_resp_arriving = if_inflight_q && imem_rvalid_i;
+
+        // Check 128-bit bundle truncation on arriving response
+        imem_resp_fault = ((imem_rdata_i[62:61] == 2'd0) &&
+                           ({1'b0, if_req_pc_q} + 33'd16 > {1'b0, code_end_q}))
+                        ? STOP_UNMAPPED : STOP_NONE;
+
+        // Can IF launch a new fetch or token on this cycle?
+        // Never issue while EX is stalled (an in-flight response may occupy skid_q).
+        if_can_issue_next = (pstate_q == P_RUN) && if_active_q && !ex_redirect && !ex_stall
+                         && (!if_inflight_q || if_resp_arriving)
+                         && (!skid_valid_q || !ex_valid_q || retire_bundle);
+
+        if_issue_fault_token = if_can_issue_next && !(if_resp_arriving && !if_drop_q)
+                            && (if_pc_is_stop || if_pc_unaligned || if_pc_unmapped);
+        if_token_fault       = if_pc_is_stop   ? STOP_NONE
+                             : if_pc_unaligned ? STOP_PC_ALIGNMENT
+                             : STOP_UNMAPPED;
+
+        if_issue_imem = if_can_issue_next && !(if_pc_is_stop || if_pc_unaligned || if_pc_unmapped);
+
+        imem_req_o = if_issue_imem;
+        imem_off_o = if_pc_q - code_start_q;
+    end
+
+    // Unused combinational signals silenced for clean -Wall lint
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_signals;
-    assign unused_signals = |{dec_form, lsu_is_ram_load, lsu_ld_be0,
+    assign unused_signals = |{dec_form, btb_hit_unused, btb_pred_taken_unused,
+                              lsu_is_ram_load, lsu_ld_be0,
                               alu0_link_we_unused, alu0_link_wval_unused,
                               alu1_lit_consumed_unused};
     /* verilator lint_on UNUSEDSIGNAL */
 
-    // Main control FSM
+    // -------------------------------------------------------------------------
+    // Main Sequential Pipeline Update
+    // -------------------------------------------------------------------------
     always_ff @(posedge clk_i) begin
         if (!rst_ni) begin
-            state_q             <= S_IDLE;
+            pstate_q            <= P_IDLE;
             stop_code_q         <= STOP_NONE;
             cfg_stage2_q        <= 1'b0;
             stop_pc_q           <= 32'd0;
@@ -641,27 +799,45 @@ module tm5_core
             bundles_q           <= 64'd0;
             commits_q           <= 64'd0;
             cycles_q            <= 64'd0;
-            w0_q                <= 32'd0;
-            w1_q                <= 32'd0;
-            w2_q                <= 32'd0;
-            w3_q                <= 32'd0;
-            mem_rd_done_q       <= 1'b0;
-            mem_rd_is_rom_q     <= 1'b0;
-            mem_rd_is_guest_q   <= 1'b0;
-            mem_rd_split_q      <= 1'b0;
-            mem_rd_phase_hi_q   <= 1'b0;
-            mem_rd_w0_off_q     <= 32'd0;
-            mem_rd_w1_off_q     <= 32'd0;
-            mem_lo_word_q       <= 32'd0;
-            mem_hi_word_q       <= 24'd0;
-            st_hi_commit_q      <= 1'b0;
-            st_hi_is_guest_q    <= 1'b0;
-            st_hi_off_q         <= 32'd0;
-            st_hi_data_q        <= 32'd0;
-            st_hi_strb_q        <= 4'b0000;
+            if_active_q         <= 1'b0;
+            if_pc_q             <= 32'd0;
+            if_inflight_q       <= 1'b0;
+            if_drop_q           <= 1'b0;
+            if_req_pc_q         <= 32'd0;
+            if_req_pred_pc_q    <= 32'd0;
+            skid_valid_q        <= 1'b0;
+            skid_pc_q           <= 32'd0;
+            skid_pred_pc_q      <= 32'd0;
+            skid_w0_q           <= 32'd0;
+            skid_w1_q           <= 32'd0;
+            skid_w2_q           <= 32'd0;
+            skid_w3_q           <= 32'd0;
+            skid_fault_q        <= STOP_NONE;
+            ex_valid_q          <= 1'b0;
+            ex_pc_q             <= 32'd0;
+            ex_pred_pc_q        <= 32'd0;
+            ex_w0_q             <= 32'd0;
+            ex_w1_q             <= 32'd0;
+            ex_w2_q             <= 32'd0;
+            ex_w3_q             <= 32'd0;
+            ex_fetch_fault_q    <= STOP_NONE;
+            ex_mem_busy_q       <= 1'b0;
+            ex_mem_done_q       <= 1'b0;
+            ex_mem_is_rom_q     <= 1'b0;
+            ex_mem_is_guest_q   <= 1'b0;
+            ex_mem_split_q      <= 1'b0;
+            ex_mem_phase_hi_q   <= 1'b0;
+            ex_mem_w0_off_q     <= 32'd0;
+            ex_mem_w1_off_q     <= 32'd0;
+            ex_mem_lo_q         <= 32'd0;
+            ex_mem_hi_q         <= 24'd0;
+            ex_st_hi_q          <= 1'b0;
+            ex_st_hi_commit_q   <= 1'b0;
+            ex_st_hi_is_guest_q <= 1'b0;
+            ex_st_hi_off_q      <= 32'd0;
+            ex_st_hi_data_q     <= 32'd0;
+            ex_st_hi_strb_q     <= 4'b0000;
         end else if (start_i) begin
-            state_q             <= S_FETCH;
-            stop_code_q         <= STOP_NONE;
             cfg_stage2_q        <= cfg_stage2_en_i;
             stop_pc_q           <= stop_pc_i;
             budget_q            <= budget_i;
@@ -683,8 +859,30 @@ module tm5_core
             bundles_q           <= 64'd0;
             commits_q           <= 64'd0;
             cycles_q            <= 64'd0;
-            mem_rd_done_q       <= 1'b0;
-            mem_rd_phase_hi_q   <= 1'b0;
+
+            if_pc_q             <= entry_pc_i;
+            if_inflight_q       <= 1'b0;
+            if_drop_q           <= 1'b0;
+            skid_valid_q        <= 1'b0;
+            ex_valid_q          <= 1'b0;
+            ex_mem_busy_q       <= 1'b0;
+            ex_mem_done_q       <= 1'b0;
+            ex_mem_phase_hi_q   <= 1'b0;
+            ex_st_hi_q          <= 1'b0;
+
+            if (entry_pc_i == stop_pc_i) begin
+                stop_code_q <= STOP_BOUNDARY;
+                if_active_q <= 1'b0;
+                pstate_q    <= P_HALT;
+            end else if (budget_i == 64'd0) begin
+                stop_code_q <= STOP_BUDGET;
+                if_active_q <= 1'b0;
+                pstate_q    <= P_HALT;
+            end else begin
+                stop_code_q <= STOP_NONE;
+                if_active_q <= 1'b1;
+                pstate_q    <= P_RUN;
+            end
         end else if (rollback_i) begin
             // 1-cycle hardware rollback to last commit checkpoint
             pc_q              <= shadow_pc_q;
@@ -692,68 +890,100 @@ module tm5_core
             link_q            <= shadow_link_q;
             link_valid_q      <= shadow_link_valid_q;
             stop_code_q       <= STOP_NONE;
-            mem_rd_done_q     <= 1'b0;
-            mem_rd_phase_hi_q <= 1'b0;
-            state_q           <= rollback_halt_i ? S_HALT : S_FETCH;
+            if_pc_q           <= shadow_pc_q;
+            if_drop_q         <= if_inflight_q && !imem_rvalid_i;
+            if_inflight_q     <= if_inflight_q && !imem_rvalid_i;
+            skid_valid_q      <= 1'b0;
+            ex_valid_q        <= 1'b0;
+            ex_mem_busy_q     <= 1'b0;
+            ex_mem_done_q     <= 1'b0;
+            ex_mem_phase_hi_q <= 1'b0;
+            ex_st_hi_q        <= 1'b0;
+            if_active_q       <= !rollback_halt_i;
+            pstate_q          <= rollback_halt_i ? P_HALT : P_RUN;
         end else begin
-            if (state_q != S_IDLE && state_q != S_HALT) begin
+            if (pstate_q == P_RUN || pstate_q == P_FLUSH_DRAIN) begin
                 cycles_q <= cycles_q + 64'd1;
             end
 
-            unique case (state_q)
-                S_IDLE: begin
+            unique case (pstate_q)
+                P_IDLE, P_HALT: begin
                 end
 
-                S_FETCH: begin
-                    if (fetch_hit_stop) begin
-                        stop_code_q <= STOP_BOUNDARY;
-                        state_q     <= S_HALT;
-                    end else if (fetch_hit_budget) begin
-                        stop_code_q <= STOP_BUDGET;
-                        state_q     <= S_HALT;
-                    end else if (fetch_pc_unaligned) begin
-                        stop_code_q <= STOP_PC_ALIGNMENT;
-                        state_q     <= S_HALT;
-                    end else if (fetch_pc_unmapped) begin
-                        stop_code_q <= STOP_UNMAPPED;
-                        state_q     <= S_HALT;
-                    end else if (imem_rvalid_i) begin
-                        w0_q <= imem_rdata_i[31:0];
-                        w1_q <= imem_rdata_i[63:32];
-                        w2_q <= imem_rdata_i[95:64];
-                        w3_q <= imem_rdata_i[127:96];
-                        if ((imem_rdata_i[62:61] == 2'd0) &&
-                            ({1'b0, pc_q} + 33'd16 > {1'b0, code_end_q})) begin
-                            stop_code_q <= STOP_UNMAPPED;
-                            state_q     <= S_HALT;
-                        end else begin
-                            mem_rd_done_q     <= 1'b0;
-                            mem_rd_phase_hi_q <= 1'b0;
-                            state_q           <= S_EXEC;
-                        end
+                P_FLUSH_DRAIN: begin
+                    // Finish any pending split-store word 1 enqueue and drain background GSB
+                    if (ex_st_hi_q) begin
+                        ex_st_hi_q <= 1'b0;
+                    end
+                    if (if_inflight_q && imem_rvalid_i) begin
+                        if_inflight_q <= 1'b0;
+                        if_drop_q     <= 1'b0;
+                    end
+                    if (!ex_st_hi_q && gsb_drain_empty && !(if_inflight_q && !imem_rvalid_i)) begin
+                        pstate_q <= P_HALT;
                     end
                 end
 
-                S_EXEC: begin
-                    if (any_fault) begin
-                        stop_code_q <= exec_fault_code;
-                        state_q     <= S_HALT;
-                    end else if (lsu_needs_mem_rd && !mem_rd_done_q) begin
-                        mem_rd_is_rom_q   <= lsu_is_rom_load;
-                        mem_rd_is_guest_q <= lsu_is_guest;
-                        mem_rd_split_q    <= lsu_is_split_ld;
-                        mem_rd_phase_hi_q <= 1'b0;
-                        mem_rd_w0_off_q   <= lsu_mem_w0_off;
-                        mem_rd_w1_off_q   <= lsu_mem_w1_off;
-                        state_q           <= S_MEM_RD;
-                    end else begin
-                        // Atomic architectural publication
+                P_RUN: begin
+                    // ---------------------------------------------------------
+                    // 1. EX sub-state: multi-cycle ROM/RAM load & split store
+                    // ---------------------------------------------------------
+                    if (ex_st_hi_q) begin
+                        ex_st_hi_q <= 1'b0;
+                        if (ex_pc_q == stop_pc_q) begin
+                            // Handled below on normal retire path
+                        end
+                    end
+
+                    if (ex_start_mem_rd) begin
+                        ex_mem_busy_q     <= 1'b1;
+                        ex_mem_is_rom_q   <= lsu_is_rom_load;
+                        ex_mem_is_guest_q <= lsu_is_guest;
+                        ex_mem_split_q    <= lsu_is_split_ld;
+                        ex_mem_phase_hi_q <= 1'b0;
+                        ex_mem_w0_off_q   <= lsu_mem_w0_off;
+                        ex_mem_w1_off_q   <= lsu_mem_w1_off;
+                    end else if (ex_mem_busy_q) begin
+                        if ((ex_mem_is_rom_q && rom_rd_rvalid_i) ||
+                            (!ex_mem_is_rom_q && dmem_rd_rvalid_i)) begin
+                            if (!ex_mem_phase_hi_q) begin
+                                ex_mem_lo_q <= mem_rd_merged;
+                                if (ex_mem_split_q) begin
+                                    ex_mem_phase_hi_q <= 1'b1;
+                                end else begin
+                                    ex_mem_busy_q <= 1'b0;
+                                    ex_mem_done_q <= !retire_bundle;
+                                end
+                            end else begin
+                                ex_mem_hi_q       <= mem_rd_merged[23:0];
+                                ex_mem_phase_hi_q <= 1'b0;
+                                ex_mem_busy_q     <= 1'b0;
+                                ex_mem_done_q     <= !retire_bundle;
+                            end
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // 2. EX retirement / halt / mispredict redirect
+                    // ---------------------------------------------------------
+                    if (ex_halt_now) begin
+                        pc_q          <= ex_pc_q;
+                        stop_code_q   <= ex_halt_code;
+                        if_active_q   <= 1'b0;
+                        if_drop_q     <= if_inflight_q && !imem_rvalid_i;
+                        if_inflight_q <= if_inflight_q && !imem_rvalid_i;
+                        skid_valid_q  <= 1'b0;
+                        ex_valid_q    <= 1'b0;
+                        ex_mem_done_q <= 1'b0;
+                        pstate_q      <= (gsb_drain_empty && !(if_inflight_q && !imem_rvalid_i))
+                                       ? P_HALT : P_FLUSH_DRAIN;
+                    end else if (retire_bundle) begin
                         pc_q          <= next_pc;
                         flags_q       <= next_flags;
                         link_q        <= next_link;
                         link_valid_q  <= next_link_valid;
                         bundles_q     <= bundles_q + 64'd1;
-                        mem_rd_done_q <= 1'b0;
+                        ex_mem_done_q <= 1'b0;
 
                         if (dec_commit) begin
                             commits_q           <= commits_q + 64'd1;
@@ -764,69 +994,166 @@ module tm5_core
                         end
 
                         if (lsu_st_valid && lsu_st_split) begin
-                            // Word 0 enqueued this cycle; enqueue word 1 next cycle
-                            st_hi_commit_q   <= dec_commit;
-                            st_hi_is_guest_q <= lsu_is_guest;
-                            st_hi_off_q      <= lsu_st_w1_off;
-                            st_hi_data_q     <= lsu_st_w1_data;
-                            st_hi_strb_q     <= lsu_st_w1_strb;
-                            state_q          <= S_ST_HI;
-                        end else if (dec_commit &&
-                                     ((gsb_count != '0) || (lsu_st_valid && !direct_commit_store))) begin
-                            state_q <= S_DRAIN;
-                        end else begin
-                            state_q <= S_FETCH;
+                            ex_st_hi_q          <= 1'b1;
+                            ex_st_hi_commit_q   <= dec_commit;
+                            ex_st_hi_is_guest_q <= lsu_is_guest;
+                            ex_st_hi_off_q      <= lsu_st_w1_off;
+                            ex_st_hi_data_q     <= lsu_st_w1_data;
+                            ex_st_hi_strb_q     <= lsu_st_w1_strb;
                         end
-                    end
-                end
 
-                S_MEM_RD: begin
-                    if ((mem_rd_is_rom_q && rom_rd_rvalid_i) ||
-                        (!mem_rd_is_rom_q && dmem_rd_rvalid_i)) begin
-                        if (!mem_rd_phase_hi_q) begin
-                            mem_lo_word_q <= mem_rd_merged;
-                            if (mem_rd_split_q) begin
-                                mem_rd_phase_hi_q <= 1'b1;
+                        if (ex_retire_hits_stop || ex_retire_hits_budget) begin
+                            stop_code_q   <= ex_retire_hits_stop ? STOP_BOUNDARY : STOP_BUDGET;
+                            if_active_q   <= 1'b0;
+                            if_drop_q     <= if_inflight_q && !imem_rvalid_i;
+                            if_inflight_q <= if_inflight_q && !imem_rvalid_i;
+                            skid_valid_q  <= 1'b0;
+                            ex_valid_q    <= 1'b0;
+                            if (!(lsu_st_valid && lsu_st_split)) begin
+                                logic any_new_drain;
+                                any_new_drain = dec_commit && ((gsb_spec_count != '0) ||
+                                                (lsu_st_valid && !direct_commit_store));
+                                pstate_q <= (gsb_drain_empty && !any_new_drain &&
+                                             !(if_inflight_q && !imem_rvalid_i))
+                                          ? P_HALT : P_FLUSH_DRAIN;
                             end else begin
-                                mem_rd_done_q <= 1'b1;
-                                state_q       <= S_EXEC;
+                                // Split store will finish enqueuing word 1 on next cycle, then drain
+                                pstate_q <= P_FLUSH_DRAIN;
                             end
-                        end else begin
-                            mem_hi_word_q     <= mem_rd_merged[23:0];
-                            mem_rd_phase_hi_q <= 1'b0;
-                            mem_rd_done_q     <= 1'b1;
-                            state_q           <= S_EXEC;
+                        end else if (ex_mispredict) begin
+                            // Flush wrong-path IF & skid, redirect IF to actual next_pc
+                            if_pc_q       <= next_pc;
+                            if_active_q   <= 1'b1;
+                            if_drop_q     <= if_inflight_q && !imem_rvalid_i;
+                            if_inflight_q <= if_inflight_q && !imem_rvalid_i;
+                            skid_valid_q  <= 1'b0;
+                            ex_valid_q    <= 1'b0;
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // 3. Normal IF -> Skid -> EX advancement (when not redirecting)
+                    // ---------------------------------------------------------
+                    if (!ex_redirect) begin
+                        logic        resp_good;
+                        logic        ex_can_take;
+                        logic        in_tok_valid;
+                        logic [31:0] in_tok_pc, in_tok_pred;
+                        logic [31:0] in_tok_w0, in_tok_w1, in_tok_w2, in_tok_w3;
+                        tm5_stop_e   in_tok_fault;
+
+                        resp_good = if_resp_arriving && !if_drop_q;
+
+                        // Token arriving into pipeline this cycle (either imem response or IF fault token)
+                        in_tok_valid = 1'b0;
+                        in_tok_pc    = 32'd0;
+                        in_tok_pred  = 32'd0;
+                        in_tok_w0    = 32'd0;
+                        in_tok_w1    = 32'd0;
+                        in_tok_w2    = 32'd0;
+                        in_tok_w3    = 32'd0;
+                        in_tok_fault = STOP_NONE;
+
+                        if (resp_good) begin
+                            in_tok_valid = 1'b1;
+                            in_tok_pc    = if_req_pc_q;
+                            in_tok_pred  = if_req_pred_pc_q;
+                            in_tok_w0    = imem_rdata_i[31:0];
+                            in_tok_w1    = imem_rdata_i[63:32];
+                            in_tok_w2    = imem_rdata_i[95:64];
+                            in_tok_w3    = imem_rdata_i[127:96];
+                            in_tok_fault = imem_resp_fault;
+                        end else if (if_issue_fault_token) begin
+                            in_tok_valid = 1'b1;
+                            in_tok_pc    = if_pc_q;
+                            in_tok_pred  = if_pc_q;
+                            in_tok_fault = if_token_fault;
+                        end
+
+                        // EX can accept a new bundle if currently empty OR retiring right now (and not stalling)
+                        ex_can_take = !ex_stall && (!ex_valid_q || retire_bundle);
+
+                        if (ex_can_take) begin
+                            if (skid_valid_q) begin
+                                ex_valid_q       <= 1'b1;
+                                ex_pc_q          <= skid_pc_q;
+                                ex_pred_pc_q     <= skid_pred_pc_q;
+                                ex_w0_q          <= skid_w0_q;
+                                ex_w1_q          <= skid_w1_q;
+                                ex_w2_q          <= skid_w2_q;
+                                ex_w3_q          <= skid_w3_q;
+                                ex_fetch_fault_q <= skid_fault_q;
+                                // Simultaneously refill skid if a new token arrived
+                                skid_valid_q     <= in_tok_valid;
+                                if (in_tok_valid) begin
+                                    skid_pc_q      <= in_tok_pc;
+                                    skid_pred_pc_q <= in_tok_pred;
+                                    skid_w0_q      <= in_tok_w0;
+                                    skid_w1_q      <= in_tok_w1;
+                                    skid_w2_q      <= in_tok_w2;
+                                    skid_w3_q      <= in_tok_w3;
+                                    skid_fault_q   <= in_tok_fault;
+                                end
+                            end else if (in_tok_valid) begin
+                                ex_valid_q       <= 1'b1;
+                                ex_pc_q          <= in_tok_pc;
+                                ex_pred_pc_q     <= in_tok_pred;
+                                ex_w0_q          <= in_tok_w0;
+                                ex_w1_q          <= in_tok_w1;
+                                ex_w2_q          <= in_tok_w2;
+                                ex_w3_q          <= in_tok_w3;
+                                ex_fetch_fault_q <= in_tok_fault;
+                            end else begin
+                                ex_valid_q <= 1'b0;
+                            end
+                        end else if (in_tok_valid) begin
+                            // EX is stalled: park arriving token in skid buffer
+                            skid_valid_q   <= 1'b1;
+                            skid_pc_q      <= in_tok_pc;
+                            skid_pred_pc_q <= in_tok_pred;
+                            skid_w0_q      <= in_tok_w0;
+                            skid_w1_q      <= in_tok_w1;
+                            skid_w2_q      <= in_tok_w2;
+                            skid_w3_q      <= in_tok_w3;
+                            skid_fault_q   <= in_tok_fault;
+                        end
+
+                        // Update IF in-flight tracking & issue next fetch
+                        if (if_resp_arriving && if_drop_q) begin
+                            // Dropped response cleared; IF can fetch fresh on next cycle
+                            if_inflight_q <= 1'b0;
+                            if_drop_q     <= 1'b0;
+                        end else if (if_issue_imem && imem_req_ready_i) begin
+                            if_inflight_q    <= 1'b1;
+                            if_drop_q        <= 1'b0;
+                            if_req_pc_q      <= if_pc_q;
+                            if_req_pred_pc_q <= btb_pred_pc;
+                            if_pc_q          <= btb_pred_pc;
+                        end else if (if_issue_fault_token) begin
+                            // Pause speculative IF after queuing a stop/fault token
+                            if_inflight_q <= 1'b0;
+                            if_drop_q     <= 1'b0;
+                            if_active_q   <= 1'b0;
+                        end else if (if_resp_arriving) begin
+                            if_inflight_q <= 1'b0;
+                            if_drop_q     <= 1'b0;
                         end
                     end
                 end
 
-                S_ST_HI: begin
-                    // Word 1 of split store enqueued into GSB this cycle
-                    state_q <= st_hi_commit_q ? S_DRAIN : S_FETCH;
-                end
-
-                S_DRAIN: begin
-                    if (!gsb_drain_valid || (gsb_drain_last && dmem_wr_ready_i)) begin
-                        state_q <= S_FETCH;
-                    end
-                end
-
-                S_HALT: begin
-                end
-
-                default: state_q <= S_HALT;
+                default: pstate_q <= P_HALT;
             endcase
         end
     end
 
     // Outputs
-    assign halted_o     = (state_q == S_HALT);
+    assign halted_o     = (pstate_q == P_HALT);
     assign stop_code_o  = stop_code_q;
     assign pc_o         = pc_q;
     assign bundles_o    = bundles_q;
     assign commits_o    = commits_q;
     assign cycles_o     = cycles_q;
-    assign pending_o    = {{(32 - GSB_CNT_W){1'b0}}, gsb_count};
+    assign pending_o    = {{(32 - GSB_CNT_W){1'b0}}, gsb_spec_count};
     assign flags_o      = flags_q;
     assign link_o       = link_q;
     assign link_valid_o = link_valid_q;

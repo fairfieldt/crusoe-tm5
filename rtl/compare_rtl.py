@@ -38,7 +38,8 @@ def flash_payload(flash: bytes) -> bytes:
     return cms[0x11ADD0 - 0x8E000:0x11ADD0 - 0x8E000 + 32]
 
 
-def run_suite(sim_bin: Path, scratch: Path, evidence: str | None) -> int:
+def run_suite(sim_bin: Path, scratch: Path, evidence: str | None,
+              skip_rollback: bool = False) -> int:
     binary = scratch / "fixture.bin"
     passed: list[str] = []
     total_bundles = 0
@@ -87,12 +88,13 @@ def run_suite(sim_bin: Path, scratch: Path, evidence: str | None) -> int:
         return alu(imm(0x183, d, 63, 0), v)
 
     # 1. Hardware 1-cycle rollback & GSB flush self-test
-    rb = subprocess.run([str(sim_bin), "--test-rollback"],
-                        capture_output=True, timeout=10, text=True)
-    if rb.returncode != 0:
-        raise AssertionError(("rollback-selftest", rb.stderr, rb.stdout))
-    print(rb.stdout.strip())
-    passed.append("rtl-rollback-selftest")
+    if not skip_rollback:
+        rb = subprocess.run([str(sim_bin), "--test-rollback"],
+                            capture_output=True, timeout=10, text=True)
+        if rb.returncode != 0:
+            raise AssertionError(("rollback-selftest", rb.stderr, rb.stdout))
+        print(rb.stdout.strip())
+        passed.append("rtl-rollback-selftest")
 
     # 2. All 17 synthetic cases from runners/compare.py
     check("first", alu(imm(0x103, 0, 63, 7)))
@@ -196,6 +198,8 @@ def main() -> int:
                     help="Path to compiled Verilator tm5-rtl-sim binary")
     ap.add_argument("--evidence", default=None,
                     help="Path to Sony VAIO flash evidence directory")
+    ap.add_argument("--skip-rollback", action="store_true",
+                    help="Skip --test-rollback (used for AXI SoC simulator)")
     args = ap.parse_args()
     sim_bin = Path(args.sim)
     if not sim_bin.is_file():
@@ -203,7 +207,7 @@ def main() -> int:
               file=sys.stderr)
         return 1
     with tempfile.TemporaryDirectory(prefix="tm5-rtl-") as tmp:
-        return run_suite(sim_bin, Path(tmp), args.evidence)
+        return run_suite(sim_bin, Path(tmp), args.evidence, args.skip_rollback)
 
 
 if __name__ == "__main__":

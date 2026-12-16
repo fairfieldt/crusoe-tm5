@@ -5,9 +5,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build/tm5-rtl}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
 
-RTL_SRCS=(
+CORE_SRCS=(
     "$ROOT/rtl/src/tm5_pkg.sv"
     "$ROOT/rtl/src/tm5_decode.sv"
+    "$ROOT/rtl/src/tm5_btb.sv"
     "$ROOT/rtl/src/tm5_regfile.sv"
     "$ROOT/rtl/src/tm5_alu.sv"
     "$ROOT/rtl/src/tm5_bru.sv"
@@ -16,23 +17,46 @@ RTL_SRCS=(
     "$ROOT/rtl/src/tm5_core.sv"
 )
 
+AXI_SRCS=(
+    "${CORE_SRCS[@]}"
+    "$ROOT/rtl/src/tm5_icache.sv"
+    "$ROOT/rtl/src/tm5_dcache.sv"
+    "$ROOT/rtl/src/tm5_axi_top.sv"
+)
+
 mkdir -p "$BUILD_DIR"
 
-echo "==> Verilator strict lint (-Wall -Werror)"
+echo "==> Verilator strict lint: tm5_core (-Wall -Werror)"
 verilator --lint-only -Wall -Werror-LATCH -Werror-WIDTH -Werror-UNOPTFLAT \
-    --top-module tm5_core "${RTL_SRCS[@]}"
+    --top-module tm5_core "${CORE_SRCS[@]}"
 
-echo "==> Building Verilator simulator in $BUILD_DIR (jobs=$JOBS)"
+echo "==> Verilator strict lint: tm5_axi_top (-Wall -Werror)"
+verilator --lint-only -Wall -Werror-LATCH -Werror-WIDTH -Werror-UNOPTFLAT \
+    --top-module tm5_axi_top "${AXI_SRCS[@]}"
+
+echo "==> Building tm5-rtl-sim (pipelined tm5_core) in $BUILD_DIR (jobs=$JOBS)"
 verilator --cc --exe --build --trace -j "$JOBS" \
     -Wall -Wno-DECLFILENAME \
-    --Mdir "$BUILD_DIR/obj_dir" \
+    --Mdir "$BUILD_DIR/obj_core" \
     --top-module tm5_core \
     --CFLAGS "-O3 -std=c++17" \
     -o "$BUILD_DIR/tm5-rtl-sim" \
-    "${RTL_SRCS[@]}" \
+    "${CORE_SRCS[@]}" \
     "$ROOT/rtl/sim/tm5_sim.cpp"
+
+echo "==> Building tm5-axi-sim (L1I + L1D + AXI4-Lite/AXI4 SoC) in $BUILD_DIR (jobs=$JOBS)"
+verilator --cc --exe --build -j "$JOBS" \
+    -Wall -Wno-DECLFILENAME \
+    --Mdir "$BUILD_DIR/obj_axi" \
+    --top-module tm5_axi_top \
+    --CFLAGS "-O3 -std=c++17" \
+    -o "$BUILD_DIR/tm5-axi-sim" \
+    "${AXI_SRCS[@]}" \
+    "$ROOT/rtl/sim/tm5_axi_sim.cpp"
 
 echo "==> Running hardware rollback self-test"
 "$BUILD_DIR/tm5-rtl-sim" --test-rollback
 
-echo "==> Built: $BUILD_DIR/tm5-rtl-sim"
+echo "==> Built:"
+echo "    $BUILD_DIR/tm5-rtl-sim"
+echo "    $BUILD_DIR/tm5-axi-sim"
