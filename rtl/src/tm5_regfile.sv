@@ -72,6 +72,7 @@ module tm5_regfile #(
     logic [31:0] shadow_rf [0:SHADOW_COUNT-1];
     logic [61:0] work_init;
     logic [61:0] shadow_init;
+    logic        shadow_dirty_q;
 
     function automatic logic [31:0] read_reg_val(input logic [5:0] idx);
         if (idx >= 6'd62) begin
@@ -118,51 +119,68 @@ module tm5_regfile #(
             for (int i = 0; i < SHADOW_COUNT; i++) begin
                 shadow_rf[i] <= 32'd0;
             end
-            work_init   <= 62'd0;
-            shadow_init <= 62'd0;
+            work_init      <= 62'd0;
+            shadow_init    <= 62'd0;
+            shadow_dirty_q <= 1'b0;
         end else if (rollback_i) begin
-            for (int i = 0; i < SHADOW_COUNT; i++) begin
-                work_rf[i]   <= shadow_rf[i];
-                work_init[i] <= shadow_init[i];
+            if (shadow_dirty_q) begin
+                for (int i = 0; i < SHADOW_COUNT; i++) begin
+                    work_rf[i]   <= shadow_rf[i];
+                    work_init[i] <= shadow_init[i];
+                end
+                shadow_dirty_q <= 1'b0;
             end
         end else if (seed_we_i) begin
             if (seed_idx_i < 6'd62) begin
                 work_rf[seed_idx_i]   <= seed_val_i;
                 work_init[seed_idx_i] <= seed_init_i;
+                shadow_dirty_q        <= 1'b1;
             end
         end else if (seed_snap_i) begin
             for (int i = 0; i < SHADOW_COUNT; i++) begin
                 shadow_rf[i]   <= work_rf[i];
                 shadow_init[i] <= work_init[i];
             end
+            shadow_dirty_q <= 1'b0;
         end else begin
-            // Compute next working value per register and snapshot simultaneously on commit.
-            for (int i = 0; i < 62; i++) begin
-                logic [31:0] nxt_v;
-                logic        nxt_init;
-                nxt_v    = work_rf[i];
-                nxt_init = work_init[i];
+            // Update only active write ports; gate shadow bank copy with shadow_dirty_q.
+            if (w0_we_i && (w0_idx_i < 6'd62)) begin
+                work_rf[w0_idx_i]   <= w0_val_i;
+                work_init[w0_idx_i] <= 1'b1;
+            end
+            if (w1_we_i && (w1_idx_i < 6'd62)) begin
+                work_rf[w1_idx_i]   <= w1_val_i;
+                work_init[w1_idx_i] <= 1'b1;
+            end
+            if (w2_we_i && (w2_idx_i < 6'd62)) begin
+                work_rf[w2_idx_i]   <= w2_val_i;
+                work_init[w2_idx_i] <= 1'b1;
+            end
 
-                if (w0_we_i && (w0_idx_i == i[5:0])) begin
-                    nxt_v    = w0_val_i;
-                    nxt_init = 1'b1;
+            if (commit_i) begin
+                if (shadow_dirty_q) begin
+                    for (int i = 0; i < SHADOW_COUNT; i++) begin
+                        shadow_rf[i]   <= work_rf[i];
+                        shadow_init[i] <= work_init[i];
+                    end
+                    shadow_dirty_q <= 1'b0;
                 end
-                if (w1_we_i && (w1_idx_i == i[5:0])) begin
-                    nxt_v    = w1_val_i;
-                    nxt_init = 1'b1;
+                if (w0_we_i && (int'(w0_idx_i) < SHADOW_COUNT)) begin
+                    shadow_rf[w0_idx_i]   <= w0_val_i;
+                    shadow_init[w0_idx_i] <= 1'b1;
                 end
-                if (w2_we_i && (w2_idx_i == i[5:0])) begin
-                    nxt_v    = w2_val_i;
-                    nxt_init = 1'b1;
+                if (w1_we_i && (int'(w1_idx_i) < SHADOW_COUNT)) begin
+                    shadow_rf[w1_idx_i]   <= w1_val_i;
+                    shadow_init[w1_idx_i] <= 1'b1;
                 end
-
-                work_rf[i]   <= nxt_v;
-                work_init[i] <= nxt_init;
-
-                if (commit_i && (i < SHADOW_COUNT)) begin
-                    shadow_rf[i]   <= nxt_v;
-                    shadow_init[i] <= nxt_init;
+                if (w2_we_i && (int'(w2_idx_i) < SHADOW_COUNT)) begin
+                    shadow_rf[w2_idx_i]   <= w2_val_i;
+                    shadow_init[w2_idx_i] <= 1'b1;
                 end
+            end else if ((w0_we_i && (int'(w0_idx_i) < SHADOW_COUNT)) ||
+                         (w1_we_i && (int'(w1_idx_i) < SHADOW_COUNT)) ||
+                         (w2_we_i && (int'(w2_idx_i) < SHADOW_COUNT))) begin
+                shadow_dirty_q <= 1'b1;
             end
         end
     end

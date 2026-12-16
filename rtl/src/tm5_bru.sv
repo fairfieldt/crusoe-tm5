@@ -6,15 +6,19 @@ module tm5_bru
     import tm5_pkg::*;
 (
     input  logic        en_i,
+    input  logic        cfg_stage2_en_i,
     input  logic [31:0] word_i,
     input  logic [31:0] fallthrough_pc_i,
     input  logic [4:0]  flags_i,
     input  logic [31:0] link_val_i,
     input  logic        link_valid_i,
+    input  logic [31:0] disp_pc_i,
+    input  logic        disp_valid_i,
 
     output logic [31:0] next_pc_o,
     output logic        link_we_o,
     output logic [31:0] link_wval_o,
+    output logic        from_wr_o,
     output logic        fault_valid_o,
     output tm5_stop_e   fault_code_o
 );
@@ -39,12 +43,22 @@ module tm5_bru
         next_pc_o     = fallthrough_pc_i;
         link_we_o     = 1'b0;
         link_wval_o   = fallthrough_pc_i;
+        from_wr_o     = 1'b0;
         fault_valid_o = 1'b0;
         fault_code_o  = STOP_NONE;
 
         if (en_i) begin
-            if (word_i == 32'h0000_0000 || word_i == 32'h0200_0000) begin
-                // Indirect branch/call through link register s58
+            if (cfg_stage2_en_i && (word_i == 32'h0040_0000)) begin
+                // Sony indirect branch through dispatch CSR (0x5f8 x=58)
+                if (!disp_valid_i) begin
+                    fault_valid_o = 1'b1;
+                    fault_code_o  = STOP_UNINIT_LINK;
+                end else begin
+                    next_pc_o = disp_pc_i;
+                end
+            end else if (word_i == 32'h0000_0000 || word_i == 32'h0200_0000 ||
+                         (cfg_stage2_en_i && word_i == 32'h0100_0000)) begin
+                // Indirect branch/call through link register s58 (0x0100_0000 also sets %from)
                 if (!link_valid_i) begin
                     fault_valid_o = 1'b1;
                     fault_code_o  = STOP_UNINIT_LINK;
@@ -55,6 +69,9 @@ module tm5_bru
                     next_pc_o = link_val_i;
                     if (word_i[25]) begin
                         link_we_o = 1'b1;
+                    end
+                    if (word_i[24]) begin
+                        from_wr_o = 1'b1;
                     end
                 end
             end else if (((word_i[31:29] == 3'd5) || (word_i[31:23] == 9'h1D8)) &&
@@ -82,11 +99,15 @@ module tm5_bru
                         next_pc_o = cond_take ? direct_target : fallthrough_pc_i;
                     end
                 end
-            end else if ((word_i[31:23] == 9'h100) || (word_i[31:23] == 9'h104)) begin
-                // Unconditional direct branch / branch-and-link
+            end else if ((word_i[31:23] == 9'h100) || (word_i[31:23] == 9'h104) ||
+                         (cfg_stage2_en_i && ((word_i[31:23] == 9'h102) || (word_i[31:23] == 9'h106)))) begin
+                // Unconditional direct branch / branch-and-link (0x102/0x106 also set %from)
                 next_pc_o = direct_target;
                 if (word_i[25]) begin
                     link_we_o = 1'b1;
+                end
+                if (word_i[24]) begin
+                    from_wr_o = 1'b1;
                 end
             end else begin
                 fault_valid_o = 1'b1;

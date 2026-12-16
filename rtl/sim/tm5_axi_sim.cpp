@@ -271,8 +271,10 @@ struct AxiSocHarness {
 };
 
 int run_axi_stage2(const std::string &cms_path, const std::string &rv32_path,
-                   uint32_t rv32_load, uint32_t rv32_entry, uint32_t rd_lat, uint32_t wr_lat,
-                   uint64_t budget) {
+                   const std::string &initrd_path, const std::string &fdt_path,
+                   uint32_t rv32_load, uint32_t rv32_entry, uint32_t initrd_load,
+                   uint32_t rv32_fdt_pa, uint32_t rd_lat, uint32_t wr_lat,
+                   uint64_t budget, bool echo_uart, const std::string &stop_marker) {
     constexpr uint32_t STAGE2_CODE_BASE = 0x00400000U;
     constexpr uint32_t CMS_RAM_SIZE     = 0x00600000U;
     constexpr uint32_t GUEST_RAM_SIZE   = 0x04000000U;
@@ -289,6 +291,24 @@ int run_axi_stage2(const std::string &cms_path, const std::string &rv32_path,
     soc.wr_latency = wr_lat;
     std::memcpy(soc.ddr.data() + AXI_CODE_BASE, cms_code.data(), cms_code.size());
     std::memcpy(soc.ddr.data() + AXI_GUEST_BASE + (rv32_load - RV_RAM_OFF), rv_img.data(), rv_img.size());
+    if (!initrd_path.empty()) {
+        std::vector<uint8_t> initrd_img;
+        if (!read_file_bytes(initrd_path, initrd_img)) {
+            std::fprintf(stderr, "axi-stage2: failed reading initrd\n");
+            return 1;
+        }
+        std::memcpy(soc.ddr.data() + AXI_GUEST_BASE + (initrd_load - RV_RAM_OFF),
+                    initrd_img.data(), initrd_img.size());
+    }
+    if (!fdt_path.empty()) {
+        std::vector<uint8_t> fdt_img;
+        if (!read_file_bytes(fdt_path, fdt_img)) {
+            std::fprintf(stderr, "axi-stage2: failed reading fdt\n");
+            return 1;
+        }
+        std::memcpy(soc.ddr.data() + AXI_GUEST_BASE + (rv32_fdt_pa - RV_RAM_OFF),
+                    fdt_img.data(), fdt_img.size());
+    }
 
     soc.reset();
 
@@ -310,13 +330,14 @@ int run_axi_stage2(const std::string &cms_path, const std::string &rv32_path,
     soc.axil_write(0x040, AXI_GUEST_BASE);
     // Seed r40 = rv32_entry, r41 = FDT pa
     soc.axil_write(0x100 + 40 * 4, rv32_entry);
-    soc.axil_write(0x100 + 41 * 4, 0x81F00000U);
+    soc.axil_write(0x100 + 41 * 4, rv32_fdt_pa);
     // CTRL: start=1 (bit 0) | cfg_stage2_en=1 (bit 3) | cache_flush=1 (bit 4)
     soc.axil_write(0x000, 0x19U);
 
     auto t0 = std::chrono::steady_clock::now();
     std::string uart;
-    while (!soc.dut.halted_o) {
+    bool marker_hit = false;
+    while (!soc.dut.halted_o && !marker_hit) {
         for (int k = 0; k < 256 && !soc.dut.halted_o; k++) {
             soc.tick();
         }
@@ -324,14 +345,27 @@ int run_axi_stage2(const std::string &cms_path, const std::string &rv32_path,
         while (true) {
             uint32_t u = soc.axil_read(0x078);
             if (!(u & 0x80000000U)) break;
-            uart.push_back(static_cast<char>(u & 0xFFU));
+            char ch = static_cast<char>(u & 0xFFU);
+            uart.push_back(ch);
+            if (echo_uart) {
+                std::fputc(ch, stdout);
+                std::fflush(stdout);
+            }
+        }
+        if (!stop_marker.empty() && uart.find(stop_marker) != std::string::npos) {
+            marker_hit = true;
         }
     }
     // Final drain of UART FIFO (halted_o already waited for dirty L1D writeback flush!)
     while (true) {
         uint32_t u = soc.axil_read(0x078);
         if (!(u & 0x80000000U)) break;
-        uart.push_back(static_cast<char>(u & 0xFFU));
+        char ch = static_cast<char>(u & 0xFFU);
+        uart.push_back(ch);
+        if (echo_uart) {
+            std::fputc(ch, stdout);
+            std::fflush(stdout);
+        }
     }
     auto t1 = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(t1 - t0).count();
@@ -365,7 +399,7 @@ int run_axi_stage2(const std::string &cms_path, const std::string &rv32_path,
                  "cpb=%.3f (%.3f BPC) wall=%.3fs | L1I=%.2f%% (%u/%u) L1D=%.2f%% (%u/%u) "
                  "axi_rd=%llu axi_wr_bursts=%llu\n",
                  rd_lat, wr_lat,
-                 (status & 0x100U) ? "io-0xf4" : stop_name((status >> 1) & 0x1FU),
+                 marker_hit ? "marker" : ((status & 0x100U) ? "io-0xf4" : stop_name((status >> 1) & 0x1FU)),
                  static_cast<unsigned long long>(bundles),
                  static_cast<unsigned long long>(commits),
                  static_cast<unsigned long long>(cycles),
@@ -378,12 +412,14 @@ int run_axi_stage2(const std::string &cms_path, const std::string &rv32_path,
         std::fprintf(stderr, "stage2-vga0: \"%s\"\n", vga_row0.c_str());
     }
 
-    std::fwrite(uart.data(), 1, uart.size(), stdout);
-    std::fflush(stdout);
-    return ((status & 0x100U) && (((status >> 16) & 0xFFU) == 0)) ? 0 : 2;
+    if (!echo_uart) {
+        std::fwrite(uart.data(), 1, uart.size(), stdout);
+        std::fflush(stdout);
+    }
+    return (marker_hit || ((status & 0x100U) && (((status >> 16) & 0xFFU) == 0))) ? 0 : 2;
 }
 
-int run_axi_tm5t(const std::string &fixture_path, uint32_t rd_lat, uint32_t wr_lat) {
+int run_axi_tm5t(const std::string &fixture_path, uint32_t rd_lat, uint32_t wr_lat, bool sony_mode) {
     std::vector<uint8_t> image;
     if (!read_file_bytes(fixture_path, image) || image.size() < TM5_HEADER_BYTES ||
         std::memcmp(image.data(), "TM5T", 4) != 0) {
@@ -435,8 +471,8 @@ int run_axi_tm5t(const std::string &fixture_path, uint32_t rd_lat, uint32_t wr_l
             soc.axil_write(static_cast<uint16_t>(0x100 + 4 * i), rd32_le(image, 48 + 4U * i));
         }
     }
-    // Start strict TM5T mode (cfg_stage2_en=0)
-    soc.axil_write(0x000, 0x11U);
+    // Start strict TM5T mode (cfg_stage2_en=0) or extended Sony/FPU mode (cfg_stage2_en=1)
+    soc.axil_write(0x000, sony_mode ? 0x19U : 0x11U);
 
     uint64_t guard = static_cast<uint64_t>(fix_bud) * 128ULL + 8192ULL;
     while (!soc.dut.halted_o && guard-- > 0) {
@@ -504,24 +540,42 @@ int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
 
     bool        stage2 = false;
-    std::string fixture_path, cms_path, rv32_path;
-    uint32_t    rv32_load  = 0x80400000U;
-    uint32_t    rv32_entry = 0x80400000U;
-    uint32_t    rd_lat     = 10;
-    uint32_t    wr_lat     = 4;
-    uint64_t    budget     = 2000000ULL;
+    bool        sony_mode = false;
+    bool        echo_uart = false;
+    std::string fixture_path, cms_path, rv32_path, initrd_path, fdt_path, stop_marker;
+    uint32_t    rv32_load   = 0x80400000U;
+    uint32_t    rv32_entry  = 0x80400000U;
+    uint32_t    initrd_load = 0x806A3000U;
+    uint32_t    rv32_fdt_pa = 0x81F00000U;
+    uint32_t    rd_lat      = 10;
+    uint32_t    wr_lat      = 4;
+    uint64_t    budget      = 500000000ULL;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--stage2" && i + 1 < argc) {
             stage2 = true;
             cms_path = argv[++i];
+        } else if (a == "--sony") {
+            sony_mode = true;
+        } else if (a == "--echo-uart") {
+            echo_uart = true;
         } else if (a == "--rv32" && i + 1 < argc) {
             rv32_path = argv[++i];
+        } else if (a == "--initrd" && i + 1 < argc) {
+            initrd_path = argv[++i];
+        } else if (a == "--initrd-load" && i + 1 < argc) {
+            initrd_load = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
+        } else if (a == "--fdt" && i + 1 < argc) {
+            fdt_path = argv[++i];
+        } else if (a == "--rv32-fdt" && i + 1 < argc) {
+            rv32_fdt_pa = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
         } else if (a == "--rv32-load" && i + 1 < argc) {
             rv32_load = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
         } else if (a == "--rv32-entry" && i + 1 < argc) {
             rv32_entry = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
+        } else if (a == "--stop-marker" && i + 1 < argc) {
+            stop_marker = argv[++i];
         } else if (a == "--rd-lat" && i + 1 < argc) {
             rd_lat = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
         } else if (a == "--wr-lat" && i + 1 < argc) {
@@ -539,12 +593,14 @@ int main(int argc, char **argv) {
     }
 
     if (stage2) {
-        return run_axi_stage2(cms_path, rv32_path, rv32_load, rv32_entry, rd_lat, wr_lat, budget);
+        return run_axi_stage2(cms_path, rv32_path, initrd_path, fdt_path,
+                              rv32_load, rv32_entry, initrd_load, rv32_fdt_pa,
+                              rd_lat, wr_lat, budget, echo_uart, stop_marker);
     }
     if (fixture_path.empty()) {
         std::fprintf(stderr, "usage: %s <fixture.bin> | --stage2 <cms.bin> --rv32 <guest.bin>\n",
                      argv[0]);
         return 1;
     }
-    return run_axi_tm5t(fixture_path, rd_lat, wr_lat);
+    return run_axi_tm5t(fixture_path, rd_lat, wr_lat, sony_mode);
 }

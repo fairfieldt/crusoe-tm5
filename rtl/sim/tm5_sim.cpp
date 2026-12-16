@@ -6,7 +6,9 @@
 
 #include "Vtm5_core.h"
 #include "verilated.h"
+#if VM_TRACE
 #include "verilated_vcd_c.h"
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -49,23 +51,26 @@ const char *stop_name(uint8_t code) {
     }
 }
 
-uint32_t rd32_le(const std::vector<uint8_t> &buf, size_t off) {
+inline uint32_t rd32_le(const std::vector<uint8_t> &buf, size_t off) {
     if (off + 4 > buf.size()) {
         return 0;
     }
-    return static_cast<uint32_t>(buf[off])
-         | (static_cast<uint32_t>(buf[off + 1]) << 8)
-         | (static_cast<uint32_t>(buf[off + 2]) << 16)
-         | (static_cast<uint32_t>(buf[off + 3]) << 24);
+    uint32_t v;
+    std::memcpy(&v, buf.data() + off, sizeof(v));
+    return v;
 }
 
-uint64_t rd64_le(const std::vector<uint8_t> &buf, size_t off) {
+inline uint64_t rd64_le(const std::vector<uint8_t> &buf, size_t off) {
     return static_cast<uint64_t>(rd32_le(buf, off))
          | (static_cast<uint64_t>(rd32_le(buf, off + 4)) << 32);
 }
 
-void wr32_le_strb(std::vector<uint8_t> &buf, size_t off, uint32_t v, uint8_t strb) {
+inline void wr32_le_strb(std::vector<uint8_t> &buf, size_t off, uint32_t v, uint8_t strb) {
     if (off + 4 > buf.size()) {
+        return;
+    }
+    if (strb == 0x0FU) {
+        std::memcpy(buf.data() + off, &v, sizeof(v));
         return;
     }
     for (int b = 0; b < 4; b++) {
@@ -95,8 +100,10 @@ bool read_file_bytes(const std::string &path, std::vector<uint8_t> &out) {
 
 struct SimHarness {
     Vtm5_core       dut;
+#if VM_TRACE
     VerilatedVcdC  *vcd = nullptr;
     uint64_t        sim_time = 0;
+#endif
 
     std::vector<uint8_t> code;
     std::vector<uint8_t> rom;
@@ -118,17 +125,24 @@ struct SimHarness {
     bool        echo_uart = false;
 
     ~SimHarness() {
+#if VM_TRACE
         if (vcd) {
             vcd->close();
             delete vcd;
         }
+#endif
     }
 
     void enable_vcd(const std::string &path) {
+#if VM_TRACE
         Verilated::traceEverOn(true);
         vcd = new VerilatedVcdC();
         dut.trace(vcd, 99);
         vcd->open(path.c_str());
+#else
+        (void)path;
+        std::fprintf(stderr, "warning: VCD requested but built without TRACE=1\n");
+#endif
     }
 
     void drive_bram_inputs() {
@@ -148,9 +162,11 @@ struct SimHarness {
         drive_bram_inputs();
         dut.clk_i = 0;
         dut.eval();
+#if VM_TRACE
         if (vcd) {
             vcd->dump(sim_time++);
         }
+#endif
 
         // Sample pipelined core requests right before rising edge
         const bool     do_imem   = dut.imem_req_o != 0;
@@ -171,9 +187,11 @@ struct SimHarness {
 
         dut.clk_i = 1;
         dut.eval();
+#if VM_TRACE
         if (vcd) {
             vcd->dump(sim_time++);
         }
+#endif
 
         // Write-first BRAM semantics: commit write before latching same-cycle read
         if (do_wr) {
@@ -355,8 +373,89 @@ int run_rollback_selftest(const std::string &vcd_path) {
     expect(rd32_le(sim.ram, 0) == 0x11112222U, "post-rollback RAM[0] must remain 0x11112222");
     expect(rd32_le(sim.ram, 4) == 0x00000000U, "post-rollback RAM[4] must remain 0");
 
+    if (!ok) {
+        return 1;
+    }
+
+    // Part 2: Verify 1-cycle rollback of shadowed Sony CSRs (csr[0], csr[16], local[0x84])
+    // and 80-bit FP register f0 + fp_control!
+    {
+        SimHarness ext;
+        auto ep = [&](uint32_t a, uint32_t b) {
+            size_t pos = ext.code.size();
+            ext.code.resize(pos + 8);
+            wr32_le(ext.code, pos + 0, a);
+            wr32_le(ext.code, pos + 4, b);
+        };
+        auto alu1_b = [&](uint32_t a1, bool commit) {
+            ep(a1, (commit ? 0xC0000000U : 0x40000000U) | TM5_NOP);
+        };
+        auto lsu_b = [&](uint32_t lsu_w, bool commit) {
+            ep(TM5_NOP, (commit ? 0xA0000000U : 0x20000000U) | lsu_w);
+        };
+        auto wrcsr = [](uint32_t idx, uint32_t y) { return (0x468U << 20) | (idx << 8) | (y << 2) | 3U; };
+        auto rdcsr = [](uint32_t d, uint32_t idx) { return (0x460U << 20) | (d << 14) | (idx << 8) | 3U; };
+        auto wrloc = [](uint32_t idx, uint32_t x) { return (0x047U << 20) | (13U << 14) | (x << 8) | (idx & 255U); };
+        auto rdloc = [](uint32_t d, uint32_t idx) { return (0x043U << 20) | (d << 14) | (5U << 8) | (idx & 255U); };
+
+        // PC 0x00..0x20 (committed): seed csr[0]=0x246, csr[16]=0x10, local[0x84]=0xCAFE, f0=100 (int32->x80)
+        ep(0x00000246U, 0xC0000000U | imm_atom(0x183, 1, 63, 0));           // r1 = 0x246
+        alu1_b(wrcsr(0, 1), true);                                          // csr[0] = 0x246 (commit)
+        ep(0x00000010U, 0xC0000000U | imm_atom(0x183, 2, 63, 0));           // r2 = 0x10
+        alu1_b(wrcsr(16, 2), true);                                         // csr[16] = 0x10 (commit)
+        ep(0xCAFE0001U, 0xC0000000U | imm_atom(0x183, 3, 63, 0));           // r3 = 0xCAFE0001
+        lsu_b(wrloc(0x84, 3), true);                                        // local[0x84] = r3 (commit)
+        ep(0x00000064U, 0xC0000000U | imm_atom(0x183, 4, 63, 0));           // r4 = 100
+        lsu_b(wrloc(0x10, 4), true);                                        // local[0x10] = 100
+        lsu_b((0x08AU << 20) | (0U << 14) | (5U << 8) | 0x10U, true);       // f0.lo = local[0x10] (100)
+        alu1_b((0x3A8U << 20) | (0U << 14) | (0U << 8) | (0U << 2), true);  // f0 = int32_to_x80(f0) = 100.0 (commit!)
+
+        // Speculative region (commit=0): clobber csr[0], csr[16], local[0x84], f0 = 999.0, then fault!
+        ep(0xDEAD0000U, 0x40000000U | imm_atom(0x183, 5, 63, 0));
+        alu1_b(wrcsr(0, 5), false);                                         // spec csr[0] = 0xDEAD0000
+        alu1_b(wrcsr(16, 5), false);                                        // spec csr[16] = 0xDEAD0000
+        lsu_b(wrloc(0x84, 5), false);                                       // spec local[0x84] = 0xDEAD0000
+        ep(0x000003E7U, 0x40000000U | imm_atom(0x183, 6, 63, 0));           // r6 = 999
+        lsu_b(wrloc(0x10, 6), false);
+        lsu_b((0x08AU << 20) | (0U << 14) | (5U << 8) | 0x10U, false);      // spec f0 = 999
+        alu1_b((0x3A8U << 20) | (0U << 14) | (0U << 8) | (0U << 2), false); // spec f0 = 999.0
+        ep(TM5_NOP, 0x40000000U | 0x1FF00000U);                             // deliberate fault!
+
+        // Tail readback block (entered via direct jump after rollback check!)
+        uint32_t readback_pc = static_cast<uint32_t>(ext.code.size());
+        alu1_b(rdcsr(10, 0), true);                                         // r10 = csr[0]
+        alu1_b(rdcsr(11, 16), true);                                        // r11 = csr[16]
+        lsu_b(rdloc(12, 0x84), true);                                       // r12 = local[0x84]
+        alu1_b((0x388U << 20) | (1U << 14) | (0U << 8) | (0U << 2), true);  // f1 = fistt32(f0)
+        lsu_b((0x08EU << 20) | (13U << 14) | (1U << 8) | 0x12U, true);      // local[0x12] = f1.lo
+        lsu_b(rdloc(13, 0x12), true);                                       // r13 = local[0x12] (expect 100!)
+
+        // Run until speculative fault, then rollback, then overwrite speculative PC with jump to readback_pc!
+        uint32_t spec_start_pc = 10U * 8U;
+        ext.ram.assign(16, 0);
+        ext.reset();
+        ext.pulse_start(true, 0, static_cast<uint32_t>(ext.code.size()), 0,
+                        static_cast<uint32_t>(ext.code.size()), 200, 0, 0, 0, 16, 0);
+        uint64_t g2 = 0;
+        while (!ext.dut.halted_o && g2++ < 2000) ext.tick();
+        expect(ext.dut.halted_o == 1 && ext.dut.stop_code_o == 11, "ext rollback: expected fault");
+
+        // Patch spec_start_pc to branch directly to readback_pc, then 1-cycle rollback & resume!
+        wr32_le(ext.code, spec_start_pc + 0, 0x80000000U | (readback_pc >> 3));
+        wr32_le(ext.code, spec_start_pc + 4, 0xE0000000U | TM5_NOP);
+        ext.pulse_rollback(false);
+        g2 = 0;
+        while (!ext.dut.halted_o && g2++ < 2000) ext.tick();
+
+        expect(ext.dut.stop_code_o == 1, "ext rollback: expected boundary stop after resume");
+        expect(ext.read_reg(10) == 0x00000246U, "ext rollback: csr[0] must restore to 0x246");
+        expect(ext.read_reg(11) == 0x00000010U, "ext rollback: csr[16] must restore to 0x10");
+        expect(ext.read_reg(12) == 0xCAFE0001U, "ext rollback: local[0x84] must restore to 0xCAFE0001");
+        expect(ext.read_reg(13) == 100U, "ext rollback: f0 must restore to 100.0");
+    }
+
     if (ok) {
-        std::printf("rollback-selftest PASS (1-cycle shadow RF + GSB flush verified, cycles=%llu)\n",
+        std::printf("rollback-selftest PASS (1-cycle shadow RF + GSB + CSR + x87 FP verified, cycles=%llu)\n",
                     static_cast<unsigned long long>(sim.dut.cycles_o));
         return 0;
     }
@@ -364,9 +463,10 @@ int run_rollback_selftest(const std::string &vcd_path) {
 }
 
 int run_stage2(const std::string &cms_path, const std::string &rv32_path,
-               const std::string &fdt_path, uint32_t rv32_load, uint32_t rv32_entry,
+               const std::string &initrd_path, const std::string &fdt_path,
+               uint32_t rv32_load, uint32_t rv32_entry, uint32_t initrd_load,
                uint32_t rv32_fdt_pa, uint64_t budget, const std::string &vcd_path,
-               bool echo_uart) {
+               bool echo_uart, const std::string &stop_marker, uint64_t progress_step) {
     constexpr uint32_t STAGE2_CODE_BASE = 0x00400000U;
     constexpr uint32_t CMS_RAM_SIZE     = 0x00600000U; // 6 MiB CMS RAM (code, stack, state, TLBs)
     constexpr uint32_t GUEST_RAM_SIZE   = 0x04000000U; // 64 MiB guest DRAM (VGA + 32 MiB RV32 RAM)
@@ -399,6 +499,20 @@ int run_stage2(const std::string &cms_path, const std::string &rv32_path,
     }
     std::memcpy(sim.guest.data() + guest_load, rv_img.data(), rv_img.size());
 
+    if (!initrd_path.empty()) {
+        std::vector<uint8_t> initrd_img;
+        if (!read_file_bytes(initrd_path, initrd_img)) {
+            std::fprintf(stderr, "stage2: cannot read initrd: %s\n", initrd_path.c_str());
+            return 1;
+        }
+        uint32_t initrd_off = initrd_load - RV_RAM_OFF;
+        if (static_cast<uint64_t>(initrd_off) + initrd_img.size() > sim.guest.size()) {
+            std::fprintf(stderr, "stage2: initrd exceeds guest RAM\n");
+            return 1;
+        }
+        std::memcpy(sim.guest.data() + initrd_off, initrd_img.data(), initrd_img.size());
+    }
+
     if (!fdt_path.empty()) {
         std::vector<uint8_t> fdt_img;
         if (!read_file_bytes(fdt_path, fdt_img)) {
@@ -422,8 +536,32 @@ int run_stage2(const std::string &cms_path, const std::string &rv32_path,
                     0, 0, 0, CMS_RAM_SIZE, GUEST_RAM_SIZE);
 
     auto t0 = std::chrono::steady_clock::now();
-    while (!sim.dut.halted_o && !sim.io_exit_seen) {
+    bool marker_hit = false;
+    size_t last_uart_sz = 0;
+    uint64_t next_prog = progress_step;
+    while (!sim.dut.halted_o && !sim.io_exit_seen && !marker_hit) {
         sim.tick();
+        if (progress_step && sim.dut.cycles_o >= next_prog) {
+            next_prog += progress_step;
+            double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            double mcps = el > 0.0 ? (static_cast<double>(sim.dut.cycles_o) / 1e6) / el : 0.0;
+            std::fprintf(stderr,
+                         "[prog] cyc=%lluM bnd=%lluM rv_pc=0x%08x sepc=0x%08x scause=0x%08x "
+                         "uart=%zuB %.2f Mcyc/s (%.1fs)\n",
+                         static_cast<unsigned long long>(sim.dut.cycles_o / 1000000ULL),
+                         static_cast<unsigned long long>(sim.dut.bundles_o / 1000000ULL),
+                         sim.read_reg(16),
+                         rd32_le(sim.ram, 0x00440094U),
+                         rd32_le(sim.ram, 0x00440098U),
+                         sim.uart_out.size(), mcps, el);
+            std::fflush(stderr);
+        }
+        if (!stop_marker.empty() && sim.uart_out.size() != last_uart_sz) {
+            last_uart_sz = sim.uart_out.size();
+            if (sim.uart_out.find(stop_marker) != std::string::npos) {
+                marker_hit = true;
+            }
+        }
     }
     auto t1 = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(t1 - t0).count();
@@ -450,8 +588,8 @@ int run_stage2(const std::string &cms_path, const std::string &rv32_path,
                  "stage2-rtl: exit=%s code=%u pc=0x%08x rv_pc=0x%08x scause=0x%08x stval=0x%08x "
                  "sepc=0x%08x bundles=%llu commits=%llu cycles=%llu "
                  "cpb=%.3f wall=%.3fs (%.1f kcyc/s)\n",
-                 sim.io_exit_seen ? "io-0xf4" : stop_name(sim.dut.stop_code_o),
-                 sim.io_exit_seen ? sim.io_exit_code : sim.dut.stop_code_o,
+                 marker_hit ? "marker" : (sim.io_exit_seen ? "io-0xf4" : stop_name(sim.dut.stop_code_o)),
+                 marker_hit ? 0 : (sim.io_exit_seen ? sim.io_exit_code : sim.dut.stop_code_o),
                  sim.dut.pc_o,
                  sim.read_reg(16),
                  rd32_le(sim.ram, 0x00440098U),
@@ -469,7 +607,7 @@ int run_stage2(const std::string &cms_path, const std::string &rv32_path,
         std::fflush(stdout);
     }
 
-    return (sim.io_exit_seen && sim.io_exit_code == 0) ? 0 : 2;
+    return (marker_hit || (sim.io_exit_seen && sim.io_exit_code == 0)) ? 0 : 2;
 }
 
 } // namespace
@@ -480,16 +618,21 @@ int main(int argc, char **argv) {
     bool        show_stats = false;
     bool        test_rollback = false;
     bool        stage2_mode = false;
+    bool        sony_fixture = false;
     bool        echo_uart = false;
     std::string fixture_path;
     std::string stage2_cms_path;
     std::string rv32_path;
+    std::string initrd_path;
     std::string fdt_path;
     std::string vcd_path;
+    std::string stop_marker;
     uint32_t    rv32_load   = 0x80400000U;
     uint32_t    rv32_entry  = 0x80400000U;
-    uint32_t    rv32_fdt_pa = 0x81F00000U;
-    uint64_t    budget      = 50000000ULL;
+    uint32_t    initrd_load = 0x806A3000U;
+    uint32_t    rv32_fdt_pa   = 0x81F00000U;
+    uint64_t    budget        = 500000000ULL;
+    uint64_t    progress_step = 0;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -497,6 +640,8 @@ int main(int argc, char **argv) {
             show_stats = true;
         } else if (arg == "--test-rollback") {
             test_rollback = true;
+        } else if (arg == "--sony") {
+            sony_fixture = true;
         } else if (arg == "--echo-uart") {
             echo_uart = true;
         } else if (arg == "--stage2" && i + 1 < argc) {
@@ -504,6 +649,10 @@ int main(int argc, char **argv) {
             stage2_cms_path = argv[++i];
         } else if (arg == "--rv32" && i + 1 < argc) {
             rv32_path = argv[++i];
+        } else if (arg == "--initrd" && i + 1 < argc) {
+            initrd_path = argv[++i];
+        } else if (arg == "--initrd-load" && i + 1 < argc) {
+            initrd_load = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
         } else if (arg == "--fdt" && i + 1 < argc) {
             fdt_path = argv[++i];
         } else if (arg == "--rv32-load" && i + 1 < argc) {
@@ -512,8 +661,12 @@ int main(int argc, char **argv) {
             rv32_entry = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
         } else if (arg == "--rv32-fdt" && i + 1 < argc) {
             rv32_fdt_pa = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
+        } else if (arg == "--stop-marker" && i + 1 < argc) {
+            stop_marker = argv[++i];
         } else if (arg == "--budget" && i + 1 < argc) {
             budget = std::stoull(argv[++i], nullptr, 0);
+        } else if (arg == "--progress" && i + 1 < argc) {
+            progress_step = std::stoull(argv[++i], nullptr, 0);
         } else if (arg == "--vcd" && i + 1 < argc) {
             vcd_path = argv[++i];
         } else if (arg[0] != '-') {
@@ -528,8 +681,9 @@ int main(int argc, char **argv) {
         return run_rollback_selftest(vcd_path);
     }
     if (stage2_mode) {
-        return run_stage2(stage2_cms_path, rv32_path, fdt_path,
-                          rv32_load, rv32_entry, rv32_fdt_pa, budget, vcd_path, echo_uart);
+        return run_stage2(stage2_cms_path, rv32_path, initrd_path, fdt_path,
+                          rv32_load, rv32_entry, initrd_load, rv32_fdt_pa,
+                          budget, vcd_path, echo_uart, stop_marker, progress_step);
     }
     if (fixture_path.empty()) {
         std::fprintf(stderr, "tm5-rtl-sim requires a TM5T fixture path, --stage2, or --test-rollback\n");
@@ -590,10 +744,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    sim.pulse_start(false, start, code_len, entry, stop, fix_bud,
+    sim.pulse_start(sony_fixture, start, code_len, entry, stop, fix_bud,
                     rom_base, rom_len, ram_base, ram_len, 0);
 
-    const uint64_t max_cycles = static_cast<uint64_t>(fix_bud) * 16ULL + 1024ULL;
+    const uint64_t max_cycles = static_cast<uint64_t>(fix_bud) * 128ULL + 4096ULL;
     uint64_t cyc = 0;
     while (!sim.dut.halted_o && cyc < max_cycles) {
         sim.tick();

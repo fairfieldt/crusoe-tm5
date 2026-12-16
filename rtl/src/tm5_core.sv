@@ -168,7 +168,7 @@ module tm5_core
     logic [31:0] ex_mem_w0_off_q;
     logic [31:0] ex_mem_w1_off_q;
     logic [31:0] ex_mem_lo_q;
-    logic [23:0] ex_mem_hi_q;
+    logic [31:0] ex_mem_hi_q;
 
     logic        ex_st_hi_q;
     logic        ex_st_hi_commit_q;
@@ -300,6 +300,121 @@ module tm5_core
         .rollback_i       (rollback_i)
     );
 
+    // -------------------------------------------------------------------------
+    // Stage-4 Sony CMS CSRs, Local/Cfg/Scratch, Tag Table & 80-bit x87 FPU
+    // -------------------------------------------------------------------------
+    logic [1:0]  csr_rd_bank, csr_wr_bank;
+    logic [5:0]  csr_rd_idx, csr_wr_idx;
+    logic [31:0] csr_rd_val, csr_wr_val;
+    logic        csr_wr_en, sahf_en, csr33_set_en, csr33_clr_en;
+    logic [7:0]  sahf_val, csr33_mask;
+    logic        disp_wr_en, disp_valid;
+    logic [31:0] disp_wr_val, disp_pc;
+    logic        tag_hit_unused, tag_pc_valid, tag_wr_en, tag_inv_en, tag_inv_all;
+    logic [31:0] tag_val, tag_pc, tag_wr_val;
+    logic        bru_from_wr;
+
+    logic [1:0]  lsu_loc_rd_bank, lsu_loc_wr_bank;
+    logic [7:0]  lsu_loc_rd_idx, lsu_loc_wr_idx;
+    logic [31:0] csr_loc_rd_val, csr_loc_rd_val_hi;
+    logic        lsu_loc_wr_en, lsu_loc_wr_hi_en;
+    logic [31:0] lsu_loc_wr_val, lsu_loc_wr_hi_val;
+    logic [3:0]  lsu_loc_wr_be;
+
+    logic        fpu_is_op, fpu_needs_stall, fpu_busy, fpu_done;
+    logic        ex_start_fpu, fpu_wait;
+    logic [4:0]  lsu_fp_ridx, lsu_fp_widx;
+    logic [79:0] fpu_lsu_rdata, lsu_fp_wdata;
+    logic [15:0] fpu_ctrl, lsu_fp_ctrl_wdata;
+    logic [31:0] fpu_stat, lsu_fp_stat_wdata;
+    logic        lsu_fp_we, lsu_fp_ctrl_we, lsu_fp_stat_we, lsu_fp_stat_hi_only;
+    logic [2:0]  lsu_fp_wmode;
+
+    tm5_csr #(.TAG_ENTRIES(64)) u_csr (
+        .clk_i           (clk_i),
+        .rst_ni          (rst_ni),
+        .clear_i         (start_i),
+        .cycles_i        (cycles_q),
+        .commit_i        (rf_commit),
+        .rollback_i      (rollback_i),
+        .csr_rd_bank_i   (csr_rd_bank),
+        .csr_rd_idx_i    (csr_rd_idx),
+        .csr_rd_val_o    (csr_rd_val),
+        .csr_wr_en_i     (retire_bundle && csr_wr_en),
+        .csr_wr_bank_i   (csr_wr_bank),
+        .csr_wr_idx_i    (csr_wr_idx),
+        .csr_wr_val_i    (csr_wr_val),
+        .sahf_en_i       (retire_bundle && sahf_en),
+        .sahf_val_i      (sahf_val),
+        .csr33_set_en_i  (retire_bundle && csr33_set_en),
+        .csr33_clr_en_i  (retire_bundle && csr33_clr_en),
+        .csr33_mask_i    (csr33_mask),
+        .from_wr_en_i    (retire_bundle && bru_from_wr),
+        .from_wr_val_i   (ex_pc_q),
+        .disp_wr_en_i    (retire_bundle && disp_wr_en),
+        .disp_wr_val_i   (disp_wr_val),
+        .disp_pc_o       (disp_pc),
+        .disp_valid_o    (disp_valid),
+        .tag_hit_o       (tag_hit_unused),
+        .tag_val_o       (tag_val),
+        .tag_pc_valid_o  (tag_pc_valid),
+        .tag_pc_o        (tag_pc),
+        .tag_wr_en_i     (retire_bundle && tag_wr_en),
+        .tag_wr_val_i    (tag_wr_val),
+        .tag_inv_en_i    (retire_bundle && tag_inv_en),
+        .tag_inv_all_i   (tag_inv_all),
+        .loc_rd_bank_i   (lsu_loc_rd_bank),
+        .loc_rd_idx_i    (lsu_loc_rd_idx),
+        .loc_rd_val_o    (csr_loc_rd_val),
+        .loc_rd_val_hi_o (csr_loc_rd_val_hi),
+        .loc_wr_en_i     (retire_bundle && lsu_loc_wr_en),
+        .loc_wr_bank_i   (lsu_loc_wr_bank),
+        .loc_wr_idx_i    (lsu_loc_wr_idx),
+        .loc_wr_val_i    (lsu_loc_wr_val),
+        .loc_wr_be_i     (lsu_loc_wr_be),
+        .loc_wr_hi_en_i  (lsu_loc_wr_hi_en),
+        .loc_wr_hi_val_i (lsu_loc_wr_hi_val)
+    );
+
+    tm5_fpu u_fpu (
+        .clk_i              (clk_i),
+        .rst_ni             (rst_ni),
+        .clear_i            (start_i),
+        .commit_i           (rf_commit),
+        .rollback_i         (rollback_i),
+        .alu1_en_i          (dec_alu1_en),
+        .cfg_en_i           (cfg_stage2_q),
+        .alu1_word_i        (dec_alu1_word),
+        .alu1_is_fpu_o      (fpu_is_op),
+        .alu1_needs_stall_o (fpu_needs_stall),
+        .fpu_start_i        (ex_start_fpu),
+        .fpu_busy_o         (fpu_busy),
+        .fpu_done_o         (fpu_done),
+        .retire_i           (retire_bundle),
+        .lsu_fp_ridx_i      (lsu_fp_ridx),
+        .lsu_fp_rdata_o     (fpu_lsu_rdata),
+        .lsu_fp_we_i        (lsu_fp_we),
+        .lsu_fp_widx_i      (lsu_fp_widx),
+        .lsu_fp_wmode_i     (lsu_fp_wmode),
+        .lsu_fp_wdata_i     (lsu_fp_wdata),
+        .fp_ctrl_o          (fpu_ctrl),
+        .fp_stat_o          (fpu_stat),
+        .lsu_ctrl_we_i      (lsu_fp_ctrl_we),
+        .lsu_ctrl_wdata_i   (lsu_fp_ctrl_wdata),
+        .lsu_stat_we_i      (lsu_fp_stat_we),
+        .lsu_stat_hi_only_i (lsu_fp_stat_hi_only),
+        .lsu_stat_wdata_i   (lsu_fp_stat_wdata)
+    );
+
+    // Unused CSR outputs from ALU0 (SLOT1=0 never drives them)
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic [1:0]  alu0_csr_rb_u, alu0_csr_wb_u;
+    logic [5:0]  alu0_csr_ri_u, alu0_csr_wi_u;
+    logic [31:0] alu0_csr_wv_u, alu0_disp_wv_u, alu0_tag_wv_u;
+    logic        alu0_csr_we_u, alu0_sahf_e_u, alu0_c33s_u, alu0_c33c_u, alu0_disp_e_u, alu0_tag_we_u, alu0_tag_ie_u, alu0_tag_ia_u;
+    logic [7:0]  alu0_sahf_v_u, alu0_c33m_u;
+    /* verilator lint_on UNUSEDSIGNAL */
+
     tm5_alu #(.SLOT1(1'b0)) u_alu0 (
         .en_i            (dec_alu0_en),
         .cfg_stage2_en_i (cfg_stage2_q),
@@ -314,6 +429,28 @@ module tm5_core
         .rs2_init_i      (alu0_rs2_init),
         .link_val_i      (link_q),
         .link_valid_i    (link_valid_q),
+        .fpu_claimed_i   (1'b0),
+        .csr_rd_bank_o   (alu0_csr_rb_u),
+        .csr_rd_idx_o    (alu0_csr_ri_u),
+        .csr_rd_val_i    (32'd0),
+        .csr_wr_en_o     (alu0_csr_we_u),
+        .csr_wr_bank_o   (alu0_csr_wb_u),
+        .csr_wr_idx_o    (alu0_csr_wi_u),
+        .csr_wr_val_o    (alu0_csr_wv_u),
+        .sahf_en_o       (alu0_sahf_e_u),
+        .sahf_val_o      (alu0_sahf_v_u),
+        .csr33_set_en_o  (alu0_c33s_u),
+        .csr33_clr_en_o  (alu0_c33c_u),
+        .csr33_mask_o    (alu0_c33m_u),
+        .disp_wr_en_o    (alu0_disp_e_u),
+        .disp_wr_val_o   (alu0_disp_wv_u),
+        .tag_val_i       (32'd0),
+        .tag_pc_valid_i  (1'b0),
+        .tag_pc_i        (32'd0),
+        .tag_wr_en_o     (alu0_tag_we_u),
+        .tag_wr_val_o    (alu0_tag_wv_u),
+        .tag_inv_en_o    (alu0_tag_ie_u),
+        .tag_inv_all_o   (alu0_tag_ia_u),
         .rd_we_o         (alu0_rd_we),
         .rd_idx_o        (alu0_rd_idx),
         .rd_val_o        (alu0_rd_val),
@@ -340,6 +477,28 @@ module tm5_core
         .rs2_init_i      (alu1_rs2_init),
         .link_val_i      (link_q),
         .link_valid_i    (link_valid_q),
+        .fpu_claimed_i   (fpu_is_op),
+        .csr_rd_bank_o   (csr_rd_bank),
+        .csr_rd_idx_o    (csr_rd_idx),
+        .csr_rd_val_i    (csr_rd_val),
+        .csr_wr_en_o     (csr_wr_en),
+        .csr_wr_bank_o   (csr_wr_bank),
+        .csr_wr_idx_o    (csr_wr_idx),
+        .csr_wr_val_o    (csr_wr_val),
+        .sahf_en_o       (sahf_en),
+        .sahf_val_o      (sahf_val),
+        .csr33_set_en_o  (csr33_set_en),
+        .csr33_clr_en_o  (csr33_clr_en),
+        .csr33_mask_o    (csr33_mask),
+        .disp_wr_en_o    (disp_wr_en),
+        .disp_wr_val_o   (disp_wr_val),
+        .tag_val_i       (tag_val),
+        .tag_pc_valid_i  (tag_pc_valid),
+        .tag_pc_i        (tag_pc),
+        .tag_wr_en_o     (tag_wr_en),
+        .tag_wr_val_o    (tag_wr_val),
+        .tag_inv_en_o    (tag_inv_en),
+        .tag_inv_all_o   (tag_inv_all),
         .rd_we_o         (alu1_rd_we),
         .rd_idx_o        (alu1_rd_idx),
         .rd_val_o        (alu1_rd_val),
@@ -446,6 +605,30 @@ module tm5_core
         .gsb_enq_matches_i (gsb_enq_matches),
         .mem_lo_word_i     (lsu_mem_lo_mux),
         .mem_hi_word_i     (lsu_mem_hi_mux),
+        .loc_rd_bank_o     (lsu_loc_rd_bank),
+        .loc_rd_idx_o      (lsu_loc_rd_idx),
+        .loc_rd_val_i      (csr_loc_rd_val),
+        .loc_rd_val_hi_i   (csr_loc_rd_val_hi),
+        .loc_wr_en_o       (lsu_loc_wr_en),
+        .loc_wr_bank_o     (lsu_loc_wr_bank),
+        .loc_wr_idx_o      (lsu_loc_wr_idx),
+        .loc_wr_val_o      (lsu_loc_wr_val),
+        .loc_wr_be_o       (lsu_loc_wr_be),
+        .loc_wr_hi_en_o    (lsu_loc_wr_hi_en),
+        .loc_wr_hi_val_o   (lsu_loc_wr_hi_val),
+        .fp_ridx_o         (lsu_fp_ridx),
+        .fp_rdata_i        (fpu_lsu_rdata),
+        .fp_ctrl_i         (fpu_ctrl),
+        .fp_stat_i         (fpu_stat),
+        .fp_we_o           (lsu_fp_we),
+        .fp_widx_o         (lsu_fp_widx),
+        .fp_wmode_o        (lsu_fp_wmode),
+        .fp_wdata_o        (lsu_fp_wdata),
+        .fp_ctrl_we_o      (lsu_fp_ctrl_we),
+        .fp_ctrl_wdata_o   (lsu_fp_ctrl_wdata),
+        .fp_stat_we_o      (lsu_fp_stat_we),
+        .fp_stat_hi_only_o (lsu_fp_stat_hi_only),
+        .fp_stat_wdata_o   (lsu_fp_stat_wdata),
         .is_rom_load_o     (lsu_is_rom_load),
         .is_ram_load_o     (lsu_is_ram_load),
         .is_guest_o        (lsu_is_guest),
@@ -483,14 +666,18 @@ module tm5_core
 
     tm5_bru u_bru (
         .en_i             (dec_bru_en),
+        .cfg_stage2_en_i  (cfg_stage2_q),
         .word_i           (dec_bru_word),
         .fallthrough_pc_i (fallthrough_pc),
         .flags_i          (flags_q),
         .link_val_i       (link_q),
         .link_valid_i     (link_valid_q),
+        .disp_pc_i        (disp_pc),
+        .disp_valid_i     (disp_valid),
         .next_pc_o        (bru_next_pc),
         .link_we_o        (bru_link_we),
         .link_wval_o      (bru_link_wval),
+        .from_wr_o        (bru_from_wr),
         .fault_valid_o    (bru_fault_valid),
         .fault_code_o     (bru_fault_code)
     );
@@ -597,8 +784,12 @@ module tm5_core
         ex_start_mem_rd = ex_active && !ex_hit_stop && !ex_hit_budget && !ex_has_fetch_fault
                        && !any_fault && lsu_needs_mem_rd && !ex_mem_done_q && !ex_mem_busy_q;
 
+        ex_start_fpu    = ex_active && !ex_hit_stop && !ex_hit_budget && !ex_has_fetch_fault
+                       && !any_fault && fpu_needs_stall && !fpu_busy && !fpu_done;
+        fpu_wait        = ex_start_fpu || fpu_busy;
+
         ex_halt_now  = ex_hit_stop || ex_hit_budget || ex_has_fetch_fault
-                    || (ex_active && !ex_mem_busy_q && any_fault);
+                    || (ex_active && !ex_mem_busy_q && !fpu_busy && any_fault);
         ex_halt_code = ex_hit_stop        ? STOP_BOUNDARY
                      : ex_hit_budget      ? STOP_BUDGET
                      : ex_has_fetch_fault ? ex_fetch_fault_q
@@ -606,7 +797,7 @@ module tm5_core
 
         retire_bundle = ex_active && !ex_halt_now
                      && ((!lsu_needs_mem_rd && !ex_mem_busy_q) || ex_mem_done_q || mem_rd_finishing)
-                     && !ex_gsb_backpressure;
+                     && !fpu_wait && !ex_gsb_backpressure;
 
         ex_retire_hits_stop   = retire_bundle && ((next_pc == stop_pc_q) ||
                                 (cfg_stage2_q && lsu_io_wr_valid && (lsu_io_wr_port == 16'h00F4)));
@@ -615,9 +806,9 @@ module tm5_core
         ex_mispredict         = retire_bundle && !ex_retire_hits_stop && !ex_retire_hits_budget
                              && (next_pc != ex_pred_pc_q);
 
-        // Stall EX intake while performing multi-cycle mem read, split store, or GSB wait
+        // Stall EX intake while performing multi-cycle mem read, FPU op, split store hi-word, or GSB wait
         ex_stall = ex_st_hi_q || (ex_mem_busy_q && !mem_rd_finishing) || ex_start_mem_rd
-                || ex_gsb_backpressure || (retire_bundle && lsu_st_valid && lsu_st_split);
+                || fpu_wait || ex_gsb_backpressure;
 
         ex_redirect = ex_mispredict || ex_halt_now || ex_retire_hits_stop || ex_retire_hits_budget;
 
@@ -700,7 +891,7 @@ module tm5_core
     logic        mem_rd_finishing;
     logic [31:0] mem_rd_merged;
     logic [31:0] lsu_mem_lo_mux;
-    logic [23:0] lsu_mem_hi_mux;
+    logic [31:0] lsu_mem_hi_mux;
 
     assign mem_rd_rvalid_now = ex_mem_busy_q && (ex_mem_is_rom_q ? rom_rd_rvalid_i : dmem_rd_rvalid_i);
     assign mem_rd_finishing  = mem_rd_rvalid_now && (!ex_mem_split_q || ex_mem_phase_hi_q);
@@ -716,7 +907,7 @@ module tm5_core
             end
         end
         lsu_mem_lo_mux = (mem_rd_rvalid_now && !ex_mem_phase_hi_q) ? mem_rd_merged : ex_mem_lo_q;
-        lsu_mem_hi_mux = (mem_rd_rvalid_now &&  ex_mem_phase_hi_q) ? mem_rd_merged[23:0] : ex_mem_hi_q;
+        lsu_mem_hi_mux = (mem_rd_rvalid_now &&  ex_mem_phase_hi_q) ? mem_rd_merged : ex_mem_hi_q;
     end
 
     // -------------------------------------------------------------------------
@@ -766,7 +957,7 @@ module tm5_core
     /* verilator lint_off UNUSEDSIGNAL */
     logic unused_signals;
     assign unused_signals = |{dec_form, btb_hit_unused, btb_pred_taken_unused,
-                              lsu_is_ram_load, lsu_ld_be0,
+                              lsu_is_ram_load, lsu_ld_be0, tag_hit_unused,
                               alu0_link_we_unused, alu0_link_wval_unused,
                               alu1_lit_consumed_unused};
     /* verilator lint_on UNUSEDSIGNAL */
@@ -830,7 +1021,7 @@ module tm5_core
             ex_mem_w0_off_q     <= 32'd0;
             ex_mem_w1_off_q     <= 32'd0;
             ex_mem_lo_q         <= 32'd0;
-            ex_mem_hi_q         <= 24'd0;
+            ex_mem_hi_q         <= 32'd0;
             ex_st_hi_q          <= 1'b0;
             ex_st_hi_commit_q   <= 1'b0;
             ex_st_hi_is_guest_q <= 1'b0;
@@ -955,7 +1146,7 @@ module tm5_core
                                     ex_mem_done_q <= !retire_bundle;
                                 end
                             end else begin
-                                ex_mem_hi_q       <= mem_rd_merged[23:0];
+                                ex_mem_hi_q       <= mem_rd_merged;
                                 ex_mem_phase_hi_q <= 1'b0;
                                 ex_mem_busy_q     <= 1'b0;
                                 ex_mem_done_q     <= !retire_bundle;
