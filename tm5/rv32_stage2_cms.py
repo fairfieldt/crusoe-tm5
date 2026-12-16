@@ -1,0 +1,3333 @@
+#!/usr/bin/env python3
+"""Stage-2 Native TM5800 VLIW RV32GC + Sv32 + OpenSBI CMS Frontend.
+
+Self-contained native TM5 VLIW binary dynamically loaded into CMS RAM via
+Stage-1 WRMSR 0x8086C0DF (flags=2, permanent takeover). Executes 100% natively
+on the TM5800 CPU inside qemu-system-tm5 (and real TM5800 hardware) with zero
+host Python in the execution loop.
+
+Memory map:
+  CMS RAM:
+    0x00400000..0x00430000  Stage-2 native TM5 VLIW code (~40 KiB)
+    0x00430000..0x0043FFF0  Native CMS stack (r47)
+    0x00440000..0x00440FFF  RV32 CPU state (x0..x31, CSRs, UART, PLIC, f0..f31)
+    0x00450000..0x00451FFF  ITLB (1024 x 8B direct-mapped)
+    0x00452000..0x00453FFF  DTLB_R (1024 x 8B direct-mapped)
+    0x00454000..0x00455FFF  DTLB_W (1024 x 8B direct-mapped)
+
+  x86 Guest Physical RAM (CR0.PG = 0, flat identity):
+    0x00000000..0x00FFFFFF  BIOS / MBR / Stage-2 descriptor
+    0x01000000..0x03000000  RV32 physical RAM 0x80000000..0x82000000 (32 MiB)
+                            Mapping: guest_phys = rv_phys - 0x7F000000
+                            (supports up to 64 MiB: 0x01000000..0x05000000)
+
+Stage-2 Entry ABI (passed by Stage-1 WRMSR 0x8086C0DF):
+  r40 (arg0) = RV32 physical entry PC (e.g. 0x80400000)
+  r41 (arg1) = RV32 physical FDT address (e.g. 0x81F00000, passed in a1)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import struct
+import sys
+from pathlib import Path
+
+from cms_mod_loader import (
+    CC_A,
+    CC_AE,
+    CC_B,
+    CC_BE,
+    CC_E,
+    CC_NE,
+    MASK32,
+    TM5_NOP,
+    TM5Asm,
+    _imm,
+    _rr,
+)
+
+# Signed & sign-bit branch condition codes (execute.c:901-928)
+CC_S = 8    # negative (S=1)
+CC_NS = 9   # non-negative (S=0)
+CC_L = 12   # signed <
+CC_GE = 13  # signed >=
+CC_LE = 14  # signed <=
+CC_G = 15   # signed >
+
+# Stage-2 CMS RAM addresses
+STAGE2_CODE_BASE = 0x00400000
+STAGE2_STACK_TOP = 0x0043FFF0
+STAGE2_STATE_BASE = 0x00440000
+STAGE2_ITLB_BASE = 0x00450000
+STAGE2_DTLB_R_BASE = 0x00452000
+STAGE2_DTLB_W_BASE = 0x00454000
+TLB_ENTRIES = 1024
+
+# RV32 physical memory & MMIO map
+RV_RAM_BASE = 0x80000000
+RV_RAM_SIZE = 32 << 20        # 32 MiB (0x02000000)
+RV_GUEST_BASE = 0x01000000    # x86 guest physical base for RV32 RAM
+RV_RAM_OFF = (RV_RAM_BASE - RV_GUEST_BASE) & MASK32  # 0x7F000000
+UART_BASE = 0x10000000
+PLIC_BASE = 0x0C000000
+PLIC_SIZE = 0x00600000
+UART_IRQ = 10
+
+# Permanent pinned TM5 native registers (r16..r31, never clobbered)
+R_PC = 16
+R_PRIV = 17
+R_SATP = 18
+R_SSTATUS = 19
+R_STATE = 20
+R_ITLB = 21
+R_DTLB_R = 22
+R_DTLB_W = 23
+R_RAM_OFF = 24
+R_RAM_SIZE = 25
+R_TIME_LO = 26
+R_TIME_HI = 27
+R_STCMP_LO = 28
+R_STCMP_HI = 29
+R_RESV = 30
+R_IRQ_CNT = 31
+
+# Scratch / decode registers (r32..r46, r48..r60; r47 = native SP)
+R_INSN = 32
+R_ILEN = 33
+R_RD = 34
+R_RS1 = 35
+R_RS2 = 36
+R_IMM = 37
+R_T0 = 38
+R_T1 = 39
+R_T2 = 40
+R_T3 = 41
+R_T4 = 42
+R_T5 = 43
+R_T6 = 44
+R_T7 = 45
+R_T8 = 46
+R_SP = 47
+R_A0 = 48
+R_A1 = 49
+R_A2 = 50
+R_A3 = 51
+R_M0 = 52
+R_M1 = 53
+R_M2 = 54
+R_M3 = 55
+R_M4 = 56
+R_M5 = 57
+R_LR_SAVE = 58
+R_TMP = 59
+R_TMP2 = 60
+
+# Offsets inside STAGE2_STATE_BASE (0x00440000)
+# +0x000..+0x07C: x0..x31
+OFF_SIE = 0x080
+OFF_STVEC = 0x084
+OFF_SCOUNTEREN = 0x088
+OFF_SENVCFG = 0x08C
+OFF_SSCRATCH = 0x090
+OFF_SEPC = 0x094
+OFF_SCAUSE = 0x098
+OFF_STVAL = 0x09C
+OFF_SIP = 0x0A0
+OFF_FCSR = 0x0A4
+OFF_UART_IER = 0x0A8
+OFF_UART_FCR = 0x0AC
+OFF_UART_LCR = 0x0B0
+OFF_UART_MCR = 0x0B4
+OFF_UART_SCR = 0x0B8
+OFF_UART_DLL = 0x0BC
+OFF_UART_DLM = 0x0C0
+OFF_UART_THRE = 0x0C4
+OFF_PLIC_PRIO = 0x0C8      # UART IRQ 10 priority
+OFF_PLIC_EN_S0 = 0x0CC     # ctx 1 enable word 0
+OFF_PLIC_THR_S = 0x0D0     # ctx 1 threshold
+OFF_PLIC_CLM_S = 0x0D4     # ctx 1 claimed
+OFF_PLIC_EN_M0 = 0x0D8     # ctx 0 enable word 0
+OFF_PLIC_THR_M = 0x0DC     # ctx 0 threshold
+OFF_PLIC_CLM_M = 0x0E0     # ctx 0 claimed
+OFF_F_BASE = 0x100         # f0..f31 (32 * 8 = 256 bytes, +0x100..+0x1FC)
+
+# RISC-V architectural constants
+SSTATUS_SIE = 1 << 1
+SSTATUS_SPIE = 1 << 5
+SSTATUS_SPP = 1 << 8
+SSTATUS_FS = 3 << 13
+SSTATUS_SUM = 1 << 18
+SSTATUS_MXR = 1 << 19
+SSTATUS_SD = 1 << 31
+SSTATUS_MASK = SSTATUS_SIE | SSTATUS_SPIE | SSTATUS_SPP | SSTATUS_FS | SSTATUS_SUM | SSTATUS_MXR
+
+IRQ_SSIP = 1 << 1
+IRQ_STIP = 1 << 5
+IRQ_SEIP = 1 << 9
+
+CAUSE_INSN_MISALIGNED = 0
+CAUSE_INSN_ACCESS = 1
+CAUSE_ILLEGAL_INSN = 2
+CAUSE_BREAKPOINT = 3
+CAUSE_LOAD_MISALIGNED = 4
+CAUSE_LOAD_ACCESS = 5
+CAUSE_STORE_MISALIGNED = 6
+CAUSE_STORE_ACCESS = 7
+CAUSE_ECALL_U = 8
+CAUSE_INSN_PAGE_FAULT = 12
+CAUSE_LOAD_PAGE_FAULT = 13
+CAUSE_STORE_PAGE_FAULT = 15
+CAUSE_IRQ_BIT = 0x80000000
+
+
+class RV32Asm(TM5Asm):
+    """Extended TM5 VLIW assembler with full integer/shift/guest-mem macros."""
+
+    def __init__(self) -> None:
+        super().__init__(commit_default=False)
+        self._uid = 0
+
+    def uid(self, prefix: str = "L") -> str:
+        self._uid += 1
+        return f"{prefix}_{self._uid}"
+
+    # --- Extra ALU0 ops verified in execute.c & sony.c.inc ---
+
+    def and_(self, d: int, x: int, y: int, *, commit: bool | None = None) -> None:
+        self.alu0(_rr(0x120, d, x, y), commit=commit)
+
+    def or_(self, d: int, x: int, y: int, *, commit: bool | None = None) -> None:
+        self.alu0(_rr(0x138, d, x, y), commit=commit)
+
+    def andn(self, d: int, x: int, y: int, *, commit: bool | None = None) -> None:
+        self.alu0(_rr(0x110, d, x, y), commit=commit)
+
+    def ori(self, d: int, x: int, imm7: int, *, commit: bool | None = None) -> None:
+        assert 0 <= imm7 <= 127
+        self.alu0(_imm(0x13B, d, x, imm7), commit=commit)
+
+    def andl(self, d: int, x: int, lit: int, *, commit: bool | None = None) -> None:
+        self.alu0_lit(_imm(0x1A3, d, x, 0), lit, commit=commit)
+
+    def orl(self, d: int, x: int, lit: int, *, commit: bool | None = None) -> None:
+        self.alu0_lit(_imm(0x1BB, d, x, 0), lit, commit=commit)
+
+    def testl(self, x: int, lit: int, *, commit: bool | None = None) -> None:
+        self.alu0_lit(_imm(0x1E3, 62, x, 0), lit, commit=commit)
+
+    def srai(self, d: int, x: int, sh: int, *, commit: bool | None = None) -> None:
+        assert 0 <= sh <= 31
+        self.alu0(_imm(0x08B, d, x, sh), commit=commit)
+
+    def sll(self, d: int, x: int, y: int, *, commit: bool | None = None) -> None:
+        self.alu0(_rr(0x090, d, x, y), commit=commit)
+
+    def srl(self, d: int, x: int, y: int, *, commit: bool | None = None) -> None:
+        self.alu0(_rr(0x098, d, x, y), commit=commit)
+
+    def sra(self, d: int, x: int, y: int, *, commit: bool | None = None) -> None:
+        self.alu0(_rr(0x088, d, x, y), commit=commit)
+
+    def shladd(self, d: int, x: int, y: int, shift: int, *, commit: bool | None = None) -> None:
+        # d = (x << shift) + y  (shift in 1, 2, 3)
+        assert shift in (1, 2, 3)
+        op = 0x040 + 8 * shift
+        self.alu0(_rr(op, d, x, y), commit=commit)
+
+    def not_(self, d: int, x: int, *, commit: bool | None = None) -> None:
+        self.alu0(_rr(0x0E0, d, x, 63), commit=commit)
+
+    def nop(self, *, commit: bool | None = None) -> None:
+        self.alu0(TM5_NOP, commit=commit)
+
+    # --- Extra LSU ops (1/2/4-byte physical reads & linear guest writes) ---
+
+    def ld8_phys(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (0 << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+
+    def ld16_phys(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (0 << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+
+    def st8_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+
+    def st16_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+
+    def st32_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    # --- Call direct label (writes return PC to link) ---
+
+    def call(self, label: str, *, commit: bool | None = None) -> None:
+        off = len(self.code)
+        self._br_raw(0x82000000, commit=commit)
+        self._patches.append((off, 0x82000000, label))
+
+    # --- High-level state & register-file macros ---
+
+    def ld_state(self, d: int, off: int, tmp: int = R_TMP) -> None:
+        if -128 <= off <= 127:
+            self.addi(tmp, R_STATE, off)
+        else:
+            self.addl(tmp, R_STATE, off)
+        self.ld32_cms(d, tmp)
+
+    def st_state(self, off: int, val_reg: int, tmp: int = R_TMP, *, commit: bool = False) -> None:
+        if tmp == val_reg:
+            tmp = R_TMP2
+        assert tmp != val_reg
+        if -128 <= off <= 127:
+            self.addi(tmp, R_STATE, off)
+        else:
+            self.addl(tmp, R_STATE, off)
+        self.st32_cms(tmp, val_reg, commit=commit)
+
+    def ld_xreg(self, d: int, idx_reg: int, tmp: int = R_TMP) -> None:
+        if tmp == idx_reg:
+            tmp = R_TMP2
+        assert tmp != idx_reg
+        self.shladd(tmp, idx_reg, R_STATE, 2)
+        self.ld32_cms(d, tmp)
+
+    def st_xreg(self, idx_reg: int, val_reg: int, tmp: int = R_TMP) -> None:
+        if tmp in (idx_reg, val_reg):
+            tmp = R_TMP2
+        assert tmp not in (idx_reg, val_reg)
+        # Guard x0 == 0
+        skip = self.uid("x0")
+        self.cmpi(idx_reg, 0)
+        self.br_cc(CC_E, skip)
+        self.shladd(tmp, idx_reg, R_STATE, 2)
+        self.st32_cms(tmp, val_reg)
+        self.label(skip)
+
+    def ld_xreg_imm(self, d: int, idx: int, tmp: int = R_TMP) -> None:
+        if idx == 0:
+            self.mov(d, 63)
+        else:
+            self.ld_state(d, idx * 4, tmp)
+
+    def st_xreg_imm(self, idx: int, val_reg: int, tmp: int = R_TMP) -> None:
+        if idx != 0:
+            self.st_state(idx * 4, val_reg, tmp)
+
+    def ld_freg(self, d_lo: int, d_hi: int, idx_reg: int, tmp: int = R_TMP) -> None:
+        if tmp == idx_reg:
+            tmp = R_TMP2
+        assert tmp != idx_reg
+        # f[idx] at STATE + 0x100 + 8 * idx
+        self.shladd(tmp, idx_reg, R_STATE, 3)
+        self.addl(tmp, tmp, OFF_F_BASE)
+        self.ld32_cms(d_lo, tmp)
+        self.addi(tmp, tmp, 4)
+        self.ld32_cms(d_hi, tmp)
+
+    def st_freg(self, idx_reg: int, v_lo: int, v_hi: int, tmp: int = R_TMP) -> None:
+        if tmp in (idx_reg, v_lo, v_hi):
+            tmp = R_TMP2
+        assert tmp not in (idx_reg, v_lo, v_hi)
+        self.shladd(tmp, idx_reg, R_STATE, 3)
+        self.addl(tmp, tmp, OFF_F_BASE)
+        self.st32_cms(tmp, v_lo)
+        self.addi(tmp, tmp, 4)
+        self.st32_cms(tmp, v_hi)
+
+    def push(self, reg: int) -> None:
+        self.addi(R_SP, R_SP, -4)
+        self.st32_cms(R_SP, reg, commit=True)
+
+    def pop(self, reg: int) -> None:
+        self.ld32_cms(reg, R_SP)
+        self.addi(R_SP, R_SP, 4)
+
+
+# =============================================================================
+# Helper subroutines: TLB flush, Sv32 MMU, MMIO, Traps, SBI, MULDIV, FP, CSR
+# =============================================================================
+
+def _emit_tlb_flush(a: RV32Asm) -> None:
+    """Leaf subroutine `tlb_flush`: zeroes all 1024 valid tags in ITLB, DTLB_R, DTLB_W."""
+    a.label("tlb_flush")
+    a.mov(R_M0, R_ITLB)
+    a.addl(R_M1, R_ITLB, TLB_ENTRIES * 8 * 3)  # ITLB + DTLB_R + DTLB_W are contiguous!
+    a.label("tlb_flush_loop")
+    a.st32_cms(R_M0, 63, commit=True)
+    a.addi(R_M0, R_M0, 8)
+    a.cmp(R_M0, R_M1)
+    a.br_cc(CC_B, "tlb_flush_loop")
+    a.ret()
+
+
+def _emit_sv32_walk(a: RV32Asm) -> None:
+    """Leaf subroutine `sv32_walk`:
+    Inputs:
+      R_A0 = virtual address (va)
+      R_A1 = access type: 0=INSN, 1=LOAD, 2=STORE
+      R_A2 = TLB tag to store on RAM hit (already has priv/SUM/MXR/valid bits)
+      R_A3 = TLB base pointer (R_ITLB / R_DTLB_R / R_DTLB_W)
+    Outputs:
+      R_M0 = status: 0=RAM hit (R_M1 = guest_phys), 1=MMIO/non-RAM (R_M1 = rv_pa), 2=PAGE FAULT (R_M1 = cause)
+    Clobbers: R_M0..R_M5, R_TMP, R_TMP2
+    """
+    a.label("sv32_walk")
+    # root_pa = (R_SATP & 0x3FFFFF) << 12
+    a.andl(R_M0, R_SATP, 0x003FFFFF)
+    a.shli(R_M0, R_M0, 12)             # R_M0 = root_pa
+    # vpn1 = (va >> 22) & 0x3FF -> pte1_pa = root_pa + (vpn1 << 2)
+    a.shri(R_M1, R_A0, 22)
+    a.shladd(R_M2, R_M1, R_M0, 2)      # R_M2 = pte1_pa
+    # Bounds check pte1_pa in RAM [0x80000000, 0x80000000 + RAM_SIZE)
+    a.addl(R_TMP, R_M2, (-RV_RAM_BASE) & MASK32)
+    a.cmp(R_TMP, R_RAM_SIZE)
+    a.br_cc(CC_AE, "sv32_fault")
+    # Load pte1 from guest physical RAM (pte1_pa - RAM_OFF)
+    a.sub(R_TMP, R_M2, R_RAM_OFF)
+    a.ld32_phys(R_M3, R_TMP)           # R_M3 = pte1
+    # Check V==1 and not (R==0 && W==1)
+    a.testi(R_M3, 1)
+    a.br_cc(CC_E, "sv32_fault")
+    a.andi(R_TMP, R_M3, 6)
+    a.cmpi(R_TMP, 4)
+    a.br_cc(CC_E, "sv32_fault")
+    # Check if leaf (R or X set -> bits 1 or 3, mask 10)
+    a.testi(R_M3, 10)
+    a.br_cc(CC_NE, "sv32_superpage")
+
+    # Non-leaf L1 -> L0 page table: check top 2 PPN bits (PA[33:32]) == 0
+    a.shri(R_TMP, R_M3, 30)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "sv32_fault")
+    # l0_base = (pte1 >> 10) << 12
+    a.shri(R_M0, R_M3, 10)
+    a.shli(R_M0, R_M0, 12)
+    # vpn0 = (va >> 12) & 0x3FF
+    a.shri(R_M1, R_A0, 12)
+    a.andl(R_M1, R_M1, 0x3FF)
+    a.shladd(R_M2, R_M1, R_M0, 2)      # R_M2 = pte0_pa
+    a.addl(R_TMP, R_M2, (-RV_RAM_BASE) & MASK32)
+    a.cmp(R_TMP, R_RAM_SIZE)
+    a.br_cc(CC_AE, "sv32_fault")
+    a.sub(R_TMP, R_M2, R_RAM_OFF)
+    a.ld32_phys(R_M3, R_TMP)           # R_M3 = pte0
+    # Must be valid leaf: V==1, !(R==0 && W==1), (R|X) != 0
+    a.testi(R_M3, 1)
+    a.br_cc(CC_E, "sv32_fault")
+    a.andi(R_TMP, R_M3, 6)
+    a.cmpi(R_TMP, 4)
+    a.br_cc(CC_E, "sv32_fault")
+    a.testi(R_M3, 10)
+    a.br_cc(CC_E, "sv32_fault")
+    a.shri(R_TMP, R_M3, 30)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "sv32_fault")
+    # pa_page = (pte0 >> 10) << 12
+    a.shri(R_M4, R_M3, 10)
+    a.shli(R_M4, R_M4, 12)
+    a.br("sv32_check_perm")
+
+    a.label("sv32_superpage")
+    # 4 MiB superpage: PPN[0] (bits 19:10) and PA[33:32] (bits 31:30) must be 0
+    a.andl(R_TMP, R_M3, 0xC00FFC00)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "sv32_fault")
+    # pa_page = ((pte1 >> 20) << 22) | (((va >> 12) & 0x3FF) << 12)
+    a.shri(R_M4, R_M3, 20)
+    a.shli(R_M4, R_M4, 22)
+    a.andl(R_TMP, R_A0, 0x003FF000)
+    a.or_(R_M4, R_M4, R_TMP)
+
+    a.label("sv32_check_perm")
+    # R_M3 = leaf PTE, R_M4 = pa_page
+    # U-bit (16) check:
+    a.cmpi(R_PRIV, 0)
+    a.br_cc(CC_NE, "sv32_priv_s")
+    # PRIV == U: must have U=1
+    a.testi(R_M3, 16)
+    a.br_cc(CC_E, "sv32_fault")
+    a.br("sv32_check_rwx")
+
+    a.label("sv32_priv_s")
+    # PRIV == S: if U=1, forbid INSN and require SUM for LOAD/STORE
+    a.testi(R_M3, 16)
+    a.br_cc(CC_E, "sv32_check_rwx")
+    a.cmpi(R_A1, 0)
+    a.br_cc(CC_E, "sv32_fault")
+    a.testl(R_SSTATUS, SSTATUS_SUM)
+    a.br_cc(CC_E, "sv32_fault")
+
+    a.label("sv32_check_rwx")
+    # A-bit (64) must be 1 for all accesses
+    a.testi(R_M3, 64)
+    a.br_cc(CC_E, "sv32_fault")
+    a.cmpi(R_A1, 0)
+    a.br_cc(CC_NE, "sv32_not_insn")
+    # INSN: require X (8)
+    a.testi(R_M3, 8)
+    a.br_cc(CC_E, "sv32_fault")
+    a.br("sv32_perm_ok")
+
+    a.label("sv32_not_insn")
+    a.cmpi(R_A1, 1)
+    a.br_cc(CC_NE, "sv32_is_store")
+    # LOAD: require R (2), or (X (8) && MXR)
+    a.testi(R_M3, 2)
+    a.br_cc(CC_NE, "sv32_perm_ok")
+    a.testi(R_M3, 8)
+    a.br_cc(CC_E, "sv32_fault")
+    a.testl(R_SSTATUS, SSTATUS_MXR)
+    a.br_cc(CC_E, "sv32_fault")
+    a.br("sv32_perm_ok")
+
+    a.label("sv32_is_store")
+    # STORE: require W (4) and D (128) -> (pte & 0x84) == 0x84
+    a.andl(R_TMP, R_M3, 0x84)
+    a.cmpl(R_TMP, 0x84)
+    a.br_cc(CC_NE, "sv32_fault")
+
+    a.label("sv32_perm_ok")
+    # Check if pa_page is in RAM [0x80000000, 0x80000000 + RAM_SIZE)
+    a.addl(R_TMP, R_M4, (-RV_RAM_BASE) & MASK32)
+    a.cmp(R_TMP, R_RAM_SIZE)
+    a.br_cc(CC_AE, "sv32_non_ram")
+    # RAM page! Cache in TLB (R_A3) at idx = (va >> 12) & 0x3FF
+    a.sub(R_M5, R_M4, R_RAM_OFF)       # R_M5 = guest_page_base
+    a.shri(R_TMP, R_A0, 12)
+    a.andl(R_TMP, R_TMP, 0x3FF)
+    a.shladd(R_TMP2, R_TMP, R_A3, 3)   # entry ptr = tlb_base + idx * 8
+    a.st32_cms(R_TMP2, R_A2)           # store tag
+    a.addi(R_TMP2, R_TMP2, 4)
+    a.st32_cms(R_TMP2, R_M5)           # store guest_page_base
+    a.andl(R_TMP, R_A0, 0xFFF)
+    a.or_(R_M1, R_M5, R_TMP)           # R_M1 = guest_phys
+    a.mov(R_M0, 63)                    # status = 0 (RAM)
+    a.ret()
+
+    a.label("sv32_non_ram")
+    a.andl(R_TMP, R_A0, 0xFFF)
+    a.or_(R_M1, R_M4, R_TMP)           # R_M1 = rv_pa
+    a.addi(R_M0, 63, 1)                # status = 1 (MMIO / non-RAM)
+    a.ret()
+
+    a.label("sv32_fault")
+    # Return status = 2, R_M1 = page fault cause (12 / 13 / 15)
+    a.addi(R_M0, 63, 2)
+    a.cmpi(R_A1, 0)
+    a.br_cc(CC_NE, "sv32_fault_not_insn")
+    a.addi(R_M1, 63, CAUSE_INSN_PAGE_FAULT)
+    a.ret()
+    a.label("sv32_fault_not_insn")
+    a.cmpi(R_A1, 1)
+    a.br_cc(CC_NE, "sv32_fault_store")
+    a.addi(R_M1, 63, CAUSE_LOAD_PAGE_FAULT)
+    a.ret()
+    a.label("sv32_fault_store")
+    a.addi(R_M1, 63, CAUSE_STORE_PAGE_FAULT)
+    a.ret()
+
+
+def _emit_mmio(a: RV32Asm) -> None:
+    """Leaf subroutines `mmio_read` and `mmio_write`:
+    Inputs:
+      R_A0 = rv_pa
+      R_A1 = width (1, 2, 4)
+      R_A2 = write_val (for mmio_write)
+    Outputs:
+      R_M0 = status: 0=handled, 1=unmapped (access fault)
+      R_M1 = read value (for mmio_read)
+    """
+    # --- mmio_read ---
+    a.label("mmio_read")
+    # Check UART [0x10000000, 0x10001000)
+    a.addl(R_M2, R_A0, (-UART_BASE) & MASK32)
+    a.cmpl(R_M2, 0x1000)
+    a.br_cc(CC_AE, "mmio_r_plic")
+    # UART register read (off = R_M2)
+    a.mov(R_M0, 63)
+    a.mov(R_M1, 63)
+    a.ld_state(R_M3, OFF_UART_LCR)
+    a.cmpi(R_M2, 0)
+    a.br_cc(CC_NE, "ur_1")
+    a.testl(R_M3, 0x80)
+    a.br_cc(CC_E, "ur_ret")            # RX empty -> 0
+    a.ld_state(R_M1, OFF_UART_DLL)
+    a.ret()
+    a.label("ur_1")
+    a.cmpi(R_M2, 1)
+    a.br_cc(CC_NE, "ur_2")
+    a.testl(R_M3, 0x80)
+    a.br_cc(CC_NE, "ur_1_dlm")
+    a.ld_state(R_M1, OFF_UART_IER)
+    a.ret()
+    a.label("ur_1_dlm")
+    a.ld_state(R_M1, OFF_UART_DLM)
+    a.ret()
+    a.label("ur_2")
+    a.cmpi(R_M2, 2)
+    a.br_cc(CC_NE, "ur_3")
+    # IIR: fifo_bits | (0x02 if (ier&2 && thre) else 0x01); clear thre if returning 0x02
+    a.ld_state(R_M4, OFF_UART_FCR)
+    a.mov(R_M1, 63)
+    a.testi(R_M4, 1)
+    a.br_cc(CC_E, "ur_2_nofifo")
+    a.movl(R_M1, 0xC0)
+    a.label("ur_2_nofifo")
+    a.ld_state(R_M4, OFF_UART_IER)
+    a.testi(R_M4, 2)
+    a.br_cc(CC_E, "ur_2_none")
+    a.ld_state(R_M4, OFF_UART_THRE)
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_E, "ur_2_none")
+    a.ori(R_M1, R_M1, 2)
+    a.st_state(OFF_UART_THRE, 63)
+    a.ret()
+    a.label("ur_2_none")
+    a.ori(R_M1, R_M1, 1)
+    a.ret()
+    a.label("ur_3")
+    a.cmpi(R_M2, 3)
+    a.br_cc(CC_NE, "ur_4")
+    a.mov(R_M1, R_M3)
+    a.ret()
+    a.label("ur_4")
+    a.cmpi(R_M2, 4)
+    a.br_cc(CC_NE, "ur_5")
+    a.ld_state(R_M1, OFF_UART_MCR)
+    a.ret()
+    a.label("ur_5")
+    a.cmpi(R_M2, 5)
+    a.br_cc(CC_NE, "ur_6")
+    a.addi(R_M1, 63, 0x60)             # THRE | TEMT
+    a.ret()
+    a.label("ur_6")
+    a.cmpi(R_M2, 6)
+    a.br_cc(CC_NE, "ur_7")
+    a.movl(R_M1, 0xB0)                 # CTS | DSR | DCD
+    a.ret()
+    a.label("ur_7")
+    a.cmpi(R_M2, 7)
+    a.br_cc(CC_NE, "ur_ret")
+    a.ld_state(R_M1, OFF_UART_SCR)
+    a.label("ur_ret")
+    a.ret()
+
+    # Check PLIC [0x0C000000, 0x0C600000)
+    a.label("mmio_r_plic")
+    a.addl(R_M2, R_A0, (-PLIC_BASE) & MASK32)
+    a.cmpl(R_M2, PLIC_SIZE)
+    a.br_cc(CC_AE, "mmio_r_unmapped")
+    a.mov(R_M0, 63)
+    a.mov(R_M1, 63)
+    # UART priority at +0x28 (10 * 4)
+    a.cmpi(R_M2, UART_IRQ * 4)
+    a.br_cc(CC_NE, "pr_en_s")
+    a.ld_state(R_M1, OFF_PLIC_PRIO)
+    a.ret()
+    a.label("pr_en_s")
+    # Context 1 (S) enable word 0 at 0x2080
+    a.cmpl(R_M2, 0x2080)
+    a.br_cc(CC_NE, "pr_en_m")
+    a.ld_state(R_M1, OFF_PLIC_EN_S0)
+    a.ret()
+    a.label("pr_en_m")
+    a.cmpl(R_M2, 0x2000)
+    a.br_cc(CC_NE, "pr_thr_s")
+    a.ld_state(R_M1, OFF_PLIC_EN_M0)
+    a.ret()
+    a.label("pr_thr_s")
+    a.cmpl(R_M2, 0x201000)
+    a.br_cc(CC_NE, "pr_clm_s")
+    a.ld_state(R_M1, OFF_PLIC_THR_S)
+    a.ret()
+    a.label("pr_clm_s")
+    # Context 1 claim at 0x201004
+    a.cmpl(R_M2, 0x201004)
+    a.br_cc(CC_NE, "pr_thr_m")
+    a.ld_state(R_M3, OFF_PLIC_CLM_S)
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_NE, "pr_ret")
+    a.ld_state(R_M3, OFF_UART_IER)
+    a.testi(R_M3, 2)
+    a.br_cc(CC_E, "pr_ret")
+    a.ld_state(R_M3, OFF_UART_THRE)
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_E, "pr_ret")
+    a.ld_state(R_M3, OFF_PLIC_PRIO)
+    a.ld_state(R_M4, OFF_PLIC_THR_S)
+    a.cmp(R_M3, R_M4)
+    a.br_cc(CC_BE, "pr_ret")
+    a.ld_state(R_M3, OFF_PLIC_EN_S0)
+    a.testl(R_M3, 1 << UART_IRQ)
+    a.br_cc(CC_E, "pr_ret")
+    a.addi(R_M1, 63, UART_IRQ)
+    a.st_state(OFF_PLIC_CLM_S, R_M1)
+    a.ret()
+    a.label("pr_thr_m")
+    a.cmpl(R_M2, 0x200000)
+    a.br_cc(CC_NE, "pr_ret")
+    a.ld_state(R_M1, OFF_PLIC_THR_M)
+    a.label("pr_ret")
+    a.ret()
+
+    a.label("mmio_r_unmapped")
+    a.addi(R_M0, 63, 1)
+    a.ret()
+
+    # --- mmio_write ---
+    a.label("mmio_write")
+    a.addl(R_M2, R_A0, (-UART_BASE) & MASK32)
+    a.cmpl(R_M2, 0x1000)
+    a.br_cc(CC_AE, "mmio_w_plic")
+    a.mov(R_M0, 63)
+    a.andl(R_M3, R_A2, 0xFF)
+    a.ld_state(R_M4, OFF_UART_LCR)
+    a.cmpi(R_M2, 0)
+    a.br_cc(CC_NE, "uw_1")
+    a.testl(R_M4, 0x80)
+    a.br_cc(CC_NE, "uw_0_dll")
+    # THR write -> real COM1 0x3f8!
+    a.movl(R_TMP, 0x03F8)
+    a.out8(R_TMP, R_M3, commit=True)
+    a.addi(R_TMP, 63, 1)
+    a.st_state(OFF_UART_THRE, R_TMP)
+    a.ret()
+    a.label("uw_0_dll")
+    a.st_state(OFF_UART_DLL, R_M3)
+    a.ret()
+    a.label("uw_1")
+    a.cmpi(R_M2, 1)
+    a.br_cc(CC_NE, "uw_2")
+    a.testl(R_M4, 0x80)
+    a.br_cc(CC_NE, "uw_1_dlm")
+    a.ld_state(R_M5, OFF_UART_IER)
+    a.andi(R_M3, R_M3, 0x0F)
+    a.st_state(OFF_UART_IER, R_M3)
+    a.testi(R_M3, 2)
+    a.br_cc(CC_E, "uw_1_clr")
+    a.testi(R_M5, 2)
+    a.br_cc(CC_NE, "uw_ret")
+    a.addi(R_TMP, 63, 1)
+    a.st_state(OFF_UART_THRE, R_TMP)
+    a.ret()
+    a.label("uw_1_clr")
+    a.st_state(OFF_UART_THRE, 63)
+    a.ret()
+    a.label("uw_1_dlm")
+    a.st_state(OFF_UART_DLM, R_M3)
+    a.ret()
+    a.label("uw_2")
+    a.cmpi(R_M2, 2)
+    a.br_cc(CC_NE, "uw_3")
+    a.st_state(OFF_UART_FCR, R_M3)
+    a.ret()
+    a.label("uw_3")
+    a.cmpi(R_M2, 3)
+    a.br_cc(CC_NE, "uw_4")
+    a.st_state(OFF_UART_LCR, R_M3)
+    a.ret()
+    a.label("uw_4")
+    a.cmpi(R_M2, 4)
+    a.br_cc(CC_NE, "uw_7")
+    a.st_state(OFF_UART_MCR, R_M3)
+    a.ret()
+    a.label("uw_7")
+    a.cmpi(R_M2, 7)
+    a.br_cc(CC_NE, "uw_ret")
+    a.st_state(OFF_UART_SCR, R_M3)
+    a.label("uw_ret")
+    a.ret()
+
+    a.label("mmio_w_plic")
+    a.addl(R_M2, R_A0, (-PLIC_BASE) & MASK32)
+    a.cmpl(R_M2, PLIC_SIZE)
+    a.br_cc(CC_AE, "mmio_w_unmapped")
+    a.mov(R_M0, 63)
+    a.cmpi(R_M2, UART_IRQ * 4)
+    a.br_cc(CC_NE, "pw_en_s")
+    a.andi(R_M3, R_A2, 7)
+    a.st_state(OFF_PLIC_PRIO, R_M3)
+    a.ret()
+    a.label("pw_en_s")
+    a.cmpl(R_M2, 0x2080)
+    a.br_cc(CC_NE, "pw_en_m")
+    a.st_state(OFF_PLIC_EN_S0, R_A2)
+    a.ret()
+    a.label("pw_en_m")
+    a.cmpl(R_M2, 0x2000)
+    a.br_cc(CC_NE, "pw_thr_s")
+    a.st_state(OFF_PLIC_EN_M0, R_A2)
+    a.ret()
+    a.label("pw_thr_s")
+    a.cmpl(R_M2, 0x201000)
+    a.br_cc(CC_NE, "pw_clm_s")
+    a.andi(R_M3, R_A2, 7)
+    a.st_state(OFF_PLIC_THR_S, R_M3)
+    a.ret()
+    a.label("pw_clm_s")
+    a.cmpl(R_M2, 0x201004)
+    a.br_cc(CC_NE, "pw_thr_m")
+    a.ld_state(R_M3, OFF_PLIC_CLM_S)
+    a.cmp(R_M3, R_A2)
+    a.br_cc(CC_NE, "pw_ret")
+    a.st_state(OFF_PLIC_CLM_S, 63)
+    a.ret()
+    a.label("pw_thr_m")
+    a.cmpl(R_M2, 0x200000)
+    a.br_cc(CC_NE, "pw_ret")
+    a.andi(R_M3, R_A2, 7)
+    a.st_state(OFF_PLIC_THR_M, R_M3)
+    a.label("pw_ret")
+    a.ret()
+
+    a.label("mmio_w_unmapped")
+    a.addi(R_M0, 63, 1)
+    a.ret()
+
+
+def _emit_mem_accessors(a: RV32Asm) -> None:
+    """Subroutines `mem_load` and `mem_store` handling alignment, Sv32+DTLB, RAM, and MMIO.
+
+    `mem_load`:
+      Inputs: R_A0 = va, R_A1 = width (1, 2, 4)
+      Outputs: R_M0 = 0 (ok, R_M1 = zero-extended value) or 1 (trapped! jump directly to main_loop)
+    `mem_store`:
+      Inputs: R_A0 = va, R_A1 = width (1, 2, 4), R_A2 = value
+      Outputs: R_M0 = 0 (ok) or 1 (trapped!)
+    """
+    # --- mem_load ---
+    a.label("mem_load")
+    # Alignment check: va & (width - 1) != 0 -> CAUSE_LOAD_MISALIGNED
+    a.addi(R_TMP, R_A1, -1)
+    a.and_(R_TMP, R_A0, R_TMP)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "ml_aligned")
+    a.addi(R_T0, 63, CAUSE_LOAD_MISALIGNED)
+    a.mov(R_T1, R_A0)
+    a.br("take_trap_entry")
+
+    a.label("ml_aligned")
+    # Bare mode? (R_SATP >= 0)
+    a.cmpi(R_SATP, 0)
+    a.br_cc(CC_L, "ml_sv32")
+    # Bare: check RAM [0x80000000, 0x80000000 + RAM_SIZE)
+    a.addl(R_TMP, R_A0, (-RV_RAM_BASE) & MASK32)
+    a.cmp(R_TMP, R_RAM_SIZE)
+    a.br_cc(CC_AE, "ml_mmio_bare")
+    a.sub(R_M1, R_A0, R_RAM_OFF)
+    a.br("ml_do_ram")
+
+    a.label("ml_mmio_bare")
+    a.mov(R_M1, R_A0)
+    a.br("ml_do_mmio")
+
+    a.label("ml_sv32")
+    # Build DTLB_R tag = (va & ~0xFFF) | 1 | (PRIV << 1) | ((SSTATUS & SUM)?4:0) | ((SSTATUS & MXR)?8:0)
+    a.andl(R_M2, R_A0, 0xFFFFF000)
+    a.shli(R_TMP, R_PRIV, 1)
+    a.ori(R_TMP, R_TMP, 1)
+    a.or_(R_M2, R_M2, R_TMP)
+    a.testl(R_SSTATUS, SSTATUS_SUM)
+    a.br_cc(CC_E, "ml_nosum")
+    a.ori(R_M2, R_M2, 4)
+    a.label("ml_nosum")
+    a.testl(R_SSTATUS, SSTATUS_MXR)
+    a.br_cc(CC_E, "ml_nomxr")
+    a.ori(R_M2, R_M2, 8)
+    a.label("ml_nomxr")
+    # DTLB_R lookup
+    a.shri(R_TMP, R_A0, 12)
+    a.andl(R_TMP, R_TMP, 0x3FF)
+    a.shladd(R_TMP2, R_TMP, R_DTLB_R, 3)
+    a.ld32_cms(R_M3, R_TMP2)
+    a.cmp(R_M3, R_M2)
+    a.br_cc(CC_NE, "ml_tlb_miss")
+    a.addi(R_TMP2, R_TMP2, 4)
+    a.ld32_cms(R_M1, R_TMP2)
+    a.andl(R_TMP, R_A0, 0xFFF)
+    a.or_(R_M1, R_M1, R_TMP)
+    a.br("ml_do_ram")
+
+    a.label("ml_tlb_miss")
+    a.mflr(R_LR_SAVE)
+    a.push(R_LR_SAVE)
+    a.push(R_A1)                       # save width
+    a.addi(R_A1, 63, 1)                # access = LOAD
+    a.mov(R_A2, R_M2)                  # tag
+    a.mov(R_A3, R_DTLB_R)
+    a.call("sv32_walk")
+    a.pop(R_A1)                        # restore width
+    a.pop(R_LR_SAVE)
+    a.mtlr(R_LR_SAVE)
+    a.cmpi(R_M0, 0)
+    a.br_cc(CC_E, "ml_do_ram")
+    a.cmpi(R_M0, 1)
+    a.br_cc(CC_E, "ml_do_mmio")
+    # Page fault!
+    a.mov(R_T0, R_M1)
+    a.mov(R_T1, R_A0)
+    a.br("take_trap_entry")
+
+    a.label("ml_do_ram")
+    # R_M1 = guest_phys, R_A1 = width (1, 2, 4)
+    a.cmpi(R_A1, 4)
+    a.br_cc(CC_NE, "ml_ram_12")
+    a.ld32_phys(R_M1, R_M1)
+    a.mov(R_M0, 63)
+    a.ret()
+    a.label("ml_ram_12")
+    a.cmpi(R_A1, 2)
+    a.br_cc(CC_NE, "ml_ram_1")
+    a.ld16_phys(R_M1, R_M1)
+    a.mov(R_M0, 63)
+    a.ret()
+    a.label("ml_ram_1")
+    a.ld8_phys(R_M1, R_M1)
+    a.mov(R_M0, 63)
+    a.ret()
+
+    a.label("ml_do_mmio")
+    # R_M1 = rv_pa, R_A0 = va, R_A1 = width
+    a.mflr(R_LR_SAVE)
+    a.push(R_LR_SAVE)
+    a.push(R_A0)
+    a.mov(R_A0, R_M1)
+    a.call("mmio_read")
+    a.pop(R_A0)
+    a.pop(R_LR_SAVE)
+    a.mtlr(R_LR_SAVE)
+    a.cmpi(R_M0, 0)
+    a.br_cc(CC_E, "ml_mmio_ok")
+    a.addi(R_T0, 63, CAUSE_LOAD_ACCESS)
+    a.mov(R_T1, R_A0)
+    a.br("take_trap_entry")
+    a.label("ml_mmio_ok")
+    a.ret()
+
+    # --- mem_store ---
+    a.label("mem_store")
+    a.addi(R_TMP, R_A1, -1)
+    a.and_(R_TMP, R_A0, R_TMP)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "ms_aligned")
+    a.addi(R_T0, 63, CAUSE_STORE_MISALIGNED)
+    a.mov(R_T1, R_A0)
+    a.br("take_trap_entry")
+
+    a.label("ms_aligned")
+    a.cmpi(R_SATP, 0)
+    a.br_cc(CC_L, "ms_sv32")
+    a.addl(R_TMP, R_A0, (-RV_RAM_BASE) & MASK32)
+    a.cmp(R_TMP, R_RAM_SIZE)
+    a.br_cc(CC_AE, "ms_mmio_bare")
+    a.sub(R_M1, R_A0, R_RAM_OFF)
+    a.br("ms_do_ram")
+
+    a.label("ms_mmio_bare")
+    a.mov(R_M1, R_A0)
+    a.br("ms_do_mmio")
+
+    a.label("ms_sv32")
+    a.andl(R_M2, R_A0, 0xFFFFF000)
+    a.shli(R_TMP, R_PRIV, 1)
+    a.ori(R_TMP, R_TMP, 1)
+    a.or_(R_M2, R_M2, R_TMP)
+    a.testl(R_SSTATUS, SSTATUS_SUM)
+    a.br_cc(CC_E, "ms_nosum")
+    a.ori(R_M2, R_M2, 4)
+    a.label("ms_nosum")
+    a.shri(R_TMP, R_A0, 12)
+    a.andl(R_TMP, R_TMP, 0x3FF)
+    a.shladd(R_TMP2, R_TMP, R_DTLB_W, 3)
+    a.ld32_cms(R_M3, R_TMP2)
+    a.cmp(R_M3, R_M2)
+    a.br_cc(CC_NE, "ms_tlb_miss")
+    a.addi(R_TMP2, R_TMP2, 4)
+    a.ld32_cms(R_M1, R_TMP2)
+    a.andl(R_TMP, R_A0, 0xFFF)
+    a.or_(R_M1, R_M1, R_TMP)
+    a.br("ms_do_ram")
+
+    a.label("ms_tlb_miss")
+    a.mflr(R_LR_SAVE)
+    a.push(R_LR_SAVE)
+    a.push(R_A1)
+    a.push(R_A2)
+    a.addi(R_A1, 63, 2)                # access = STORE
+    a.mov(R_A2, R_M2)                  # tag
+    a.mov(R_A3, R_DTLB_W)
+    a.call("sv32_walk")
+    a.pop(R_A2)
+    a.pop(R_A1)
+    a.pop(R_LR_SAVE)
+    a.mtlr(R_LR_SAVE)
+    a.cmpi(R_M0, 0)
+    a.br_cc(CC_E, "ms_do_ram")
+    a.cmpi(R_M0, 1)
+    a.br_cc(CC_E, "ms_do_mmio")
+    a.mov(R_T0, R_M1)
+    a.mov(R_T1, R_A0)
+    a.br("take_trap_entry")
+
+    a.label("ms_do_ram")
+    a.cmpi(R_A1, 4)
+    a.br_cc(CC_NE, "ms_ram_12")
+    a.st32_guest(R_M1, R_A2, commit=True)
+    a.mov(R_M0, 63)
+    a.ret()
+    a.label("ms_ram_12")
+    a.cmpi(R_A1, 2)
+    a.br_cc(CC_NE, "ms_ram_1")
+    a.st16_guest(R_M1, R_A2, commit=True)
+    a.mov(R_M0, 63)
+    a.ret()
+    a.label("ms_ram_1")
+    a.st8_guest(R_M1, R_A2, commit=True)
+    a.mov(R_M0, 63)
+    a.ret()
+
+    a.label("ms_do_mmio")
+    a.mflr(R_LR_SAVE)
+    a.push(R_LR_SAVE)
+    a.push(R_A0)
+    a.mov(R_A0, R_M1)
+    a.call("mmio_write")
+    a.pop(R_A0)
+    a.pop(R_LR_SAVE)
+    a.mtlr(R_LR_SAVE)
+    a.cmpi(R_M0, 0)
+    a.br_cc(CC_E, "ms_mmio_ok")
+    a.addi(R_T0, 63, CAUSE_STORE_ACCESS)
+    a.mov(R_T1, R_A0)
+    a.br("take_trap_entry")
+    a.label("ms_mmio_ok")
+    a.ret()
+
+
+def _emit_traps_irqs_sbi(a: RV32Asm) -> None:
+    """Trap entry, interrupt poll, and OpenSBI shim."""
+    # --- take_trap_entry: R_T0 = cause, R_T1 = tval ---
+    a.label("take_trap_entry")
+    # Reset native SP cleanly (in case we branched here from inside mem_load/mem_store)
+    a.movl(R_SP, STAGE2_STACK_TOP)
+    a.andl(R_T2, R_SSTATUS, SSTATUS_SIE)
+    a.andl(R_SSTATUS, R_SSTATUS, (~(SSTATUS_SIE | SSTATUS_SPIE | SSTATUS_SPP)) & MASK32)
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_E, "tt_nosie")
+    a.ori(R_SSTATUS, R_SSTATUS, SSTATUS_SPIE)
+    a.label("tt_nosie")
+    a.cmpi(R_PRIV, 0)
+    a.br_cc(CC_E, "tt_wasu")
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_SPP)
+    a.label("tt_wasu")
+    a.st_state(OFF_SEPC, R_PC)
+    a.st_state(OFF_SCAUSE, R_T0)
+    a.st_state(OFF_STVAL, R_T1)
+    a.addi(R_PRIV, 63, 1)
+    a.movl(R_RESV, MASK32)
+    a.ld_state(R_T2, OFF_STVEC)
+    a.andl(R_PC, R_T2, 0xFFFFFFFC)
+    # Vectored IRQ? (stvec & 3) == 1 && (cause < 0)
+    a.andi(R_TMP, R_T2, 3)
+    a.cmpi(R_TMP, 1)
+    a.br_cc(CC_NE, "main_loop")
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_GE, "main_loop")
+    a.andl(R_TMP, R_T0, 0x7FFFFFFF)
+    a.shladd(R_PC, R_TMP, R_PC, 2)
+    a.br("main_loop")
+
+    # --- check_irqs: poll timer & PLIC, deliver highest-priority enabled IRQ ---
+    a.label("check_irqs")
+    a.addi(R_IRQ_CNT, 63, 64)
+    a.ld_state(R_T2, OFF_SIP)
+    # Check 64-bit unsigned (TIME_HI:TIME_LO) >= (STCMP_HI:STCMP_LO)
+    a.cmp(R_TIME_HI, R_STCMP_HI)
+    a.br_cc(CC_B, "ci_notimer")
+    a.br_cc(CC_A, "ci_timer_set")
+    a.cmp(R_TIME_LO, R_STCMP_LO)
+    a.br_cc(CC_B, "ci_notimer")
+    a.label("ci_timer_set")
+    a.ori(R_T2, R_T2, IRQ_STIP)
+    a.label("ci_notimer")
+
+    # Check PLIC S-mode external IRQ pending
+    a.andl(R_T2, R_T2, (~IRQ_SEIP) & MASK32)
+    a.ld_state(R_T3, OFF_PLIC_CLM_S)
+    a.cmpi(R_T3, 0)
+    a.br_cc(CC_NE, "ci_noext")
+    a.ld_state(R_T3, OFF_UART_IER)
+    a.testi(R_T3, 2)
+    a.br_cc(CC_E, "ci_noext")
+    a.ld_state(R_T3, OFF_UART_THRE)
+    a.cmpi(R_T3, 0)
+    a.br_cc(CC_E, "ci_noext")
+    a.ld_state(R_T3, OFF_PLIC_PRIO)
+    a.ld_state(R_T4, OFF_PLIC_THR_S)
+    a.cmp(R_T3, R_T4)
+    a.br_cc(CC_BE, "ci_noext")
+    a.ld_state(R_T3, OFF_PLIC_EN_S0)
+    a.testl(R_T3, 1 << UART_IRQ)
+    a.br_cc(CC_E, "ci_noext")
+    a.orl(R_T2, R_T2, IRQ_SEIP)
+    a.label("ci_noext")
+    a.st_state(OFF_SIP, R_T2)
+
+    a.ld_state(R_T3, OFF_SIE)
+    a.and_(R_T4, R_T2, R_T3)
+    a.cmpi(R_T4, 0)
+    a.br_cc(CC_E, "main_loop_after_irq")
+    # If S-mode and SSTATUS.SIE == 0, masked
+    a.cmpi(R_PRIV, 0)
+    a.br_cc(CC_E, "ci_deliver")
+    a.testi(R_SSTATUS, SSTATUS_SIE)
+    a.br_cc(CC_E, "main_loop_after_irq")
+
+    a.label("ci_deliver")
+    a.mov(R_T1, 63)                    # tval = 0
+    a.testl(R_T4, IRQ_SEIP)
+    a.br_cc(CC_E, "ci_try_ssip")
+    a.movl(R_T0, CAUSE_IRQ_BIT | 9)
+    a.br("take_trap_entry")
+    a.label("ci_try_ssip")
+    a.testi(R_T4, IRQ_SSIP)
+    a.br_cc(CC_E, "ci_try_stip")
+    a.movl(R_T0, CAUSE_IRQ_BIT | 1)
+    a.br("take_trap_entry")
+    a.label("ci_try_stip")
+    a.movl(R_T0, CAUSE_IRQ_BIT | 5)
+    a.br("take_trap_entry")
+
+    # --- OpenSBI handler (entered from S-mode ECALL) ---
+    a.label("handle_sbi")
+    a.ld_xreg_imm(R_T0, 17)            # a7 = eid
+    a.ld_xreg_imm(R_T1, 16)            # a6 = fid
+    a.ld_xreg_imm(R_T2, 10)            # a0
+    a.ld_xreg_imm(R_T3, 11)            # a1
+    a.ld_xreg_imm(R_T4, 12)            # a2
+    a.mov(R_T5, 63)                    # err = 0
+    a.mov(R_T6, 63)                    # val = 0
+
+    # EID 0x54494D45 ("TIME") or EID 0x00 (legacy SET_TIMER)
+    a.cmpl(R_T0, 0x54494D45)
+    a.br_cc(CC_E, "sbi_time")
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "sbi_not_time")
+    a.label("sbi_time")
+    a.mov(R_STCMP_LO, R_T2)
+    a.mov(R_STCMP_HI, R_T3)
+    a.ld_state(R_TMP, OFF_SIP)
+    a.andl(R_TMP, R_TMP, (~IRQ_STIP) & MASK32)
+    a.st_state(OFF_SIP, R_TMP)
+    a.br("sbi_done")
+
+    a.label("sbi_not_time")
+    # Legacy PUTCHAR (1)
+    a.cmpi(R_T0, 1)
+    a.br_cc(CC_NE, "sbi_not_putc")
+    a.movl(R_TMP, 0x03F8)
+    a.out8(R_TMP, R_T2, commit=True)
+    a.br("sbi_done")
+
+    a.label("sbi_not_putc")
+    # Legacy GETCHAR (2) -> -1
+    a.cmpi(R_T0, 2)
+    a.br_cc(CC_NE, "sbi_not_getc")
+    a.addi(R_T5, 63, -1)
+    a.br("sbi_done")
+
+    a.label("sbi_not_getc")
+    # Legacy CLEAR_IPI (3)
+    a.cmpi(R_T0, 3)
+    a.br_cc(CC_NE, "sbi_not_clripi")
+    a.ld_state(R_TMP, OFF_SIP)
+    a.andl(R_TMP, R_TMP, (~IRQ_SSIP) & MASK32)
+    a.st_state(OFF_SIP, R_TMP)
+    a.br("sbi_done")
+
+    a.label("sbi_not_clripi")
+    # Legacy SEND_IPI (4) or sPI (0x735049)
+    a.cmpi(R_T0, 4)
+    a.br_cc(CC_E, "sbi_sendipi")
+    a.cmpl(R_T0, 0x735049)
+    a.br_cc(CC_NE, "sbi_not_sendipi")
+    a.label("sbi_sendipi")
+    a.ld_state(R_TMP, OFF_SIP)
+    a.ori(R_TMP, R_TMP, IRQ_SSIP)
+    a.st_state(OFF_SIP, R_TMP)
+    a.br("sbi_done")
+
+    a.label("sbi_not_sendipi")
+    # Legacy FENCE (5,6,7) or RFNC (0x52464E43)
+    a.cmpl(R_T0, 0x52464E43)
+    a.br_cc(CC_E, "sbi_rfnc")
+    a.cmpi(R_T0, 5)
+    a.br_cc(CC_B, "sbi_not_rfnc")
+    a.cmpi(R_T0, 7)
+    a.br_cc(CC_A, "sbi_not_rfnc")
+    a.label("sbi_rfnc")
+    a.call("tlb_flush")
+    a.br("sbi_done")
+
+    a.label("sbi_not_rfnc")
+    # Legacy SHUTDOWN (8) or SRST (0x53525354)
+    a.cmpi(R_T0, 8)
+    a.br_cc(CC_E, "sbi_shutdown")
+    a.cmpl(R_T0, 0x53525354)
+    a.br_cc(CC_NE, "sbi_not_srst")
+    a.label("sbi_shutdown")
+    # Write 0 to isa-debug-exit port 0xF4 (exits QEMU with rc=1), then spin on real HW
+    a.movl(R_TMP, 0x00F4)
+    a.out8(R_TMP, 63, commit=True)
+    a.label("sbi_halt_spin")
+    a.br("sbi_halt_spin", commit=True)
+
+    a.label("sbi_not_srst")
+    # BASE (0x10)
+    a.cmpi(R_T0, 0x10)
+    a.br_cc(CC_NE, "sbi_not_base")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_NE, "sbi_base_1")
+    a.movl(R_T6, 0x02000000)           # SBI v2.0
+    a.br("sbi_done")
+    a.label("sbi_base_1")
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_NE, "sbi_base_2")
+    a.addi(R_T6, 63, 1)                # OpenSBI impl ID
+    a.br("sbi_done")
+    a.label("sbi_base_2")
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_NE, "sbi_base_3")
+    a.movl(R_T6, 0x00010006)
+    a.br("sbi_done")
+    a.label("sbi_base_3")
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_NE, "sbi_done")
+    # probe_extension(a0): return 1 for supported EIDs
+    a.cmpl(R_T2, 9)
+    a.br_cc(CC_B, "sbi_probe_yes")
+    for eid in (0x10, 0x54494D45, 0x735049, 0x52464E43, 0x48534D, 0x53525354, 0x4442434E):
+        a.cmpl(R_T2, eid)
+        a.br_cc(CC_E, "sbi_probe_yes")
+    a.br("sbi_done")
+    a.label("sbi_probe_yes")
+    a.addi(R_T6, 63, 1)
+    a.br("sbi_done")
+
+    a.label("sbi_not_base")
+    # HSM (0x48534D)
+    a.cmpl(R_T0, 0x48534D)
+    a.br_cc(CC_NE, "sbi_not_hsm")
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_NE, "sbi_err_param")
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_NE, "sbi_err_param")
+    a.br("sbi_done")                   # hart 0 = STARTED (0)
+
+    a.label("sbi_not_hsm")
+    # DBCN (0x4442434E)
+    a.cmpl(R_T0, 0x4442434E)
+    a.br_cc(CC_NE, "sbi_err_notsup")
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_NE, "sbi_dbcn_0")
+    # write_byte(a0)
+    a.movl(R_TMP, 0x03F8)
+    a.out8(R_TMP, R_T2, commit=True)
+    a.br("sbi_done")
+    a.label("sbi_dbcn_0")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_NE, "sbi_dbcn_1")
+    # write(num_bytes=a0, base_lo=a1, base_hi=a2)
+    a.cmpi(R_T4, 0)
+    a.br_cc(CC_NE, "sbi_err_param")
+    a.addl(R_TMP, R_T3, (-RV_RAM_BASE) & MASK32)
+    a.add(R_TMP2, R_TMP, R_T2)
+    a.cmp(R_TMP2, R_RAM_SIZE)
+    a.br_cc(CC_A, "sbi_err_param")
+    a.sub(R_T7, R_T3, R_RAM_OFF)       # guest phys ptr
+    a.mov(R_T6, R_T2)                  # val = num_bytes
+    a.movl(R_T8, 0x03F8)
+    a.label("sbi_dbcn_loop")
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_E, "sbi_done")
+    a.ld8_phys(R_TMP, R_T7)
+    a.out8(R_T8, R_TMP, commit=True)
+    a.addi(R_T7, R_T7, 1)
+    a.addi(R_T2, R_T2, -1)
+    a.br("sbi_dbcn_loop")
+    a.label("sbi_dbcn_1")
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_NE, "sbi_err_notsup")
+    # read -> 0 bytes available
+    a.br("sbi_done")
+
+    a.label("sbi_err_param")
+    a.addi(R_T5, 63, -3)
+    a.br("sbi_done")
+
+    a.label("sbi_err_notsup")
+    a.addi(R_T5, 63, -2)
+
+    a.label("sbi_done")
+    a.st_xreg_imm(10, R_T5)
+    a.cmpi(R_T0, 0x10)
+    a.br_cc(CC_B, "sbi_legacy_ret")
+    a.st_xreg_imm(11, R_T6)
+    a.label("sbi_legacy_ret")
+    a.addi(R_PC, R_PC, 4)
+    a.br("retire_and_check_irq")
+
+
+def _emit_muldiv(a: RV32Asm) -> None:
+    """RV32M handler `exec_muldiv`:
+    Inputs: R_RS1 (a), R_RS2 (b), R_RD, R_T0 = funct3 (0..7)
+    Computes result into R_T1 and writes R_RD, then branches to `retire`.
+    """
+    a.label("exec_muldiv")
+    a.cmpi(R_T0, 4)
+    a.br_cc(CC_AE, "md_divrem")
+
+    # --- Unsigned 32x32 -> 64 multiply: (R_M1:R_M0) = R_RS1 * R_RS2 ---
+    # R_M0 = lo, R_M1 = hi, R_M2 = a_lo, R_M3 = a_hi, R_M4 = b_cur, R_M5 = tmp
+    a.mov(R_M0, 63)
+    a.mov(R_M1, 63)
+    a.mov(R_M2, R_RS1)
+    a.mov(R_M3, 63)
+    a.mov(R_M4, R_RS2)
+    a.label("md_mul_loop")
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_E, "md_mul_done")
+    a.testi(R_M4, 1)
+    a.br_cc(CC_E, "md_mul_skip")
+    a.add(R_M5, R_M0, R_M2)
+    a.cmp(R_M5, R_M0)
+    a.mov(R_M0, R_M5)
+    a.add(R_M1, R_M1, R_M3)
+    a.br_cc(CC_AE, "md_mul_skip")
+    a.addi(R_M1, R_M1, 1)
+    a.label("md_mul_skip")
+    a.shri(R_M5, R_M2, 31)
+    a.shli(R_M3, R_M3, 1)
+    a.or_(R_M3, R_M3, R_M5)
+    a.shli(R_M2, R_M2, 1)
+    a.shri(R_M4, R_M4, 1)
+    a.br("md_mul_loop")
+
+    a.label("md_mul_done")
+    # funct3: 0=mul, 1=mulh, 2=mulhsu, 3=mulhu
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "md_mulh_family")
+    a.mov(R_T1, R_M0)
+    a.br("wb_retire")
+
+    a.label("md_mulh_family")
+    a.cmpi(R_T0, 3)
+    a.br_cc(CC_E, "md_mul_ret_hi")
+    # mulh (1) or mulhsu (2): if a < 0 -> hi -= b
+    a.cmpi(R_RS1, 0)
+    a.br_cc(CC_GE, "md_mulh_apos")
+    a.sub(R_M1, R_M1, R_RS2)
+    a.label("md_mulh_apos")
+    a.cmpi(R_T0, 1)
+    a.br_cc(CC_NE, "md_mul_ret_hi")
+    # mulh (1): if b < 0 -> hi -= a
+    a.cmpi(R_RS2, 0)
+    a.br_cc(CC_GE, "md_mul_ret_hi")
+    a.sub(R_M1, R_M1, R_RS1)
+    a.label("md_mul_ret_hi")
+    a.mov(R_T1, R_M1)
+    a.br("wb_retire")
+
+    # --- DIV / DIVU / REM / REMU (funct3 = 4, 5, 6, 7) ---
+    a.label("md_divrem")
+    # Div by 0?
+    a.cmpi(R_RS2, 0)
+    a.br_cc(CC_NE, "md_div_nz")
+    # div/divu (4,5) -> -1; rem/remu (6,7) -> a
+    a.testi(R_T0, 2)
+    a.br_cc(CC_NE, "md_rem_zero")
+    a.addi(R_T1, 63, -1)
+    a.br("wb_retire")
+    a.label("md_rem_zero")
+    a.mov(R_T1, R_RS1)
+    a.br("wb_retire")
+
+    a.label("md_div_nz")
+    # Signed ops have bit 0 == 0 (4=div, 6=rem)
+    a.mov(R_M2, R_RS1)                 # num
+    a.mov(R_M3, R_RS2)                 # den
+    a.mov(R_T2, 63)                    # sign_n = 0
+    a.mov(R_T3, 63)                    # sign_d = 0
+    a.testi(R_T0, 1)
+    a.br_cc(CC_NE, "md_udiv")
+    # Signed overflow: a == 0x80000000 && b == -1
+    a.cmpl(R_RS1, 0x80000000)
+    a.br_cc(CC_NE, "md_s_abs")
+    a.cmpi(R_RS2, -1)
+    a.br_cc(CC_NE, "md_s_abs")
+    a.testi(R_T0, 2)
+    a.br_cc(CC_NE, "md_ovf_rem")
+    a.movl(R_T1, 0x80000000)
+    a.br("wb_retire")
+    a.label("md_ovf_rem")
+    a.mov(R_T1, 63)
+    a.br("wb_retire")
+
+    a.label("md_s_abs")
+    a.cmpi(R_M2, 0)
+    a.br_cc(CC_GE, "md_s_npos")
+    a.sub(R_M2, 63, R_M2)
+    a.addi(R_T2, 63, 1)
+    a.label("md_s_npos")
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_GE, "md_udiv")
+    a.sub(R_M3, 63, R_M3)
+    a.addi(R_T3, 63, 1)
+
+    a.label("md_udiv")
+    # Unsigned restoring division: R_M2 / R_M3 -> q in R_M0, r in R_M1
+    a.mov(R_M0, 63)                    # q = 0
+    a.mov(R_M1, 63)                    # r = 0
+    a.addi(R_M4, 63, 32)               # cnt = 32
+    a.label("md_div_loop")
+    a.shri(R_M5, R_M2, 31)             # top bit of num
+    a.shli(R_M2, R_M2, 1)
+    a.shli(R_M1, R_M1, 1)
+    a.or_(R_M1, R_M1, R_M5)
+    a.shli(R_M0, R_M0, 1)
+    a.cmp(R_M1, R_M3)
+    a.br_cc(CC_B, "md_div_next")
+    a.sub(R_M1, R_M1, R_M3)
+    a.ori(R_M0, R_M0, 1)
+    a.label("md_div_next")
+    a.addi(R_M4, R_M4, -1)
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_NE, "md_div_loop")
+
+    # Select q or r, and apply signs for signed ops
+    a.testi(R_T0, 2)
+    a.br_cc(CC_NE, "md_sel_rem")
+    a.mov(R_T1, R_M0)
+    a.xor(R_TMP, R_T2, R_T3)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "wb_retire")
+    a.sub(R_T1, 63, R_T1)
+    a.br("wb_retire")
+
+    a.label("md_sel_rem")
+    a.mov(R_T1, R_M1)
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_E, "wb_retire")
+    a.sub(R_T1, 63, R_T1)
+    a.br("wb_retire")
+
+
+def _emit_fp(a: RV32Asm) -> None:
+    """RV32F/D execution handlers:
+      - `exec_fload` / `exec_fstore` (fld/fsd/flw/fsw, shared with C.FLD/C.FSD/C.FLW/C.FSW)
+      - `exec_op_fp` (opcode 0x53: feq.d, flt.d, fle.d, fdiv.d, fsgnj*.s/d, fmv.x.w, fmv.w.x)
+    """
+    # --- Floating-point loads: R_RS1=base, R_IMM=offset, R_RD=f_rd, R_T0=width (4 or 8) ---
+    a.label("exec_fload")
+    a.add(R_T2, R_RS1, R_IMM)          # va
+    a.cmpi(R_T0, 8)
+    a.br_cc(CC_NE, "flw_exec")
+    # FLD: require 8-byte alignment
+    a.testi(R_T2, 7)
+    a.br_cc(CC_E, "fld_aligned")
+    a.addi(R_T0, 63, CAUSE_LOAD_MISALIGNED)
+    a.mov(R_T1, R_T2)
+    a.br("take_trap_entry")
+    a.label("fld_aligned")
+    a.mov(R_A0, R_T2)
+    a.addi(R_A1, 63, 4)
+    a.call("mem_load")
+    a.mov(R_T3, R_M1)                  # lo
+    a.addi(R_A0, R_T2, 4)
+    a.addi(R_A1, 63, 4)
+    a.call("mem_load")                 # hi in R_M1
+    a.st_freg(R_RD, R_T3, R_M1)
+    a.br("retire")
+
+    a.label("flw_exec")
+    a.mov(R_A0, R_T2)
+    a.addi(R_A1, 63, 4)
+    a.call("mem_load")
+    a.movl(R_T3, MASK32)               # NaN-box high 32 bits
+    a.st_freg(R_RD, R_M1, R_T3)
+    a.br("retire")
+
+    # --- Floating-point stores: R_RS1=base, R_IMM=offset, R_RS2=f_rs2_idx, R_T0=width (4 or 8) ---
+    a.label("exec_fstore")
+    a.add(R_T2, R_RS1, R_IMM)
+    a.ld_freg(R_T3, R_T4, R_RS2)       # lo=R_T3, hi=R_T4
+    a.cmpi(R_T0, 8)
+    a.br_cc(CC_NE, "fsw_exec")
+    a.testi(R_T2, 7)
+    a.br_cc(CC_E, "fsd_aligned")
+    a.addi(R_T0, 63, CAUSE_STORE_MISALIGNED)
+    a.mov(R_T1, R_T2)
+    a.br("take_trap_entry")
+    a.label("fsd_aligned")
+    a.mov(R_A0, R_T2)
+    a.addi(R_A1, 63, 4)
+    a.mov(R_A2, R_T3)
+    a.call("mem_store")
+    a.addi(R_A0, R_T2, 4)
+    a.addi(R_A1, 63, 4)
+    a.mov(R_A2, R_T4)
+    a.call("mem_store")
+    a.br("retire")
+
+    a.label("fsw_exec")
+    a.mov(R_A0, R_T2)
+    a.addi(R_A1, 63, 4)
+    a.mov(R_A2, R_T3)
+    a.call("mem_store")
+    a.br("retire")
+
+    # --- OP-FP (opcode 0x53): R_INSN holds full 32-bit word ---
+    a.label("exec_op_fp")
+    a.shri(R_T0, R_INSN, 25)           # funct7 (bits 31:25)
+    a.shri(R_T1, R_INSN, 12)
+    a.andi(R_T1, R_T1, 7)              # rm / funct3
+    a.shri(R_RD, R_INSN, 7)
+    a.andi(R_RD, R_RD, 31)
+    a.shri(R_T2, R_INSN, 15)
+    a.andi(R_T2, R_T2, 31)             # rs1 idx
+    a.shri(R_T3, R_INSN, 20)
+    a.andi(R_T3, R_T3, 31)             # rs2 idx
+
+    # FMV.X.W (funct7 = 0x70, rs2=0, rm=0)
+    a.cmpl(R_T0, 0x70)
+    a.br_cc(CC_NE, "fp_not_fmvxw")
+    a.ld_freg(R_T1, R_TMP, R_T2)
+    a.br("wb_retire")
+
+    a.label("fp_not_fmvxw")
+    # FMV.W.X (funct7 = 0x78, rs2=0, rm=0)
+    a.cmpl(R_T0, 0x78)
+    a.br_cc(CC_NE, "fp_not_fmvwx")
+    a.ld_xreg(R_T4, R_T2)
+    a.movl(R_T5, MASK32)
+    a.st_freg(R_RD, R_T4, R_T5)
+    a.br("retire")
+
+    a.label("fp_not_fmvwx")
+    # FSGNJ.D (funct7 = 0x11) / FSGNJ.S (funct7 = 0x10)
+    a.cmpi(R_T0, 0x11)
+    a.br_cc(CC_NE, "fp_not_sgnjd")
+    a.ld_freg(R_T4, R_T5, R_T2)        # a_lo, a_hi
+    a.ld_freg(R_T6, R_T7, R_T3)        # b_lo, b_hi
+    a.andl(R_T8, R_T7, 0x80000000)     # b_sign
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_E, "fp_sgnjd_set")
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_NE, "fp_sgnjd_xor")
+    a.movl(R_TMP, 0x80000000)
+    a.xor(R_T8, R_T8, R_TMP)
+    a.br("fp_sgnjd_set")
+    a.label("fp_sgnjd_xor")
+    a.andl(R_TMP, R_T5, 0x80000000)
+    a.xor(R_T8, R_T8, R_TMP)
+    a.label("fp_sgnjd_set")
+    a.andl(R_T5, R_T5, 0x7FFFFFFF)
+    a.or_(R_T5, R_T5, R_T8)
+    a.st_freg(R_RD, R_T4, R_T5)
+    a.br("retire")
+
+    a.label("fp_not_sgnjd")
+    a.cmpi(R_T0, 0x10)
+    a.br_cc(CC_NE, "fp_not_sgnjs")
+    a.ld_freg(R_T4, R_T5, R_T2)
+    a.ld_freg(R_T6, R_T7, R_T3)
+    a.andl(R_T8, R_T6, 0x80000000)
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_E, "fp_sgnjs_set")
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_NE, "fp_sgnjs_xor")
+    a.movl(R_TMP, 0x80000000)
+    a.xor(R_T8, R_T8, R_TMP)
+    a.br("fp_sgnjs_set")
+    a.label("fp_sgnjs_xor")
+    a.andl(R_TMP, R_T4, 0x80000000)
+    a.xor(R_T8, R_T8, R_TMP)
+    a.label("fp_sgnjs_set")
+    a.andl(R_T4, R_T4, 0x7FFFFFFF)
+    a.or_(R_T4, R_T4, R_T8)
+    a.movl(R_T5, MASK32)
+    a.st_freg(R_RD, R_T4, R_T5)
+    a.br("retire")
+
+    a.label("fp_not_sgnjs")
+    # FCMP.D: funct7 = 0x51 (rm: 0=fle.d, 1=flt.d, 2=feq.d)
+    a.cmpl(R_T0, 0x51)
+    a.br_cc(CC_NE, "fp_not_cmpd")
+    a.ld_freg(R_T4, R_T5, R_T2)        # a_lo, a_hi
+    a.ld_freg(R_T6, R_T7, R_T3)        # b_lo, b_hi
+    # Check a NaN: (a_hi & 0x7FFFFFFF) > 0x7FF00000 || (== 0x7FF00000 && a_lo != 0)
+    a.andl(R_M0, R_T5, 0x7FFFFFFF)
+    a.cmpl(R_M0, 0x7FF00000)
+    a.br_cc(CC_A, "fcmpd_false")
+    a.br_cc(CC_B, "fcmpd_chk_bnan")
+    a.cmpi(R_T4, 0)
+    a.br_cc(CC_NE, "fcmpd_false")
+    a.label("fcmpd_chk_bnan")
+    a.andl(R_M1, R_T7, 0x7FFFFFFF)
+    a.cmpl(R_M1, 0x7FF00000)
+    a.br_cc(CC_A, "fcmpd_false")
+    a.br_cc(CC_B, "fcmpd_not_nan")
+    a.cmpi(R_T6, 0)
+    a.br_cc(CC_NE, "fcmpd_false")
+
+    a.label("fcmpd_not_nan")
+    # Both zero? (R_M0 | R_T4 | R_M1 | R_T6) == 0
+    a.or_(R_TMP, R_M0, R_T4)
+    a.or_(R_TMP, R_TMP, R_M1)
+    a.or_(R_TMP, R_TMP, R_T6)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "fcmpd_nz")
+    # Both zero -> equal! (feq=1, fle=1, flt=0)
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_E, "fcmpd_false")
+    a.br("fcmpd_true")
+
+    a.label("fcmpd_nz")
+    # Equal bit-for-bit?
+    a.cmp(R_T5, R_T7)
+    a.br_cc(CC_NE, "fcmpd_neq")
+    a.cmp(R_T4, R_T6)
+    a.br_cc(CC_NE, "fcmpd_neq")
+    # Equal -> true for feq (2) and fle (0), false for flt (1)
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_E, "fcmpd_false")
+    a.br("fcmpd_true")
+
+    a.label("fcmpd_neq")
+    # Not equal -> feq (2) is false; for flt (1) and fle (0) check a < b!
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_E, "fcmpd_false")
+    a.shri(R_M2, R_T5, 31)             # a_sign
+    a.shri(R_M3, R_T7, 31)             # b_sign
+    a.cmp(R_M2, R_M3)
+    a.br_cc(CC_E, "fcmpd_samesign")
+    # Different signs: a < b iff a_sign == 1
+    a.cmpi(R_M2, 1)
+    a.br_cc(CC_E, "fcmpd_true")
+    a.br("fcmpd_false")
+
+    a.label("fcmpd_samesign")
+    # Compare unsigned magnitude (R_M0:R_T4) vs (R_M1:R_T6)
+    a.cmp(R_M0, R_M1)
+    a.br_cc(CC_B, "fcmpd_mag_lt")
+    a.br_cc(CC_A, "fcmpd_mag_gt")
+    a.cmp(R_T4, R_T6)
+    a.br_cc(CC_B, "fcmpd_mag_lt")
+    a.label("fcmpd_mag_gt")
+    # |a| > |b|: a < b iff both negative (R_M2 == 1)
+    a.cmpi(R_M2, 1)
+    a.br_cc(CC_E, "fcmpd_true")
+    a.br("fcmpd_false")
+    a.label("fcmpd_mag_lt")
+    # |a| < |b|: a < b iff both positive (R_M2 == 0)
+    a.cmpi(R_M2, 0)
+    a.br_cc(CC_E, "fcmpd_true")
+
+    a.label("fcmpd_false")
+    a.mov(R_T1, 63)
+    a.br("wb_retire")
+    a.label("fcmpd_true")
+    a.addi(R_T1, 63, 1)
+    a.br("wb_retire")
+
+    a.label("fp_not_cmpd")
+    # FDIV.D: funct7 = 0x0D
+    a.cmpi(R_T0, 0x0D)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.ld_freg(R_T4, R_T5, R_T2)        # a_lo, a_hi
+    a.ld_freg(R_T6, R_T7, R_T3)        # b_lo, b_hi
+    # Sign of result in R_T8
+    a.xor(R_T8, R_T5, R_T7)
+    a.andl(R_T8, R_T8, 0x80000000)
+    # Extract exponents & fractions
+    a.shri(R_A0, R_T5, 20)
+    a.andl(R_A0, R_A0, 0x7FF)          # a_exp
+    a.shri(R_A1, R_T7, 20)
+    a.andl(R_A1, R_A1, 0x7FF)          # b_exp
+    a.andl(R_T5, R_T5, 0x000FFFFF)     # a_frac_hi
+    a.andl(R_T7, R_T7, 0x000FFFFF)     # b_frac_hi
+
+    # Check a NaN/Inf
+    a.cmpl(R_A0, 0x7FF)
+    a.br_cc(CC_NE, "fdiv_chk_b_spec")
+    a.or_(R_TMP, R_T5, R_T4)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "fdiv_ret_nan")
+    # a is Inf: if b is NaN or Inf -> NaN; else signed Inf
+    a.cmpl(R_A1, 0x7FF)
+    a.br_cc(CC_E, "fdiv_ret_nan")
+    a.br("fdiv_ret_inf")
+
+    a.label("fdiv_chk_b_spec")
+    a.cmpl(R_A1, 0x7FF)
+    a.br_cc(CC_NE, "fdiv_chk_zero")
+    a.or_(R_TMP, R_T7, R_T6)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "fdiv_ret_nan")
+    a.br("fdiv_ret_zero")              # finite / Inf -> signed 0
+
+    a.label("fdiv_chk_zero")
+    # Check a == 0, b == 0
+    a.or_(R_TMP, R_A0, R_T5)
+    a.or_(R_TMP, R_TMP, R_T4)
+    a.or_(R_TMP2, R_A1, R_T7)
+    a.or_(R_TMP2, R_TMP2, R_T6)
+    a.cmpi(R_TMP2, 0)
+    a.br_cc(CC_NE, "fdiv_b_nz")
+    # b == 0: if a == 0 -> NaN else Inf
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fdiv_ret_nan")
+    a.br("fdiv_ret_inf")
+    a.label("fdiv_b_nz")
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fdiv_ret_zero")
+
+    # Normalize a (ma = R_T5:R_T4, a_exp = R_A0)
+    a.cmpi(R_A0, 0)
+    a.br_cc(CC_NE, "fdiv_a_norm")
+    a.addi(R_A0, 63, 1)
+    a.label("fdiv_a_sub")
+    a.testl(R_T5, 0x00100000)
+    a.br_cc(CC_NE, "fdiv_a_done")
+    a.shri(R_TMP, R_T4, 31)
+    a.shli(R_T5, R_T5, 1)
+    a.or_(R_T5, R_T5, R_TMP)
+    a.shli(R_T4, R_T4, 1)
+    a.addi(R_A0, R_A0, -1)
+    a.br("fdiv_a_sub")
+    a.label("fdiv_a_norm")
+    a.orl(R_T5, R_T5, 0x00100000)
+    a.label("fdiv_a_done")
+
+    # Normalize b (mb = R_T7:R_T6, b_exp = R_A1)
+    a.cmpi(R_A1, 0)
+    a.br_cc(CC_NE, "fdiv_b_norm")
+    a.addi(R_A1, 63, 1)
+    a.label("fdiv_b_sub")
+    a.testl(R_T7, 0x00100000)
+    a.br_cc(CC_NE, "fdiv_b_done")
+    a.shri(R_TMP, R_T6, 31)
+    a.shli(R_T7, R_T7, 1)
+    a.or_(R_T7, R_T7, R_TMP)
+    a.shli(R_T6, R_T6, 1)
+    a.addi(R_A1, R_A1, -1)
+    a.br("fdiv_b_sub")
+    a.label("fdiv_b_norm")
+    a.orl(R_T7, R_T7, 0x00100000)
+    a.label("fdiv_b_done")
+
+    # r_exp = a_exp - b_exp + 1023 (in R_A2)
+    a.sub(R_A2, R_A0, R_A1)
+    a.addl(R_A2, R_A2, 1023)
+
+    # Ensure ma >= mb (if ma < mb, shift ma <<= 1 and r_exp -= 1)
+    a.cmp(R_T5, R_T7)
+    a.br_cc(CC_A, "fdiv_ready")
+    a.br_cc(CC_B, "fdiv_shl_a")
+    a.cmp(R_T4, R_T6)
+    a.br_cc(CC_AE, "fdiv_ready")
+    a.label("fdiv_shl_a")
+    a.shri(R_TMP, R_T4, 31)
+    a.shli(R_T5, R_T5, 1)
+    a.or_(R_T5, R_T5, R_TMP)
+    a.shli(R_T4, R_T4, 1)
+    a.addi(R_A2, R_A2, -1)
+
+    a.label("fdiv_ready")
+    # 55-bit restoring division: produce 55 quotient bits in (R_M1:R_M0), remainder in (R_T5:R_T4)
+    # Bit 54 = implicit 1, bits 53..2 = frac[51:0], bit 1 = guard, bit 0 = round
+    a.mov(R_M0, 63)
+    a.mov(R_M1, 63)
+    a.addi(R_M2, 63, 55)
+    a.label("fdiv_loop")
+    # q <<= 1
+    a.shri(R_TMP, R_M0, 31)
+    a.shli(R_M1, R_M1, 1)
+    a.or_(R_M1, R_M1, R_TMP)
+    a.shli(R_M0, R_M0, 1)
+    # if rem >= mb: rem -= mb; q |= 1
+    a.cmp(R_T5, R_T7)
+    a.br_cc(CC_B, "fdiv_no_sub")
+    a.br_cc(CC_A, "fdiv_do_sub")
+    a.cmp(R_T4, R_T6)
+    a.br_cc(CC_B, "fdiv_no_sub")
+    a.label("fdiv_do_sub")
+    a.cmp(R_T4, R_T6)                  # borrow?
+    a.sub(R_T4, R_T4, R_T6)
+    a.sub(R_T5, R_T5, R_T7)
+    a.br_cc(CC_AE, "fdiv_noborrow")
+    a.addi(R_T5, R_T5, -1)
+    a.label("fdiv_noborrow")
+    a.ori(R_M0, R_M0, 1)
+    a.label("fdiv_no_sub")
+    # rem <<= 1
+    a.shri(R_TMP, R_T4, 31)
+    a.shli(R_T5, R_T5, 1)
+    a.or_(R_T5, R_T5, R_TMP)
+    a.shli(R_T4, R_T4, 1)
+    a.addi(R_M2, R_M2, -1)
+    a.cmpi(R_M2, 0)
+    a.br_cc(CC_NE, "fdiv_loop")
+
+    # Round-to-nearest-even: guard = bit 1 of R_M0, round = bit 0 of R_M0, sticky = (rem != 0)
+    a.or_(R_M3, R_T5, R_T4)            # sticky != 0
+    a.andi(R_M4, R_M0, 3)              # [guard:round]
+    # Shift q right by 2 -> 53-bit significand in (R_M1:R_M0)
+    a.shli(R_TMP, R_M1, 30)
+    a.shri(R_M0, R_M0, 2)
+    a.or_(R_M0, R_M0, R_TMP)
+    a.shri(R_M1, R_M1, 2)
+    # Round up iff guard==1 && (round==1 || sticky!=0 || (q_lsb==1))
+    a.testi(R_M4, 2)
+    a.br_cc(CC_E, "fdiv_pack")
+    a.testi(R_M4, 1)
+    a.br_cc(CC_NE, "fdiv_round_inc")
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_NE, "fdiv_round_inc")
+    a.testi(R_M0, 1)
+    a.br_cc(CC_E, "fdiv_pack")
+    a.label("fdiv_round_inc")
+    a.addi(R_M0, R_M0, 1)
+    a.cmpi(R_M0, 0)
+    a.br_cc(CC_NE, "fdiv_chk_ovf")
+    a.addi(R_M1, R_M1, 1)
+    a.label("fdiv_chk_ovf")
+    a.testl(R_M1, 0x00200000)
+    a.br_cc(CC_E, "fdiv_pack")
+    a.shli(R_TMP, R_M1, 31)
+    a.shri(R_M0, R_M0, 1)
+    a.or_(R_M0, R_M0, R_TMP)
+    a.shri(R_M1, R_M1, 1)
+    a.addi(R_A2, R_A2, 1)
+
+    a.label("fdiv_pack")
+    # Check overflow / underflow
+    a.cmpl(R_A2, 0x7FF)
+    a.br_cc(CC_GE, "fdiv_ret_inf")
+    a.cmpi(R_A2, 0)
+    a.br_cc(CC_LE, "fdiv_ret_zero")
+    a.andl(R_M1, R_M1, 0x000FFFFF)
+    a.shli(R_TMP, R_A2, 20)
+    a.or_(R_M1, R_M1, R_TMP)
+    a.or_(R_M1, R_M1, R_T8)
+    a.st_freg(R_RD, R_M0, R_M1)
+    a.br("retire")
+
+    a.label("fdiv_ret_nan")
+    a.movl(R_M1, 0x7FF80000)
+    a.st_freg(R_RD, 63, R_M1)
+    a.br("retire")
+
+    a.label("fdiv_ret_inf")
+    a.orl(R_M1, R_T8, 0x7FF00000)
+    a.st_freg(R_RD, 63, R_M1)
+    a.br("retire")
+
+    a.label("fdiv_ret_zero")
+    a.st_freg(R_RD, 63, R_T8)
+    a.br("retire")
+
+
+def _emit_csr(a: RV32Asm) -> None:
+    """CSR execution handler `exec_csr`:
+    Inputs: R_INSN (full 32-bit SYSTEM CSR insn), R_T0 = funct3 (1,2,3,5,6,7), R_RD
+    """
+    a.label("exec_csr")
+    a.shri(R_T1, R_INSN, 20)           # csr addr (0..0xFFF)
+    a.shri(R_T2, R_INSN, 15)
+    a.andi(R_T2, R_T2, 31)             # rs1 / uimm
+    # Privilege check: R_PRIV < ((csr >> 8) & 3) -> illegal
+    a.shri(R_TMP, R_T1, 8)
+    a.andi(R_TMP, R_TMP, 3)
+    a.cmp(R_PRIV, R_TMP)
+    a.br_cc(CC_B, "illegal_insn")
+
+    # Determine write operand R_T3 and is_write flag R_T4
+    a.cmpi(R_T0, 5)
+    a.br_cc(CC_AE, "csr_imm_src")
+    a.ld_xreg(R_T3, R_T2)
+    a.br("csr_chk_wr")
+    a.label("csr_imm_src")
+    a.mov(R_T3, R_T2)
+
+    a.label("csr_chk_wr")
+    # is_write = (f3 in {1,5}) || (rs1/uimm != 0)
+    a.andi(R_TMP, R_T0, 3)             # 1=RW, 2=RS, 3=RC
+    a.cmpi(R_TMP, 1)
+    a.br_cc(CC_E, "csr_will_write")
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_NE, "csr_will_write")
+    a.mov(R_T4, 63)
+    a.br("csr_do_read")
+    a.label("csr_will_write")
+    # Read-only CSR check: (csr >> 10) & 3 == 3 -> illegal
+    a.shri(R_TMP, R_T1, 10)
+    a.cmpi(R_TMP, 3)
+    a.br_cc(CC_E, "illegal_insn")
+    a.addi(R_T4, 63, 1)
+
+    # Read CSR into R_T5
+    a.label("csr_do_read")
+    # Hot CSRs first: sstatus (0x100), time (0xC01), timeh (0xC81), sscratch (0x140), satp (0x180)
+    a.cmpl(R_T1, 0x100)
+    a.br_cc(CC_NE, "csrr_time")
+    a.andl(R_T5, R_SSTATUS, SSTATUS_MASK)
+    a.andl(R_TMP, R_T5, SSTATUS_FS)
+    a.cmpl(R_TMP, SSTATUS_FS)
+    a.br_cc(CC_NE, "csr_read_done")
+    a.orl(R_T5, R_T5, SSTATUS_SD)
+    a.br("csr_read_done")
+
+    a.label("csrr_time")
+    a.cmpl(R_T1, 0xC01)
+    a.br_cc(CC_NE, "csrr_timeh")
+    a.mov(R_T5, R_TIME_LO)
+    a.br("csr_read_done")
+
+    a.label("csrr_timeh")
+    a.cmpl(R_T1, 0xC81)
+    a.br_cc(CC_NE, "csrr_cyc")
+    a.mov(R_T5, R_TIME_HI)
+    a.br("csr_read_done")
+
+    a.label("csrr_cyc")
+    a.cmpl(R_T1, 0xC00)
+    a.br_cc(CC_E, "csrr_ret_tlo")
+    a.cmpl(R_T1, 0xC02)
+    a.br_cc(CC_NE, "csrr_cych")
+    a.label("csrr_ret_tlo")
+    a.mov(R_T5, R_TIME_LO)
+    a.br("csr_read_done")
+
+    a.label("csrr_cych")
+    a.cmpl(R_T1, 0xC80)
+    a.br_cc(CC_E, "csrr_ret_thi")
+    a.cmpl(R_T1, 0xC82)
+    a.br_cc(CC_NE, "csrr_satp")
+    a.label("csrr_ret_thi")
+    a.mov(R_T5, R_TIME_HI)
+    a.br("csr_read_done")
+
+    a.label("csrr_satp")
+    a.cmpl(R_T1, 0x180)
+    a.br_cc(CC_NE, "csrr_tbl")
+    a.mov(R_T5, R_SATP)
+    a.br("csr_read_done")
+
+    a.label("csrr_tbl")
+    for csr_num, off in (
+        (0x140, OFF_SSCRATCH), (0x141, OFF_SEPC), (0x142, OFF_SCAUSE),
+        (0x143, OFF_STVAL), (0x104, OFF_SIE), (0x105, OFF_STVEC),
+        (0x144, OFF_SIP), (0x106, OFF_SCOUNTEREN), (0x10A, OFF_SENVCFG),
+    ):
+        nxt = a.uid("cr")
+        a.cmpl(R_T1, csr_num)
+        a.br_cc(CC_NE, nxt)
+        a.ld_state(R_T5, off)
+        a.br("csr_read_done")
+        a.label(nxt)
+
+    # FP CSRs: fflags (0x001), frm (0x002), fcsr (0x003)
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_NE, "csrr_fflags")
+    a.ld_state(R_T5, OFF_FCSR)
+    a.andl(R_T5, R_T5, 0xFF)
+    a.br("csr_read_done")
+    a.label("csrr_fflags")
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_NE, "csrr_frm")
+    a.ld_state(R_T5, OFF_FCSR)
+    a.andi(R_T5, R_T5, 0x1F)
+    a.br("csr_read_done")
+    a.label("csrr_frm")
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.ld_state(R_T5, OFF_FCSR)
+    a.shri(R_T5, R_T5, 5)
+    a.andi(R_T5, R_T5, 7)
+
+    a.label("csr_read_done")
+    # If not writing, just write old value R_T5 -> R_RD and retire
+    a.cmpi(R_T4, 0)
+    a.br_cc(CC_E, "csr_finish")
+
+    # Compute new value R_T6 from (R_T5=old, R_T3=src, R_T0&3 = 1:RW, 2:RS, 3:RC)
+    a.andi(R_TMP, R_T0, 3)
+    a.cmpi(R_TMP, 1)
+    a.br_cc(CC_NE, "csrw_rs_rc")
+    a.mov(R_T6, R_T3)
+    a.br("csr_do_write")
+    a.label("csrw_rs_rc")
+    a.cmpi(R_TMP, 2)
+    a.br_cc(CC_NE, "csrw_rc")
+    a.or_(R_T6, R_T5, R_T3)
+    a.br("csr_do_write")
+    a.label("csrw_rc")
+    a.andn(R_T6, R_T5, R_T3)
+
+    a.label("csr_do_write")
+    a.cmpl(R_T1, 0x100)
+    a.br_cc(CC_NE, "csrw_satp")
+    a.andl(R_SSTATUS, R_T6, SSTATUS_MASK)
+    a.st_xreg(R_RD, R_T5)
+    a.add(R_PC, R_PC, R_ILEN)
+    a.br("retire_and_check_irq")
+
+    a.label("csrw_satp")
+    a.cmpl(R_T1, 0x180)
+    a.br_cc(CC_NE, "csrw_sip")
+    a.cmp(R_SATP, R_T6)
+    a.br_cc(CC_E, "csr_finish")
+    a.mov(R_SATP, R_T6)
+    a.call("tlb_flush")
+    a.br("csr_finish")
+
+    a.label("csrw_sip")
+    a.cmpl(R_T1, 0x144)
+    a.br_cc(CC_NE, "csrw_tbl")
+    # Only SSIP writable
+    a.ld_state(R_TMP, OFF_SIP)
+    a.andl(R_TMP, R_TMP, (~IRQ_SSIP) & MASK32)
+    a.andi(R_T6, R_T6, IRQ_SSIP)
+    a.or_(R_TMP, R_TMP, R_T6)
+    a.st_state(OFF_SIP, R_TMP)
+    a.st_xreg(R_RD, R_T5)
+    a.add(R_PC, R_PC, R_ILEN)
+    a.br("retire_and_check_irq")
+
+    a.label("csrw_tbl")
+    for csr_num, off, recheck in (
+        (0x140, OFF_SSCRATCH, False), (0x141, OFF_SEPC, False), (0x142, OFF_SCAUSE, False),
+        (0x143, OFF_STVAL, False), (0x104, OFF_SIE, True), (0x105, OFF_STVEC, False),
+        (0x106, OFF_SCOUNTEREN, False), (0x10A, OFF_SENVCFG, False),
+    ):
+        nxt = a.uid("cw")
+        a.cmpl(R_T1, csr_num)
+        a.br_cc(CC_NE, nxt)
+        a.st_state(off, R_T6)
+        if recheck:
+            a.st_xreg(R_RD, R_T5)
+            a.add(R_PC, R_PC, R_ILEN)
+            a.br("retire_and_check_irq")
+        else:
+            a.br("csr_finish")
+        a.label(nxt)
+
+    # FP CSRs write
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_NE, "csrw_fflags")
+    a.andl(R_T6, R_T6, 0xFF)
+    a.st_state(OFF_FCSR, R_T6)
+    a.br("csr_finish")
+    a.label("csrw_fflags")
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_NE, "csrw_frm")
+    a.ld_state(R_TMP, OFF_FCSR)
+    a.andl(R_TMP, R_TMP, 0xE0)
+    a.andi(R_T6, R_T6, 0x1F)
+    a.or_(R_TMP, R_TMP, R_T6)
+    a.st_state(OFF_FCSR, R_TMP)
+    a.br("csr_finish")
+    a.label("csrw_frm")
+    a.ld_state(R_TMP, OFF_FCSR)
+    a.andi(R_TMP, R_TMP, 0x1F)
+    a.andi(R_T6, R_T6, 7)
+    a.shli(R_T6, R_T6, 5)
+    a.or_(R_TMP, R_TMP, R_T6)
+    a.st_state(OFF_FCSR, R_TMP)
+
+    a.label("csr_finish")
+    a.mov(R_T1, R_T5)
+    a.br("wb_retire")
+
+
+def _emit_compressed(a: RV32Asm) -> None:
+    """Full RV32C 16-bit compressed decoder & executor (`exec_compressed`).
+    Inputs: R_INSN = 16-bit halfword, R_ILEN = 2.
+    """
+    a.label("exec_compressed")
+    a.andi(R_T0, R_INSN, 3)            # quad (0, 1, 2)
+    a.shri(R_T1, R_INSN, 13)           # funct3 (0..7)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "c_quad12")
+
+    # --- Quadrant 0 ---
+    # rd' = 8 + ((hw >> 2) & 7), rs1' = 8 + ((hw >> 7) & 7)
+    a.shri(R_RD, R_INSN, 2)
+    a.andi(R_RD, R_RD, 7)
+    a.addi(R_RD, R_RD, 8)
+    a.shri(R_T2, R_INSN, 7)
+    a.andi(R_T2, R_T2, 7)
+    a.addi(R_T2, R_T2, 8)              # rs1' idx
+
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_NE, "c0_not_0")
+    # C.ADDI4SPN: nzuimm = [5:4]@[12:11] | [9:6]@[10:7] | [2]@[6] | [3]@[5]
+    a.shri(R_IMM, R_INSN, 7)
+    a.andl(R_IMM, R_IMM, 0x30)         # bits 5:4
+    a.shri(R_TMP, R_INSN, 1)
+    a.andl(R_TMP, R_TMP, 0x3C0)        # bits 9:6
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shri(R_TMP, R_INSN, 4)
+    a.andi(R_TMP, R_TMP, 4)            # bit 2
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shri(R_TMP, R_INSN, 2)
+    a.andi(R_TMP, R_TMP, 8)            # bit 3
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.cmpi(R_IMM, 0)
+    a.br_cc(CC_E, "illegal_insn")
+    a.ld_xreg_imm(R_RS1, 2)
+    a.add(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+
+    a.label("c0_not_0")
+    # Helper: uimm_w = [5:3]@[12:10] | [2]@[6] | [6]@[5]
+    # Helper: uimm_d = [5:3]@[12:10] | [7:6]@[6:5]
+    a.ld_xreg(R_RS1, R_T2)
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_E, "c0_lw_sw")
+    a.cmpi(R_T1, 6)
+    a.br_cc(CC_E, "c0_lw_sw")
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_E, "c0_lw_sw")
+    a.cmpi(R_T1, 7)
+    a.br_cc(CC_E, "c0_lw_sw")
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_E, "c0_fld_fsd")
+    a.cmpi(R_T1, 5)
+    a.br_cc(CC_NE, "illegal_insn")
+
+    a.label("c0_fld_fsd")
+    a.shri(R_IMM, R_INSN, 7)
+    a.andi(R_IMM, R_IMM, 0x38)         # bits 5:3
+    a.shli(R_TMP, R_INSN, 1)
+    a.andl(R_TMP, R_TMP, 0xC0)         # bits 7:6
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.addi(R_T0, 63, 8)
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_E, "exec_fload")
+    a.mov(R_RS2, R_RD)
+    a.br("exec_fstore")
+
+    a.label("c0_lw_sw")
+    a.shri(R_IMM, R_INSN, 7)
+    a.andi(R_IMM, R_IMM, 0x38)         # bits 5:3
+    a.shri(R_TMP, R_INSN, 4)
+    a.andi(R_TMP, R_TMP, 4)            # bit 2
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 1)
+    a.andl(R_TMP, R_TMP, 0x40)         # bit 6
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_NE, "c0_not_lw")
+    a.add(R_A0, R_RS1, R_IMM)
+    a.addi(R_A1, 63, 4)
+    a.call("mem_load")
+    a.mov(R_T1, R_M1)
+    a.br("wb_retire")
+    a.label("c0_not_lw")
+    a.cmpi(R_T1, 6)
+    a.br_cc(CC_NE, "c0_flw_fsw")
+    a.ld_xreg(R_A2, R_RD)
+    a.add(R_A0, R_RS1, R_IMM)
+    a.addi(R_A1, 63, 4)
+    a.call("mem_store")
+    a.br("retire")
+    a.label("c0_flw_fsw")
+    a.addi(R_T0, 63, 4)
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_E, "exec_fload")
+    a.mov(R_RS2, R_RD)
+    a.br("exec_fstore")
+
+    # --- Quadrant 1 & 2 ---
+    a.label("c_quad12")
+    a.cmpi(R_T0, 1)
+    a.br_cc(CC_NE, "c_quad2")
+
+    # Quadrant 1
+    a.shri(R_RD, R_INSN, 7)
+    a.andi(R_RD, R_RD, 31)
+    # ci_imm = sext(((hw>>12)&1)<<5 | ((hw>>2)&31), 6)
+    a.shri(R_IMM, R_INSN, 2)
+    a.andi(R_IMM, R_IMM, 31)
+    a.shri(R_TMP, R_INSN, 7)
+    a.andi(R_TMP, R_TMP, 32)
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_IMM, R_IMM, 26)
+    a.srai(R_IMM, R_IMM, 26)
+
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_NE, "c1_not_0")
+    # C.ADDI
+    a.ld_xreg(R_RS1, R_RD)
+    a.add(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+
+    a.label("c1_not_0")
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_NE, "c1_not_2")
+    # C.LI
+    a.mov(R_T1, R_IMM)
+    a.br("wb_retire")
+
+    a.label("c1_not_2")
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_NE, "c1_not_3")
+    # C.ADDI16SP (rd==2) or C.LUI
+    a.cmpi(R_RD, 2)
+    a.br_cc(CC_NE, "c1_lui")
+    # nzimm = sext([9]@[12] | [4]@[6] | [6]@[5] | [8:7]@[4:3] | [5]@[2], 10)
+    a.shri(R_IMM, R_INSN, 3)
+    a.andl(R_IMM, R_IMM, 0x200)        # bit 9
+    a.shri(R_TMP, R_INSN, 2)
+    a.andi(R_TMP, R_TMP, 0x10)         # bit 4
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 1)
+    a.andi(R_TMP, R_TMP, 0x40)         # bit 6
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 4)
+    a.andl(R_TMP, R_TMP, 0x180)        # bits 8:7
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 3)
+    a.andi(R_TMP, R_TMP, 0x20)         # bit 5
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.cmpi(R_IMM, 0)
+    a.br_cc(CC_E, "illegal_insn")
+    a.shli(R_IMM, R_IMM, 22)
+    a.srai(R_IMM, R_IMM, 22)
+    a.ld_xreg_imm(R_RS1, 2)
+    a.add(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+
+    a.label("c1_lui")
+    a.cmpi(R_IMM, 0)
+    a.br_cc(CC_E, "illegal_insn")
+    a.shli(R_T1, R_IMM, 12)
+    a.br("wb_retire")
+
+    a.label("c1_not_3")
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_E, "c1_jal_j")
+    a.cmpi(R_T1, 5)
+    a.br_cc(CC_NE, "c1_not_j")
+    a.label("c1_jal_j")
+    # C.JAL (f3=1, rd=1) / C.J (f3=5, rd=0)
+    # cj = [11]@[12] | [4]@[11] | [9:8]@[10:9] | [10]@[8] | [6]@[7] | [7]@[6] | [3:1]@[5:3] | [5]@[2]
+    a.shri(R_IMM, R_INSN, 1)
+    a.andl(R_IMM, R_IMM, 0x800)        # bit 11
+    a.shri(R_TMP, R_INSN, 7)
+    a.andi(R_TMP, R_TMP, 0x10)         # bit 4
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shri(R_TMP, R_INSN, 1)
+    a.andl(R_TMP, R_TMP, 0x300)        # bits 9:8
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 2)
+    a.andl(R_TMP, R_TMP, 0x400)        # bit 10
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shri(R_TMP, R_INSN, 1)
+    a.andi(R_TMP, R_TMP, 0x40)         # bit 6
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 1)
+    a.andl(R_TMP, R_TMP, 0x80)         # bit 7
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shri(R_TMP, R_INSN, 2)
+    a.andi(R_TMP, R_TMP, 0x0E)         # bits 3:1
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 3)
+    a.andi(R_TMP, R_TMP, 0x20)         # bit 5
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_IMM, R_IMM, 20)
+    a.srai(R_IMM, R_IMM, 20)
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_NE, "c1_j_only")
+    a.addi(R_TMP, R_PC, 2)
+    a.st_xreg_imm(1, R_TMP)
+    a.label("c1_j_only")
+    a.add(R_PC, R_PC, R_IMM)
+    a.br("retire_taken")
+
+    a.label("c1_not_j")
+    a.cmpi(R_T1, 4)
+    a.br_cc(CC_NE, "c1_branch")
+    # f3 == 4: C.SRLI, C.SRAI, C.ANDI, C.SUB, C.XOR, C.OR, C.AND
+    a.andi(R_RD, R_RD, 7)
+    a.addi(R_RD, R_RD, 8)              # rd'
+    a.ld_xreg(R_RS1, R_RD)
+    a.shri(R_T2, R_INSN, 10)
+    a.andi(R_T2, R_T2, 3)              # sub
+    a.cmpi(R_T2, 2)
+    a.br_cc(CC_NE, "c1_4_not_andi")
+    a.and_(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+    a.label("c1_4_not_andi")
+    a.testl(R_INSN, 0x1000)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_NE, "c1_4_not_srli")
+    a.shri(R_TMP, R_INSN, 2)
+    a.andi(R_TMP, R_TMP, 31)
+    a.srl(R_T1, R_RS1, R_TMP)
+    a.br("wb_retire")
+    a.label("c1_4_not_srli")
+    a.cmpi(R_T2, 1)
+    a.br_cc(CC_NE, "c1_4_alu")
+    a.shri(R_TMP, R_INSN, 2)
+    a.andi(R_TMP, R_TMP, 31)
+    a.sra(R_T1, R_RS1, R_TMP)
+    a.br("wb_retire")
+    a.label("c1_4_alu")
+    a.shri(R_T3, R_INSN, 2)
+    a.andi(R_T3, R_T3, 7)
+    a.addi(R_T3, R_T3, 8)
+    a.ld_xreg(R_RS2, R_T3)
+    a.shri(R_T4, R_INSN, 5)
+    a.andi(R_T4, R_T4, 3)
+    a.cmpi(R_T4, 0)
+    a.br_cc(CC_NE, "c1_4_xor")
+    a.sub(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+    a.label("c1_4_xor")
+    a.cmpi(R_T4, 1)
+    a.br_cc(CC_NE, "c1_4_or")
+    a.xor(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+    a.label("c1_4_or")
+    a.cmpi(R_T4, 2)
+    a.br_cc(CC_NE, "c1_4_and")
+    a.or_(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+    a.label("c1_4_and")
+    a.and_(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+
+    a.label("c1_branch")
+    # f3 == 6 (C.BEQZ) or 7 (C.BNEZ)
+    a.andi(R_RD, R_RD, 7)
+    a.addi(R_RD, R_RD, 8)
+    a.ld_xreg(R_RS1, R_RD)
+    a.cmpi(R_T1, 6)
+    a.br_cc(CC_NE, "c1_bnez")
+    a.cmpi(R_RS1, 0)
+    a.br_cc(CC_NE, "retire")
+    a.br("c1_br_take")
+    a.label("c1_bnez")
+    a.cmpi(R_RS1, 0)
+    a.br_cc(CC_E, "retire")
+    a.label("c1_br_take")
+    # cb = sext([8]@[12] | [4:3]@[11:10] | [7:6]@[6:5] | [2:1]@[4:3] | [5]@[2], 9)
+    a.shri(R_IMM, R_INSN, 4)
+    a.andl(R_IMM, R_IMM, 0x100)        # bit 8
+    a.shri(R_TMP, R_INSN, 7)
+    a.andi(R_TMP, R_TMP, 0x18)         # bits 4:3
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 1)
+    a.andl(R_TMP, R_TMP, 0xC0)         # bits 7:6
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shri(R_TMP, R_INSN, 2)
+    a.andi(R_TMP, R_TMP, 0x06)         # bits 2:1
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 3)
+    a.andi(R_TMP, R_TMP, 0x20)         # bit 5
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_IMM, R_IMM, 23)
+    a.srai(R_IMM, R_IMM, 23)
+    a.add(R_PC, R_PC, R_IMM)
+    a.br("retire_taken")
+
+    # --- Quadrant 2 ---
+    a.label("c_quad2")
+    a.shri(R_RD, R_INSN, 7)
+    a.andi(R_RD, R_RD, 31)
+    a.shri(R_T2, R_INSN, 2)
+    a.andi(R_T2, R_T2, 31)             # rs2 idx
+
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_NE, "c2_not_0")
+    # C.SLLI
+    a.testl(R_INSN, 0x1000)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.ld_xreg(R_RS1, R_RD)
+    a.sll(R_T1, R_RS1, R_T2)
+    a.br("wb_retire")
+
+    a.label("c2_not_0")
+    a.cmpi(R_T1, 4)
+    a.br_cc(CC_NE, "c2_mem")
+    # f3 == 4: C.JR, C.MV, C.EBREAK, C.JALR, C.ADD
+    a.testl(R_INSN, 0x1000)
+    a.br_cc(CC_NE, "c2_4_hi")
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_NE, "c2_mv")
+    # C.JR rs1
+    a.cmpi(R_RD, 0)
+    a.br_cc(CC_E, "illegal_insn")
+    a.ld_xreg(R_PC, R_RD)
+    a.andl(R_PC, R_PC, 0xFFFFFFFE)
+    a.br("retire_taken")
+    a.label("c2_mv")
+    a.ld_xreg(R_T1, R_T2)
+    a.br("wb_retire")
+
+    a.label("c2_4_hi")
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_NE, "c2_add")
+    a.cmpi(R_RD, 0)
+    a.br_cc(CC_NE, "c2_jalr")
+    # C.EBREAK
+    a.addi(R_T0, 63, CAUSE_BREAKPOINT)
+    a.mov(R_T1, R_PC)
+    a.br("take_trap_entry")
+    a.label("c2_jalr")
+    a.ld_xreg(R_T3, R_RD)
+    a.addi(R_T4, R_PC, 2)
+    a.st_xreg_imm(1, R_T4)
+    a.andl(R_PC, R_T3, 0xFFFFFFFE)
+    a.br("retire_taken")
+    a.label("c2_add")
+    a.ld_xreg(R_RS1, R_RD)
+    a.ld_xreg(R_RS2, R_T2)
+    a.add(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+
+    a.label("c2_mem")
+    a.ld_xreg_imm(R_RS1, 2)            # sp
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_E, "c2_lwsp_flwsp")
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_E, "c2_lwsp_flwsp")
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_E, "c2_fldsp")
+    a.cmpi(R_T1, 6)
+    a.br_cc(CC_E, "c2_swsp_fswsp")
+    a.cmpi(R_T1, 7)
+    a.br_cc(CC_E, "c2_swsp_fswsp")
+    a.cmpi(R_T1, 5)
+    a.br_cc(CC_NE, "illegal_insn")
+
+    # C.FSDSP: uimm = [5:3]@[12:10] | [8:6]@[9:7]
+    a.shri(R_IMM, R_INSN, 7)
+    a.andi(R_IMM, R_IMM, 0x38)
+    a.shri(R_TMP, R_INSN, 1)
+    a.andl(R_TMP, R_TMP, 0x1C0)
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.mov(R_RS2, R_T2)
+    a.addi(R_T0, 63, 8)
+    a.br("exec_fstore")
+
+    a.label("c2_fldsp")
+    # uimm = [5]@[12] | [4:3]@[6:5] | [8:6]@[4:2]
+    a.shri(R_IMM, R_INSN, 7)
+    a.andi(R_IMM, R_IMM, 0x20)
+    a.shri(R_TMP, R_INSN, 2)
+    a.andi(R_TMP, R_TMP, 0x18)
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 4)
+    a.andl(R_TMP, R_TMP, 0x1C0)
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.addi(R_T0, 63, 8)
+    a.br("exec_fload")
+
+    a.label("c2_lwsp_flwsp")
+    # uimm = [5]@[12] | [4:2]@[6:4] | [7:6]@[3:2]
+    a.shri(R_IMM, R_INSN, 7)
+    a.andi(R_IMM, R_IMM, 0x20)
+    a.shri(R_TMP, R_INSN, 2)
+    a.andi(R_TMP, R_TMP, 0x1C)
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_TMP, R_INSN, 4)
+    a.andl(R_TMP, R_TMP, 0xC0)
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_NE, "c2_flwsp")
+    a.cmpi(R_RD, 0)
+    a.br_cc(CC_E, "illegal_insn")
+    a.add(R_A0, R_RS1, R_IMM)
+    a.addi(R_A1, 63, 4)
+    a.call("mem_load")
+    a.mov(R_T1, R_M1)
+    a.br("wb_retire")
+    a.label("c2_flwsp")
+    a.addi(R_T0, 63, 4)
+    a.br("exec_fload")
+
+    a.label("c2_swsp_fswsp")
+    # uimm = [5:2]@[12:9] | [7:6]@[8:7]
+    a.shri(R_IMM, R_INSN, 7)
+    a.andi(R_IMM, R_IMM, 0x3C)
+    a.shri(R_TMP, R_INSN, 1)
+    a.andl(R_TMP, R_TMP, 0xC0)
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.cmpi(R_T1, 6)
+    a.br_cc(CC_NE, "c2_fswsp")
+    a.ld_xreg(R_A2, R_T2)
+    a.add(R_A0, R_RS1, R_IMM)
+    a.addi(R_A1, 63, 4)
+    a.call("mem_store")
+    a.br("retire")
+    a.label("c2_fswsp")
+    a.mov(R_RS2, R_T2)
+    a.addi(R_T0, 63, 4)
+    a.br("exec_fstore")
+
+
+def _emit_main_loop(a: RV32Asm) -> None:
+    """Entry initialization, instruction fetch, 32-bit decode/execute, and retire loop."""
+    # =========================================================================
+    # Stage-2 Entry Point (offset 0):
+    #   r40 = arg0 = RV32 entry PC
+    #   r41 = arg1 = RV32 FDT physical address
+    # =========================================================================
+    a.label("stage2_entry")
+    a.mov(R_PC, 40)                    # RV32 PC = arg0
+    a.mov(R_T8, 41)                    # save FDT pa in R_T8 temporarily
+    a.movl(R_SP, STAGE2_STACK_TOP)
+    a.movl(R_STATE, STAGE2_STATE_BASE)
+    a.movl(R_ITLB, STAGE2_ITLB_BASE)
+    a.movl(R_DTLB_R, STAGE2_DTLB_R_BASE)
+    a.movl(R_DTLB_W, STAGE2_DTLB_W_BASE)
+    a.movl(R_RAM_OFF, RV_RAM_OFF)
+    a.movl(R_RAM_SIZE, RV_RAM_SIZE)
+
+    # Zero RV32 state struct (0x00440000 .. +0x200)
+    a.mov(R_T0, R_STATE)
+    a.addl(R_T1, R_STATE, 0x200)
+    a.label("init_zero_state")
+    a.st32_cms(R_T0, 63, commit=True)
+    a.addi(R_T0, R_T0, 4)
+    a.cmp(R_T0, R_T1)
+    a.br_cc(CC_B, "init_zero_state")
+
+    # Flush all 3 TLBs
+    a.call("tlb_flush")
+
+    # Initialize architectural state: priv=S(1), satp=0, sstatus=FS, a0=0, a1=dtb_pa
+    a.addi(R_PRIV, 63, 1)
+    a.mov(R_SATP, 63)
+    a.movl(R_SSTATUS, SSTATUS_FS)
+    a.mov(R_TIME_LO, 63)
+    a.mov(R_TIME_HI, 63)
+    a.movl(R_STCMP_LO, MASK32)
+    a.movl(R_STCMP_HI, MASK32)
+    a.movl(R_RESV, MASK32)
+    a.addi(R_IRQ_CNT, 63, 64)
+    a.addi(R_TMP, 63, 1)
+    a.st_state(OFF_UART_DLL, R_TMP, commit=True)
+    a.st_xreg_imm(11, R_T8)            # a1 = FDT physical address
+
+    # =========================================================================
+    # Main Fetch-Decode-Execute Loop
+    # =========================================================================
+    a.label("main_loop")
+    # Single commit per retired RV32 instruction keeps s->pending small and avoids commit-snap spam
+    a.addi(R_IRQ_CNT, R_IRQ_CNT, -1, commit=True)
+    a.cmpi(R_IRQ_CNT, 0)
+    a.br_cc(CC_LE, "check_irqs")
+
+    a.label("main_loop_after_irq")
+    # Alignment check: PC & 1 != 0 -> CAUSE_INSN_MISALIGNED
+    a.testi(R_PC, 1)
+    a.br_cc(CC_E, "fetch_aligned")
+    a.addi(R_T0, 63, CAUSE_INSN_MISALIGNED)
+    a.mov(R_T1, R_PC)
+    a.br("take_trap_entry")
+
+    a.label("fetch_aligned")
+    # Fast fetch: check if (PC & 0xFFF) == 0xFFE (possible page-straddling 32-bit insn)
+    a.andl(R_T0, R_PC, 0xFFF)
+    a.cmpl(R_T0, 0xFFE)
+    a.br_cc(CC_E, "fetch_straddle")
+
+    # Non-straddling fetch (99.95% of instructions): translate PC once, load 32 bits!
+    a.cmpi(R_SATP, 0)
+    a.br_cc(CC_L, "fetch_sv32")
+    # Bare mode
+    a.addl(R_TMP, R_PC, (-RV_RAM_BASE) & MASK32)
+    a.cmp(R_TMP, R_RAM_SIZE)
+    a.br_cc(CC_AE, "fetch_access_fault")
+    a.sub(R_T1, R_PC, R_RAM_OFF)
+    a.ld32_phys(R_INSN, R_T1)
+    a.br("fetch_have_word")
+
+    a.label("fetch_sv32")
+    # ITLB tag = (PC & ~0xFFF) | 1 | (PRIV << 1)
+    a.andl(R_M2, R_PC, 0xFFFFF000)
+    a.shli(R_TMP, R_PRIV, 1)
+    a.ori(R_TMP, R_TMP, 1)
+    a.or_(R_M2, R_M2, R_TMP)
+    a.shri(R_TMP, R_PC, 12)
+    a.andl(R_TMP, R_TMP, 0x3FF)
+    a.shladd(R_TMP2, R_TMP, R_ITLB, 3)
+    a.ld32_cms(R_M3, R_TMP2)
+    a.cmp(R_M3, R_M2)
+    a.br_cc(CC_NE, "fetch_itlb_miss")
+    a.addi(R_TMP2, R_TMP2, 4)
+    a.ld32_cms(R_T1, R_TMP2)
+    a.or_(R_T1, R_T1, R_T0)            # R_T0 already == PC & 0xFFF!
+    a.ld32_phys(R_INSN, R_T1)
+    a.br("fetch_have_word")
+
+    a.label("fetch_itlb_miss")
+    a.mov(R_A0, R_PC)
+    a.mov(R_A1, 63)                    # access = INSN
+    a.mov(R_A2, R_M2)
+    a.mov(R_A3, R_ITLB)
+    a.call("sv32_walk")
+    a.cmpi(R_M0, 0)
+    a.br_cc(CC_NE, "fetch_walk_err")
+    a.ld32_phys(R_INSN, R_M1)
+    a.br("fetch_have_word")
+
+    a.label("fetch_walk_err")
+    a.cmpi(R_M0, 2)
+    a.br_cc(CC_NE, "fetch_access_fault")
+    a.mov(R_T0, R_M1)
+    a.mov(R_T1, R_PC)
+    a.br("take_trap_entry")
+
+    a.label("fetch_access_fault")
+    a.addi(R_T0, 63, CAUSE_INSN_ACCESS)
+    a.mov(R_T1, R_PC)
+    a.br("take_trap_entry")
+
+    # Slow straddle fetch ((PC & 0xFFF) == 0xFFE): fetch lo16 at PC, then hi16 at PC+2 if needed
+    a.label("fetch_straddle")
+    a.mov(R_A0, R_PC)
+    a.call("fetch16_va")
+    a.mov(R_INSN, R_M1)
+    a.andi(R_TMP, R_INSN, 3)
+    a.cmpi(R_TMP, 3)
+    a.br_cc(CC_NE, "fetch_is_16")
+    a.addi(R_A0, R_PC, 2)
+    a.call("fetch16_va")
+    a.shli(R_M1, R_M1, 16)
+    a.or_(R_INSN, R_INSN, R_M1)
+    a.addi(R_ILEN, 63, 4)
+    a.br("decode_32")
+
+    # Helper subroutine `fetch16_va` (only used on 0xFFE straddles): R_A0=va -> R_M1=u16
+    a.label("fetch16_va")
+    a.cmpi(R_SATP, 0)
+    a.br_cc(CC_L, "f16_sv32")
+    a.addl(R_TMP, R_A0, (-RV_RAM_BASE) & MASK32)
+    a.cmp(R_TMP, R_RAM_SIZE)
+    a.br_cc(CC_AE, "f16_access")
+    a.sub(R_M1, R_A0, R_RAM_OFF)
+    a.ld16_phys(R_M1, R_M1)
+    a.ret()
+    a.label("f16_sv32")
+    a.mflr(R_LR_SAVE)
+    a.push(R_LR_SAVE)
+    a.andl(R_A2, R_A0, 0xFFFFF000)
+    a.shli(R_TMP, R_PRIV, 1)
+    a.ori(R_TMP, R_TMP, 1)
+    a.or_(R_A2, R_A2, R_TMP)
+    a.mov(R_A1, 63)
+    a.mov(R_A3, R_ITLB)
+    a.call("sv32_walk")
+    a.pop(R_LR_SAVE)
+    a.mtlr(R_LR_SAVE)
+    a.cmpi(R_M0, 0)
+    a.br_cc(CC_NE, "f16_err")
+    a.ld16_phys(R_M1, R_M1)
+    a.ret()
+    a.label("f16_err")
+    a.cmpi(R_M0, 2)
+    a.br_cc(CC_NE, "f16_access")
+    a.mov(R_T0, R_M1)
+    a.mov(R_T1, R_A0)
+    a.br("take_trap_entry")
+    a.label("f16_access")
+    a.addi(R_T0, 63, CAUSE_INSN_ACCESS)
+    a.mov(R_T1, R_A0)
+    a.br("take_trap_entry")
+
+    # Have 32-bit word in R_INSN; check if compressed (low 2 bits != 3)
+    a.label("fetch_have_word")
+    a.andi(R_TMP, R_INSN, 3)
+    a.cmpi(R_TMP, 3)
+    a.br_cc(CC_E, "fetch_is_32")
+    a.andl(R_INSN, R_INSN, 0xFFFF)
+    a.label("fetch_is_16")
+    a.addi(R_ILEN, 63, 2)
+    a.br("exec_compressed")
+
+    a.label("fetch_is_32")
+    a.addi(R_ILEN, 63, 4)
+
+    # =========================================================================
+    # 32-bit Instruction Decode & Dispatch
+    # =========================================================================
+    a.label("decode_32")
+    a.andi(R_T0, R_INSN, 127)          # opcode (bits 6:0)
+    a.shri(R_RD, R_INSN, 7)
+    a.andi(R_RD, R_RD, 31)
+
+    # Hot opcodes first: OP-IMM (0x13), LOAD (0x03), STORE (0x23), BRANCH (0x63), OP (0x33)
+    a.cmpi(R_T0, 0x13)
+    a.br_cc(CC_E, "op_imm")
+    a.cmpi(R_T0, 0x03)
+    a.br_cc(CC_E, "op_load")
+    a.cmpi(R_T0, 0x23)
+    a.br_cc(CC_E, "op_store")
+    a.cmpi(R_T0, 0x63)
+    a.br_cc(CC_E, "op_branch")
+    a.cmpi(R_T0, 0x33)
+    a.br_cc(CC_E, "op_reg")
+    a.cmpi(R_T0, 0x37)
+    a.br_cc(CC_E, "op_lui")
+    a.cmpi(R_T0, 0x17)
+    a.br_cc(CC_E, "op_auipc")
+    a.cmpi(R_T0, 0x6F)
+    a.br_cc(CC_E, "op_jal")
+    a.cmpi(R_T0, 0x67)
+    a.br_cc(CC_E, "op_jalr")
+    a.cmpi(R_T0, 0x73)
+    a.br_cc(CC_E, "op_system")
+    a.cmpi(R_T0, 0x2F)
+    a.br_cc(CC_E, "op_amo")
+    a.cmpi(R_T0, 0x0F)
+    a.br_cc(CC_E, "op_fence")
+    a.cmpi(R_T0, 0x07)
+    a.br_cc(CC_E, "op_fload32")
+    a.cmpi(R_T0, 0x27)
+    a.br_cc(CC_E, "op_fstore32")
+    a.cmpi(R_T0, 0x53)
+    a.br_cc(CC_E, "exec_op_fp")
+    a.br("illegal_insn")
+
+    # --- LUI (0x37) & AUIPC (0x17) ---
+    a.label("op_lui")
+    a.andl(R_T1, R_INSN, 0xFFFFF000)
+    a.br("wb_retire")
+
+    a.label("op_auipc")
+    a.andl(R_T1, R_INSN, 0xFFFFF000)
+    a.add(R_T1, R_T1, R_PC)
+    a.br("wb_retire")
+
+    # --- JAL (0x6F) ---
+    a.label("op_jal")
+    # offset = sext([20]@[31] | [19:12]@[19:12] | [11]@[20] | [10:1]@[30:21], 21)
+    a.shri(R_IMM, R_INSN, 11)
+    a.andl(R_IMM, R_IMM, 0x00100000)   # bit 20
+    a.andl(R_TMP, R_INSN, 0x000FF000)  # bits 19:12
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shri(R_TMP, R_INSN, 9)
+    a.andl(R_TMP, R_TMP, 0x00000800)   # bit 11
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shri(R_TMP, R_INSN, 20)
+    a.andl(R_TMP, R_TMP, 0x000007FE)   # bits 10:1
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_IMM, R_IMM, 11)
+    a.srai(R_IMM, R_IMM, 11)
+    a.addi(R_T1, R_PC, 4)
+    a.st_xreg(R_RD, R_T1)
+    a.add(R_PC, R_PC, R_IMM)
+    a.br("retire_taken")
+
+    # --- JALR (0x67) ---
+    a.label("op_jalr")
+    a.shri(R_T0, R_INSN, 15)
+    a.andi(R_T0, R_T0, 31)
+    a.ld_xreg(R_RS1, R_T0)
+    a.srai(R_IMM, R_INSN, 20)
+    a.add(R_T2, R_RS1, R_IMM)
+    a.andl(R_T2, R_T2, 0xFFFFFFFE)
+    a.addi(R_T1, R_PC, 4)
+    a.st_xreg(R_RD, R_T1)
+    a.mov(R_PC, R_T2)
+    a.br("retire_taken")
+
+    # --- BRANCH (0x63) ---
+    a.label("op_branch")
+    a.shri(R_T0, R_INSN, 12)
+    a.andi(R_T0, R_T0, 7)              # funct3
+    a.shri(R_T1, R_INSN, 15)
+    a.andi(R_T1, R_T1, 31)
+    a.ld_xreg(R_RS1, R_T1)
+    a.shri(R_T2, R_INSN, 20)
+    a.andi(R_T2, R_T2, 31)
+    a.ld_xreg(R_RS2, R_T2)
+
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "br_not_eq")
+    a.cmp(R_RS1, R_RS2)
+    a.br_cc(CC_E, "br_take")
+    a.br("retire")
+    a.label("br_not_eq")
+    a.cmpi(R_T0, 1)
+    a.br_cc(CC_NE, "br_not_ne")
+    a.cmp(R_RS1, R_RS2)
+    a.br_cc(CC_NE, "br_take")
+    a.br("retire")
+    a.label("br_not_ne")
+    a.cmpi(R_T0, 4)
+    a.br_cc(CC_NE, "br_not_lt")
+    a.cmp(R_RS1, R_RS2)
+    a.br_cc(CC_L, "br_take")
+    a.br("retire")
+    a.label("br_not_lt")
+    a.cmpi(R_T0, 5)
+    a.br_cc(CC_NE, "br_not_ge")
+    a.cmp(R_RS1, R_RS2)
+    a.br_cc(CC_GE, "br_take")
+    a.br("retire")
+    a.label("br_not_ge")
+    a.cmpi(R_T0, 6)
+    a.br_cc(CC_NE, "br_not_ltu")
+    a.cmp(R_RS1, R_RS2)
+    a.br_cc(CC_B, "br_take")
+    a.br("retire")
+    a.label("br_not_ltu")
+    a.cmpi(R_T0, 7)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.cmp(R_RS1, R_RS2)
+    a.br_cc(CC_AE, "br_take")
+    a.br("retire")
+
+    a.label("br_take")
+    # offset = sext([12]@[31] | [11]@[7] | [10:5]@[30:25] | [4:1]@[11:8], 13)
+    a.shri(R_IMM, R_INSN, 19)
+    a.andl(R_IMM, R_IMM, 0x1000)       # bit 12
+    a.shli(R_TMP, R_INSN, 4)
+    a.andl(R_TMP, R_TMP, 0x0800)       # bit 11
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shri(R_TMP, R_INSN, 20)
+    a.andl(R_TMP, R_TMP, 0x07E0)       # bits 10:5
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shri(R_TMP, R_INSN, 7)
+    a.andi(R_TMP, R_TMP, 0x001E)       # bits 4:1
+    a.or_(R_IMM, R_IMM, R_TMP)
+    a.shli(R_IMM, R_IMM, 19)
+    a.srai(R_IMM, R_IMM, 19)
+    a.add(R_PC, R_PC, R_IMM)
+    a.br("retire_taken")
+
+    # --- LOAD (0x03) ---
+    a.label("op_load")
+    a.shri(R_T0, R_INSN, 12)
+    a.andi(R_T0, R_T0, 7)              # funct3: 0=lb, 1=lh, 2=lw, 4=lbu, 5=lhu
+    a.shri(R_T1, R_INSN, 15)
+    a.andi(R_T1, R_T1, 31)
+    a.ld_xreg(R_RS1, R_T1)
+    a.srai(R_IMM, R_INSN, 20)
+    a.add(R_A0, R_RS1, R_IMM)
+    a.cmpi(R_T0, 2)
+    a.br_cc(CC_NE, "ld_not_w")
+    a.addi(R_A1, 63, 4)
+    a.call("mem_load")
+    a.mov(R_T1, R_M1)
+    a.br("wb_retire")
+    a.label("ld_not_w")
+    a.cmpi(R_T0, 4)
+    a.br_cc(CC_NE, "ld_not_bu")
+    a.addi(R_A1, 63, 1)
+    a.call("mem_load")
+    a.mov(R_T1, R_M1)
+    a.br("wb_retire")
+    a.label("ld_not_bu")
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "ld_not_b")
+    a.addi(R_A1, 63, 1)
+    a.call("mem_load")
+    a.shli(R_T1, R_M1, 24)
+    a.srai(R_T1, R_T1, 24)
+    a.br("wb_retire")
+    a.label("ld_not_b")
+    a.cmpi(R_T0, 5)
+    a.br_cc(CC_NE, "ld_not_hu")
+    a.addi(R_A1, 63, 2)
+    a.call("mem_load")
+    a.mov(R_T1, R_M1)
+    a.br("wb_retire")
+    a.label("ld_not_hu")
+    a.cmpi(R_T0, 1)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.addi(R_A1, 63, 2)
+    a.call("mem_load")
+    a.shli(R_T1, R_M1, 16)
+    a.srai(R_T1, R_T1, 16)
+    a.br("wb_retire")
+
+    # --- STORE (0x23) ---
+    a.label("op_store")
+    a.shri(R_T0, R_INSN, 12)
+    a.andi(R_T0, R_T0, 7)              # funct3: 0=sb, 1=sh, 2=sw
+    a.shri(R_T1, R_INSN, 15)
+    a.andi(R_T1, R_T1, 31)
+    a.ld_xreg(R_RS1, R_T1)
+    a.shri(R_T2, R_INSN, 20)
+    a.andi(R_T2, R_T2, 31)
+    a.ld_xreg(R_A2, R_T2)
+    # S-imm = sext(((insn >> 25) << 5) | ((insn >> 7) & 31), 12)
+    a.srai(R_IMM, R_INSN, 25)
+    a.shli(R_IMM, R_IMM, 5)
+    a.or_(R_IMM, R_IMM, R_RD)
+    a.add(R_A0, R_RS1, R_IMM)
+    a.cmpi(R_T0, 2)
+    a.br_cc(CC_NE, "st_not_w")
+    a.addi(R_A1, 63, 4)
+    a.call("mem_store")
+    a.br("retire")
+    a.label("st_not_w")
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "st_not_b")
+    a.addi(R_A1, 63, 1)
+    a.call("mem_store")
+    a.br("retire")
+    a.label("st_not_b")
+    a.cmpi(R_T0, 1)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.addi(R_A1, 63, 2)
+    a.call("mem_store")
+    a.br("retire")
+
+    # --- OP-IMM (0x13) ---
+    a.label("op_imm")
+    a.shri(R_T0, R_INSN, 12)
+    a.andi(R_T0, R_T0, 7)
+    a.shri(R_T1, R_INSN, 15)
+    a.andi(R_T1, R_T1, 31)
+    a.ld_xreg(R_RS1, R_T1)
+    a.srai(R_IMM, R_INSN, 20)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "oi_not_add")
+    a.add(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+    a.label("oi_not_add")
+    a.cmpi(R_T0, 7)
+    a.br_cc(CC_NE, "oi_not_and")
+    a.and_(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+    a.label("oi_not_and")
+    a.cmpi(R_T0, 6)
+    a.br_cc(CC_NE, "oi_not_or")
+    a.or_(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+    a.label("oi_not_or")
+    a.cmpi(R_T0, 4)
+    a.br_cc(CC_NE, "oi_not_xor")
+    a.xor(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+    a.label("oi_not_xor")
+    a.cmpi(R_T0, 1)
+    a.br_cc(CC_NE, "oi_not_sll")
+    a.shri(R_TMP, R_INSN, 25)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.sll(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+    a.label("oi_not_sll")
+    a.cmpi(R_T0, 5)
+    a.br_cc(CC_NE, "oi_not_sr")
+    a.shri(R_TMP, R_INSN, 25)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "oi_sra")
+    a.srl(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+    a.label("oi_sra")
+    a.cmpi(R_TMP, 32)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.sra(R_T1, R_RS1, R_IMM)
+    a.br("wb_retire")
+    a.label("oi_not_sr")
+    a.cmpi(R_T0, 2)
+    a.br_cc(CC_NE, "oi_sltiu")
+    a.mov(R_T1, 63)
+    a.cmp(R_RS1, R_IMM)
+    a.br_cc(CC_GE, "wb_retire")
+    a.addi(R_T1, 63, 1)
+    a.br("wb_retire")
+    a.label("oi_sltiu")
+    a.mov(R_T1, 63)
+    a.cmp(R_RS1, R_IMM)
+    a.br_cc(CC_AE, "wb_retire")
+    a.addi(R_T1, 63, 1)
+    a.br("wb_retire")
+
+    # --- OP (0x33): RV32I + RV32M ---
+    a.label("op_reg")
+    a.shri(R_T0, R_INSN, 12)
+    a.andi(R_T0, R_T0, 7)              # funct3
+    a.shri(R_T1, R_INSN, 15)
+    a.andi(R_T1, R_T1, 31)
+    a.ld_xreg(R_RS1, R_T1)
+    a.shri(R_T2, R_INSN, 20)
+    a.andi(R_T2, R_T2, 31)
+    a.ld_xreg(R_RS2, R_T2)
+    a.shri(R_T3, R_INSN, 25)           # funct7
+    a.cmpi(R_T3, 1)
+    a.br_cc(CC_E, "exec_muldiv")
+    a.cmpi(R_T3, 0)
+    a.br_cc(CC_NE, "or_f7_32")
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "or_not_add")
+    a.add(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+    a.label("or_not_add")
+    a.cmpi(R_T0, 7)
+    a.br_cc(CC_NE, "or_not_and")
+    a.and_(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+    a.label("or_not_and")
+    a.cmpi(R_T0, 6)
+    a.br_cc(CC_NE, "or_not_or")
+    a.or_(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+    a.label("or_not_or")
+    a.cmpi(R_T0, 4)
+    a.br_cc(CC_NE, "or_not_xor")
+    a.xor(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+    a.label("or_not_xor")
+    a.cmpi(R_T0, 1)
+    a.br_cc(CC_NE, "or_not_sll")
+    a.sll(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+    a.label("or_not_sll")
+    a.cmpi(R_T0, 5)
+    a.br_cc(CC_NE, "or_not_srl")
+    a.srl(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+    a.label("or_not_srl")
+    a.cmpi(R_T0, 2)
+    a.br_cc(CC_NE, "or_sltu")
+    a.mov(R_T1, 63)
+    a.cmp(R_RS1, R_RS2)
+    a.br_cc(CC_GE, "wb_retire")
+    a.addi(R_T1, 63, 1)
+    a.br("wb_retire")
+    a.label("or_sltu")
+    a.mov(R_T1, 63)
+    a.cmp(R_RS1, R_RS2)
+    a.br_cc(CC_AE, "wb_retire")
+    a.addi(R_T1, 63, 1)
+    a.br("wb_retire")
+
+    a.label("or_f7_32")
+    a.cmpi(R_T3, 32)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "or_sra")
+    a.sub(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+    a.label("or_sra")
+    a.cmpi(R_T0, 5)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.sra(R_T1, R_RS1, R_RS2)
+    a.br("wb_retire")
+
+    # --- AMO / LR.W / SC.W (0x2F) ---
+    a.label("op_amo")
+    a.shri(R_T0, R_INSN, 12)
+    a.andi(R_T0, R_T0, 7)
+    a.cmpi(R_T0, 2)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.shri(R_T1, R_INSN, 15)
+    a.andi(R_T1, R_T1, 31)
+    a.ld_xreg(R_RS1, R_T1)             # addr
+    a.shri(R_T2, R_INSN, 20)
+    a.andi(R_T2, R_T2, 31)
+    a.ld_xreg(R_RS2, R_T2)             # src
+    a.shri(R_T3, R_INSN, 27)           # funct5
+
+    # LR.W (0x02)
+    a.cmpi(R_T3, 0x02)
+    a.br_cc(CC_NE, "amo_not_lr")
+    a.mov(R_A0, R_RS1)
+    a.addi(R_A1, 63, 4)
+    a.call("mem_load")
+    a.mov(R_RESV, R_RS1)
+    a.mov(R_T1, R_M1)
+    a.br("wb_retire")
+
+    a.label("amo_not_lr")
+    # SC.W (0x03)
+    a.cmpi(R_T3, 0x03)
+    a.br_cc(CC_NE, "amo_rmw")
+    a.cmp(R_RESV, R_RS1)
+    a.movl(R_RESV, MASK32)
+    a.br_cc(CC_NE, "amo_sc_fail")
+    a.mov(R_A0, R_RS1)
+    a.addi(R_A1, 63, 4)
+    a.mov(R_A2, R_RS2)
+    a.call("mem_store")
+    a.mov(R_T1, 63)                    # 0 = success
+    a.br("wb_retire")
+    a.label("amo_sc_fail")
+    a.addi(R_T1, 63, 1)                # 1 = fail
+    a.br("wb_retire")
+
+    a.label("amo_rmw")
+    # Load old word, compute new word, store new word, return old word in R_RD
+    a.mov(R_A0, R_RS1)
+    a.addi(R_A1, 63, 4)
+    a.call("mem_load")
+    a.mov(R_T4, R_M1)                  # old
+    a.cmpi(R_T3, 0x00)                 # amoadd.w
+    a.br_cc(CC_NE, "amo_swap")
+    a.add(R_A2, R_T4, R_RS2)
+    a.br("amo_store")
+    a.label("amo_swap")
+    a.cmpi(R_T3, 0x01)                 # amoswap.w
+    a.br_cc(CC_NE, "amo_xor")
+    a.mov(R_A2, R_RS2)
+    a.br("amo_store")
+    a.label("amo_xor")
+    a.cmpi(R_T3, 0x04)                 # amoxor.w
+    a.br_cc(CC_NE, "amo_and")
+    a.xor(R_A2, R_T4, R_RS2)
+    a.br("amo_store")
+    a.label("amo_and")
+    a.cmpi(R_T3, 0x0C)                 # amoand.w
+    a.br_cc(CC_NE, "amo_or")
+    a.and_(R_A2, R_T4, R_RS2)
+    a.br("amo_store")
+    a.label("amo_or")
+    a.cmpi(R_T3, 0x08)                 # amoor.w
+    a.br_cc(CC_NE, "amo_minmax")
+    a.or_(R_A2, R_T4, R_RS2)
+    a.br("amo_store")
+    a.label("amo_minmax")
+    a.mov(R_A2, R_T4)
+    a.cmpi(R_T3, 0x10)                 # amomin.w
+    a.br_cc(CC_NE, "amo_max")
+    a.cmp(R_RS2, R_T4)
+    a.br_cc(CC_GE, "amo_store")
+    a.mov(R_A2, R_RS2)
+    a.br("amo_store")
+    a.label("amo_max")
+    a.cmpi(R_T3, 0x14)                 # amomax.w
+    a.br_cc(CC_NE, "amo_minu")
+    a.cmp(R_RS2, R_T4)
+    a.br_cc(CC_LE, "amo_store")
+    a.mov(R_A2, R_RS2)
+    a.br("amo_store")
+    a.label("amo_minu")
+    a.cmpi(R_T3, 0x18)                 # amominu.w
+    a.br_cc(CC_NE, "amo_maxu")
+    a.cmp(R_RS2, R_T4)
+    a.br_cc(CC_AE, "amo_store")
+    a.mov(R_A2, R_RS2)
+    a.br("amo_store")
+    a.label("amo_maxu")
+    a.cmpi(R_T3, 0x1C)                 # amomaxu.w
+    a.br_cc(CC_NE, "illegal_insn")
+    a.cmp(R_RS2, R_T4)
+    a.br_cc(CC_BE, "amo_store")
+    a.mov(R_A2, R_RS2)
+    a.label("amo_store")
+    a.mov(R_A0, R_RS1)
+    a.addi(R_A1, 63, 4)
+    a.call("mem_store")
+    a.mov(R_T1, R_T4)
+    a.br("wb_retire")
+
+    # --- FENCE / FENCE.I (0x0F) ---
+    a.label("op_fence")
+    a.br("retire")
+
+    # --- FLOAD32 (0x07) & FSTORE32 (0x27) ---
+    a.label("op_fload32")
+    a.shri(R_T0, R_INSN, 12)
+    a.andi(R_T0, R_T0, 7)
+    a.shri(R_T1, R_INSN, 15)
+    a.andi(R_T1, R_T1, 31)
+    a.ld_xreg(R_RS1, R_T1)
+    a.srai(R_IMM, R_INSN, 20)
+    a.cmpi(R_T0, 3)
+    a.br_cc(CC_NE, "fl32_w")
+    a.addi(R_T0, 63, 8)
+    a.br("exec_fload")
+    a.label("fl32_w")
+    a.cmpi(R_T0, 2)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.addi(R_T0, 63, 4)
+    a.br("exec_fload")
+
+    a.label("op_fstore32")
+    a.shri(R_T0, R_INSN, 12)
+    a.andi(R_T0, R_T0, 7)
+    a.shri(R_T1, R_INSN, 15)
+    a.andi(R_T1, R_T1, 31)
+    a.ld_xreg(R_RS1, R_T1)
+    a.shri(R_RS2, R_INSN, 20)
+    a.andi(R_RS2, R_RS2, 31)
+    a.srai(R_IMM, R_INSN, 25)
+    a.shli(R_IMM, R_IMM, 5)
+    a.or_(R_IMM, R_IMM, R_RD)
+    a.cmpi(R_T0, 3)
+    a.br_cc(CC_NE, "fs32_w")
+    a.addi(R_T0, 63, 8)
+    a.br("exec_fstore")
+    a.label("fs32_w")
+    a.cmpi(R_T0, 2)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.addi(R_T0, 63, 4)
+    a.br("exec_fstore")
+
+    # --- SYSTEM (0x73) ---
+    a.label("op_system")
+    a.shri(R_T0, R_INSN, 12)
+    a.andi(R_T0, R_T0, 7)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "exec_csr")
+
+    # ECALL (0x00000073)
+    a.cmpi(R_INSN, 0x73)
+    a.br_cc(CC_NE, "sys_not_ecall")
+    a.cmpi(R_PRIV, 1)
+    a.br_cc(CC_E, "handle_sbi")
+    a.addi(R_T0, 63, CAUSE_ECALL_U)
+    a.mov(R_T1, 63)
+    a.br("take_trap_entry")
+
+    a.label("sys_not_ecall")
+    # EBREAK (0x00100073)
+    a.cmpl(R_INSN, 0x00100073)
+    a.br_cc(CC_NE, "sys_not_ebreak")
+    a.addi(R_T0, 63, CAUSE_BREAKPOINT)
+    a.mov(R_T1, R_PC)
+    a.br("take_trap_entry")
+
+    a.label("sys_not_ebreak")
+    # SRET (0x10200073)
+    a.cmpl(R_INSN, 0x10200073)
+    a.br_cc(CC_NE, "sys_not_sret")
+    a.cmpi(R_PRIV, 0)
+    a.br_cc(CC_E, "illegal_insn")
+    a.shri(R_PRIV, R_SSTATUS, 8)
+    a.andi(R_PRIV, R_PRIV, 1)          # PRIV = SPP
+    a.andl(R_T1, R_SSTATUS, SSTATUS_SPIE)
+    a.andl(R_SSTATUS, R_SSTATUS, (~(SSTATUS_SIE | SSTATUS_SPIE | SSTATUS_SPP)) & MASK32)
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_E, "sret_nospie")
+    a.ori(R_SSTATUS, R_SSTATUS, SSTATUS_SIE)
+    a.label("sret_nospie")
+    a.ori(R_SSTATUS, R_SSTATUS, SSTATUS_SPIE)
+    a.movl(R_RESV, MASK32)
+    a.ld_state(R_PC, OFF_SEPC)
+    a.br("retire_and_check_irq")
+
+    a.label("sys_not_sret")
+    # WFI (0x10500073)
+    a.cmpl(R_INSN, 0x10500073)
+    a.br_cc(CC_NE, "sys_not_wfi")
+    # Fast-forward time to stimecmp if armed (< 0xFFFFFFFF_FFFFFFFF) and time < stimecmp
+    a.cmpl(R_STCMP_HI, MASK32)
+    a.br_cc(CC_NE, "wfi_armed")
+    a.cmpl(R_STCMP_LO, MASK32)
+    a.br_cc(CC_E, "wfi_done")
+    a.label("wfi_armed")
+    a.cmp(R_TIME_HI, R_STCMP_HI)
+    a.br_cc(CC_A, "wfi_done")
+    a.br_cc(CC_B, "wfi_ff")
+    a.cmp(R_TIME_LO, R_STCMP_LO)
+    a.br_cc(CC_AE, "wfi_done")
+    a.label("wfi_ff")
+    a.mov(R_TIME_LO, R_STCMP_LO)
+    a.mov(R_TIME_HI, R_STCMP_HI)
+    a.label("wfi_done")
+    a.addi(R_PC, R_PC, 4)
+    a.br("retire_and_check_irq")
+
+    a.label("sys_not_wfi")
+    # SFENCE.VMA (funct7 = 0x09, rd = 0)
+    a.shri(R_T1, R_INSN, 25)
+    a.cmpi(R_T1, 0x09)
+    a.br_cc(CC_NE, "illegal_insn")
+    a.cmpi(R_PRIV, 0)
+    a.br_cc(CC_E, "illegal_insn")
+    a.call("tlb_flush")
+    a.br("retire")
+
+    # --- Illegal instruction trap ---
+    a.label("illegal_insn")
+    a.addi(R_T0, 63, CAUSE_ILLEGAL_INSN)
+    a.mov(R_T1, R_INSN)
+    a.br("take_trap_entry")
+
+    # =========================================================================
+    # Writeback & Retire
+    # =========================================================================
+    a.label("wb_retire")
+    a.st_xreg(R_RD, R_T1)
+
+    a.label("retire")
+    a.add(R_PC, R_PC, R_ILEN)
+
+    a.label("retire_taken")
+    a.addi(R_TIME_LO, R_TIME_LO, 1)
+    a.cmpi(R_TIME_LO, 0)
+    a.br_cc(CC_NE, "main_loop")
+    a.addi(R_TIME_HI, R_TIME_HI, 1)
+    a.br("main_loop")
+
+    a.label("retire_and_check_irq")
+    a.addi(R_TIME_LO, R_TIME_LO, 1)
+    a.cmpi(R_TIME_LO, 0)
+    a.br_cc(CC_NE, "check_irqs")
+    a.addi(R_TIME_HI, R_TIME_HI, 1)
+    a.br("check_irqs")
+
+
+def build_rv32_stage2(dest_addr: int = STAGE2_CODE_BASE) -> tuple[bytes, dict[str, int]]:
+    """Assemble the complete native TM5 VLIW Stage-2 RV32GC + Sv32 CMS frontend."""
+    a = RV32Asm()
+    _emit_main_loop(a)
+    _emit_compressed(a)
+    _emit_tlb_flush(a)
+    _emit_sv32_walk(a)
+    _emit_mmio(a)
+    _emit_mem_accessors(a)
+    _emit_traps_irqs_sbi(a)
+    _emit_muldiv(a)
+    _emit_fp(a)
+    _emit_csr(a)
+    code, labels = a.finalize(dest_addr)
+    return code, labels
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dest", type=lambda s: int(s, 0), default=STAGE2_CODE_BASE)
+    parser.add_argument("--out", type=Path, help="Optional path to write raw Stage-2 TM5 VLIW binary")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    code, labels = build_rv32_stage2(args.dest)
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_bytes(code)
+    info = {
+        "dest_addr": f"0x{args.dest:08x}",
+        "bytes": len(code),
+        "bundles": len(code) // 8,
+        "sha256": hashlib.sha256(code).hexdigest(),
+        "entry": f"0x{labels['stage2_entry']:08x}",
+        "labels": len(labels),
+    }
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(
+            f"Stage-2 RV32 CMS: {info['bytes']} B ({info['bundles']} bundles) "
+            f"at {info['dest_addr']} sha256={info['sha256']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

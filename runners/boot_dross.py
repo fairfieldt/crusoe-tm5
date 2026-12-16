@@ -425,6 +425,7 @@ def main():
     p.add_argument("--timeout", type=int, default=60)
     p.add_argument("--save-mbr", type=Path)
     p.add_argument("--load-mbr", type=Path)
+    p.add_argument("--cold-reset", action="store_true")
     p.add_argument("--bundle-limit", type=int, default=0)
     args = p.parse_args()
 
@@ -480,6 +481,8 @@ def main():
             bios = td / "sony.rom"
             bios.write_bytes(image(ev))
             mopt = f"vaio-c1msx,send-f1=on,trace=off,strict=off,bundle-limit={args.bundle_limit}"
+            if args.cold_reset:
+                mopt += ",cold-reset=on"
             if args.save_mbr:
                 mopt += f",save-mbr={args.save_mbr.resolve()}"
             if args.load_mbr:

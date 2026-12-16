@@ -121,12 +121,14 @@ def run(qemu, scratch, evidence):
     execute = Program.execute
     launches = 0
 
-    def differential(program, registers, histogram, trace, *, data=None):
+    def differential(program, registers, histogram, trace, *, data=None, budget=None):
         nonlocal launches
         launches += 1
+        program.finalize(0)
         check(f"rv32-{launches:02d}", bytes(program.code), regs=registers,
-              ram=(0, bytes(data) if data is not None else b""))
-        return execute(program, registers, histogram, trace, data=data)
+              ram=(0, bytes(data) if data is not None else b""),
+              budget=budget or 4096)
+        return execute(program, registers, histogram, trace, data=data, budget=budget)
 
     with patch.object(Program, "execute", differential):
         result = run_guest(state, Native(), budget=20)

@@ -432,7 +432,14 @@ def main() -> None:
             with qout.open("wb") as fout, qerr.open("wb") as ferr:
                 with subprocess.Popen(cmd, cwd=td, stdout=fout, stderr=ferr) as proc:
                     try:
+                        con_seen = 0
                         while proc.poll() is None:
+                            if con.exists():
+                                cdata = con.read_bytes()
+                                if len(cdata) > con_seen:
+                                    cnew = cdata[con_seen:].decode("ascii", "replace")
+                                    con_seen = len(cdata)
+                                    print(f"[{time.monotonic()-t0:6.1f}s] debugcon+{cnew!r}", flush=True)
                             if serial.exists():
                                 sdata = serial.read_bytes()
                                 if len(sdata) > seen_len:

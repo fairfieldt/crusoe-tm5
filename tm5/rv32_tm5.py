@@ -14,10 +14,12 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 import struct
+import subprocess
 
 from rv32_frontend import (
-    BRANCH, CSR_OPS, MASK, MASK64, MULDIV, NAN_BOX, STORE, WIDTH,
+    BRANCH, CSR_OPS, MASK, MASK64, MULDIV, NAN_BOX, PRIV_S, STORE, WIDTH,
     Exit, Op, Reference, State, Trap, complete, fetch_decode, decode, step, _ext_set,
 )
 from tm5 import CODE, RAM, ROM, CPU, Memory, NOP, Stop
@@ -441,11 +443,17 @@ class Native:
 #   r32..r47: scratch temporaries inside a compiled basic block
 #   r48     : next guest PC at block exit
 #   r49     : count of guest instructions retired in the block
-#   r50     : guest RAM base offset (for flat RAM translation)
+#   r50     : guest linear memory window base VA (ram_base in bare mode, or Sv32 kernel VA base)
+#   r51     : guest linear memory window size in bytes
+#   r52     : RAM file offset corresponding to window base VA
 BLK_TMP = (32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47)
 BLK_NEXT_PC = 48
 BLK_RETIRED = 49
-BLK_RAM_BASE = 50
+BLK_WIN_VA = 50
+BLK_WIN_SIZE = 51
+BLK_WIN_RAM_OFF = 52
+BLK_RAM_BASE = BLK_WIN_VA  # backwards-compatible alias
+_BLK_INIT_MASK = ((1 << 32) - 2) | (1 << BLK_WIN_VA) | (1 << BLK_WIN_SIZE) | (1 << BLK_WIN_RAM_OFF)
 
 
 def _greg(r: int) -> int:
@@ -463,13 +471,53 @@ class CompiledBlock:
     code: bytes
     program: Program
     has_memory: bool
+    win_va: int = 0
+    win_size: int = 0
+    win_ram_off: int = 0
+    qemu_id: int = 0
+    qemu_epoch: int = -1
 
 
 # Operations supported inside a speculative multi-instruction native TM5 basic block.
 _BLOCK_ALU_IMM = {"addi", "andi", "ori", "xori", "slti", "sltiu", "slli", "srli", "srai"}
 _BLOCK_ALU_RR = {"add", "sub", "and", "or", "xor", "slt", "sltu", "sll", "srl", "sra"}
 _BLOCK_TERM = set(BRANCH.values()) | {"jal", "jalr"}
-_BLOCK_WORD_MEM = {"lw", "sw"}
+_BLOCK_INT_MEM = {"lw", "sw", "lbu", "lb", "lhu", "lh", "sb", "sh"}
+
+
+def _sv32_linear_window(state: State) -> tuple[int, int, int] | None:
+    """Return `(va_base, size, ram_off)` for a verified contiguous linear RAM window, or None."""
+    satp = state.satp()
+    ram_len = len(state.ram)
+    if (satp >> 31) == 0:
+        return (state.ram_base & MASK, ram_len, 0)
+    if state.priv != PRIV_S:
+        return None
+    root_pa = (satp & 0x3FFFFF) << 12
+    root_off = root_pa - state.ram_base
+    if root_off < 0 or root_off + 4096 > ram_len:
+        return None
+    # Scan Sv32 4 MiB kernel linear superpages starting at 0xC000_0000 (VPN1 = 768).
+    va_base = 0xC0000000
+    first_ram_off: int | None = None
+    count = 0
+    for vpn1 in range(768, 1024):
+        pte = struct.unpack_from("<I", state.ram, root_off + vpn1 * 4)[0]
+        # Must be valid RW 4 MiB superpage with A+D set, U=0, PPN[0]=0.
+        if (pte & 0xD7) != 0xC7 or ((pte >> 10) & 0x3FF) != 0:
+            break
+        pa = ((pte >> 20) & 0xFFF) << 22
+        r_off = pa - state.ram_base
+        if r_off < 0 or r_off + (4 << 20) > ram_len:
+            break
+        if first_ram_off is None:
+            first_ram_off = r_off
+        elif r_off != first_ram_off + (count << 22):
+            break
+        count += 1
+    if first_ram_off is None or count == 0:
+        return None
+    return (va_base, count << 22, first_ram_off)
 
 
 def _emit_var_shift(p: Program, name: str, dst: int, src: int, shreg: int,
@@ -559,18 +607,110 @@ def _emit_block_op(p: Program, pc: int, op: Op, idx: int, *, allow_mem: bool, al
         else:
             _emit_div_op(p, name, rs1, rs2, rd, BLK_TMP[:8], pfx)
         return False
-    if name in _BLOCK_WORD_MEM and allow_mem:
-        # Compute guest effective address in t0, subtract BLK_RAM_BASE, perform native TM5 word load/store.
-        # Any unaligned or out-of-range access triggers TM5 Stop -> rollback -> precise single-step trap!
+    if name == "fence":
+        return False
+    if name in _BLOCK_INT_MEM and allow_mem:
+        # Compute guest effective address in t0, check [BLK_WIN_VA, BLK_WIN_VA + BLK_WIN_SIZE),
+        # and lower word/half/byte load/store natively to TM5 aligned RAM access.
+        # Any out-of-window (MMIO/vmalloc/user/unmapped) or misaligned access triggers TM5 Stop ->
+        # hardware rollback -> precise single-step Sv32/MMIO/trap replay!
+        t4, t5, t6, t7 = BLK_TMP[4], BLK_TMP[5], BLK_TMP[6], BLK_TMP[7]
         if op.imm:
-            p.long(t0, rs1, op.imm)
+            if -128 <= op.imm <= 127:
+                p.alu(imm(0x103, t0, rs1, op.imm))
+            else:
+                p.long(t0, rs1, op.imm)
         else:
             p.alu(rr(0x100, t0, rs1, 63))
-        p.alu(rr(0x130, t0, t0, BLK_RAM_BASE))
+        p.alu(rr(0x130, t1, t0, BLK_WIN_VA))
+        p.alu(rr(0x170, 62, t1, BLK_WIN_SIZE))
+        p.br_cc(2, f"{pfx}_mok")             # ULT -> inside linear RAM window
+        p.alu(0x1FF00000)                    # Stop -> rollback -> precise single-step
+        p.label(f"{pfx}_mok")
+        p.alu(rr(0x100, t1, t1, BLK_WIN_RAM_OFF))
         if name == "lw":
-            p.memory(rr(0x50, rd, 20, t0))
-        else:
-            p.memory(rr(0x44, 28, rs2, t0))
+            p.memory(rr(0x50, rd, 20, t1))
+        elif name == "sw":
+            p.memory(rr(0x44, 28, rs2, t1))
+        elif name in ("lbu", "lb"):
+            p.alu(imm(0x123, t2, t1, -4))
+            p.alu(imm(0x123, t3, t1, 3))
+            p.memory(rr(0x50, t2, 20, t2))
+            p.alu(imm(0x163, 62, t3, 2))
+            p.br_cc(4, f"{pfx}_b16")
+            p.alu(imm(0x09B, t2, t2, 16))
+            p.label(f"{pfx}_b16")
+            p.alu(imm(0x163, 62, t3, 1))
+            p.br_cc(4, f"{pfx}_b8")
+            p.alu(imm(0x09B, t2, t2, 8))
+            p.label(f"{pfx}_b8")
+            p.alu(imm(0x093, t2, t2, 24))
+            p.alu(imm(0x09B, t2, t2, 24))
+            if name == "lb":
+                p.alu(imm(0x09B, t3, t2, 7))
+                p.alu(imm(0x093, t3, t3, 8))
+                p.alu(rr(0x130, t2, t2, t3))
+            p.alu(rr(0x100, rd, t2, 63))
+        elif name in ("lhu", "lh"):
+            p.alu(imm(0x163, 62, t1, 1))
+            p.br_cc(4, f"{pfx}_ha")
+            p.alu(0x1FF00000)                # misaligned halfword -> rollback!
+            p.label(f"{pfx}_ha")
+            p.alu(imm(0x123, t2, t1, -4))
+            p.memory(rr(0x50, t2, 20, t2))
+            p.alu(imm(0x163, 62, t1, 2))
+            p.br_cc(4, f"{pfx}_h16")
+            p.alu(imm(0x09B, t2, t2, 16))
+            p.label(f"{pfx}_h16")
+            p.alu(imm(0x093, t2, t2, 16))
+            p.alu(imm(0x09B, t2, t2, 16))
+            if name == "lh":
+                p.alu(imm(0x09B, t3, t2, 15))
+                p.alu(imm(0x093, t3, t3, 16))
+                p.alu(rr(0x130, t2, t2, t3))
+            p.alu(rr(0x100, rd, t2, 63))
+        elif name == "sb":
+            p.alu(imm(0x123, t2, t1, -4))
+            p.alu(imm(0x123, t3, t1, 3))
+            p.memory(rr(0x50, t4, 20, t2))
+            p.alu(imm(0x093, t5, rs2, 24))
+            p.alu(imm(0x09B, t5, t5, 24))
+            p.long(t6, 63, 0xFF)
+            p.alu(imm(0x163, 62, t3, 2))
+            p.br_cc(4, f"{pfx}_sb16")
+            p.alu(imm(0x093, t5, t5, 16))
+            p.alu(imm(0x093, t6, t6, 16))
+            p.label(f"{pfx}_sb16")
+            p.alu(imm(0x163, 62, t3, 1))
+            p.br_cc(4, f"{pfx}_sb8")
+            p.alu(imm(0x093, t5, t5, 8))
+            p.alu(imm(0x093, t6, t6, 8))
+            p.label(f"{pfx}_sb8")
+            p.long(t7, 63, MASK)
+            p.alu(rr(0x118, t6, t6, t7))
+            p.alu(rr(0x120, t4, t4, t6))
+            p.alu(rr(0x138, t4, t4, t5))
+            p.memory(rr(0x44, 28, t4, t2))
+        elif name == "sh":
+            p.alu(imm(0x163, 62, t1, 1))
+            p.br_cc(4, f"{pfx}_sha")
+            p.alu(0x1FF00000)                # misaligned halfword -> rollback!
+            p.label(f"{pfx}_sha")
+            p.alu(imm(0x123, t2, t1, -4))
+            p.memory(rr(0x50, t4, 20, t2))
+            p.alu(imm(0x093, t5, rs2, 16))
+            p.alu(imm(0x09B, t5, t5, 16))
+            p.long(t6, 63, 0xFFFF)
+            p.alu(imm(0x163, 62, t1, 2))
+            p.br_cc(4, f"{pfx}_sh16")
+            p.alu(imm(0x093, t5, t5, 16))
+            p.alu(imm(0x093, t6, t6, 16))
+            p.label(f"{pfx}_sh16")
+            p.long(t7, 63, MASK)
+            p.alu(rr(0x118, t6, t6, t7))
+            p.alu(rr(0x120, t4, t4, t6))
+            p.alu(rr(0x138, t4, t4, t5))
+            p.memory(rr(0x44, 28, t4, t2))
         return False
     if name in BRANCH.values():
         taken_pc = (pc + op.imm) & MASK
@@ -608,13 +748,149 @@ def _emit_block_op(p: Program, pc: int, op: Op, idx: int, *, allow_mem: bool, al
     raise ValueError("unsupported block op: " + name)
 
 
+class QemuTM5Daemon:
+    """Persistent binary-framed client to `qemu-system-tm5 -M tm5-test,daemon=on`.
+
+    Caches each compiled TM5 block's bytes once in QEMU's daemon table (`op=1`) and
+    executes cached blocks via a 272-byte request / 280-byte response (`op=2`).
+    """
+
+    _INSTALL_HDR = struct.Struct("<III")
+    _INSTALL_RSP = struct.Struct("<I")
+    _EXEC_REQ = struct.Struct("<IIIIIQ62I")
+    _EXEC_RSP = struct.Struct("<IIQQQ62I")
+    MAX_BLOCKS = 16384
+
+    def __init__(self, qemu_path: str | Path, *, ram_file: Path | None = None):
+        self.qemu_path = Path(qemu_path)
+        self.ram_file = Path(ram_file) if ram_file is not None else None
+        mopt = "tm5-test,daemon=on"
+        if self.ram_file is not None:
+            mopt += f",ram-file={self.ram_file}"
+        cmd = [
+            str(self.qemu_path), "-M", mopt,
+            "-accel", "tcg", "-nodefaults", "-display", "none",
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self._in = self.proc.stdin
+        self._out = self.proc.stdout
+        self._installed: dict[bytes, int] = {}
+        self._next_id = 1
+        self._epoch = 0
+
+    def _read_exact(self, n: int) -> bytes:
+        buf = bytearray(n)
+        view = memoryview(buf)
+        got = 0
+        while got < n:
+            chunk = self._out.read(n - got)
+            if not chunk:
+                err = self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else ""
+                raise RuntimeError(f"qemu-system-tm5 daemon EOF (rc={self.proc.poll()}): {err[-400:]}")
+            view[got:got + len(chunk)] = chunk
+            got += len(chunk)
+        return bytes(buf)
+
+    def _install(self, code: bytes) -> int:
+        bid = self._installed.get(code)
+        if bid is not None:
+            return bid
+        if self._next_id >= self.MAX_BLOCKS:
+            self._installed.clear()
+            self._next_id = 1
+            self._epoch += 1
+        bid = self._next_id
+        self._next_id += 1
+        self._in.write(self._INSTALL_HDR.pack(1, bid, len(code)) + code)
+        (rc,) = self._INSTALL_RSP.unpack(self._read_exact(self._INSTALL_RSP.size))
+        if rc != 0:
+            raise RuntimeError(f"qemu-system-tm5 daemon install failed rc={rc}")
+        self._installed[code] = bid
+        return bid
+
+    def exec_block(
+        self,
+        code: bytes,
+        regs: dict[int, int],
+        *,
+        data_base: int = 0,
+        budget: int = 4096,
+    ) -> tuple[int, int, int, int, tuple[int, ...]]:
+        """Execute native TM5 `code` in real `qemu-system-tm5`; return (status, pc, bundles, commits, regs62)."""
+        bid = self._install(code)
+        init_mask = 0
+        reg_vals = [0] * 62
+        for idx, val in regs.items():
+            if 0 <= idx < 62:
+                init_mask |= 1 << idx
+                reg_vals[idx] = val & MASK
+        req = self._EXEC_REQ.pack(2, bid, len(code), budget, data_base & MASK, init_mask, *reg_vals)
+        self._in.write(req)
+        unpacked = self._EXEC_RSP.unpack(self._read_exact(self._EXEC_RSP.size))
+        status, pc, bundles, commits, _out_mask = unpacked[:5]
+        return status, pc, bundles, commits, unpacked[5:]
+
+    def exec_compiled(
+        self,
+        block: CompiledBlock,
+        guest_regs: list[int],
+        *,
+        budget: int = 4096,
+    ) -> tuple[int, int, int, int, tuple[int, ...]]:
+        """Fast-path execution of a `CompiledBlock` with cached daemon ID & flat register pack."""
+        if block.qemu_epoch != self._epoch:
+            block.qemu_id = self._install(block.code)
+            block.qemu_epoch = self._epoch
+        req = self._EXEC_REQ.pack(
+            2, block.qemu_id, len(block.code), budget, 0, _BLK_INIT_MASK,
+            0, *guest_regs[1:32],
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            block.win_va, block.win_size, block.win_ram_off,
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+        self._in.write(req)
+        unpacked = self._EXEC_RSP.unpack(self._read_exact(self._EXEC_RSP.size))
+        status, pc, bundles, commits, _out_mask = unpacked[:5]
+        return status, pc, bundles, commits, unpacked[5:]
+
+    def close(self) -> None:
+        for stream in (self._in, self._out, self.proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if self.proc.poll() is None:
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+    def __enter__(self) -> QemuTM5Daemon:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
 class BlockTranslator:
     """Speculative basic-block RV32GC -> TM5 native compiler with Tcache & rollback replay."""
 
-    def __init__(self, *, max_insns: int = 32, trace=None):
+    def __init__(self, *, max_insns: int = 32, trace=None, qemu: QemuTM5Daemon | None = None):
         self.max_insns = max_insns
         self.trace = trace
-        self.tcache: dict[tuple[int, int, int, int], CompiledBlock] = {}
+        self.qemu = qemu
+        self.tcache: dict[tuple[int, int, int, int], CompiledBlock | None] = {}
+        self._rollback_counts: dict[tuple[int, int], int] = {}
+        self._nomem_pcs: set[tuple[int, int]] = set()
         self.single = Native(trace=trace)
         self.hits = 0
         self.misses = 0
@@ -626,22 +902,29 @@ class BlockTranslator:
 
     def invalidate(self) -> None:
         self.tcache.clear()
+        self._rollback_counts.clear()
+        self._nomem_pcs.clear()
 
     def _can_compile_op(self, op: Op, *, allow_mem: bool) -> bool:
         n = op.name
-        if n in ("lui", "auipc") or n in _BLOCK_ALU_IMM or n in _BLOCK_ALU_RR or n in MULDIV or n in _BLOCK_TERM:
+        if n in ("lui", "auipc", "fence") or n in _BLOCK_ALU_IMM or n in _BLOCK_ALU_RR or n in MULDIV or n in _BLOCK_TERM:
             return True
-        if allow_mem and n in _BLOCK_WORD_MEM:
+        if allow_mem and n in _BLOCK_INT_MEM:
             return True
         return False
 
-    def compile_block(self, state: State, start_pc: int) -> CompiledBlock | None:
+    def compile_block(self, state: State, start_pc: int, *, force_no_mem: bool = False) -> CompiledBlock | None:
         """Decode up to `max_insns` straight-line guest ops and compile into one speculative TM5 block."""
         exts = state.extensions
         ext_set = _ext_set(exts)
         align_mask = 1 if "C" in ext_set else 3
-        # Direct native RAM access inside a block is safe when paging is bare and no MMIO is attached.
-        allow_mem = (state.satp() >> 31) == 0 and state.mmio is None
+        win = None if (force_no_mem or (start_pc, state.priv) in self._nomem_pcs) else _sv32_linear_window(state)
+        # Direct native RAM access inside a block is safe when we have a verified linear window
+        # backed by qemu's mmap ram-file (or small flat RAM in unit tests).
+        allow_mem = win is not None and (
+            (self.qemu is not None and self.qemu.ram_file is not None)
+            or (self.qemu is None and (state.mmio is None or len(state.ram) <= (8 << 20)))
+        )
         ops: list[tuple[int, Op]] = []
         pc = start_pc
         start_page = start_pc >> 12
@@ -671,7 +954,7 @@ class BlockTranslator:
         has_mem = False
         ended_with_term = False
         for idx, (op_pc, op) in enumerate(ops):
-            if op.name in _BLOCK_WORD_MEM:
+            if op.name in _BLOCK_INT_MEM:
                 has_mem = True
             ended_with_term = _emit_block_op(p, op_pc, op, idx, allow_mem=allow_mem, align_mask=align_mask)
         if not ended_with_term:
@@ -679,7 +962,8 @@ class BlockTranslator:
         # Final committing bundle: atomically commits all register updates & pending RAM stores!
         p.long(BLK_RETIRED, 63, len(ops), commit=True)
         code = p.finalize(0)
-        return CompiledBlock(start_pc, ops, code, p, has_mem)
+        win_va, win_size, win_ram_off = win if win is not None else (0, 0, 0)
+        return CompiledBlock(start_pc, ops, code, p, has_mem, win_va, win_size, win_ram_off)
 
     def step_block(self, state: State) -> Exit:
         """Execute one compiled TM5 basic block (or single-step fallback / precise rollback replay)."""
@@ -695,9 +979,48 @@ class BlockTranslator:
             self.misses += 1
             self.tcache[key] = block
 
+        if self.qemu is not None and (not block.has_memory or self.qemu.ram_file is not None):
+            status, _pc, bundles, _commits, out_regs = self.qemu.exec_compiled(
+                block,
+                state.regs,
+                budget=max(4096, len(block.code)),
+            )
+            if status != 0:
+                self.rollbacks += 1
+                if block.has_memory:
+                    pc_key = (state.pc, state.priv)
+                    cnt = self._rollback_counts.get(pc_key, 0) + 1
+                    self._rollback_counts[pc_key] = cnt
+                    if cnt >= 2:
+                        self._nomem_pcs.add(pc_key)
+                        nomem = self.compile_block(state, state.pc, force_no_mem=True)
+                        if nomem is not None:
+                            self.tcache[key] = nomem
+                        else:
+                            self.tcache.pop(key, None)
+                last_exit = None
+                for _ in range(len(block.ops)):
+                    self.single_steps += 1
+                    last_exit = step(state, self.single)
+                    if last_exit.trap:
+                        return last_exit
+                assert last_exit is not None
+                return last_exit
+            self.blocks_executed += 1
+            self.native_bundles += bundles
+            state.regs[1:32] = out_regs[1:32]
+            prev_pc = state.pc
+            state.pc = out_regs[BLK_NEXT_PC]
+            count = out_regs[BLK_RETIRED]
+            state.retired += count
+            state.time_ticks += count
+            return Exit(prev_pc, state.pc, block.ops[-1][1].name)
+
         # Populate TM5 registers r1..r31 directly from guest x1..x31.
         regs = {i: state.regs[i] for i in range(1, 32)}
-        regs[BLK_RAM_BASE] = state.ram_base & MASK
+        regs[BLK_WIN_VA] = block.win_va
+        regs[BLK_WIN_SIZE] = block.win_size
+        regs[BLK_WIN_RAM_OFF] = block.win_ram_off
 
         mem = Memory()
         mem.map(CODE, 0, block.code)

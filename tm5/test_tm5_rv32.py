@@ -480,6 +480,267 @@ class TestRV32GCAndCMS(unittest.TestCase):
         self.assertEqual(reason2, "srst:13:0")
         self.assertEqual(m2.traps_taken, 2)
 
+    def test_qemu_tm5_daemon_differential(self):
+        """Run RV32M/C/BlockTranslator and Sv32 U-mode machine directly on real qemu-system-tm5 daemon."""
+        import os
+        from pathlib import Path
+        from rv32_tm5 import BlockTranslator, QemuTM5Daemon
+        from rv32_cms import RAM_BASE, RV32Machine
+        from rv32_frontend import CSR_SATP, CSR_SCAUSE, CSR_SEPC, CSR_SSTATUS, CSR_STVAL, CSR_STVEC, PRIV_S, SSTATUS_FS
+
+        qemu = os.environ.get("TM5_QEMU")
+        if not qemu:
+            cand = Path(__file__).resolve().parents[2] / "target/vaio-tm5-qemu/qemu-11.1.0/build/qemu-system-tm5"
+            if cand.exists():
+                qemu = str(cand)
+        if not qemu or not Path(qemu).exists():
+            self.skipTest("qemu-system-tm5 binary not built")
+
+        # 1. Differential test: compiled RV32GC+M+C block loop on qemu-system-tm5 vs Reference!
+        prog = [
+            0x00700093,  # addi x1, x0, 7
+            0x00600113,  # addi x2, x0, 6
+            0x022081B3,  # mul  x3, x1, x2      -> 42
+            0x0211C233,  # div  x4, x3, x1      -> 6
+            0x0211E2B3,  # rem  x5, x3, x1      -> 0
+            0x00218333,  # add  x6, x3, x2      -> 48
+            0x00100073,  # ebreak
+        ]
+        code = struct.pack(f"<{len(prog)}I", *prog).ljust(4096, b"\0")
+        s_ref = State(bytearray(code), extensions="GC")
+        s_q = State(bytearray(code), extensions="GC")
+        ref = Reference()
+        while True:
+            ex = step(s_ref, ref)
+            if ex.trap:
+                break
+        with QemuTM5Daemon(qemu) as daemon:
+            bt = BlockTranslator(max_insns=32, qemu=daemon)
+            ex_q = bt.run_blocks(s_q, budget=256)
+            self.assertEqual(ex_q.trap, ("ebreak", 0))
+            self.assertEqual(s_q.regs, s_ref.regs)
+            self.assertEqual(s_q.regs[3], 42)
+            self.assertEqual(s_q.regs[4], 6)
+            self.assertEqual(s_q.regs[6], 48)
+            self.assertGreater(bt.native_bundles, 0)
+
+        # 2. Full Sv32 + UART + SBI SRST smoke test on RV32Machine backed by qemu-system-tm5!
+        m = RV32Machine(ram_size=8 << 20, backend="blocks", qemu_path=qemu)
+        try:
+            def lui_addi(rd, val):
+                lo = ((val + 0x800) & 0xFFF) - 0x800
+                hi = (val - lo) & MASK
+                return [
+                    0x37 | (rd << 7) | (hi & 0xFFFFF000),
+                    0x13 | (rd << 7) | (rd << 15) | ((lo & 0xFFF) << 20),
+                ]
+            root = RAM_BASE + 0x0010_0000
+            struct.pack_into("<I", m.state.ram, root - RAM_BASE + 512 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+            struct.pack_into("<I", m.state.ram, root - RAM_BASE + 64 * 4, ((0x10000000 >> 12) << 10) | 0xC7)
+            satp_val = (1 << 31) | (root >> 12)
+            p2 = []
+            p2 += lui_addi(5, satp_val)
+            p2.append(0x73 | (1 << 12) | (5 << 15) | (CSR_SATP << 20))
+            p2.append(0x12000073)
+            p2 += lui_addi(6, 0x10000000)
+            p2.append(0x13 | (7 << 7) | (ord("Q") << 20))
+            p2.append(0x23 | (6 << 15) | (7 << 20))
+            p2 += lui_addi(17, 0x53525354)
+            p2.append(0x13 | (16 << 7))
+            p2.append(0x13 | (10 << 7))
+            p2.append(0x13 | (11 << 7))
+            p2.append(0x00000073)
+            cb = struct.pack(f"<{len(p2)}I", *p2)
+            m.state.ram[:len(cb)] = cb
+            m.state.pc = RAM_BASE
+            m.state.priv = PRIV_S
+            m.state.csrs[CSR_SSTATUS] = SSTATUS_FS
+            reason = m.run(max_steps=1000)
+            self.assertEqual(reason, "srst:0:0")
+            self.assertEqual(m.bus.uart_out, b"Q")
+            self.assertGreater(m.bt.native_bundles, 0)
+        finally:
+            m.close()
+
+    def test_linux_rv32_elf_rebase_fdt_uart_plic_and_sbi(self):
+        """Verify 0-based Linux ELF32 rebasing, FDT bootargs/clock-freq, 16550A+PLIC SEIP, and SBI v2/DBCN/legacy."""
+        from rv32_cms import PLIC_BASE, RAM_BASE, RV32Machine, UART_BASE, UART_IRQ, VirtBus, build_fdt, load_elf32
+        from rv32_frontend import (
+            CSR_SCAUSE, CSR_SENVCFG, CSR_SIE, CSR_SSTATUS, CSR_STVEC, CSR_TIME,
+            IRQ_SEIP, PRIV_S, SSTATUS_FS, SSTATUS_SIE,
+        )
+
+        # 1. FDT bootargs, clock-frequency, zicntr.
+        fdt = build_fdt(ram_size=64 << 20, bootargs="console=ttyS0,115200 earlycon=sbi rdinit=/init")
+        self.assertIn(b"console=ttyS0,115200 earlycon=sbi rdinit=/init\0", fdt)
+        self.assertIn(b"clock-frequency\0", fdt)
+        self.assertIn(b"zicntr\0", fdt)
+
+        # 2. 0-based Linux-style ELF32 rebasing to RAM_BASE + 0x00400000.
+        payload = struct.pack("<I", 0x00000013)  # nop
+        ehdr = struct.pack(
+            "<16sHHIIIIIHHHHHH",
+            b"\x7fELF\x01\x01\x01" + bytes(9),
+            2, 243, 1, 0xC0000000, 52, 0, 0, 52, 32, 1, 0, 0, 0,
+        )
+        phdr = struct.pack("<8I", 1, 84, 0xC0000000, 0x00000000, 4, 8, 5, 0x1000)
+        ram = bytearray(8 << 20)
+        entry = load_elf32(ram, RAM_BASE, ehdr + phdr + payload)
+        self.assertEqual(entry, RAM_BASE + 0x00400000)
+        self.assertEqual(ram[0x00400000:0x00400004], payload)
+
+        # 3. 16550A DLAB isolation, FIFO IIR, THRI/RDA + SiFive PLIC claim/complete.
+        bus = VirtBus()
+        bus.write(UART_BASE + 3, bytes([0x83]))  # LCR: DLAB=1, 8N1
+        bus.write(UART_BASE + 0, bytes([0x0C]))  # DLL (must NOT emit UART TX byte!)
+        bus.write(UART_BASE + 1, bytes([0x00]))  # DLM
+        self.assertEqual(bus.uart_out, b"")
+        self.assertEqual(bus.read(UART_BASE + 0, 1), 0x0C)
+        bus.write(UART_BASE + 3, bytes([0x03]))  # LCR: DLAB=0
+        bus.write(UART_BASE + 2, bytes([0x01]))  # FCR: FIFO enable
+        self.assertEqual(bus.read(UART_BASE + 2, 1), 0xC1)  # FIFO enabled, no IRQ
+        bus.write(UART_BASE + 1, bytes([0x02]))  # IER: ETBEI -> THRI pending
+        self.assertFalse(bus.s_ext_irq_pending())  # PLIC not enabled yet
+        bus.write(PLIC_BASE + 4 * UART_IRQ, (1).to_bytes(4, "little"))      # prio=1
+        bus.write(PLIC_BASE + 0x2080, (1 << UART_IRQ).to_bytes(4, "little"))  # ctx 1 (S-mode) enable
+        bus.write(PLIC_BASE + 0x201000, (0).to_bytes(4, "little"))          # ctx 1 threshold=0
+        self.assertTrue(bus.s_ext_irq_pending())
+        self.assertEqual(bus.read(PLIC_BASE + 0x201004, 4), UART_IRQ)       # claim
+        self.assertFalse(bus.s_ext_irq_pending())
+        self.assertEqual(bus.read(UART_BASE + 2, 1), 0xC2)                  # THRI cleared on IIR read
+        bus.write(PLIC_BASE + 0x201004, UART_IRQ.to_bytes(4, "little"))     # complete
+        self.assertFalse(bus.s_ext_irq_pending())
+        bus.write(UART_BASE + 0, b"A")
+        self.assertEqual(bus.uart_out, b"A")
+        self.assertTrue(bus.s_ext_irq_pending())
+
+        # 4. CSR_SENVCFG read/write + read-only CSR write raises precise illegal-instruction trap.
+        st = State(bytearray(struct.pack("<2I",
+                                         0x73 | (1 << 12) | (1 << 15) | (CSR_SENVCFG << 20),
+                                         0x73 | (1 << 12) | (1 << 15) | (CSR_TIME << 20),
+                                         ).ljust(64, b"\0")), extensions="GC")
+        st.regs[1] = 0x10
+        ex1 = step(st, Reference())
+        self.assertIsNone(ex1.trap)
+        self.assertEqual(st.read_csr(CSR_SENVCFG), 0x10)
+        ex2 = step(st, Reference())
+        self.assertEqual(ex2.trap, ("illegal-instruction", CSR_TIME))
+
+        # 5. OpenSBI legacy putchar (0x01), DBCN write (0x4442434E), HSM status (0x48534D), SRST.
+        def lui_addi(reg, val):
+            lo = sext(val & 0xFFF, 12)
+            hi = (val - lo) & MASK
+            return [0x37 | (reg << 7) | hi, (i(lo, 0, 0x13, d=reg) & ~(31 << 15)) | (reg << 15)]
+
+        m = RV32Machine(ram_size=8 << 20, backend="reference")
+        m.state.ram[0x2000:0x2004] = b"DBCN"
+        prog = []
+        # Legacy putchar('L')
+        prog += [0x13 | (17 << 7) | (1 << 20), 0x13 | (10 << 7) | (ord("L") << 20), 0x73]
+        # DBCN write("DBCN") from RAM_BASE + 0x2000
+        prog += lui_addi(17, 0x4442434E)
+        prog += [0x13 | (16 << 7), 0x13 | (10 << 7) | (4 << 20)]
+        prog += lui_addi(11, RAM_BASE + 0x2000)
+        prog += [0x13 | (12 << 7), 0x73]
+        # HSM get_status(hart=0) -> a0=0, a1=0 (STARTED)
+        prog += lui_addi(17, 0x48534D)
+        prog += [0x13 | (16 << 7) | (2 << 20), 0x13 | (10 << 7), 0x73]
+        # Legacy shutdown (eid=8)
+        prog += [0x13 | (17 << 7) | (8 << 20), 0x73]
+        raw = struct.pack(f"<{len(prog)}I", *prog)
+        m.state.ram[:len(raw)] = raw
+        m.state.pc = RAM_BASE
+        m.state.priv = PRIV_S
+        m.state.csrs[CSR_SSTATUS] = SSTATUS_FS
+        reason = m.run(max_steps=500)
+        self.assertEqual(reason, "srst:0:0")
+        self.assertEqual(m.bus.uart_out, b"LDBCN")
+        self.assertEqual(m.sbi_calls, 4)
+
+    def test_block_translator_subword_mem_and_sv32_linear_window(self):
+        """Differential test for lb/lbu/lh/lhu/sb/sh/fence inside BlockTranslator & Sv32 4 MiB linear window."""
+        from rv32_cms import RAM_BASE
+        from rv32_frontend import CSR_SATP, CSR_SSTATUS, PRIV_S, SSTATUS_FS
+        from rv32_tm5 import BlockTranslator
+
+        # Exercise sb/sh/lb/lbu/lh/lhu across all 4 byte offsets and both halfword offsets,
+        # plus misaligned lh rollback, both in bare mode and under Sv32 0xC0000000 superpages!
+        def ld(f, rd, rs1, imm12):
+            return 0x03 | (rd << 7) | (f << 12) | (rs1 << 15) | ((imm12 & 0xFFF) << 20)
+
+        def st(f, rs1, rs2, imm12):
+            lo, hi = imm12 & 0x1F, (imm12 >> 5) & 0x7F
+            return 0x23 | (lo << 7) | (f << 12) | (rs1 << 15) | (rs2 << 20) | (hi << 25)
+
+        prog = [
+            st(0, 1, 2, 0),       # sb x2, 0(x1)
+            st(0, 1, 3, 1),       # sb x3, 1(x1)
+            st(0, 1, 4, 2),       # sb x4, 2(x1)
+            st(0, 1, 5, 3),       # sb x5, 3(x1)
+            0x0FF0000F,           # fence
+            ld(0, 6, 1, 0),       # lb  x6, 0(x1)
+            ld(4, 7, 1, 1),       # lbu x7, 1(x1)
+            ld(0, 8, 1, 2),       # lb  x8, 2(x1)
+            ld(4, 9, 1, 3),       # lbu x9, 3(x1)
+            ld(1, 10, 1, 0),      # lh  x10, 0(x1)
+            ld(5, 11, 1, 2),      # lhu x11, 2(x1)
+            st(1, 1, 12, 4),      # sh  x12, 4(x1)
+            st(1, 1, 13, 6),      # sh  x13, 6(x1)
+            ld(1, 14, 1, 4),      # lh  x14, 4(x1)
+            ld(5, 15, 1, 6),      # lhu x15, 6(x1)
+            ld(2, 16, 1, 0),      # lw  x16, 0(x1)
+            ld(2, 17, 1, 4),      # lw  x17, 4(x1)
+            ld(1, 18, 1, 1),      # misaligned lh -> must roll back & trap precisely!
+        ]
+        code_bytes = struct.pack(f"<{len(prog)}I", *prog)
+
+        # Bare mode check
+        ref = State(bytearray(code_bytes.ljust(4096, b"\0")), extensions="GC")
+        ref.regs[1] = 256
+        ref.regs[2], ref.regs[3], ref.regs[4], ref.regs[5] = 0x81, 0x7F, 0xFE, 0x05
+        ref.regs[12], ref.regs[13] = 0x8001, 0x7FFE
+        blk = copy.deepcopy(ref)
+        bt = BlockTranslator(max_insns=32)
+        ex_r = run(ref, Reference(), budget=64)
+        ex_b = bt.run_blocks(blk, budget=64)
+        self.assertEqual(ex_b.trap, ("load-misaligned", 257))
+        self.assertEqual(ex_b.trap, ex_r.trap)
+        self.assertEqual(blk, ref)
+        self.assertEqual(blk.regs[6], 0xFFFFFF81)
+        self.assertEqual(blk.regs[7], 0x7F)
+        self.assertEqual(blk.regs[8], 0xFFFFFFFE)
+        self.assertEqual(blk.regs[9], 0x05)
+        self.assertEqual(blk.regs[10], 0x7F81)
+        self.assertEqual(blk.regs[11], 0x05FE)
+        self.assertEqual(blk.regs[14], 0xFFFF8001)
+        self.assertEqual(blk.regs[15], 0x7FFE)
+        self.assertEqual(blk.regs[16], 0x05FE7F81)
+        self.assertEqual(blk.regs[17], 0x7FFE8001)
+        self.assertEqual(bt.rollbacks, 1)
+
+        # Sv32 4 MiB linear superpage check (0xC0000000 -> 0x80000000) without rollback (stop on ebreak)
+        prog_ok = prog[:-1] + [0x00100073]  # replace misaligned lh with ebreak
+        ram_sv = bytearray(8 << 20)
+        ram_sv[:len(prog_ok) * 4] = struct.pack(f"<{len(prog_ok)}I", *prog_ok)
+        root_off = 0x0010_0000
+        struct.pack_into("<I", ram_sv, root_off + 768 * 4, ((RAM_BASE >> 12) << 10) | 0xCF)
+        satp_val = (1 << 31) | ((RAM_BASE + root_off) >> 12)
+        ref_sv = State(ram_sv, pc=0xC0000000, extensions="GC", priv=PRIV_S, ram_base=RAM_BASE)
+        ref_sv.csrs[CSR_SATP] = satp_val
+        ref_sv.csrs[CSR_SSTATUS] = SSTATUS_FS
+        ref_sv.regs[1] = 0xC0000100
+        ref_sv.regs[2], ref_sv.regs[3], ref_sv.regs[4], ref_sv.regs[5] = 0x81, 0x7F, 0xFE, 0x05
+        ref_sv.regs[12], ref_sv.regs[13] = 0x8001, 0x7FFE
+        blk_sv = copy.deepcopy(ref_sv)
+        bt_sv = BlockTranslator(max_insns=32)
+        ex_r2 = run(ref_sv, Reference(), budget=64)
+        ex_b2 = bt_sv.run_blocks(blk_sv, budget=64)
+        self.assertEqual(ex_b2.trap, ("ebreak", 0))
+        self.assertEqual(ex_b2.trap, ex_r2.trap)
+        self.assertEqual(blk_sv, ref_sv)
+        self.assertEqual(bt_sv.blocks_executed, 1)
+        self.assertEqual(bt_sv.rollbacks, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

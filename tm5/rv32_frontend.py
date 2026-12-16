@@ -8,6 +8,7 @@ and privileged trap semantics to full RV32GC (IMAFDC + Zicsr + Zifencei + S-mode
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 import math
 import struct
 from typing import Protocol
@@ -31,6 +32,7 @@ CSR_SSTATUS = 0x100
 CSR_SIE = 0x104
 CSR_STVEC = 0x105
 CSR_SCOUNTEREN = 0x106
+CSR_SENVCFG = 0x10A
 CSR_SSCRATCH = 0x140
 CSR_SEPC = 0x141
 CSR_SCAUSE = 0x142
@@ -142,11 +144,12 @@ AMO_OPS = {
 CSR_OPS = {1: "csrrw", 2: "csrrs", 3: "csrrc", 5: "csrrwi", 6: "csrrsi", 7: "csrrci"}
 
 
-def _ext_set(extensions: str) -> set[str]:
+@lru_cache(maxsize=32)
+def _ext_set(extensions: str) -> frozenset[str]:
     if extensions == "GC":
-        return {"I", "M", "A", "F", "D", "C", "Zicsr", "Zifencei", "S"}
+        return frozenset({"I", "M", "A", "F", "D", "C", "Zicsr", "Zifencei", "S"})
     if extensions == "I":
-        return {"I"}
+        return frozenset({"I"})
     out = set()
     for part in extensions.split("_"):
         if part in ("Zicsr", "Zifencei"):
@@ -157,7 +160,7 @@ def _ext_set(extensions: str) -> set[str]:
                     out.update({"I", "M", "A", "F", "D", "Zicsr", "Zifencei"})
                 else:
                     out.add(ch)
-    return out
+    return frozenset(out)
 
 
 def decode_compressed(hw: int, *, extensions: str = "GC") -> Op:
@@ -678,7 +681,7 @@ class State:
             if (v & SSTATUS_FS) == SSTATUS_FS:
                 v |= SSTATUS_SD
             return v
-        if csr in (CSR_SIE, CSR_STVEC, CSR_SCOUNTEREN, CSR_SSCRATCH,
+        if csr in (CSR_SIE, CSR_STVEC, CSR_SCOUNTEREN, CSR_SENVCFG, CSR_SSCRATCH,
                    CSR_SEPC, CSR_SCAUSE, CSR_STVAL, CSR_SIP, CSR_SATP):
             return self.csrs.get(csr, 0) & MASK
         raise Trap("illegal-instruction", csr)
@@ -708,7 +711,7 @@ class State:
             cur = self.csrs.get(CSR_SIP, 0)
             self.csrs[CSR_SIP] = (cur & ~IRQ_SSIP) | (val & IRQ_SSIP)
             return
-        if csr in (CSR_SIE, CSR_STVEC, CSR_SCOUNTEREN, CSR_SSCRATCH,
+        if csr in (CSR_SIE, CSR_STVEC, CSR_SCOUNTEREN, CSR_SENVCFG, CSR_SSCRATCH,
                    CSR_SEPC, CSR_SCAUSE, CSR_STVAL):
             self.csrs[csr] = val
             return
@@ -865,6 +868,12 @@ class Reference:
             return complete(state, op, old, store=(a, new.to_bytes(4, "little")))
         if name in CSR_OPS.values():
             if state.priv < ((op.csr >> 8) & 3):
+                raise Trap("illegal-instruction", op.csr)
+            is_write = (
+                name in ("csrrw", "csrrwi")
+                or (op.rs1 != 0 if name in ("csrrs", "csrrc") else op.imm != 0)
+            )
+            if is_write and ((op.csr >> 10) & 3) == 3:
                 raise Trap("illegal-instruction", op.csr)
             old = state.read_csr(op.csr)
             return complete(state, op, old)

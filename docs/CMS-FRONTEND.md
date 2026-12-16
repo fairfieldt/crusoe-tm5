@@ -2901,3 +2901,69 @@ For RISC-V work, compare the device-visible read order and data, CPU
 exceptions and checkpoint state at the same firmware instruction. An
 upstream x86 trace cannot validate native speculative rollback, private
 register values, the code cache or the optimizer's choice of schedules.
+
+## 10. Cold-reset OS boot and RISC-V frontend validation
+
+Extending `vaio-c1msx` on `qemu-system-tm5` beyond the two-sector seeded test
+required removing the remaining boot-time shortcuts (`cold-reset=on`,
+`strict=off`, `trace=off`, `bundle-limit=0`) while leaving strict differential
+mode (`compare.py`, `boot_sony.py`, `boot_tm5.py`) bit-identical by default
+(`cold-reset=off`, `stock-flash-check=on`, `strict=on`, `trace=on`,
+`daemon=off`).
+
+### Key TM5800 CMS and platform additions (`strict=off` / `cold-reset=on`)
+
+* **Cold power-on reset (`0x03FF0000`):** Runs the real 2 MiB combined flash
+  from the TM5800 reset ROM through bank switching, SHA-1 envelope verification,
+  gzip decompression into CMS RAM (`0x8e000`), and Phoenix POST into the boot
+  device without seeding CMS state.
+* **Protected mode, paging, and V86 mode:** Full 32-bit x86 page-table walker
+  (4 KiB + 4 MiB PSE, `CR0.WP`, U/S checks, A/D bits, `#PF` with `CR2` and error
+  code), LDT/GDT base selection (`op 0x500`), hardware descriptor privilege /
+  type / present validation (`op 0x508/0x518/0x528/0x538` trapping via CMS
+  vector 27 / 43 / 44), and `CSR[33]` V86 segmentation bit 1 (`CR0.PE &&
+  !EFLAGS.VM`) with `CS.D`/`SS.B` preserved across V86→Ring-0 transitions.
+* **TM5800 shadow rollback and `ext[59]` return link:** On trap rollback,
+  `tm5_commit_snap` restores only the 32 shadowed registers (`r0..r31`) along
+  with `CSR[33]` and segment descriptor state (`csr[16..29]`, `ext[16..21]`),
+  preserving unshadowed scratch registers (`r32..r63`, notably `r40` read by
+  trap entry `0x11a8bc` to form `#GP(selector & ~3)` error codes). Taken
+  `from`-recording JIT branches populate `ext[59] = s->pc + len` so CMS fast
+  helpers (`0x000a0820`, `0x000a0920`, `0x000b52b0`) return cleanly to the next
+  JIT bundle.
+* **x87 / MMX and PCI MMIO:** Added x87 `FXAM` (`op 0x3d8` → `fp_status`),
+  2-byte aligned `fp_status`/`fp_control` stores (`op 0x0b4/0x0bc`), byte-accurate
+  10-byte stride CMS staging loads/stores for `fnsave`/`frstor` (`0x001838b0`),
+  and full 32-bit PCI MMIO (`0xc0000000..0xfff7ffff`) read/write routing for
+  VBE linear framebuffers.
+* **Board peripherals:** Full 8259A PIC + 8254 PIT + i8042 PS/2 + 16550A COM1 +
+  ALi M5229 PCI IDE + ATAPI CD-ROM (with PCI BAR4 bus-master DMA and IRQ14/15)
+  and SeaVGABIOS (`vgabios-stdvga.bin`).
+* **Machine flags:** `cold-reset`, `stock-flash-check`, `daemon`, `ram-file`
+  (plus `send-f1`, `strict`, `trace`, `bundle-limit`).
+
+### Verified cold-reset milestones
+
+| Milestone | Guest & configuration | Result (`qemu-system-tm5 --cold-reset`) |
+|---|---|---|
+| **M1 (Linux)** | Linux `6.12.20` (`i586`, `CONFIG_MCRUSOE=y`, tarball SHA-256 `230e89b07b0ab82e74f07ecc1bee3105dca81d0ef4a97f900929c407249b6ac7`) + BusyBox `1.37.0` `initramfs` (`boot_linux.py`) | **PASS** (110.30s cold reset to interactive `/bin/sh`) |
+| **M2 (Dross `i586`)** | Dross `first-light.{kernel,bundle}` and `selftest.{kernel,bundle}` (`boot_dross.py`) | **PASS** (`first-light`: 69.29s; `selftest`: 301s, **129 passed, 0 failed**, `init: all checks passed`) |
+| **M3 (Windows XP)** | Windows XP Professional SP1 (`XRMPFPP_EN`) installer ISO (`boot_winxp.py`) | Reached `"Welcome to Setup."` (289s), NTFS Quick format & HDD install in progress |
+| **M4 (RV32 Dross)** | RV32GC + Sv32 CMS frontend (`rv32_cms.py`, `rv32_tm5.py`, `test_tm5_rv32.py`) booting Dross `rv32-check.{kernel,bundle}` | **PASS** (`init: all checks passed`; 93/93 Python tests pass) |
+
+### Planned real-hardware path: hybrid x86 → RV32 CMS with flash-once chainloader
+
+Bringing up the RV32 frontend on the physical VAIO PCG-C1MSX without
+re-implementing Phoenix POST, PCI initialization, ACPI/SMM, or recovery
+firmware splits naturally into two layers:
+
+1. **Flash-once native TM5 chainloader:** A minimal patch to the stock CMS
+   image flashed once to the laptop's ROM that preserves Phoenix POST and
+   recovery boot, then loads an updated native TM5 CMS payload from disk,
+   serial, or network into CMS RAM before handing off—avoiding repeated flash
+   cycles during bring-up.
+2. **Hybrid x86 → RV32 frontend:** Boot the machine through Phoenix BIOS in
+   standard x86 mode (initializing DRAM, PCI, IDE, VGA, and peripherals), then
+   execute a dedicated x86→RV32 transition instruction that hands control to
+   the RV32GC + Sv32 translator, disables x86 interrupt/exception delivery,
+   and enters the RV32 Dross kernel with the hardware already initialized.
