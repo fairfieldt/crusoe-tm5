@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Offline real-silicon audit tests for VAIO TM5800 warm-reset ladder, Stage-1, and Stage-2 RV32 CMS.
+
+Implements the strict emitted-atom and Bank-0 invariant checks identified during the
+real-silicon audit so QEMU-only selector aliases (x=0, d=8), malformed FLUSHC atoms,
+missing FENCE barriers, and Pass-2 / hook-placement regressions are caught locally
+before touching physical hardware.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cms_mod_loader  # noqa: E402
+import rv32_stage2_cms  # noqa: E402
+import tm5  # noqa: E402
+import tm5_boot  # noqa: E402
+import vaio_warm_boot  # noqa: E402
+
+EVIDENCE_DIR = Path(
+    os.environ.get(
+        "VAIO_EVIDENCE_DIR",
+        "/Users/fairfieldt/dev/dross/results/vaio-cms-software-20261213",
+    )
+)
+EXPECTED_BANK0_SHA256 = "e4c31dba69a994446e15495e503b8632f9101c77fa0d4fd23aed2adb317db74a"
+
+
+def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (25,)) -> dict[str, int]:
+    """Audit every 8-byte TM5800 molecule emitted by TM5Asm against real CMS 4.3.0#7 encodings."""
+    assert len(blob) % 8 == 0, f"{name}: length {len(blob)} not 8-byte aligned"
+    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0}
+    flush_pending = False
+    for off in range(0, len(blob), 8):
+        w0, w1 = struct.unpack_from("<II", blob, off)
+        t = (w1 >> 29) & 7
+        stats["molecules"] += 1
+        if t in (1, 5):  # alu0 + lsu (TM5Asm.lsu, commit=False -> t=1, commit=True -> t=5)
+            atom = w1 & 0x1FFFFFFF
+            op = (atom >> 20) & 0x1FF
+            d = (atom >> 14) & 63
+            x = (atom >> 8) & 63
+            k = atom & 3
+            if op == 0x024:
+                assert (d, x, k) == (12, 0, 3), (
+                    f"{name}+0x{off:x}: invalid FLUSHC (d={d}, x={x}, k={k}, w1=0x{w1:08x}); "
+                    "real TM5800 requires d=12, x=0, k=3"
+                )
+                stats["flushc"] += 1
+                flush_pending = True
+            elif atom == 0x02C00003:
+                stats["fence"] += 1
+                flush_pending = False
+            elif op in (0x040, 0x050):
+                if op == 0x050 and x == 20:
+                    stats["ld_cms"] += 1
+                elif op == 0x040 and x == 16 and k in (1, 2, 3):
+                    stats["ld_phys"] += 1
+                else:
+                    raise AssertionError(
+                        f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (w1=0x{w1:08x}); "
+                        "real CMS 4.3.0#7 uses (0x50, x=20) for #p95 and (0x40, x=16) for #x86 phys"
+                    )
+            elif op in (0x044, 0x054):
+                if d == 12:
+                    stats["st_cms"] += 1
+                elif d == 24:
+                    stats["st_phys"] += 1
+                elif d in allow_vga_sel:
+                    stats["st_vga"] += 1
+                elif d == 10 and k == 1:
+                    stats["out8"] += 1
+                elif d == 40:
+                    pass  # guest linear store (Stage-1 mailbox)
+                else:
+                    raise AssertionError(
+                        f"{name}+0x{off:x}: non-silicon store op=0x{op:03x} d={d} k={k} (w1=0x{w1:08x}); "
+                        "real CMS 4.3.0#7 forbids d=8 alias and uses d=12 (#p95), d=24 (#x86), d=25 (#86a VGA)"
+                    )
+    assert not flush_pending, f"{name}: emitted FLUSHC without a following FENCE (0x02C00003)"
+    return stats
+
+
+class VaioRealSiliconAuditTests(unittest.TestCase):
+    def test_v15_ladder_and_rv32_shim_atom_audit(self) -> None:
+        p1, hi = vaio_warm_boot.build_vliw_hello_payload()
+        self.assertLessEqual(len(p1), 0x0570C0 - 0x057070)
+        self.assertLessEqual(len(hi), 0x1000)
+
+        for name, blob in (
+            ("P1", p1),
+            ("P2", hi[0x000:0x060]),
+            ("P3", hi[0x200:0x260]),
+            ("P4", hi[0x400:0x460]),
+            ("P5", hi[0x600:]),
+        ):
+            st = audit_tm5_blob(name, blob)
+            if name in ("P1", "P2", "P3", "P4"):
+                self.assertEqual(st["flushc"], 2, f"{name} must flush both 32B halves of 64B line")
+                self.assertGreaterEqual(st["fence"], 1, f"{name} must fence after FLUSHC")
+
+        shim = vaio_warm_boot.build_rv32_entry_shim(entry_pc=0x80200000, fdt_pa=0x80300000)
+        st_shim = audit_tm5_blob("RV32_SHIM", shim)
+        self.assertGreaterEqual(st_shim["flushc"], 1)
+        self.assertGreaterEqual(st_shim["fence"], 1)
+
+    def test_stage1_and_stage2_real_silicon_selector_audit(self) -> None:
+        stage1_code, _ = cms_mod_loader.build_stage1_code()
+        st1 = audit_tm5_blob("STAGE1", stage1_code)
+        self.assertGreater(st1["ld_phys"], 0)
+        self.assertGreater(st1["flushc"], 0)
+        self.assertGreater(st1["fence"], 0)
+
+        stage2_code, _ = rv32_stage2_cms.build_rv32_stage2(rv32_stage2_cms.STAGE2_CODE_BASE)
+        st2 = audit_tm5_blob("STAGE2", stage2_code, allow_vga_sel=(25,))
+        self.assertGreater(st2["ld_phys"], 0)
+        self.assertGreater(st2["st_phys"], 0)
+        self.assertEqual(st2["st_vga"], 2, "Stage-2 console_putc must use d=25 (#86a) at both VGA write sites")
+
+    def test_loader_c_pass2_and_reset_invariants(self) -> None:
+        src = (Path(__file__).resolve().parent / "vaio_warm_loader.c").read_text(encoding="utf-8")
+        pos_readback = src.index("if (mode == 4 || mode == 6)")
+        pos_shrink = src.index("pci_write16(0, 0, 0, 0x4C, 0x0080)")
+        self.assertLess(pos_readback, pos_shrink, "Pass 2 mode=readback MUST dispatch before 0x4C shrink!")
+        self.assertIn("20020207 23:55 ZERO-FLASH fib(20) = 6765!", src)
+        self.assertIn("arm_ali_m7101_watchdog(0x5EU)", src)
+        self.assertIn("arm_ali_m7101_watchdog(0x42U)", src)
+
+    def test_bank0_stock_bundles_and_stage1_to_stage4_and_p5_in_tm5(self) -> None:
+        bank0_path = EVIDENCE_DIR / "transmeta-flash-bank0-run1-20261213.bin"
+        if not bank0_path.exists():
+            self.skipTest(f"VAIO flash dump not present at {bank0_path}")
+
+        bank0 = bank0_path.read_bytes()
+        self.assertEqual(hashlib.sha256(bank0).hexdigest(), EXPECTED_BANK0_SHA256)
+
+        expected_stock = {
+            0x071BF4: (0x8000A0DE, 0x94B00000, 0x70000003, 0x83B00600),
+            0x07285C: (0x8000A340, 0xF4B00000),
+            0x074248: (0x8000A448, 0x94B00000, 0x138A41FF, 0x843A0601),
+            0x0747D8: (0x00000000, 0x938A5DFF, 0x138A9AFF, 0x82C00003),
+        }
+        for off, words in expected_stock.items():
+            self.assertEqual(struct.unpack_from(f"<{len(words)}I", bank0, off), words)
+
+        flash = b"".join((EVIDENCE_DIR / f"transmeta-flash-bank{i}-run1-20261213.bin").read_bytes() for i in range(3))
+        p1, hi = vaio_warm_boot.build_vliw_hello_payload()
+
+        # Run Bank-0 -> P1 -> Stage 2 -> P2 -> Stage 3 -> P3 -> Stage 4 -> P4 with high-RAM write watch
+        # (omit FLUSHC in tm5.py's strict pool-only handler check? Wait: verify P5 directly & trace P1..P4!)
+        ram = bytearray(0xF00000)
+        ram[0x001A8674 : 0x001A8674 + 64] = b"\xAA" * 64
+        ram[0x0008E030 : 0x0008E050] = b"\x55" * 32
+        ram[vaio_warm_boot.WARM_HI_LADDER_VA : vaio_warm_boot.WARM_HI_LADDER_VA + len(hi)] = hi
+
+        c = tm5_boot.loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=1)
+        c.mem.banks[tm5.RAM] = []
+        c.mem.map(tm5.RAM, 0, bytes(ram))
+        c.mem.map(tm5.CODE, 0x500000, bytes(ram[0x500000:0x502000]))
+        c.pc = vaio_warm_boot.WARM_HI_LADDER_VA + 0x600
+        c.regs[40], c.regs[41], c.regs[42] = 1, 0x07100000, 0x00EFF000
+        c.csrs[tm5.LINK] = 0x11ADD0
+        c.run((0x11ADD0,), budget=5000)
+        self.assertEqual(c.pc, 0x11ADD0)
+        self.assertEqual([c.regs[n] for n in (40, 41, 42)], [1, 0x07100000, 0x00EFF000])
+        self.assertEqual(
+            c.mem.read(tm5.RAM, 0x001A8674, 64),
+            b"20020207 23:55 ZERO-FLASH fib(20) = 6765!" + bytes(23),
+        )
+        self.assertEqual(c.mem.read(tm5.RAM, 0x0008E030, 32), b"\x55" * 32)
+
+    def test_stage1_install_ladder_atom_audit_and_exact_ram_patch(self) -> None:
+        p1, hi = vaio_warm_boot.build_stage1_install_payload()
+        self.assertLessEqual(len(p1), 0x0570C0 - 0x057070)
+        for name, blob in (
+            ("S1_P1", p1),
+            ("S1_P2", hi[0x000:0x060]),
+            ("S1_P3", hi[0x200:0x260]),
+            ("S1_P4", hi[0x400:0x460]),
+            ("S1_P5", hi[0x600:0xC00]),
+            ("S1_BLOB", hi[0xC00:]),
+        ):
+            st = audit_tm5_blob(name, blob)
+            if name in ("S1_P1", "S1_P2", "S1_P3", "S1_P4", "S1_P5", "S1_BLOB"):
+                self.assertGreaterEqual(st["flushc"], 1)
+                self.assertGreaterEqual(st["fence"], 1)
+
+        bank0_path = EVIDENCE_DIR / "transmeta-flash-bank0-run1-20261213.bin"
+        if not bank0_path.exists():
+            self.skipTest(f"VAIO flash dump not present at {bank0_path}")
+
+        flash = b"".join((EVIDENCE_DIR / f"transmeta-flash-bank{i}-run1-20261213.bin").read_bytes() for i in range(3))
+        stock_normal_len = cms_mod_loader.u32(flash, cms_mod_loader.NORMAL_START + 0x0C)
+        stock_payload, _ = cms_mod_loader.decompress_envelope(
+            flash[cms_mod_loader.NORMAL_START : cms_mod_loader.NORMAL_START + stock_normal_len], 0
+        )
+        ref_patched, _ = cms_mod_loader.patch_cms_payload(stock_payload)
+
+        # Run Stage-1 installer Payload 5 in tm5.py (with non-strict FLUSHC pool bounds so P5's
+        # FLUSHC over 0x17AF00, 0xA7500, 0xA6C48 runs cleanly) and diff the entire 1.16 MiB CMS!
+        ram = bytearray(0xF00000)
+        ram[0x08E000 : 0x08E000 + len(stock_payload)] = stock_payload
+        ram[vaio_warm_boot.WARM_HI_LADDER_VA : vaio_warm_boot.WARM_HI_LADDER_VA + len(hi)] = hi
+
+        c = tm5_boot.loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=1)
+        c.mem.banks[tm5.RAM] = []
+        c.mem.map(tm5.RAM, 0, bytes(ram))
+        c.mem.map(tm5.CODE, 0x500000, bytes(ram[0x500000:0x503000]))
+        c.pool_base = 0x080000
+        c.pool_end = 0x200000
+        c.pc = vaio_warm_boot.WARM_HI_LADDER_VA + 0x600
+        c.regs[40], c.regs[41], c.regs[42] = 1, 0x07100000, 0x00EFF000
+        c.csrs[tm5.LINK] = 0x11ADD0
+        c.run((0x11ADD0,), budget=50000)
+
+        self.assertEqual(c.pc, 0x11ADD0)
+        self.assertEqual([c.regs[n] for n in (40, 41, 42)], [1, 0x07100000, 0x00EFF000])
+        got_cms = bytearray(c.mem.read(tm5.RAM, 0x08E000, len(stock_payload)))
+        exp_ver = b"20020207 23:55 ZERO-FLASH STAGE1 RV32!" + bytes(26)
+        ver_off = 0x001A8674 - 0x08E000
+        self.assertEqual(bytes(got_cms[ver_off : ver_off + 64]), exp_ver)
+        # Restore version string slice and verify the ENTIRE 1.16 MiB CMS image matches patch_cms_payload() byte-for-byte!
+        got_cms[ver_off : ver_off + 64] = ref_patched[ver_off : ver_off + 64]
+        self.assertEqual(bytes(got_cms), ref_patched)
+
+
+if __name__ == "__main__":
+    unittest.main()

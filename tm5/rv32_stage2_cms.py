@@ -244,23 +244,23 @@ class RV32Asm(TM5Asm):
     def nop(self, *, commit: bool | None = None) -> None:
         self.alu0(TM5_NOP, commit=commit)
 
-    # --- Extra LSU ops (1/2/4-byte physical reads & linear guest writes) ---
+    # --- Extra LSU ops (1/2/4-byte direct physical guest reads/stores: real CMS 4.3.0#7 selectors x=16 / d=24) ---
 
     def ld8_phys(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x40 << 20) | ((d & 63) << 14) | (0 << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (16 << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
 
     def ld16_phys(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x40 << 20) | ((d & 63) << 14) | (0 << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (16 << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
 
     def st8_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
-        # Space 8 (#x86 physical store, #nb #nm): zero x86 TLB dependency (works on warm reset & real TM5800)
-        self.lsu((0x44 << 20) | (8 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+        # Space 24 (#x86 physical store, #b #nm): real CMS 4.3.0#7 encoding, zero x86 TLB dependency
+        self.lsu((0x44 << 20) | (24 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
 
     def st16_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x44 << 20) | (8 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+        self.lsu((0x44 << 20) | (24 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
 
     def st32_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x44 << 20) | (8 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+        self.lsu((0x44 << 20) | (24 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
     # --- Call direct label (writes return PC to link) ---
 
@@ -531,7 +531,7 @@ def _emit_sv32_walk(a: RV32Asm) -> None:
     a.ret()
 
 
-def _emit_mmio(a: RV32Asm) -> None:
+def _emit_mmio(a: RV32Asm, *, vga_sel: int = 25) -> None:
     """Leaf subroutines `mmio_read` and `mmio_write`:
     Inputs:
       R_A0 = rv_pa
@@ -742,8 +742,14 @@ def _emit_mmio(a: RV32Asm) -> None:
 
     # --- console_putc(R_M3 = byte): COM1 0x3f8 + 80x25 VGA text 0xB8000 mirror ---
     # Preserves R_M0 and R_T0..R_T8; clobbers R_M3, R_M4, R_M5, R_TMP, R_TMP2.
+    # Paces off-core PCI/VGA/IO stores via sr8 (%pci_status) bit 3 so real TM5800
+    # silicon never stalls its off-core write FIFO (QEMU sets sr8=0x400a, bit 3=1).
     a.label("console_putc")
     a.andl(R_M3, R_M3, 0xFF)
+    a.label("cp_w_io")
+    a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)  # RDCSR R_TMP2, sr8
+    a.testi(R_TMP2, 8, commit=True)
+    a.br_cc(CC_E, "cp_w_io", commit=True)
     a.movl(R_TMP, 0x03F8)
     a.out8(R_TMP, R_M3, commit=True)
     a.cmpi(R_M3, 0x0D)
@@ -751,11 +757,15 @@ def _emit_mmio(a: RV32Asm) -> None:
     a.ld_state(R_M4, OFF_VGA_POS)
     a.cmpi(R_M3, 0x0A)
     a.br_cc(CC_E, "cp_nl")
-    # Write (0x0A00 | ch) to 0x000B8000 + pos * 2
+    # Write (0x1E00 | ch) (yellow-on-blue) to 0x000B8000 + pos * 2
     a.movl(R_TMP2, 0x000B8000)
     a.shladd(R_TMP, R_M4, R_TMP2, 1)
-    a.orl(R_M5, R_M3, 0x0A00)
-    a.st16_guest(R_TMP, R_M5, commit=True)
+    a.orl(R_M5, R_M3, 0x1E00)
+    a.label("cp_w_vga")
+    a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+    a.testi(R_TMP2, 8, commit=True)
+    a.br_cc(CC_E, "cp_w_vga", commit=True)
+    a.st16_vga(R_TMP, R_M5, vga_sel=vga_sel, commit=True)
     a.addi(R_M4, R_M4, 1)
     a.cmpl(R_M4, 2000)
     a.br_cc(CC_B, "cp_save")
@@ -779,10 +789,14 @@ def _emit_mmio(a: RV32Asm) -> None:
     a.st_state(OFF_VGA_POS, R_M5)
     a.movl(R_TMP2, 0x000B8000)
     a.shladd(R_TMP, R_M5, R_TMP2, 1)
-    a.movl(R_M4, 0x0720)
+    a.movl(R_M4, 0x1720)
     a.addi(R_M3, 63, 80)
     a.label("cp_clr_loop")
-    a.st16_guest(R_TMP, R_M4, commit=True)
+    a.label("cp_w_clr")
+    a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+    a.testi(R_TMP2, 8, commit=True)
+    a.br_cc(CC_E, "cp_w_clr", commit=True)
+    a.st16_vga(R_TMP, R_M4, vga_sel=vga_sel, commit=True)
     a.addi(R_TMP, R_TMP, 2)
     a.addi(R_M3, R_M3, -1)
     a.cmpi(R_M3, 0)
@@ -3332,14 +3346,21 @@ def _emit_main_loop(a: RV32Asm) -> None:
     a.br("check_irqs")
 
 
-def build_rv32_stage2(dest_addr: int = STAGE2_CODE_BASE) -> tuple[bytes, dict[str, int]]:
-    """Assemble the complete native TM5 VLIW Stage-2 RV32GC + Sv32 CMS frontend."""
+def build_rv32_stage2(
+    dest_addr: int = STAGE2_CODE_BASE,
+    *,
+    vga_sel: int = 25,
+) -> tuple[bytes, dict[str, int]]:
+    """Assemble the complete native TM5 VLIW Stage-2 RV32GC + Sv32 CMS frontend.
+
+    vga_sel=25 emits real TM5800 CMS 4.3.0#7 #86a MMIO stores (e.g. 0x000AAB38).
+    """
     a = RV32Asm()
     _emit_main_loop(a)
     _emit_compressed(a)
     _emit_tlb_flush(a)
     _emit_sv32_walk(a)
-    _emit_mmio(a)
+    _emit_mmio(a, vga_sel=vga_sel)
     _emit_mem_accessors(a)
     _emit_traps_irqs_sbi(a)
     _emit_muldiv(a)

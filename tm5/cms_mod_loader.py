@@ -248,23 +248,24 @@ class TM5Asm:
         self.code.extend(struct.pack("<II", TM5_NOP, self._cbit(commit) | 0x20000000 | atom))
 
     def ld32_cms(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
-        # Native CMS RAM 32-bit aligned load (space 4)
-        self.lsu((0x40 << 20) | ((d & 63) << 14) | (4 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+        # Native CMS RAM 32-bit aligned load: exact CMS 4.3.0#7 / Bank-0 ROM encoding (op=0x50, sel=20)
+        self.lsu((0x50 << 20) | ((d & 63) << 14) | (20 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
     def st32_cms(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
         # Native CMS RAM 32-bit aligned store (space 12)
         self.lsu((0x44 << 20) | (12 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
     def ld32_phys(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
-        # Direct x86 physical DRAM 32-bit load (space 0, bypasses paging/segmentation)
-        self.lsu((0x40 << 20) | ((d & 63) << 14) | (0 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+        # Direct x86 physical DRAM 32-bit load: real CMS 4.3.0#7 encoding (op=0x40, x=16, k=3; e.g. 0x001768C0)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (16 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
     def st32_phys(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
-        # Direct x86 physical DRAM 32-bit store (space 8).
-        # Note: in qemu-system-tm5 sony.c.inc:4946, space 8/24 omits bit 31 (0x80000000)
-        # on t->addr, routing writes to s->data instead of v->guest_ram; use st32_guest
-        # (space 40) for guest RAM writes under current qemu-system-tm5.
-        self.lsu((0x44 << 20) | (8 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+        # Direct x86 physical DRAM 32-bit store: real CMS 4.3.0#7 encoding (op=0x44, d=24, k=3; e.g. 0x001776E0)
+        self.lsu((0x44 << 20) | (24 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    def st16_vga(self, addr_reg: int, val_reg: int, *, vga_sel: int = 25, commit: bool | None = None) -> None:
+        # Direct PCI/VGA MMIO 16-bit store (#86a): real CMS 4.3.0#7 encoding (op=0x44, d=25, k=2; e.g. 0x000AAB38)
+        self.lsu((0x44 << 20) | ((vga_sel & 63) << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
 
     def st32_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
         # Guest linear 32-bit store (space 40, same store CMS uses for mailbox writes to x86 RAM)
@@ -274,6 +275,10 @@ class TM5Asm:
         # Real TM5800 32-byte D-cache writeback + I-cache line sync (0x024, d=12, x=0, k=3).
         # On qemu-system-tm5, publishes 32 bytes from s->data to v->code and marks v->published[].
         self.lsu((0x024 << 20) | (12 << 14) | (0 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    def fence(self, *, commit: bool | None = None) -> None:
+        # Real TM5800 instruction/memory fence (0x02C00003, used after FLUSHC in Bank-0 ROM & CMS 4.3.0#7).
+        self.lsu(0x02C00003, commit=commit)
 
     def out8(self, port_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
         # ISA I/O port 8-bit write (space 10)
@@ -489,6 +494,7 @@ def build_stage1_code(base: int = STAGE1_CODE_BASE) -> tuple[bytes, dict[str, in
     a.addi(42, 42, 32)
     a.cmp(42, 43)
     a.br_cc(CC_B, "flush_loop")
+    a.fence()
 
     # Save callee-saved r24..r31 + current s49 event mask on the native CMS stack
     a.addi(47, 47, -48)
