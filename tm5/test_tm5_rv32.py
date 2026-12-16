@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from rv32_frontend import MASK, Reference, State, decode, run, step
+from rv32_frontend import MASK, Reference, State, decode, run, sext, step
 from rv32_tm5 import Native
 
 
@@ -148,6 +148,337 @@ class TestRV32(unittest.TestCase):
         self.assertGreater(backend.histogram["addil"], 0)
         with self.assertRaisesRegex(RuntimeError, "budget"):
             run(program(j(0)), Native(), budget=32)
+
+
+class TestRV32GCAndCMS(unittest.TestCase):
+    """M4a RV32GC + Zicsr + Zifencei + Sv32 + TM5 BlockTranslator / Tcache differential tests."""
+
+    def _diff_gc(self, words_or_bytes, regs=None, fregs=None, *, ram_patch=None, steps=1):
+        if isinstance(words_or_bytes, (bytes, bytearray)):
+            raw = bytes(words_or_bytes)
+        else:
+            raw = struct.pack(f"<{len(words_or_bytes)}I", *words_or_bytes)
+        ref = State(bytearray(raw.ljust(256, b"\0")), extensions="GC")
+        if regs:
+            for k, v in regs.items():
+                ref.regs[k] = v & MASK
+        if fregs:
+            for k, v in fregs.items():
+                ref.fregs[k] = v
+        if ram_patch:
+            for off, data in ram_patch.items():
+                ref.ram[off:off + len(data)] = data
+        nat = copy.deepcopy(ref)
+        ref_be, nat_be = Reference(), Native()
+        last_ref = last_nat = None
+        for _ in range(steps):
+            last_ref = step(ref, ref_be)
+            last_nat = step(nat, nat_be)
+            self.assertEqual(last_nat, last_ref)
+            self.assertEqual(nat, ref)
+        return last_nat, nat
+
+    def test_rv32m_native_tm5(self):
+        # All 8 RV32M instructions lowered natively to TM5 loops and compared bit-for-bit.
+        ops = [r(f, top=1, d=3) for f in range(8)]
+        self.assertEqual(
+            [decode(w, extensions="GC").name for w in ops],
+            ["mul", "mulh", "mulhsu", "mulhu", "div", "divu", "rem", "remu"],
+        )
+        edge_pairs = [
+            (0, 0), (0, 1), (1, 0), (7, 0), (0x80000000, 0),
+            (0x80000000, MASK), (0x80000000, 1), (0x7FFFFFFF, 0x7FFFFFFF),
+            (MASK, MASK), (0x80000000, 0x80000000), (123456789, 987654321),
+            (0xFFFFFFF9, 2), (7, 0xFFFFFFFE), (0xFFFFFFF9, 0xFFFFFFFE),
+        ]
+        rand = random.Random(32001)
+        for _ in range(12):
+            edge_pairs.append((rand.getrandbits(32), rand.getrandbits(32)))
+        for w in ops:
+            for a, bval in edge_pairs:
+                self._diff_gc([w], {1: a, 2: bval})
+
+    def test_rv32a_atomics_native_tm5(self):
+        def amo(f5, rd=3, rs1=1, rs2=2):
+            return 0x2F | (rd << 7) | (2 << 12) | (rs1 << 15) | (rs2 << 20) | (f5 << 27)
+
+        # All 9 AMO word operations across signed/unsigned edge values.
+        for f5 in (0x00, 0x01, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C):
+            for old, src in ((0x80000000, 1), (0x7FFFFFFF, 0x80000000), (0x12345678, 0xF0F00F0F)):
+                self._diff_gc(
+                    [amo(f5)],
+                    {1: 128, 2: src},
+                    ram_patch={128: old.to_bytes(4, "little")},
+                )
+
+        # LR.W + SC.W success (returns 0 and writes), followed by second SC.W failure (returns 1).
+        code = [amo(0x02, rd=3, rs1=1, rs2=0), amo(0x03, rd=4, rs1=1, rs2=2), amo(0x03, rd=5, rs1=1, rs2=6)]
+        _, st = self._diff_gc(
+            code,
+            {1: 128, 2: 0xCAFEBABE, 6: 0xDEADBEEF},
+            ram_patch={128: (0x11223344).to_bytes(4, "little")},
+            steps=3,
+        )
+        self.assertEqual(st.regs[3], 0x11223344)
+        self.assertEqual(st.regs[4], 0)
+        self.assertEqual(st.regs[5], 1)
+        self.assertEqual(int.from_bytes(st.ram[128:132], "little"), 0xCAFEBABE)
+
+    def test_rv32c_compressed_and_halfword_pc(self):
+        from rv32_frontend import decode_compressed
+        # c.li x8, 7 (0x441d), c.addi x8, 5 (0x0415), c.add x9, x8 (0x94a2),
+        # c.sub x9, x8 (0x8c81 -> rd'=x9, rs2'=x8), c.sw x8, 0(x10) (0xc100),
+        # c.lw x11, 0(x10) (0x410c), c.bnez x8, +4 (0xe011), c.nop (0x0001), c.ebreak (0x9002)
+        c_insns = [
+            0x441D,  # c.li x8, 7
+            0x0415,  # c.addi x8, 5  -> x8 = 12
+            0x94A2,  # c.add x9, x8  -> x9 = 12
+            0xC100,  # c.sw x8, 0(x10)
+            0x410C,  # c.lw x11, 0(x10) -> x11 = 12
+            0xE011,  # c.bnez x8, +4 (skips c.nop)
+            0x0001,  # c.nop (skipped)
+            0x9002,  # c.ebreak
+        ]
+        for hw in c_insns:
+            self.assertEqual(decode_compressed(hw).size, 2)
+        raw = struct.pack(f"<{len(c_insns)}H", *c_insns)
+        res, st = self._diff_gc(raw, {10: 128}, steps=7)
+        self.assertEqual(res.trap, ("ebreak", 0))
+        self.assertEqual((st.regs[8], st.regs[9], st.regs[11]), (12, 12, 12))
+        self.assertEqual(st.pc, 14)
+
+    def test_rv32fd_fp_and_nan_boxing(self):
+        from rv32_frontend import NAN_BOX
+        # flw f1, 0(x1); fld f2, 8(x1); fsw f1, 16(x1); fsd f2, 24(x1);
+        # fmv.x.w x3, f1; fsgnjn.d f3, f2, f2; fadd.d f4, f2, f3 (should be +0.0)
+        flw = 0x07 | (1 << 7) | (2 << 12) | (1 << 15)
+        fld = 0x07 | (2 << 7) | (3 << 12) | (1 << 15) | (8 << 20)
+        fsw = 0x27 | (16 << 7) | (2 << 12) | (1 << 15) | (1 << 20)
+        fsd = 0x27 | (24 << 7) | (3 << 12) | (1 << 15) | (2 << 20)
+        fmv_x_w = 0x53 | (3 << 7) | (0 << 12) | (1 << 15) | (0x70 << 25)
+        fsgnjn_d = 0x53 | (3 << 7) | (1 << 12) | (2 << 15) | (2 << 20) | (0x11 << 25)
+        fadd_d = 0x53 | (4 << 7) | (0 << 12) | (2 << 15) | (3 << 20) | (0x01 << 25)
+        f32_bits = struct.unpack("<I", struct.pack("<f", 3.5))[0]
+        f64_bits = struct.unpack("<Q", struct.pack("<d", -42.25))[0]
+        _, st = self._diff_gc(
+            [flw, fld, fsw, fsd, fmv_x_w, fsgnjn_d, fadd_d],
+            {1: 128},
+            ram_patch={128: struct.pack("<I4xQ", f32_bits, f64_bits)},
+            steps=7,
+        )
+        self.assertEqual(st.fregs[1], NAN_BOX | f32_bits)
+        self.assertEqual(st.fregs[2], f64_bits)
+        self.assertEqual(st.regs[3], f32_bits)
+        self.assertEqual(st.fregs[4], 0)
+        self.assertEqual(struct.unpack_from("<I", st.ram, 144)[0], f32_bits)
+        self.assertEqual(struct.unpack_from("<Q", st.ram, 152)[0], f64_bits)
+
+    def test_block_translator_tcache_rollback_and_fence_i(self):
+        from rv32_tm5 import BlockTranslator
+
+        # Self-modifying code test (CMS-FRONTEND.md item 4):
+        # 0: addi x1, x0, 1
+        # 4: jal  x0, +8  -> jumps to 12
+        # 8: ebreak
+        # 12: lui x2, 0x00001 -> patch word at addr 0 to `addi x1, x0, 99` (0x06300093),
+        #     execute fence.i, jump back to 0 once, then ebreak!
+        addi_x1_1 = 0x13 | (1 << 7) | (1 << 20)
+        addi_x1_99 = 0x13 | (1 << 7) | (99 << 20)
+        # Program:
+        # 0:  addi x1, x0, 1        (will be patched to addi x1, x0, 99!)
+        # 4:  bne  x1, x3, +8       (if x1 != 99, go to 12; else fallthrough to 8 = ebreak)
+        # 8:  ebreak
+        # 12: sw   x4, 0(x0)        (overwrite addr 0 with addi_x1_99)
+        # 16: fence.i               (must invalidate Tcache entry for pc=0!)
+        # 20: jal  x0, -20          (jump back to pc=0!)
+        bne_x1_x3 = 0x63 | (8 << 7) | (1 << 12) | (1 << 15) | (3 << 20)
+        sw_x4_0 = 0x23 | (2 << 12) | (0 << 15) | (4 << 20)
+        fence_i = 0x0000100F
+        code = [addi_x1_1, bne_x1_x3, 0x00100073, sw_x4_0, fence_i, j(-20, d=0)]
+        raw = struct.pack(f"<{len(code)}I", *code)
+
+        ref = State(bytearray(raw.ljust(256, b"\0")), extensions="GC")
+        ref.regs[3] = 99
+        ref.regs[4] = addi_x1_99
+        blk = copy.deepcopy(ref)
+
+        bt = BlockTranslator()
+        ex_ref = run(ref, Reference(), budget=64)
+        ex_blk = bt.run_blocks(blk, budget=64)
+        self.assertEqual(ex_blk.trap, ("ebreak", 0))
+        self.assertEqual(ex_blk.trap, ex_ref.trap)
+        self.assertEqual(blk, ref)
+        self.assertEqual(blk.regs[1], 99)
+        self.assertEqual(blk.code_epoch, 1)
+        self.assertGreaterEqual(bt.blocks_executed, 2)
+
+        # Speculative store rollback test: store followed by misaligned load in one block
+        # must roll back, replay single-step, commit the store, and trap precisely on the load.
+        prog2 = struct.pack("<7I", 0x00300093, 0x00110133, 0xFFF08093, 0xFE009CE3,
+                            0x04000093, 0x0020A023, 0x0010A183)
+        r2 = State(bytearray(prog2.ljust(256, b"\0")), extensions="GC")
+        b2 = copy.deepcopy(r2)
+        bt2 = BlockTranslator()
+        e_r2 = run(r2, Reference(), budget=64)
+        e_b2 = bt2.run_blocks(b2, budget=64)
+        self.assertEqual(e_b2.trap, e_r2.trap)
+        self.assertEqual(b2, r2)
+        self.assertEqual(bt2.rollbacks, 1)
+        self.assertGreaterEqual(bt2.hits, 1)
+
+    def test_tm5t_fixture_export(self):
+        from rv32_tm5 import BlockTranslator
+        from tm5 import CODE, CPU, Memory
+
+        # Compile an RV32M+RV32I loop block and verify its TM5T fixture matches tm5.CPU directly.
+        mul_x3_x1_x2 = r(0, top=1, d=3)
+        add_x4_x3_x1 = 0x33 | (4 << 7) | (3 << 15) | (1 << 20)
+        st = State(bytearray(struct.pack("<2I", mul_x3_x1_x2, add_x4_x3_x1).ljust(64, b"\0")), extensions="GC")
+        bt = BlockTranslator()
+        blk = bt.compile_block(st, 0)
+        self.assertIsNotNone(blk)
+        regs = {i: 0 for i in range(1, 32)}
+        regs[1], regs[2], regs[50] = 7, 9, 0
+        blob = blk.program.to_tm5t_fixture(regs=regs, budget=4096)
+        self.assertEqual(blob[:4], b"TM5T")
+        magic, start, clen, entry, stop, budget = struct.unpack_from("<4s5I", blob, 0)
+        self.assertEqual((magic, start, clen, entry, stop), (b"TM5T", 0, len(blk.code), 0, len(blk.code)))
+        m = Memory()
+        m.map(CODE, 0, blob[296:296 + clen])
+        cpu = CPU(m, entry, regs)
+        cpu.run((stop,), budget=budget)
+        self.assertEqual(cpu.read_reg(3), 63)
+        self.assertEqual(cpu.read_reg(4), 70)
+
+    def test_sv32_paging_and_smode_umode_sbi_machine(self):
+        from rv32_cms import RAM_BASE, RV32Machine, UART_BASE, build_fdt
+        from rv32_frontend import CSR_SATP, CSR_SEPC, CSR_SSTATUS, CSR_STVEC, PRIV_S, SSTATUS_FS
+
+        # Verify FDT blob header magic & basic nodes.
+        fdt = build_fdt(ram_size=16 << 20)
+        self.assertEqual(struct.unpack_from(">I", fdt, 0)[0], 0xD00DFEED)
+        self.assertIn(b"riscv,sv32", fdt)
+        self.assertIn(b"ns16550a", fdt)
+
+        # Build a small Sv32 S-mode kernel in RAM that:
+        # 1. Installs an Sv32 root table mapping 0x8000_0000 (4 MiB RWX), 0xc000_0000 -> 0x8000_0000 (4 MiB RWX),
+        #    and 0x1000_0000 -> UART (4 MiB RW).
+        # 2. Enables Sv32 (`csrw satp`), writes 'O', 'K' to UART at 0x1000_0000, and executes SBI SRST shutdown!
+        m = RV32Machine(ram_size=8 << 20, backend="blocks")
+        root_pa = RAM_BASE + 0x0010_0000  # 0x8010_0000
+        # PTEs in root table:
+        # VPN1[512] (0x8000_0000) -> 0x8000_0000 RWX (V|R|W|X|A|D = 0xcf)
+        # VPN1[768] (0xc000_0000) -> 0x8000_0000 RWX
+        # VPN1[64]  (0x1000_0000) -> 0x1000_0000 RW  (V|R|W|A|D   = 0xc7)
+        struct.pack_into("<I", m.state.ram, root_pa - RAM_BASE + 512 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", m.state.ram, root_pa - RAM_BASE + 768 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", m.state.ram, root_pa - RAM_BASE + 64 * 4, ((0x10000000 >> 12) << 10) | 0xC7)
+
+        satp_val = (1 << 31) | (root_pa >> 12)
+        # Tiny S-mode program at 0x8000_0000:
+        #   lui t0, hi(satp); addi t0, t0, lo(satp); csrw satp, t0; sfence.vma
+        #   lui t1, 0x10000 (UART); addi t2, x0, 'O'; sb t2, 0(t1); addi t2, x0, 'K'; sb t2, 0(t1)
+        #   lui a7, 0x53525; addi a7, a7, 0x354 (SRST); addi a6, x0, 0; addi a0, x0, 0; addi a1, x0, 0; ecall
+        def lui_addi(reg, val):
+            lo = sext(val & 0xFFF, 12)
+            hi = (val - lo) & MASK
+            return [0x37 | (reg << 7) | hi, i(lo, 0, 0x13, d=reg) & ~(31 << 15) | (reg << 15)]
+
+        prog = []
+        prog += lui_addi(5, satp_val)
+        prog.append(0x73 | (1 << 12) | (5 << 15) | (CSR_SATP << 20))     # csrw satp, t0
+        prog.append(0x12000073)                                          # sfence.vma
+        prog.append(0x37 | (6 << 7) | UART_BASE)                         # lui t1, 0x10000
+        prog.append(0x13 | (7 << 7) | (ord("O") << 20))                  # addi t2, x0, 'O'
+        prog.append(0x23 | (0 << 12) | (6 << 15) | (7 << 20))            # sb t2, 0(t1)
+        prog.append(0x13 | (7 << 7) | (ord("K") << 20))                  # addi t2, x0, 'K'
+        prog.append(0x23 | (0 << 12) | (6 << 15) | (7 << 20))            # sb t2, 0(t1)
+        prog += lui_addi(17, 0x53525354)                                 # a7 = SRST
+        prog.append(0x13 | (16 << 7))                                    # a6 = 0
+        prog.append(0x13 | (10 << 7))                                    # a0 = 0 (shutdown)
+        prog.append(0x13 | (11 << 7))                                    # a1 = 0 (no reason)
+        prog.append(0x00000073)                                          # ecall (SBI SRST)
+
+        code_bytes = struct.pack(f"<{len(prog)}I", *prog)
+        m.state.ram[:len(code_bytes)] = code_bytes
+        m.state.pc = RAM_BASE
+        m.state.priv = PRIV_S
+        m.state.csrs[CSR_SSTATUS] = SSTATUS_FS
+        reason = m.run(max_steps=1000)
+        self.assertEqual(reason, "srst:0:0")
+        self.assertEqual(m.bus.uart_out, b"OK")
+        self.assertEqual(m.state.satp(), satp_val)
+        self.assertEqual(m.sbi_calls, 1)
+
+        # Also verify S-mode -> U-mode sret, U-mode ecall -> stvec (scause=8),
+        # and Sv32 unmapped load-page-fault (scause=13) with stval = faulting VA.
+        m2 = RV32Machine(ram_size=8 << 20, backend="blocks")
+        root2 = RAM_BASE + 0x0010_0000
+        # Map 0x8000_0000 -> 0x8000_0000 (S-mode RWX) and 0x0040_0000 -> 0x8040_0000 (U-mode RWX, U=0x10)
+        struct.pack_into("<I", m2.state.ram, root2 - RAM_BASE + 512 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", m2.state.ram, root2 - RAM_BASE + 1 * 4, ((0x80400000 >> 12) << 10) | 0xDF)
+        satp2 = (1 << 31) | (root2 >> 12)
+
+        # User code at 0x0040_0000 (PA 0x8040_0000):
+        #   0: addi a0, x0, 42
+        #   4: ecall                (traps to S-mode stvec with scause=8)
+        #   8: lw t0, 0(x0)         (VA 0 unmapped -> load-page-fault, scause=13, stval=0)
+        u_prog = [
+            0x13 | (10 << 7) | (42 << 20),
+            0x00000073,
+            0x03 | (5 << 7) | (2 << 12),
+        ]
+        u_bytes = struct.pack(f"<{len(u_prog)}I", *u_prog)
+        m2.state.ram[0x0040_0000:0x0040_0000 + len(u_bytes)] = u_bytes
+
+        # S-mode entry at 0x8000_0000: enable Sv32, set stvec = 0x8000_0100, sepc = 0x0040_0000, sret to U-mode.
+        s_prog = []
+        s_prog += lui_addi(5, satp2)
+        s_prog.append(0x73 | (1 << 12) | (5 << 15) | (CSR_SATP << 20))    # csrw satp, t0
+        s_prog.append(0x12000073)                                         # sfence.vma
+        s_prog += lui_addi(5, RAM_BASE + 0x100)
+        s_prog.append(0x73 | (1 << 12) | (5 << 15) | (CSR_STVEC << 20))   # csrw stvec, t0
+        s_prog += lui_addi(5, 0x0040_0000)
+        s_prog.append(0x73 | (1 << 12) | (5 << 15) | (CSR_SEPC << 20))    # csrw sepc, t0
+        s_prog.append(0x10200073)                                         # sret -> U-mode!
+        s_bytes = struct.pack(f"<{len(s_prog)}I", *s_prog)
+        m2.state.ram[:len(s_bytes)] = s_bytes
+
+        # S-mode trap handler at 0x8000_0100:
+        #   csrr t1, scause
+        #   addi t2, x0, 8          (ecall from U-mode?)
+        #   bne  t1, t2, +20        (if not 8 -> page fault: exit via SBI SRST with a0=scause, a1=stval)
+        #   csrr t3, sepc
+        #   addi t3, t3, 4          (advance past ecall to faulting lw)
+        #   csrw sepc, t3
+        #   sret
+        #   csrr a0, scause         (at +28 from handler start, wait: offset from bne at +8 is +20!)
+        #   csrr a1, stval
+        #   lui/addi a7, SRST; addi a6, x0, 0; ecall
+        from rv32_frontend import CSR_SCAUSE, CSR_STVAL
+        h_prog = [
+            0x73 | (6 << 7) | (2 << 12) | (CSR_SCAUSE << 20),             # +0:  csrr t1, scause
+            0x13 | (7 << 7) | (8 << 20),                                  # +4:  addi t2, x0, 8
+            0x63 | (20 << 7) | (1 << 12) | (6 << 15) | (7 << 20),         # +8:  bne t1, t2, +20 (-> +28)
+            0x73 | (28 << 7) | (2 << 12) | (CSR_SEPC << 20),              # +12: csrr t3, sepc
+            0x13 | (28 << 7) | (28 << 15) | (4 << 20),                    # +16: addi t3, t3, 4
+            0x73 | (1 << 12) | (28 << 15) | (CSR_SEPC << 20),             # +20: csrw sepc, t3
+            0x10200073,                                                   # +24: sret
+            0x73 | (10 << 7) | (2 << 12) | (CSR_SCAUSE << 20),            # +28: csrr a0, scause
+            0x73 | (11 << 7) | (2 << 12) | (CSR_STVAL << 20),             # +32: csrr a1, stval
+        ]
+        h_prog += lui_addi(17, 0x53525354)
+        h_prog.append(0x13 | (16 << 7))                                   # a6 = 0
+        h_prog.append(0x00000073)                                         # ecall (SBI SRST)
+        h_bytes = struct.pack(f"<{len(h_prog)}I", *h_prog)
+        m2.state.ram[0x100:0x100 + len(h_bytes)] = h_bytes
+
+        m2.state.pc = RAM_BASE
+        m2.state.priv = PRIV_S
+        m2.state.csrs[CSR_SSTATUS] = SSTATUS_FS  # SPP=0 -> sret enters U-mode
+        reason2 = m2.run(max_steps=1000)
+        self.assertEqual(reason2, "srst:13:0")
+        self.assertEqual(m2.traps_taken, 2)
 
 
 if __name__ == "__main__":
