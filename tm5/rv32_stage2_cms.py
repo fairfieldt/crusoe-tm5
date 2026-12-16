@@ -152,6 +152,7 @@ OFF_PLIC_CLM_S = 0x0D4     # ctx 1 claimed
 OFF_PLIC_EN_M0 = 0x0D8     # ctx 0 enable word 0
 OFF_PLIC_THR_M = 0x0DC     # ctx 0 threshold
 OFF_PLIC_CLM_M = 0x0E0     # ctx 0 claimed
+OFF_VGA_POS = 0x0E4        # 80x25 VGA text console cursor (0..1999)
 OFF_F_BASE = 0x100         # f0..f31 (32 * 8 = 256 bytes, +0x100..+0x1FC)
 
 # RISC-V architectural constants
@@ -252,13 +253,14 @@ class RV32Asm(TM5Asm):
         self.lsu((0x40 << 20) | ((d & 63) << 14) | (0 << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
 
     def st8_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+        # Space 8 (#x86 physical store, #nb #nm): zero x86 TLB dependency (works on warm reset & real TM5800)
+        self.lsu((0x44 << 20) | (8 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
 
     def st16_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+        self.lsu((0x44 << 20) | (8 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
 
     def st32_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+        self.lsu((0x44 << 20) | (8 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
     # --- Call direct label (writes return PC to link) ---
 
@@ -688,12 +690,10 @@ def _emit_mmio(a: RV32Asm) -> None:
     a.br_cc(CC_NE, "uw_1")
     a.testl(R_M4, 0x80)
     a.br_cc(CC_NE, "uw_0_dll")
-    # THR write -> real COM1 0x3f8!
-    a.movl(R_TMP, 0x03F8)
-    a.out8(R_TMP, R_M3, commit=True)
+    # THR write -> real COM1 0x3f8 + VGA 0xB8000 mirror!
     a.addi(R_TMP, 63, 1)
     a.st_state(OFF_UART_THRE, R_TMP)
-    a.ret()
+    a.br("console_putc")
     a.label("uw_0_dll")
     a.st_state(OFF_UART_DLL, R_M3)
     a.ret()
@@ -738,6 +738,55 @@ def _emit_mmio(a: RV32Asm) -> None:
     a.br_cc(CC_NE, "uw_ret")
     a.st_state(OFF_UART_SCR, R_M3)
     a.label("uw_ret")
+    a.ret()
+
+    # --- console_putc(R_M3 = byte): COM1 0x3f8 + 80x25 VGA text 0xB8000 mirror ---
+    # Preserves R_M0 and R_T0..R_T8; clobbers R_M3, R_M4, R_M5, R_TMP, R_TMP2.
+    a.label("console_putc")
+    a.andl(R_M3, R_M3, 0xFF)
+    a.movl(R_TMP, 0x03F8)
+    a.out8(R_TMP, R_M3, commit=True)
+    a.cmpi(R_M3, 0x0D)
+    a.br_cc(CC_E, "cp_ret")
+    a.ld_state(R_M4, OFF_VGA_POS)
+    a.cmpi(R_M3, 0x0A)
+    a.br_cc(CC_E, "cp_nl")
+    # Write (0x0A00 | ch) to 0x000B8000 + pos * 2
+    a.movl(R_TMP2, 0x000B8000)
+    a.shladd(R_TMP, R_M4, R_TMP2, 1)
+    a.orl(R_M5, R_M3, 0x0A00)
+    a.st16_guest(R_TMP, R_M5, commit=True)
+    a.addi(R_M4, R_M4, 1)
+    a.cmpl(R_M4, 2000)
+    a.br_cc(CC_B, "cp_save")
+    a.mov(R_M4, 63)
+    a.label("cp_save")
+    a.st_state(OFF_VGA_POS, R_M4)
+    a.label("cp_ret")
+    a.ret()
+
+    a.label("cp_nl")
+    # Advance to start of next 80-col row (wrapping at 2000) and clear that row
+    a.mov(R_M5, 63)
+    a.label("cp_nl_row")
+    a.addi(R_M5, R_M5, 80)
+    a.cmp(R_M5, R_M4)
+    a.br_cc(CC_BE, "cp_nl_row")
+    a.cmpl(R_M5, 2000)
+    a.br_cc(CC_B, "cp_nl_clr")
+    a.mov(R_M5, 63)
+    a.label("cp_nl_clr")
+    a.st_state(OFF_VGA_POS, R_M5)
+    a.movl(R_TMP2, 0x000B8000)
+    a.shladd(R_TMP, R_M5, R_TMP2, 1)
+    a.movl(R_M4, 0x0720)
+    a.addi(R_M3, 63, 80)
+    a.label("cp_clr_loop")
+    a.st16_guest(R_TMP, R_M4, commit=True)
+    a.addi(R_TMP, R_TMP, 2)
+    a.addi(R_M3, R_M3, -1)
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_NE, "cp_clr_loop")
     a.ret()
 
     a.label("mmio_w_plic")
@@ -1127,8 +1176,8 @@ def _emit_traps_irqs_sbi(a: RV32Asm) -> None:
     # Legacy PUTCHAR (1)
     a.cmpi(R_T0, 1)
     a.br_cc(CC_NE, "sbi_not_putc")
-    a.movl(R_TMP, 0x03F8)
-    a.out8(R_TMP, R_T2, commit=True)
+    a.mov(R_M3, R_T2)
+    a.call("console_putc")
     a.br("sbi_done")
 
     a.label("sbi_not_putc")
@@ -1233,8 +1282,8 @@ def _emit_traps_irqs_sbi(a: RV32Asm) -> None:
     a.cmpi(R_T1, 2)
     a.br_cc(CC_NE, "sbi_dbcn_0")
     # write_byte(a0)
-    a.movl(R_TMP, 0x03F8)
-    a.out8(R_TMP, R_T2, commit=True)
+    a.mov(R_M3, R_T2)
+    a.call("console_putc")
     a.br("sbi_done")
     a.label("sbi_dbcn_0")
     a.cmpi(R_T1, 0)
@@ -1248,12 +1297,11 @@ def _emit_traps_irqs_sbi(a: RV32Asm) -> None:
     a.br_cc(CC_A, "sbi_err_param")
     a.sub(R_T7, R_T3, R_RAM_OFF)       # guest phys ptr
     a.mov(R_T6, R_T2)                  # val = num_bytes
-    a.movl(R_T8, 0x03F8)
     a.label("sbi_dbcn_loop")
     a.cmpi(R_T2, 0)
     a.br_cc(CC_E, "sbi_done")
-    a.ld8_phys(R_TMP, R_T7)
-    a.out8(R_T8, R_TMP, commit=True)
+    a.ld8_phys(R_M3, R_T7)
+    a.call("console_putc")
     a.addi(R_T7, R_T7, 1)
     a.addi(R_T2, R_T2, -1)
     a.br("sbi_dbcn_loop")
