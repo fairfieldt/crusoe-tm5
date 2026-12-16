@@ -18,6 +18,7 @@ bzImage*
 
 # Build outputs and temporary artifacts
 build/
+!/rtl/aws_f2/build/
 target/
 qemu/build/
 ocr
