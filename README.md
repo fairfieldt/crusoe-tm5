@@ -7,12 +7,13 @@ Reverse engineering, native QEMU system emulation, CMS modding, and a native **R
 - **`qemu/`** (submodule → [`fairfieldt/qemu-tm5`](https://github.com/fairfieldt/qemu-tm5), branch `tm5-11.1`): QEMU 11.1.0 fork adding the native `tm5-softmmu` target (`qemu-system-tm5`), the `vaio-c1msx` machine (TM5800 northbridge/SDRAM/flash banking, ALi M1533/M5229, EC, VGA, PS/2, COM1, RTC, full `VMState` migration snapshots), and the `tm5-test` unit-test board.
 - **`tm5/`**: Native TM5800 VLIW Python ISA model, flash/capsule inspection tools, Stage-1 CMS Mod Loader, and Stage-2 native TM5800 VLIW RV32GC + Sv32 CMS:
   - `tm5.py`, `tm5_boot.py`, `tm5_sony.py` — native VLIW decoder, reference executor, and Sony flash boot probes.
+  - `cms_extract_isa.py` — extracts Transmeta's embedded 249-opcode VLIW disassembler/encoder tables (`0x1819f4..0x182c00`) and special register/condition tables from CMS 4.3.0#7 into CSV (`docs/TM5-cms-embedded-isa.csv`), cross-referenced against `docs/TM5-opcodes.csv`.
   - `cms_flash_inspect.py`, `cms_flash_plan.py`, `cms_make_candidate.py`, `cru_inspect.py` — 2 MiB flash bank layout, recovery isolation, and `.cru` capsule inspection.
   - `cms_mod_loader.py` + `test_cms_mod_loader.py` — **Stage-1 CMS Mod Loader** (patches only 2 branches + 1,208 bytes in dead `GC_VERIFY` string space; adds `RDMSR 0x8086C0DE` / `WRMSR 0x8086C0DF` dynamic Stage-2 loader with `FLUSHC`).
   - `rv32_stage2_cms.py` + `test_rv32_stage2_cms.py` — **Stage-2 Native TM5800 VLIW RV32GC + Sv32 + OpenSBI v2.0 CMS** (`19,672` bytes / `2,459` bundles) that boots both **RV32 Dross** and **RV32 Linux 6.12.20 + BusyBox** 100% natively on `qemu-system-tm5` from cold reset (`0x03FF0000`) with zero host Python in the execution loop.
   - `rv32_cms.py`, `rv32_frontend.py`, `rv32_tm5.py` — reference + TM5-lowering RV32GC/Sv32 development harness.
 - **`runners/`**: QEMU build script (`build-qemu.sh`), 31-case differential suite (`compare.py`), and cold-reset OS boot runners (`boot_tm5.py`, `boot_sony.py`, `boot_linux.py`, `boot_dross.py`, `boot_winxp.py`).
-- **`docs/`**: Detailed reverse-engineering notes (`CMS-FRONTEND.md`, `CMS-ARCHAEOLOGY.md`, `CMS.md`, `HARDWARE.md`, `capsule-auth.md`, `sony-recovery.md`, `software-avenues.md`, `upgrade-protocol.md`) and expected ROM SHA-256 manifest (`EVIDENCE-SHA256SUMS.txt`).
+- **`docs/`**: TM5800 ISA reference (`TM5-instruction-set.pdf`, `TM5-opcodes.csv`, and CMS-extracted `TM5-cms-embedded-isa.csv`), detailed reverse-engineering notes (`CMS-FRONTEND.md`, `CMS-ARCHAEOLOGY.md`, `CMS.md`, `HARDWARE.md`, `capsule-auth.md`, `sony-recovery.md`, `software-avenues.md`, `upgrade-protocol.md`), and expected ROM SHA-256 manifest (`EVIDENCE-SHA256SUMS.txt`).
 - **`results/`**: Verified boot logs and screenshots (no proprietary ROMs or OS media).
 
 ## Milestones verified from pure cold reset (`0x03FF0000`)

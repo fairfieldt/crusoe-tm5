@@ -1,0 +1,534 @@
+﻿unit,opcode,mnemonic,format,hex_literal,description,scope,pdf_page,opcode_sites_A0,opcode_sites_A1,opcode_sites_LSU,opcode_sites_BR,sample_native_pc_for_exact_atom
+ALU,0x000,unknown,A1 raw,0x00000106,"Possible literal, not an operation at 0x8E3B0 (3 sites).",?,20,0,3,,,0x8E3B0
+ALU,0x008,add.off,R k=0–3,0x0080420C,Add x + y and a displacement of 0 to 3.,S,3,8,27,,,
+ALU,0x009,add.off,R k=0–3,0x0090420C,Add x + y and a displacement of 4 to 7.,S,3,16,30,,,
+ALU,0x00A,add.off,R k=0–3,0x00A0420C,Add x + y and a displacement of 8 to 11.,S,3,4,18,,,
+ALU,0x00B,add.off,R k=0–3,0x00B0420C,Add x + y and a displacement of 12 to 15.,S,3,1,4,,,
+ALU,0x00C,add.off,R k=0–3,0x00C0420C,Add x + y and a displacement of -16 to -13.,S,3,0,0,,,
+ALU,0x00D,add.off,R k=0–3,0x00D0420C,Add x + y and a displacement of -12 to -9.,S,3,0,0,,,
+ALU,0x00E,add.off,R k=0–3,0x00E0420C,Add x + y and a displacement of -8 to -5.,S,3,0,0,,,
+ALU,0x00F,add.off,R k=0–3,0x00F0420C,Add x + y and a displacement of -4 to -1.,S,3,22,31,,,
+ALU,0x012,add.off,R k=3,0x0120420F,Add x + y + 11 outside translated code.,S,3,6,1,,,
+ALU,0x012,add.off,R k=0–3,0x0120420C,Add x + y + 16 + 2k.,G,3,6,1,,,
+ALU,0x013,add.off,R k=0–3,0x0130420C,Add x + y + 24 + 2k.,G,3,0,2,,,
+ALU,0x014,add.off,R k=0,0x0140420C,Add x + y − 32.,S,3,0,3,,,
+ALU,0x01A,add.off,R k=0–3,0x01A0420C,Add x + y + 32 + 4k.,S,3,6,9,,,
+ALU,0x01B,add.off,R,0x01BEA4F2,Scaled address sum; likely x + y + 48 + 4k.,H,20,1,3,,,0xF45F8
+ALU,0x020,check.eq,R 8/16/32,0x0207C20F,Require x = y at the selected width; d = 31.,S,3,219,140,,,
+ALU,0x020,check.zero,I 0xFF,0x0207C2FF,Require x = 0; the low byte is fixed at FF.,S,3,219,140,,,0x129B70
+ALU,0x021,check.eq8,I u8,0x0217C201,Require low byte of x = u8; d = 31.,S,3,8,4,,,
+ALU,0x023,check.eqi,I s8,0x0237C201,Require x = sign-extended s8.,S,3,78,38,,,
+ALU,0x028,check.ne,R 8/16/32,0x0287C20F,Require x ≠ y at the selected width; d = 31.,S,3,251,231,,,
+ALU,0x028,check.nz,I 0xFF,0x0287C2FF,Require x ≠ 0; the low byte is fixed at FF.,S,3,251,231,,,0xD8000
+ALU,0x02B,check.nei,I s8,0x02B7C201,Require x ≠ sign-extended s8.,S,3,41,19,,,
+ALU,0x030,limit.geu,R 8,0x0307C20D,Require byte x ≥ byte y; d = 31.,S,3,302,189,,,
+ALU,0x030,limit.geu,R 16,0x0303420E,Require unsigned x ≥ y; d = 13.,G,3,302,189,,,
+ALU,0x030,limit.geu,R 32,0x0307C20F,"Require unsigned x ≥ y; d = 6, 13, 29 or 31.",S,3,302,189,,,0xBCAF0
+ALU,0x031,limit.geu,I u8,0x0317C201,Require byte x ≥ u8; d = 31.,S,3,2,0,,,
+ALU,0x033,limit.geu,I 0–127,0x0337C201,Require unsigned x ≥ immediate; d = 31.,S,3,0,2,,,
+ALU,0x038,limit.gtu,R 16,0x0383420E,Require unsigned x > y; d = 13.,G,3,46,47,,,
+ALU,0x038,limit.gtu,R 32,0x0387C20F,"Require unsigned x > y; d = 6, 13, 29 or 31.",S,3,46,47,,,
+ALU,0x039,limit.gtu,I u8,0x0392AD7E,Likely strict unsigned byte limit check.,H,20,2,0,,,0x95B40
+ALU,0x03A,limit.gtu,I s8,0x03A37C03,Likely strict unsigned halfword limit check.,H,20,7,1,,,0x94658
+ALU,0x03B,limit.gtu,I 0–127,0x03B7C201,Require unsigned x > immediate; d = 31.,S,3,11,9,,,
+ALU,0x043,seg.read,I 0–31,0x04304201,Check x + immediate against segment d (0–5) (read).,S,4,21,3,,,
+ALU,0x048,sh1add,R 16/32,0x0480420F,"Add (x << 1) + y. At 16 bits, d must equal y.",S,4,0,294,,,
+ALU,0x04B,sh1addi,I s8,0x04B04201,Add (x << 1) + s8.,S,4,0,3,,,
+ALU,0x050,sh2add,R 16/32,0x0500420F,"Add (x << 2) + y. At 16 bits, d must equal y.",S,4,0,568,,,0xD2318
+ALU,0x053,sh2addi,I s8,0x05304201,Add (x << 2) + s8.,S,4,0,10,,,
+ALU,0x058,sh3add,R 16/32,0x0580420F,"Add (x << 3) + y. At 16 bits, d must equal y.",S,4,0,336,,,
+ALU,0x05B,sh3addi,I s8,0x05B04201,Add (x << 3) + s8.,S,4,0,7,,,
+ALU,0x060,limit.ge,R 32,0x0607C20F,Require signed x ≥ y; d = 31.,S,4,9,10,,,
+ALU,0x063,limit.ge,I s8,0x0637C201,Require signed x ≥ s8; d = 31.,S,4,0,2,,,
+ALU,0x068,div.rem,R 16/32,0x0680420F,"ALU1 remainder step paired with D2, D6 or D7.",P,4,0,352,,,
+ALU,0x06B,page.check,I u8,0x06B00001,Require r32 >> 12 = u8; d = x = 0.,G,4,0,0,,,
+ALU,0x070,limit.gt,R 32,0x0707C20F,Require signed x > y; d = 31.,S,4,11,5,,,
+ALU,0x073,limit.gt,I s8,0x0737C201,Require signed x > s8; d = 31.,S,4,1,2,,,
+ALU,0x07B,shift.count,I u8,0x07B04207,Extract x & 31 for the counts listed below.,S,4,0,283,,,
+ALU,0x083,seg.write,I 0–31,0x08304201,Check x + immediate against segment d (0–5) (write).,S,4,18,26,,,
+ALU,0x088,sra,R 32,0x0880420F,Arithmetic right shift of x by y & 31.,S,4,0,32,,,0xDCBB8
+ALU,0x089,srai8,I count,0x08928302,Arithmetic right shift of byte x.,H,20,0,3,,,0xD1618
+ALU,0x08A,srai16,I count,0x08AB9B04,Arithmetic right shift of halfword x.,H,20,0,9,,,0xFB0B0
+ALU,0x08B,srai,I 0–31,0x08B04201,Arithmetic right shift of x by immediate.,S,4,0,117,,,
+ALU,0x08C,sar.g,R 8/16/32,0x08C91C99,Arithmetic shift right with guest flags.,H,20,0,3,,,0xFC1D0
+ALU,0x090,sll,R 32,0x0900420F,Logical left shift of x by y & 31.,S,4,0,179,,,0x53FD8
+ALU,0x091,slli8,I 4,0x09104204,Shift the low byte of x left by four.,S,4,0,8,,,
+ALU,0x091,history,Fixed,0x091AAB01,Shift the history byte left by one.,S,4,0,8,,,0xF58F0
+ALU,0x092,slli16,I 0–15,0x09204204,Shift low 16 left; d < 8 needs 4 or generated code.,S,4,0,11,,,
+ALU,0x093,slli,I 0–31,0x09304201,Logical left shift of x by immediate.,C,4,0,1166,,,
+ALU,0x094,shl.g,R 8/16/32,0x0940420F,Shift x left by y (0–31); set guest flags.,S,4,0,6,,,
+ALU,0x095,shli8.g,I 1,0x09594001,"Left shift of byte x, likely updating flags.",H,20,0,5,,,0x8E468
+ALU,0x096,shli16.g,I 0–31,0x09604201,Shift low half left; set guest flags.,S,4,0,6,,,
+ALU,0x097,shli.g,I 0–31,0x09704201,Shift x left; set guest flags.,S,4,0,9,,,
+ALU,0x097,div.start,I 1/25,0x09704101,Shift x into carry to start division; d = x.,P,4,0,9,,,
+ALU,0x098,srl,R 32,0x0980420F,Logical right shift of x by y & 31.,S,4,0,55,,,
+ALU,0x099,srli8,I 0–7,0x09904201,"Shift the low byte right, filling with zeros.",S,4,0,45,,,
+ALU,0x09A,srli16,I 0–15,0x09A04201,"Shift the low halfword right, filling with zeros.",S,4,0,17,,,
+ALU,0x09B,srli,I 0–31,0x09B04201,Logical right shift of x by immediate.,C,4,0,887,,,
+ALU,0x09C,shr.g,R 8/16/32,0x09C0420F,Shift x right by y (0–31); set guest flags.,S,4,0,3,,,
+ALU,0x09E,shri16.g,I 0–31,0x09E04201,Shift low half right; set guest flags.,S,4,0,0,,,
+ALU,0x09F,srli.g,I 1–31,0x09F04201,"Logical right shift; set guest C, Z and parity.",S,4,0,10,,,
+ALU,0x0A0,rol,R 32,0x0A00420F,Rotate x left by y & 31.,S,5,0,8,,,
+ALU,0x0A1,roli8,I count,0x0A18A403,Rotate low byte left by immediate count.,H,20,0,2,,,0x8E788
+ALU,0x0A3,roli,I 0–31,0x0A304201,Rotate x left by the immediate count.,C,5,0,9,,,
+ALU,0x0A4,rol.g,R 8/16/32,0x0A40420F,"Rotate left; update CF and, for count 1, OF.",S,5,0,3,,,
+ALU,0x0AA,rori16,I 1–15,0x0AA04201,Rotate low 16 bits of x right.,S,5,0,16,,,
+ALU,0x0AB,rori,I 1–31,0x0AB04201,Rotate x right.,S,5,0,10,,,
+ALU,0x0AC,ror.g,R 8/16/32,0x0AC0420F,"Rotate right; update CF and, for count 1, OF.",S,5,0,3,,,
+ALU,0x0AE,rori16.g,I 1,0x0AE04201,Rotate low half right once; update CF and OF.,G,5,0,0,,,
+ALU,0x0AF,rori.g,I 16,0x0AF04210,Rotate 32 bits right by 16; update guest carry.,G,5,0,0,,,
+ALU,0x0B4,rcl.g,R 16/32,0x0B40420F,"Rotate left through CF, updating guest flags.",S,5,0,3,,,
+ALU,0x0B7,rcli.g,I 1,0x0B704201,Rotate left through CF once; update CF and OF.,G,5,0,0,,,
+ALU,0x0BB,rcri,I 1–31,0x0BB04201,Rotate x right through CF without writing flags.,G,5,0,0,,,
+ALU,0x0BC,rcr.g,R 16/32,0x0BC0420F,"Rotate right through CF, updating guest flags.",S,5,0,3,,,
+ALU,0x0C2,inc16,I 1,0x0C204201,Increment the low half; no flag write.,G,5,0,0,,,
+ALU,0x0C5,inc8.g,I 1,0x0C591C01,Increment 8 bits; update guest flags except CF.,S,5,0,1,,,0xFCA10
+ALU,0x0C6,inc16.g,I 1,0x0C691C01,Increment 16 bits; update guest flags except CF.,S,5,8,1,,,0xFCAC0
+ALU,0x0C7,inc32.g,I 1,0x0C791C01,Increment 32 bits; update guest flags except CF.,S,5,8,1,,,0xFCB70
+ALU,0x0C8,zext8,R 32,0x0C807F0F,Zero-extend byte y when x = r63.,S,5,410,60,,,0x1249B0
+ALU,0x0C8,sext8,R k=2/3,0x0C80420B,Sign-extend byte x: y = 0 (k=2) or x = y (k=3).,S,5,410,60,,,
+ALU,0x0C8,sext16,R k=3,0x0C804203,"Sign-extend low 16 of x; y = 0, x ≠ 0 or 63.",S,5,410,60,,,
+ALU,0x0CB,imm8,I u8,0x0CB07F01,Load a zero-extended byte; x = r63.,S,5,148,0,,,
+ALU,0x0D1,div.quot8,I 1,0x0D102401,Likely last byte quotient step; compare D2.,H,20,4,0,,,0x8E4A8
+ALU,0x0D2,div.quot,I 1,0x0D204101,ALU0: 16-bit quotient step; preserve CF.,P,5,5,0,,,
+ALU,0x0D3,div.quot32,I 1,0x0D302301,Likely last word quotient step; compare D2.,H,20,3,0,,,0x988A0
+ALU,0x0D4,shld1.g,R 32,0x0D40420F,Shift x left once; insert bit 31 of y. Set guest flags.,P,5,0,2,,,
+ALU,0x0D5,div.quot8,I 1,0x0D58E501,Likely byte quotient step with carry.,H,20,36,0,,,0x8E470
+ALU,0x0D6,div.quot,I 1,0x0D604101,ALU0: 16-bit quotient step; shift top bit to CF.,P,5,91,0,,,
+ALU,0x0D7,div.quot,I 1,0x0D704101,ALU0: 32-bit quotient step; shift top bit to CF.,P,5,213,0,,,
+ALU,0x0DC,shrd1.g,R 16/32,0x0DC91C9A,Shift right once with a bit from the other input.,H,20,0,2,,,0xFAEB0
+ALU,0x0E0,not,R 8/16/32,0x0E0042FF,Invert x at the selected width; y = r63.,S,5,2,1,,,
+ALU,0x0E1,not8,I 0,0x0E104200,Invert the low 8 bits of x.,G,5,0,0,,,
+ALU,0x0E2,not16,I 0,0x0E204200,Invert the low 16 bits of x.,G,5,0,0,,,
+ALU,0x0E3,not32,I 0,0x0E304200,Invert all bits of x.,G,5,0,0,,,
+ALU,0x0F2,dec16,I 1,0x0F204201,Decrement the low half; no flag write.,G,5,0,0,,,
+ALU,0x0F5,dec8.g,I 1,0x0F591C01,Decrement 8 bits; update guest flags except CF.,S,5,1,0,,,0xFCA00
+ALU,0x0F6,dec16.g,I 1,0x0F691C01,Decrement 16 bits; update guest flags except CF.,S,5,9,0,,,0xFCAB0
+ALU,0x0F7,dec32.g,I 1,0x0F791C01,Decrement 32 bits; update guest flags except CF.,S,5,9,0,,,0xFCB60
+ALU,0x100,add,R 32,0x1000420F,Add x and y modulo 2³².,C,6,414,882,,,
+ALU,0x100,add,R 8/16,0x1000420F,Add at byte or halfword width.,S,6,414,882,,,
+ALU,0x101,addi8,I s8,0x10104201,Add s8 to x and keep the low byte.,S,6,22,78,,,
+ALU,0x102,addi16,I s8,0x10204201,Add s8 to x and keep the low half.,S,6,71,136,,,
+ALU,0x103,addi,I s8,0x10304201,Add sign-extended s8 to x.,C,6,3633,8970,,,0xB0338
+ALU,0x104,add.g,R 8/16/32,0x1040420F,Add x and y; update guest arithmetic flags.,S,6,26,18,,,
+ALU,0x105,addi8.g,I s8,0x10502200,Add immediate to byte and update guest flags.,H,20,1,0,,,0x8E4C0
+ALU,0x106,addi16.g,I s8,0x10604201,Add s8 to low half; update guest flags.,S,6,0,6,,,
+ALU,0x107,addi.g,I s8,0x10704201,Add s8 to x; update guest flags.,S,6,5,9,,,
+ALU,0x108,adc,R 32,0x1080A48F,"Likely add x, y and carry without flag write.",H,20,3,0,,,0xA5E40
+ALU,0x109,adc8,I 0,0x10904200,Add guest carry to byte x without flag write.,G,6,0,0,,,
+ALU,0x10B,adc,I 0,0x10B04200,Add guest carry to x without flag write.,S,6,1,0,,,
+ALU,0x10C,adc8.g,R 8,0x10C0420D,"Add x, y and carry; set guest flags.",S,6,3,9,,,
+ALU,0x110,andn,R 32,0x1100420F,Clear the bits of x selected by y.,C,6,45,28,,,
+ALU,0x110,andn8,R 8,0x1100420D,Clear bits selected by y in the low byte.,S,6,45,28,,,
+ALU,0x113,andni,I s8,0x11304201,Clear the bits of x selected by s8.,S,6,14,3,,,
+ALU,0x114,testn.g,R 32,0x1140420F,Compute x AND NOT y; set guest flags.,S,6,0,1,,,
+ALU,0x118,xor,R 32,0x1180420F,Exclusive OR; x = y clears the result.,C,6,34,49,,,
+ALU,0x118,nop,Fixed,0x118FFFFF,Discard the zero-register self-XOR.,C,6,34,49,,,0x11A618
+ALU,0x119,xori8,I s8,0x11904201,Exclusive OR with s8; keep the low byte.,S,6,2,5,,,
+ALU,0x11A,xori16,I s8,0x11A04201,Exclusive OR with s8; keep the low half.,S,6,0,4,,,
+ALU,0x11B,xori,I s8,0x11B04201,Exclusive OR with sign-extended s8.,S,6,10,14,,,
+ALU,0x11C,xor.g,R 8/16/32,0x11C0420F,Exclusive OR of x and y; set guest flags.,S,6,3,9,,,
+ALU,0x120,and,R 32,0x1200420F,Bitwise AND of x and y.,C,6,151,170,,,
+ALU,0x120,and,R 8/16,0x1200420F,AND the low bytes or halfwords.,S,6,151,170,,,
+ALU,0x121,mask8,I u8,0x12104201,Mask x with an unsigned byte.,S,6,39,46,,,
+ALU,0x122,andi16,I s8,0x12204201,AND with s8; keep the low half.,S,6,2,15,,,
+ALU,0x123,andi,I s8,0x12304201,AND with sign-extended s8.,C,6,787,1099,,,0xC9500
+ALU,0x124,and.g,R 8/16/32,0x1240420F,AND x and y; set guest flags.,S,6,34,44,,,
+ALU,0x125,test8.g,I u8,0x125F8201,Test x AND u8; d = 62 or generated result.,S,6,4,7,,,
+ALU,0x126,andi16.g,I s8,0x12604201,AND with s8 at 16 bits; set guest flags.,S,6,0,0,,,
+ALU,0x127,testi.g,I s8,0x12704201,AND with s8; set guest flags.,S,6,122,162,,,
+ALU,0x128,sbb,R 8/32,0x128A02A3,Subtract with borrow. Byte form serves x86 D6.,H,20,1,1,,,0xA5D88
+ALU,0x12C,sbb.g,R 8/16/32,0x12C91B71,Subtract with borrow. See x86 18–1B handlers.,H,20,3,9,,,0xFD2E0
+ALU,0x130,sub,R 32,0x1300420F,Subtract y from x.,C,7,171,334,,,
+ALU,0x130,sub,R 8/16,0x1300420F,Subtract bytes or halfwords.,S,7,171,334,,,
+ALU,0x133,subi,I s8,0x13304201,Subtract sign-extended s8 from x.,S,7,11,15,,,
+ALU,0x134,sub.g,R 8/16/32,0x1340420F,Subtract y from x; set guest flags.,S,7,649,857,,,
+ALU,0x135,cmp8.g,I u8,0x135F8201,Subtract u8; d = 62 or generated result.,S,7,280,191,,,
+ALU,0x136,subi16.g,I s8,0x13604201,Subtract s8 at 16 bits; set guest flags.,S,7,21,35,,,
+ALU,0x137,subi.g,I s8,0x13704201,Subtract s8; set guest flags.,S,7,207,199,,,
+ALU,0x137,cmpu.c,I u8,0x137F8201,Compare x with unsigned byte; d = 62.,C,7,207,199,,,0xC8428
+ALU,0x138,or,R 32,0x1380420F,OR x and y. Using r63 as one input copies the other.,C,7,4117,3983,,,0xC9130
+ALU,0x138,or,R 8/16,0x1380420F,OR low bytes or halfwords.,S,7,4117,3983,,,0xC9130
+ALU,0x139,ori8,I s8,0x13904201,OR with s8 and keep the low byte.,S,7,237,298,,,
+ALU,0x139,ones,I 0xFF,0x13907FFF,Write 0xFFFFFFFF when x = r63.,C,7,237,298,,,0xD2DC8
+ALU,0x13A,ori16,I s8,0x13A04201,OR with s8; x = r63 loads the low half of s8.,S,7,11,45,,,
+ALU,0x13B,ori,I s8,0x13B04201,OR x with sign-extended s8.,C,7,1274,1438,,,
+ALU,0x13C,or.g,R 8/16/32,0x13C0420F,OR x and y; set guest flags.,S,7,7,12,,,
+ALU,0x13D,ori8.g,I s8,0x13D04201,OR low byte with s8; set guest flags.,S,7,0,0,,,
+ALU,0x13E,ori16.g,I s8,0x13E04201,OR low half with s8; set guest flags.,S,7,0,0,,,
+ALU,0x13F,ori.g,I s8,0x13F04201,OR with s8; set guest flags.,S,7,3,13,,,
+ALU,0x140,add16,R k=3,0x1400420F,"Add x and y, returning only 16 bits.",S,7,216,297,,,
+ALU,0x143,addi16,I s8,0x14304201,Return low 16 bits of x + s8.,S,7,6,5,,,
+ALU,0x148,nop,Fixed,0x14800003,No integer operation.,C,7,449,422,,,0x56FD0
+ALU,0x14B,nop,Fixed,0x14B00000,No integer operation.,C,7,20427,11917,,,0x500B8
+ALU,0x150,andn.c,R 32,0x1500420F,Clear bits selected by y; set native flags.,S,7,1,2,,,
+ALU,0x153,andni.c,I s8,0x15304201,Clear bits selected by s8; set native flags.,S,7,0,0,,,
+ALU,0x160,and.c,R 32,0x1600420F,AND x and y; set native flags.,S,7,25,42,,,
+ALU,0x161,andi8.c,I u8,0x16104201,AND with unsigned byte; set native flags.,S,7,1,4,,,
+ALU,0x162,test16.c,I s8,0x162F8201,Test low 16 of x AND s8; d = 62.,S,7,1,0,,,
+ALU,0x163,andi.c,I s8,0x16304201,AND with s8; set native flags.,C,7,486,520,,,
+ALU,0x170,sub.c,R 32,0x1700420F,Subtract y from x; set native flags.,C,7,1238,1706,,,
+ALU,0x170,cmp.c,R 8/16,0x170F820E,Compare the low bytes or halves; d = 62.,S,7,1238,1706,,,
+ALU,0x171,cmp8.c,I u8,0x171F8201,Compare low byte of x with u8; d = 62.,S,7,144,126,,,0x138B78
+ALU,0x172,subi16.c,I s8,0x17204201,Subtract s8 at 16 bits; set native flags.,S,7,31,47,,,
+ALU,0x173,subi.c,I s8,0x17304201,Subtract s8; set native flags.,C,7,511,606,,,
+ALU,0x174,cmp.flags,R 8/16,0x174F80A1,Compare before a native equal select; flags uncertain.,H,20,0,2,,,0x8E340
+ALU,0x178,or.c,R 32,0x1780420F,OR x and y; set native flags.,S,7,14,12,,,
+ALU,0x17B,ori.c,I s8,0x17B04201,OR with s8; set native flags.,S,7,1,6,,,
+ALU,0x182,addil16,L 16,0x18204200,Return low 16 bits of x + literal.,S,8,33,0,,,
+ALU,0x183,addil,L 32,0x18304200,"Add literal to x. With x = r63, load the literal.",C,8,4068,0,,,0x51F68
+ALU,0x186,addil16.g,L 16,0x18600000,Possible 16-bit add with literal and guest flags.,H,20,2,0,,,0x8E3B0
+ALU,0x190,sel.ltu.g,R 8/16/32,0x1900420F,"Guest unsigned <: choose x, else y.",S,8,0,51,,,
+ALU,0x193,sel.ltu.g,I s8 A1,0x19304201,"Guest unsigned <: choose x, else s8.",S,8,0,6,,,
+ALU,0x198,sel.ltu,R 8/16/32,0x1980420F,"Native unsigned <: choose x, else y.",S,8,0,142,,,
+ALU,0x19B,sel.ltu,I s8 A1,0x19B04201,"Native unsigned <: choose x, else s8.",S,8,2,8,,,
+ALU,0x19B,xorl,L 32,0x19B04200,Exclusive OR of x and literal.,S,8,2,8,,,
+ALU,0x19E,xoril16.g,L 16,0x19E04200,XOR low halves; set guest flags.,S,8,0,0,,,
+ALU,0x1A0,sel.eq.g,R 8/16/32,0x1A00420F,"Guest equal: choose x, else y.",S,8,0,475,,,0x12C590
+ALU,0x1A1,sel.eq8.g,I s8 A1,0x1A104201,"Guest equal: choose byte x, else byte s8.",S,8,0,11,,,
+ALU,0x1A2,andil16,L 16,0x1A204200,AND x with literal; keep low 16 bits.,S,8,8,2,,,
+ALU,0x1A2,andil16,L 16 A0,0x1A28E800,Short literal likely; word 0 = 0x1F3F at 0x9EA10.,H,8,8,2,,,0x9EA10
+ALU,0x1A3,sel.eq.g,I s8 A1,0x1A304201,"Guest equal: choose x, else s8.",S,8,920,117,,,
+ALU,0x1A3,andil,L 32,0x1A304200,AND x with literal.,C,8,920,117,,,0x52890
+ALU,0x1A6,andil16.g,L 16,0x1A604200,AND low halves; set guest flags.,S,8,0,0,,,
+ALU,0x1A7,andil.g,L 32,0x1A704200,AND x with literal; set guest flags.,S,8,282,0,,,
+ALU,0x1A8,sel.eq,R 8/16/32,0x1A80420F,"Native equal: choose x, else y.",S,8,0,537,,,
+ALU,0x1A9,sel.eq8,I s8,0x1A904201,"Native equal: choose byte x, else byte s8.",S,8,0,8,,,
+ALU,0x1AA,sel.eq16,I s8,0x1AA04201,"Native equal: choose low half x, else s8.",S,8,0,2,,,
+ALU,0x1AB,sel.eq,I s8,0x1AB04201,"Native equal: choose x, else s8.",S,8,0,158,,,
+ALU,0x1B0,sel.leu.g,R 8/16/32,0x1B00420F,"Guest unsigned ≤: choose x, else y.",S,8,0,185,,,
+ALU,0x1B2,subl16,L 16,0x1B204200,Subtract literal; keep low half.,S,8,0,0,,,
+ALU,0x1B3,sel.leu.g,I s8 A1,0x1B304201,"Guest unsigned ≤: choose x, else s8.",S,8,3,18,,,
+ALU,0x1B3,subl,L 32,0x1B304200,Subtract literal from x.,S,8,3,18,,,
+ALU,0x1B6,subil16.g,L 16,0x1B604200,Subtract low halves; set guest flags.,S,8,4,0,,,
+ALU,0x1B7,subil.g,L 32,0x1B704200,Subtract literal; set guest flags.,S,8,86,0,,,
+ALU,0x1B8,sel.leu,R 8/16/32,0x1B80420F,"Native unsigned ≤: choose x, else y.",S,8,0,89,,,
+ALU,0x1B9,sel.leu8,I s8,0x1B90070F,"Unsigned ≤: choose byte x, else immediate.",H,20,0,4,,,0x532C0
+ALU,0x1BA,oril16,L 16,0x1BA04200,OR x with literal; return low half.,S,8,1,0,,,
+ALU,0x1BB,sel.leu,I s8 A1,0x1BB04201,"Native unsigned ≤: choose x, else s8.",S,8,1894,24,,,
+ALU,0x1BB,oril,L 32,0x1BB04200,OR x with literal.,C,8,1894,24,,,0x52158
+ALU,0x1BE,oril16.g,L 16,0x1BE04200,OR with literal; set guest flags.,S,8,0,0,,,
+ALU,0x1BF,oril32.g,L 32,0x1BF04200,OR with literal; set guest flags.,S,8,0,0,,,
+ALU,0x1C0,dynamic,Fixed,0x1C000000,Execute a supported operation from special state.,S,9,296,0,,,0xF5A50
+ALU,0x1C0,dynamic.chk,Fixed,0x1C002100,Check segment bounds for the specified access.,S,9,296,0,,,0xF5B10
+ALU,0x1C8,sel.s,R 32,0x1C80420F,"Native negative: choose x, else y.",S,9,0,5,,,
+ALU,0x1CB,sel.s,I s8,0x1CB04201,"Native negative: choose x, else s8.",S,9,0,1,,,
+ALU,0x1E0,sel.lt.g,R 8/16/32,0x1E00420F,"Guest signed <: choose x, else y.",S,9,0,23,,,
+ALU,0x1E2,andil16.c,L 16,0x1E204200,AND low halves; set native flags.,S,9,1,0,,,
+ALU,0x1E3,sel.lt.g,I s8 A1,0x1E304201,"Guest signed <: choose x, else s8.",S,9,387,12,,,
+ALU,0x1E3,andil.c,L 32,0x1E304200,AND with literal; set native flags.,C,9,387,12,,,
+ALU,0x1E8,sel.lt,R 32,0x1E80420F,"Native signed <: choose x, else y.",S,9,0,96,,,
+ALU,0x1EB,sel.lt,I s8 A1,0x1EB04201,"Native signed <: choose x, else s8.",S,9,0,31,,,
+ALU,0x1F0,sel.le.g,R 8/16/32,0x1F00420F,"Guest signed ≤: choose x, else y.",S,9,0,18,,,
+ALU,0x1F2,cmpil16.c,L 16,0x1F2F8200,Compare zero-extended halves; d = 62.,S,9,7,0,,,
+ALU,0x1F3,sel.le.g,I s8 A1,0x1F304201,"Guest signed ≤: choose x, else s8.",S,9,209,0,,,
+ALU,0x1F3,subil.c,L 32,0x1F304200,Subtract literal from x; set native flags.,C,9,209,0,,,
+ALU,0x1F3,cmpil.c,L 32,0x1F3F8201,"Compare; d = 62, low byte odd from 1 to 13.",G,9,209,0,,,
+ALU,0x1F8,sel.le,R 32,0x1F80420F,"Native signed ≤: choose x, else y.",S,9,0,38,,,
+ALU,0x1FB,sel.le,I s8 A1,0x1FB04201,"Native signed ≤: choose x, else s8.",S,9,0,10,,,
+ALU,0x30B,div.end,Fixed,0x30B0000E,Mark the end of a division sequence.,P,9,0,6,,,0x174988
+ALU,0x313,restart,Fixed,0x31300000,Startup control after instruction RAM reload.,P,9,0,1,,,0x11AE20
+ALU,0x320,mul.ext,A1 W,0x32041140,Likely extended multiply. Products feed 328 divide.,H,21,0,3,,,0xA5DD8
+ALU,0x328,div.ext,Fixed,0x32820928,Divide W9 by W10 into W8 for the known inputs.,P,9,0,2,,,0x126600
+ALU,0x350,mov.wide,W k=0,0x35004208,Copy Wx to Wd when x = y; indices below 32.,S,9,0,82,,,
+ALU,0x388,ext.i32,A1 W,0x38840044,Convert a quotient to integer before a 32-bit spill.,H,21,0,1,,,0x122CB0
+ALU,0x3A8,int.ext,Fixed,0x3A824030,Convert a positive integer in W12 to extended W9.,P,9,0,3,,,0x1265D8
+ALU,0x3A8,int.ext,Fixed,0x3A82802C,Convert a positive integer in W11 to extended W10.,P,9,0,3,,,0x1265E0
+ALU,0x3B0,i64.ext,A1 W,0x3B044044,Convert a two-word integer to extended precision.,H,21,0,2,,,0xA5DB0
+ALU,0x3D0,ext.i64,A1 W,0x3D040040,Convert to integer before a two-word spill.,H,21,0,1,,,0xA5DF8
+ALU,0x3E8,unknown,A1 raw,0x3E874074,Wide operation unresolved at 0xB9560 (1 site).,?,21,0,1,,,0xB9560
+ALU,0x440,sync,Fixed,0x44000000,Profile synchronization; no data result.,S,10,0,1,,,0x11A8C8
+ALU,0x448,sync,Fixed,0x44800000,Profile synchronization; no data result.,S,10,0,18,,,0x52060
+ALU,0x450,sync,Fixed,0x45000000,"Clear mode bit 12 in class 5E0, index 55.",S,10,0,202,,,0x52A70
+ALU,0x458,sync,Fixed,0x45800000,"Set mode bit 12 in class 5E0, index 55.",S,10,0,106,,,0x52A90
+ALU,0x460,rd.link,CSR read,0x46007A03,Read LINK into d.,C,10,0,1066,,,0xCC1A0
+ALU,0x460,rd.csr,CSR read,0x46006303,"Read class 460, index x into d.",S,10,0,1066,,,
+ALU,0x468,wr.link,CSR write,0x46803A0F,Write LINK from y; Sony clears the low 3 bits.,C,10,0,986,,,0xAB570
+ALU,0x468,wr.csr,CSR write,0x4680230F,"Write y to class 460, index x.",S,10,0,986,,,
+ALU,0x46B,wr.special,Fixed,0x46B03B08,"Write byte to 460:59, or zero to 460:52.",S,10,0,12,,,0xD9270
+ALU,0x478,clear.csr,Fixed,0x478034FF,Clear 460:52 at the observed startup site.,P,10,0,1,,,0x1169D0
+ALU,0x4AC,unknown,A1 raw,0x4AC03BF3,Unresolved at 0x8E398 (16 sites).,?,21,0,16,,,0x8E398
+ALU,0x4AF,wr.flags,I 0x1,0x4AF00201,Copy CF from x to guest flags; d = 0.,S,10,0,19,,,
+ALU,0x4AF,wr.flags,I 0x21,0x4AF00221,Copy CF and OF from x to guest flags; d = 0.,S,10,0,19,,,
+ALU,0x4AF,sahf,Fixed,0x4AF02E1F,Copy bits under mask D5 from r46 to guest flags.,P,10,0,19,,,0xF7D30
+ALU,0x4B0,tag.read,CSR read,0x4B004003,Read a translation tag; may also restore LINK.,S,10,0,3,,,
+ALU,0x4B8,tag.write,CSR write,0x4B80000F,Associate y and a saved PC with a tag.,S,10,0,3,,,
+ALU,0x4E0,rd.csr,CSR read,0x4E005E03,"Read class 4E0, index x into d.",C,10,0,282,,,
+ALU,0x4E0,rd.clock,CSR read,0x4E007E03,Read the low model clock at index 62.,S,10,0,282,,,
+ALU,0x4E8,wr.csr,CSR write,0x4E801E0F,"Write y to class 4E0, index x.",C,10,0,148,,,
+ALU,0x4E8,wr.clock,CSR write,0x4E803E0F,Set the low model clock from y.,S,10,0,148,,,
+ALU,0x4E8,clear.tag,Fixed,0x4E8033C7,Clear a cache tag in the observed setup loop.,P,10,0,148,,,0x11B7B0
+ALU,0x4EB,wr.s49,Fixed,0x4EB03102,"Set class 4E0, index 49 to 0, 2 or 3.",S,10,0,27,,,0x11ADA0
+ALU,0x4EB,zero.tag,Fixed,0x4EB03C00,Zero the tag data register at 4E0:60.,P,10,0,27,,,0x56FF0
+ALU,0x4EB,wr.clock,Fixed,0x4EB03E0F,Set the low model clock to 15.,S,10,0,27,,,0x177558
+ALU,0x500,desc.addr,Fixed,0x5009A6A3,Add the checked selector to the descriptor base.,P,10,0,14,,,0xA58C8
+ALU,0x508,unknown,A1 raw,0x5082C1A3,Descriptor sequence at 0xA5C10 (1 site).,?,21,0,1,,,0xA5C10
+ALU,0x510,desc.index,Fixed,0x5109BFA3,Return the verified descriptor index.,P,10,0,14,,,0xA58C0
+ALU,0x518,unknown,A1 raw,0x5182C1A3,Descriptor sequence at 0xA5BE0 (1 site).,?,21,0,1,,,0xA5BE0
+ALU,0x528,unknown,A1 raw,0x528302A3,Descriptor sequence at 0xA5B90 (1 site).,?,21,0,1,,,0xA5B90
+ALU,0x538,load.flat,R k=3,0x538343A3,Install the observed flat data segment; return zero.,P,10,0,12,,,0xA5990
+ALU,0x560,rd.csr,CSR read,0x56007603,"Read class 560, index x into d.",C,10,0,57,,,
+ALU,0x568,wr.csr,CSR write,0x5680360F,"Write y to class 560, index x.",C,10,0,68,,,
+ALU,0x56B,wr.s53,Fixed,0x56B0350E,"Write 14 to class 560, index 53.",P,11,0,1,,,0x125FE8
+ALU,0x578,tag.sync,Fixed,0x578025FF,Order a translation removal.,P,11,0,8,,,0xB2E58
+ALU,0x578,tag.clear,Fixed,0x578026A3,Clear by index or invalidate the current tag.,P,11,0,8,,,0xB5078
+ALU,0x57B,mode.write,Fixed,0x57B02101,"Write 1 or 3 to class 570, index 33 or 34.",P,11,0,10,,,0xA0798
+ALU,0x57B,sync,Fixed,0x57B0220C,Synchronization marker; no data result.,P,11,0,10,,,0xA9FB0
+ALU,0x5E0,rd.csr,CSR read,0x5E007703,"Read class 5E0, index x into d.",C,10,0,164,,,0xD9140
+ALU,0x5E8,wr.csr,CSR write,0x5E80370F,"Write y to class 5E0, index x.",C,10,0,413,,,
+ALU,0x5EB,wr.s48,Fixed,0x5EB0306F,"Write 0x6F to class 5E0, index 48.",P,11,0,9,,,0x55858
+ALU,0x5EB,wr.extra,Fixed,0x5EB03503,"Write 3 to class 5E0, index 53.",P,11,0,9,,,0x11C670
+ALU,0x5F8,wr.dispatch,CSR write,0x5F803A0F,Set the dispatch address to y rounded down to 8.,S,11,0,6,,,
+ALU,0x700,sync,Fixed,0x70000003,Profile synchronization marker.,P,11,0,11,,,0x506E0
+ALU,0x70B,sync,Fixed,0x70B00000,"Profile synchronization, low byte 0 or 1.",P,11,0,78,,,0xB36A0
+ALU,0x728,sync,Fixed,0x72800003,Profile synchronization marker.,P,11,0,325,,,0x50168
+ALU,0x740,rd.selector,R k=3,0x7400400F,Read the 0x7F8 selector fixture; old d = 0.,P,11,0,46,,,
+ALU,0x743,timer.low,Fixed,0x743B4002,Read ticks modulo one billion into d.,P,11,0,3,,,0xB3B10
+ALU,0x743,timer.high,Fixed,0x74300003,Read whole billions of ticks.,P,11,0,3,,,0xB3B40
+ALU,0x74B,wr.bound,Fixed,0x74B0010F,Write an allocator bound from r1 to index 15.,P,11,0,2,,,0xB3B58
+ALU,0x74B,wr.bound,Fixed,0x74B0290E,Write an allocator bound from r41 to index 14.,P,11,0,2,,,0xB3B60
+ALU,0x798,restart,Fixed,0x79800003,Restart control after reloading instruction RAM.,P,11,0,1,,,0x11AE10
+ALU,0x7C0,patch,Fixed,0x7C000003,Mark a committed update to published code.,P,11,0,6,,,0xB23C8
+ALU,0x808,padd,W 8,0x80828825,"Add lanes, wrapping.   [0F FC]",H,18,0,3,,,0x106B20
+ALU,0x808,padd,W 16,0x80828826,"Add lanes, wrapping.   [0F FD]",H,18,0,3,,,0x106F40
+ALU,0x808,padd,W 32,0x80828827,"Add lanes, wrapping.   [0F FE]",H,18,0,3,,,0x106BD0
+ALU,0x810,padds,W 8,0x81028825,Add with signed saturation.   [0F EC],H,18,0,2,,,0x106C80
+ALU,0x810,padds,W 16,0x81028826,Add with signed saturation.   [0F ED],H,18,0,2,,,0x106D30
+ALU,0x818,paddus,W 8,0x81828825,Add with unsigned saturation.   [0F DC],H,18,0,2,,,0x106DE0
+ALU,0x818,paddus,W 16,0x81828826,Add with unsigned saturation.   [0F DD],H,18,0,2,,,0x106E90
+ALU,0x820,pmullw,W 16,0x82028826,Keep low halves of 16-bit products.   [0F D5],H,18,0,1,,,0x107620
+ALU,0x828,pmulhw,W 16,0x82828826,Keep high halves of signed products.   [0F E5],H,18,0,1,,,0x107570
+ALU,0x830,pmaddwd,W 16,0x83028826,Sum pairs of signed 16-bit products.   [0F F5],H,18,0,1,,,0x1074C0
+ALU,0x848,psub,W 8,0x84828825,"Subtract lanes, wrapping.   [0F F8]",H,18,0,3,,,0x107D00
+ALU,0x848,psub,W 16,0x84828826,"Subtract lanes, wrapping.   [0F F9]",H,18,0,3,,,0x108120
+ALU,0x848,psub,W 32,0x84828827,"Subtract lanes, wrapping.   [0F FA]",H,18,0,3,,,0x107DB0
+ALU,0x850,psubs,W 8,0x85028825,Subtract with signed saturation.   [0F E8],H,18,0,2,,,0x107E60
+ALU,0x850,psubs,W 16,0x85028826,Subtract with signed saturation.   [0F E9],H,18,0,2,,,0x107F10
+ALU,0x858,psubus,W 8,0x85828825,Subtract with unsigned saturation.   [0F D8],H,18,0,2,,,0x107FC0
+ALU,0x858,psubus,W 16,0x85828826,Subtract with unsigned saturation.   [0F D9],H,18,0,2,,,0x108070
+ALU,0x860,mul.wide,W 16/32,0x8600420F,Multiply signed halves or words to double width.,S,11,0,99,,,
+ALU,0x868,mul.u,W 16/32,0x8684534A,Possible unsigned counterpart to 860.,H,21,0,3,,,0x96DD8
+ALU,0x880,pcmpeq,W 8,0x88028825,Set equal lanes to all ones.   [0F 74],H,18,0,3,,,0x1070A0
+ALU,0x880,pcmpeq,W 16,0x88028826,Set equal lanes to all ones.   [0F 75],H,18,0,3,,,0x107200
+ALU,0x880,pcmpeq,W 32,0x88028827,Set equal lanes to all ones.   [0F 76],H,18,0,3,,,0x107150
+ALU,0x888,pcmpgt,W 8,0x88828825,Mask lanes where signed x > y.   [0F 64],H,18,0,3,,,0x1072B0
+ALU,0x888,pcmpgt,W 16,0x88828826,Mask lanes where signed x > y.   [0F 65],H,18,0,3,,,0x107410
+ALU,0x888,pcmpgt,W 32,0x88828827,Mask lanes where signed x > y.   [0F 66],H,18,0,3,,,0x107360
+ALU,0x900,punpckl,W 8,0x90028921,Interleave the low lanes.   [0F 60],H,19,0,3,,,0x108750
+ALU,0x900,punpckl,W 16,0x90028922,Interleave the low lanes.   [0F 61],H,19,0,3,,,0x1088B0
+ALU,0x900,punpckl,W 32,0x90028923,Interleave the low lanes.   [0F 62],H,19,0,3,,,0x108800
+ALU,0x908,punpckh,W 8,0x90828921,Interleave the high lanes.   [0F 68],H,19,0,3,,,0x108540
+ALU,0x908,punpckh,W 16,0x90828922,Interleave the high lanes.   [0F 69],H,19,0,3,,,0x1086A0
+ALU,0x908,punpckh,W 32,0x90828923,Interleave the high lanes.   [0F 6A],H,19,0,3,,,0x1085F0
+ALU,0x910,packss,W 16,0x91028922,Narrow with signed saturation.   [0F 63],H,19,0,2,,,0x108330
+ALU,0x910,packss,W 32,0x91028923,Narrow with signed saturation.   [0F 6B],H,19,0,2,,,0x108280
+ALU,0x918,packus,W 16,0x91828922,"Pack to unsigned bytes, saturating.   [0F 67]",H,19,0,1,,,0x1083E0
+ALU,0x940,psll,W 16,0x94028826,"Shift lanes left, filling with zeros.   [0F F1]",H,19,0,4,,,0x1078E0
+ALU,0x940,psll,W 32,0x94028827,"Shift lanes left, filling with zeros.   [0F F2]",H,19,0,4,,,0x107780
+ALU,0x948,psrl,W 16,0x94828826,"Shift lanes right, filling with zeros.   [0F D1]",H,19,0,4,,,0x107C50
+ALU,0x948,psrl,W 32,0x94828827,"Shift lanes right, filling with zeros.   [0F D2]",H,19,0,4,,,0x107AF0
+ALU,0x950,psra,W 16,0x95028826,"Shift lanes right, copying the sign.   [0F E1]",H,19,0,4,,,0x107A40
+ALU,0x950,psra,W 32,0x95028827,"Shift lanes right, copying the sign.   [0F E2]",H,19,0,4,,,0x107990
+ALU,0xA80,zero.wide,Fixed,0xA8020000,Clear W8.,P,11,0,5,,,0xA58A0
+ALU,0xA80,zero.wide,Fixed,0xA8040000,Clear W16.,P,11,0,5,,,0xB4F30
+ALU,0xAA0,pandn,W 64,0xAA028920,"Invert one input, then AND.   [0F DF]",H,19,0,1,,,0x108490
+ALU,0xAB0,pxor,W 64,0xAB028824,Bitwise exclusive OR.   [0F EF],H,19,0,2,,,0x1081D0
+ALU,0xAC0,pand,W 64,0xAC028824,Bitwise AND.   [0F DB],H,19,0,1,,,0x106FF0
+ALU,0xAD0,mov.wide,W k=0,0xAD024020,Copy Wy to Wd for W8–W15 in overlays 1 and 2.,P,11,0,10,,,
+ALU,0xAD0,movq,W 64,0xAD024024,Copy the 64-bit MMX value.   [0F 6F],H,19,0,10,,,0x109180
+ALU,0xAD0,movq,W 64,0xAD028028,Copy the 64-bit MMX value.   [0F 7F],H,19,0,10,,,0x109230
+ALU,0xAF0,por,W 64,0xAF028824,Bitwise OR.   [0F EB],H,19,0,1,,,0x1076D0
+ALU,0xB40,psllq,W 64,0xB4028824,Shift left with zero fill.   [0F F3],H,19,0,2,,,0x107830
+ALU,0xB48,psrlq,W 64,0xB4828824,Shift right with zero fill.   [0F D3],H,19,0,2,,,0x107BA0
+ALU,0xFFF,unknown,A1 raw,0xFFFFFEFA,"Possible literal, not an operation at 0x8E510 (1 site).",?,21,0,1,,,0x8E510
+BR,0x000,jump.link,Fixed,0x00000000,Jump to LINK.,C,15,,,,828,0x50250
+BR,0x000,dispatch,Fixed,0x00400000,Jump via special register 5F0:58.,S,15,,,,828,0xF7B40
+BR,0x001,unknown,BR fixed,0x00800000,Control word at 0x11A7F0; destination unknown.,?,21,,,,1,0x11A7F0
+BR,0x002,jump.from,Fixed,0x01000000,Save PC in FROM and jump to LINK.,S,15,,,,3,0x176140
+BR,0x004,call.link,Fixed,0x02000000,Jump to old LINK and link the next bundle.,C,15,,,,47,0x52400
+BR,0x011,lookup,Fixed,0x08C00000,Save PC and enter the return lookup at IRAM + 850 hex.,G,15,,,,0,
+BR,0x048,ret.ltu,LINK,0x24000000,Native unsigned <: return to LINK.,H,15,,,,2,0xF37C0
+BR,0x04C,ret.geu,LINK,0x26000000,Native unsigned ≥: return to LINK.,S,15,,,,14,0xA1C00
+BR,0x050,ret.eq,LINK,0x28000000,Native equal: return to LINK.,S,15,,,,110,0x50390
+BR,0x052,ret.eq,LINK,0x29000000,Native equal: alternate return encoding.,S,15,,,,1,0x176010
+BR,0x054,ret.ne,LINK,0x2A000000,Native not equal: return to LINK.,S,15,,,,83,0x913B0
+BR,0x058,ret.leu,LINK,0x2C000000,Native unsigned ≤: return to LINK.,S,15,,,,6,0xA0C90
+BR,0x05C,ret.gtu,LINK,0x2E000000,Native unsigned >: return to LINK.,S,15,,,,24,0x93EB0
+BR,0x060,ret.s,LINK,0x30000000,Native negative: return to LINK.,H,15,,,,2,0xF3B60
+BR,0x070,ret.lt,LINK,0x38000000,Native signed <: return to LINK.,H,15,,,,1,0x13C620
+BR,0x074,ret.ge,LINK,0x3A000000,Native signed ≥: return to LINK.,S,15,,,,14,0x501A0
+BR,0x078,ret.le,LINK,0x3C000000,Native signed ≤: return to LINK.,S,15,,,,3,0xA4360
+BR,0x07C,ret.gt,LINK,0x3E000000,Native signed >: return to LINK.,S,15,,,,3,0x94140
+BR,0x0C8,ret.ltu.g,LINK,0x64000000,Guest unsigned <: return to LINK.,S,15,,,,0,
+BR,0x0CC,ret.geu.g,LINK,0x66000000,Guest unsigned ≥: return to LINK.,S,15,,,,18,0xAB680
+BR,0x0D0,ret.eq.g,LINK,0x68000000,Guest equal: return to LINK.,S,15,,,,78,0xAB7F0
+BR,0x0D4,ret.ne.g,LINK,0x6A000000,Guest not equal: return to LINK.,S,15,,,,55,0xAAEC0
+BR,0x0D8,ret.leu.g,LINK,0x6C000000,Guest unsigned ≤: return to LINK.,S,15,,,,6,0xAD150
+BR,0x0DC,ret.gtu.g,LINK,0x6E000000,Guest unsigned >: return to LINK.,S,15,,,,23,0xAD170
+BR,0x0F0,ret.lt.g,LINK,0x78000000,Guest signed <: return to LINK.,S,15,,,,2,0x12A780
+BR,0x0F4,ret.ge.g,LINK,0x7A000000,Guest signed ≥: return to LINK.,S,15,,,,5,0x12BAB0
+BR,0x0F8,ret.le.g,LINK,0x7C000000,Guest signed ≤: return to LINK.,S,15,,,,0,
+BR,0x0FC,ret.gt.g,LINK,0x7E000000,Guest signed >: return to LINK.,S,15,,,,2,0x131480
+BR,0x100,br,T,0x8000A04B,Jump to T.,C,16,,,,3450,0x50248
+BR,0x101,br.local,Local,0x80800072,Jump within the installed overlay.,S,16,,,,344,0x8E850
+BR,0x102,br.from,T,0x81000002,Set FROM to PC; jump to T.,S,16,,,,0,
+BR,0x103,local.from,Fixed,0x81800104,Save PC in FROM; enter overlay 0 at 0x820.,S,16,,,,0,
+BR,0x104,bl,T,0x8200A016,Link next PC and jump to T.,C,16,,,,2756,0x50540
+BR,0x105,bl.local,Local,0x82800072,Link next PC and jump into the overlay.,S,16,,,,44,0x8EDC8
+BR,0x106,bl.from,T,0x83000002,Set FROM and LINK; jump to T.,S,16,,,,0,
+BR,0x110,exit.call,T,0x88016A2B,Transfer to T from generated code.,G,16,,,,1,0xB5148
+BR,0x112,exit.from,T,0x89000002,"Save PC in FROM, then exit to T.",G,16,,,,0,
+BR,0x148,br.ltu,T,0xA400A0AC,Native unsigned <: branch to T.,C,16,,,,263,0x50578
+BR,0x149,local.ltu,Local,0xA48001C2,Native unsigned <: branch in overlay.,S,16,,,,8,0x1765B0
+BR,0x14C,br.geu,T,0xA600A432,Native unsigned ≥: branch to T.,C,16,,,,145,0x520B8
+BR,0x14D,local.geu,Local,0xA68000EC,Native unsigned ≥: branch in overlay.,H,16,,,,3,0x94610
+BR,0x150,br.eq,T,0xA800A01C,Native equal: branch to T.,C,16,,,,2019,0x500C8
+BR,0x151,local.eq,Local,0xA8800080,Native equal: branch in overlay.,S,16,,,,66,0x90090
+BR,0x152,from.eq,T,0xA9000002,Record FROM; native equal: branch to T.,G,16,,,,0,
+BR,0x154,br.ne,T,0xAA00A02F,Native not equal: branch to T.,C,16,,,,1729,0x50100
+BR,0x155,local.ne,Local,0xAA80001C,Native not equal: branch in overlay.,S,16,,,,51,0x8F080
+BR,0x156,from.ne,T,0xAB000002,Record FROM; native not equal: branch to T.,G,16,,,,0,
+BR,0x158,br.leu,T,0xAC00A17D,Native unsigned ≤: branch to T.,C,16,,,,181,0x50BF8
+BR,0x159,local.leu,Local,0xAC800096,Native unsigned ≤: branch in overlay.,H,16,,,,2,0x175C78
+BR,0x15C,br.gtu,T,0xAE00A59A,Native unsigned >: branch to T.,C,16,,,,180,0x52D10
+BR,0x15D,local.gtu,Local,0xAE80001C,Native unsigned >: branch in overlay.,H,16,,,,2,0x8EE90
+BR,0x160,br.s,T,0xB001B028,Native negative: branch to T.,C,16,,,,5,0xD8220
+BR,0x164,br.ns,T,0xB200A050,Native nonnegative: branch to T.,C,16,,,,37,0x50318
+BR,0x165,local.ns,Local,0xB280101A,Native nonnegative: branch in overlay.,S,16,,,,3,0x178118
+BR,0x170,br.lt,T,0xB800A0A7,Native signed <: branch to T.,C,16,,,,93,0x50580
+BR,0x171,local.lt,Local,0xB880101C,Native signed <: branch in overlay.,S,16,,,,5,0x178100
+BR,0x174,br.ge,T,0xBA00A0A5,Native signed ≥: branch to T.,C,16,,,,66,0x50530
+BR,0x175,local.ge,Local,0xBA80007D,Native signed ≥: branch in overlay.,S,16,,,,3,0xA1220
+BR,0x178,br.le,T,0xBC00A03F,Native signed ≤: branch to T.,C,16,,,,140,0x50220
+BR,0x179,local.le,Local,0xBC8010D1,Native signed ≤: branch in overlay.,S,16,,,,1,0x178640
+BR,0x17C,br.gt,T,0xBE00A045,Native signed >: branch to T.,C,16,,,,112,0x501F0
+BR,0x17D,local.gt,Local,0xBE8010C1,Native signed >: branch in overlay.,S,16,,,,1,0x1786C0
+BR,0x1C0,br.o.g,T,0xE001F4FA,Guest overflow: branch to T.  [x86 70],H,17,,,,8,0xF9F48
+BR,0x1C4,br.no.g,T,0xE201F4FA,Guest no overflow: branch to T.  [x86 71],H,17,,,,7,0xF9FC8
+BR,0x1C8,br.ltu.g,T,0xE401F4FA,Guest unsigned <: branch to T.  [x86 72],S,17,,,,149,0xFA048
+BR,0x1CA,from.ltu.g,T,0xE5000002,Guest unsigned <: save FROM and branch to T.,G,17,,,,0,
+BR,0x1CC,br.geu.g,T,0xE601F4FA,Guest unsigned ≥: branch to T.  [x86 73],S,17,,,,93,0xFA0C8
+BR,0x1CD,local.geu.g,Local,0xE6800085,Guest unsigned ≥: branch in overlay.,H,17,,,,4,0xABD00
+BR,0x1CE,from.geu.g,T,0xE7000002,Guest unsigned ≥: save FROM and branch to T.,G,17,,,,0,
+BR,0x1D0,br.eq.g,T,0xE801F4FA,Guest equal: branch to T.  [x86 74],S,17,,,,1125,0xFA148
+BR,0x1D1,local.eq.g,Local,0xE8800083,Guest equal: branch in overlay.,S,17,,,,7,0xAC840
+BR,0x1D2,from.eq.g,T,0xE9000002,Guest equal: save FROM and branch to T.,G,17,,,,0,
+BR,0x1D4,br.ne.g,T,0xEA01F4FA,Guest not equal: branch to T.  [x86 75],S,17,,,,935,0xFA1C8
+BR,0x1D5,local.ne.g,Local,0xEA800084,Guest not equal: branch in overlay.,S,17,,,,5,0xCAA30
+BR,0x1D6,from.ne.g,T,0xEB000002,Guest not equal: save FROM and branch to T.,G,17,,,,0,
+BR,0x1D8,br.leu.g,T,0xEC01F4FA,Guest unsigned ≤: branch to T.  [x86 76],S,17,,,,138,0xFA248
+BR,0x1D8,br.leu,T,0xEC01F4FA,"Base model: native unsigned ≤, branch to T.",C,17,,,,138,0xFA248
+BR,0x1D9,local.leu.g,Local,0xEC800086,Guest unsigned ≤: branch in overlay.,S,17,,,,1,0xDC2A0
+BR,0x1DA,from.leu.g,T,0xED000002,Guest unsigned ≤: save FROM and branch to T.,G,17,,,,0,
+BR,0x1DC,br.gtu.g,T,0xEE01F4FA,Guest unsigned >: branch to T.  [x86 77],S,17,,,,150,0xFA2C8
+BR,0x1DD,local.gtu.g,Local,0xEE800084,Guest unsigned >: branch in overlay.,S,17,,,,1,0x12A3B0
+BR,0x1DE,from.gtu.g,T,0xEF000002,Guest unsigned >: save FROM and branch to T.,G,17,,,,0,
+BR,0x1E0,br.s.g,T,0xF001F4FA,Guest negative: branch to T.  [x86 78],S,17,,,,7,0xFA348
+BR,0x1E2,from.s.g,T,0xF1000002,Guest negative: save FROM and branch to T.,G,17,,,,0,
+BR,0x1E4,br.ns.g,T,0xF201F4FA,Guest nonnegative: branch to T.  [x86 79],S,17,,,,7,0xFA3C8
+BR,0x1E6,from.ns.g,T,0xF3000002,Guest nonnegative: save FROM and branch to T.,G,17,,,,0,
+BR,0x1E8,br.p.g,T,0xF401F4FA,Guest even parity: branch to T.  [x86 7A],H,17,,,,7,0xFA448
+BR,0x1EC,br.np.g,T,0xF601F4FA,Guest odd parity: branch to T.  [x86 7B],H,17,,,,7,0xFA4C8
+BR,0x1F0,br.lt.g,T,0xF801F4FA,Guest signed <: branch to T.  [x86 7C],S,17,,,,53,0xFA548
+BR,0x1F1,local.lt.g,Local,0xF8800085,Guest signed <: branch in overlay.,S,17,,,,1,0xDC350
+BR,0x1F4,br.ge.g,T,0xFA01F4FA,Guest signed ≥: branch to T.  [x86 7D],S,17,,,,44,0xFA5C8
+BR,0x1F8,br.le.g,T,0xFC01F4FA,Guest signed ≤: branch to T.  [x86 7E],S,17,,,,35,0xFA648
+BR,0x1F9,local.le.g,Local,0xFC800082,Guest signed ≤: branch in overlay.,S,17,,,,6,0xCAA40
+BR,0x1FC,br.gt.g,T,0xFE01F4FA,Guest signed >: branch to T.  [x86 7F],S,17,,,,40,0xFA6C8
+BR,0x1FD,local.gt.g,Local,0xFE800002,Guest signed >: branch in overlay.,S,17,,,,0,
+LSU,0x000,unknown,M raw,0x00000003,Unresolved at 0xE44F8 (3 sites).,?,21,,,3,,0xE44F8
+LSU,0x008,tag.data,Fixed,0x008070A1,Return the guest page base with tag 0x19.,P,12,,,97,,
+LSU,0x008,tag.valid,Fixed,0x0089F0B9,Return the guest page base with valid bit set.,P,12,,,97,,0xFE418
+LSU,0x008,tag.miss,Fixed,0x00827029,Return zero on the modeled translation miss.,P,12,,,97,,0xCE5C0
+LSU,0x010,linear,M 32,0x0100700F,Validate and return guest address y; x = 48.,S,12,,,66,,
+LSU,0x017,restart,Fixed,0x01700000,Ordering check in the startup sequence.,P,12,,,1,,0x116A78
+LSU,0x018,linear,Fixed,0x018A30A1,Validate a guest address and return it.,P,12,,,5,,0x176440
+LSU,0x018,code.page,M 32,0x0188200F,Validate four guest bytes and return y in r32.,G,12,,,5,,
+LSU,0x024,shadow.sync,M 32,0x0242000F,Check a 32-byte shadow line; d = 8.,P,12,,,52,,
+LSU,0x024,publish,M 32,0x0243000F,Publish a 32-byte code line on commit; d = 12.,S,12,,,52,,
+LSU,0x02C,fence,Fixed,0x02C00003,Order I/O without forcing a store commit.,P,12,,,200,,0x50110
+LSU,0x03B,nop.lsu,Fixed,0x03B00600,No memory operation.,C,12,,,7294,,0x500E0
+LSU,0x040,in8,Fixed,0x040012A1,Read a modeled port byte into low r0.,P,12,,,757,,0x8EA60
+LSU,0x040,ld.rom,M 32,0x0400410F,Load aligned ROM word; x = 1 or 17.,C,12,,,757,,
+LSU,0x040,ld.ram,M 8/16/32,0x0400440F,Load aligned RAM data; x = 4 or 20.,S,12,,,757,,
+LSU,0x040,ld.guest,M 8/16/32,0x0400700F,"Read guest data; x = 32, 48 or 49.",S,12,,,757,,
+LSU,0x040,ld.config,M 32,0x0400460F,Read native configuration or timestamp; x = 6.,S,12,,,757,,
+LSU,0x040,ld.empty,M 32,0x0400550F,Check empty translation slot and return zero.,P,12,,,757,,
+LSU,0x043,empty.tag,Fixed,0x0439C660,Return zero for a translation miss.,P,12,,,345,,0x127EC0
+LSU,0x043,host.sync,Fixed,0x043F8601,Discard a host bridge status read.,P,12,,,345,,0xA2920
+LSU,0x043,ld.local,J 32,0x04304508,Read local bank x & 7 at index u8.,S,12,,,345,,
+LSU,0x043,ld.pci,J 32,0x0430461B,"Read enabled PCI lanes; x = 6, index 27.",P,12,,,345,,
+LSU,0x043,cache.query,J 32,0x043046B2,Return clean status in write-through model.,P,12,,,345,,
+LSU,0x044,mode.resume,Fixed,0x04439B67,Restore native mode during startup.,P,12,,,6221,,0xB3838
+LSU,0x044,mode.init,Fixed,0x0443A393,Initialize native mode.,P,12,,,6221,,0x9EA00
+LSU,0x044,mode.switch,Fixed,0x0443AAA7,Switch native mode at a known site.,P,12,,,6221,,0x122DD0
+LSU,0x044,st.ram,M 32,0x0447020F,Queue an aligned RAM word; d = 12 or 28.,C,12,,,6221,,0x52E10
+LSU,0x044,st.ram,M 8/16,0x0443020E,Merge selected RAM lanes; d = 12 or 28.,S,12,,,6221,,
+LSU,0x044,st.guest,M 8/16/32,0x044E020F,Queue guest data; d = 40 or 56.,S,12,,,6221,,
+LSU,0x044,st.local,M 8/16/32,0x0443420F,Write indirect local bytes; d = 13 or 29.,S,12,,,6221,,
+LSU,0x044,out8,M 8,0x0442820D,Write a byte to a modeled port; d = 10.,S,12,,,6221,,
+LSU,0x044,mode.write,M 32,0x0443820F,Program a native mode setting; d = 14.,P,12,,,6221,,
+LSU,0x045,st.local,J 8,0x04534208,Store 8 bits from x to local bank d & 7.,S,13,,,22,,
+LSU,0x046,st.local,J 16,0x04634208,Store 16 bits from x to local bank d & 7.,S,13,,,15,,
+LSU,0x047,st.local,J 32,0x04734208,Store 32 bits from x to local bank d & 7.,S,13,,,1632,,
+LSU,0x047,st.pci,J 32,0x0473821B,"Write enabled PCI lanes; d = 14, index 27.",P,13,,,1632,,
+LSU,0x050,ld.ram,M 32,0x0500440F,"Read aligned RAM, forwarding pending data.",C,13,,,9097,,
+LSU,0x050,ld.head,M 8/16/32,0x0500440F,Read RAM up to the next word boundary. x = 4 or 20.,S,13,,,9097,,
+LSU,0x050,guest.head,M 8/16/32,0x0500600F,"Read guest bytes up to a word boundary. x = 32, 48 or 49.",S,13,,,9097,,
+LSU,0x050,ld.local,M 8/16/32,0x0500550F,Read local state through address y. x = 21.,S,13,,,9097,,
+LSU,0x051,ld.local,J 8,0x05104508,Read 8 bits from local bank x & 7.,S,13,,,16,,
+LSU,0x052,ld.local,J 16,0x05204508,Read 16 bits from local bank x & 7.,S,13,,,35,,
+LSU,0x053,ld.local,J 32,0x05304508,Read 32 bits from local bank x & 7.,S,13,,,1492,,
+LSU,0x054,st.head,M 32,0x0543020F,Store first RAM fragment; d = 12 or 28.,S,13,,,46,,
+LSU,0x054,guest.head,Fixed,0x054E00A7,Write first guest fragment; d = 56.,P,13,,,46,,
+LSU,0x058,ld.tail,M 32,0x0580440F,Merge remaining RAM lanes; x = 4 or 20.,S,13,,,123,,
+LSU,0x058,guest.tail,M 8/16/32,0x0580700F,"Finish a guest read; x = 32, 48 or 49.",S,13,,,123,,
+LSU,0x05C,st.tail,M 32,0x05C3020F,Store remaining RAM lanes; d = 12 or 28.,S,13,,,40,,
+LSU,0x05C,guest.tail,Fixed,0x05CE0097,Check split or aligned guest tail; d = 56.,P,13,,,40,,
+LSU,0x060,ram.check,Fixed,0x060004A3,Check 32 mapped RAM bytes at address y.,P,13,,,7,,0x129BC0
+LSU,0x078,desc.read,Fixed,0x0780309B,Read an eight-byte guest descriptor.,P,13,,,14,,0x91990
+LSU,0x088,ld.table,M k=2,0x0880540E,Read a 32-bit RAM table entry into Wd.,S,13,,,11,,
+LSU,0x089,ld.wide,J 16,0x08905508,Read 16 bits from local bank 5 into Wd.,S,13,,,10,,
+LSU,0x08A,ld.wide,J 32,0x08A05508,Read 32 bits from local bank 5 into Wd.,S,13,,,157,,
+LSU,0x08B,ld.wide64,M J 64,0x08B4557A,Read paired local words into Wd before conversion.,H,21,,,3,,0xA5DA0
+LSU,0x08E,st.wide,J 32,0x08E74808,Write 32 bits from Wx to local bank 5.,S,13,,,10,,
+LSU,0x08F,st.wide,J 64,0x08F74808,Write 64 bits from Wx to local bank 5.,S,13,,,98,,0x126510
+LSU,0x090,ld.ext,M k=1/3,0x0906D40F,Read an extended value into W27 in two parts.,P,13,,,74,,
+LSU,0x090,ld.guest64,M k=3,0x0904300F,Read a guest pair into W16–W19.,P,13,,,74,,
+LSU,0x091,ld.wide.hi,M J 16,0x09101400,Likely fill the top of W0–W7 after 093 loads.,H,21,,,8,,0x9E7C8
+LSU,0x093,ld.local64,Fixed,0x09341508,Join local slots 8 and 9 in W16.,P,13,,,8,,
+LSU,0x094,st.ext,M k=1/3,0x0947080F,Store an extended value from W8 in two parts.,P,13,,,68,,
+LSU,0x094,st.guest64,M k=3,0x094E100F,Store a wide pair to guest memory.,P,13,,,68,,
+LSU,0x098,ld64,M k=3,0x0980540F,Read aligned RAM pair into Wd; x = 4 or 20.,S,14,,,39,,
+LSU,0x098,ld.dram64,M k=3,0x0980500F,Read DRAM into Wd in overlays 1 or 2.,P,14,,,39,,
+LSU,0x09A,movd,M J 32,0x09A25508,Move local data to W9.   [0F 6E],H,21,,,1,,0x109010
+LSU,0x09C,st64,M k=3,0x09C7080F,Store Wx as two aligned RAM words; d = 28.,S,14,,,59,,
+LSU,0x09C,st.dram64,M k=3,0x09C6080F,Write Wx to DRAM in overlays 1 or 2.,P,14,,,59,,
+LSU,0x09C,invalidate,M k=3,0x09C3500F,Clear a local translation entry.,S,14,,,59,,
+LSU,0x09E,movd,M J 32,0x09E74A08,Move W10 data to local state.   [0F 7E],H,21,,,1,,0x1090C8
+LSU,0x09F,st.wide64,M J 64,0x09F75068,Likely spill a wide result to two local words.,H,21,,,1,,0x96E20
+LSU,0x0B0,fp.load,M k=2,0x0B0014A2,Load FP state from RAM; counterpart of 0B4.,H,21,,,2,,0xA0998
+LSU,0x0B2,fp.load,M J,0x0B20157D,Restore FP state from a local slot.,H,21,,,4,,0xA5E00
+LSU,0x0B4,fp.save,M k=2,0x0B430092,Save FP state to RAM via address y.,H,21,,,3,,0x10B798
+LSU,0x0B5,fp.save,M J,0x0B53400E,Save FP state to slot 14 before a halfword read.,H,21,,,1,,0x9E300
+LSU,0x0B6,fp.save,M J,0x0B67407D,Save FP state to local storage before MMX work.,H,21,,,60,,0xA5DC0
+LSU,0x0B8,fp.load,M k=1,0x0B8004B5,Load a second FP state field from RAM.,H,21,,,2,,0x122B78
+LSU,0x0B9,fp.load,M J,0x0B90050E,Restore FP state from local slot 14 or 124.,H,21,,,3,,0x9EA40
+LSU,0x0BC,fp.save,M k=1,0x0BC300A9,Save a second FP field; paired with 0B8.,H,21,,,1,,0x122B58
+LSU,0x0BD,fp.save,M J,0x0BD7407C,Save FP state to local slot 124 before 0B9.,H,21,,,1,,0xA5D50
+LSU,0x0C0,chk.load,M 8/16/32,0x0C00300F,"Validate guest load; d = 0, x = 48.",S,14,,,7,,
+LSU,0x0C0,chk.fetch,Fixed,0x0C0030E9,Check one guest instruction byte.,P,14,,,7,,0xD8B00
+LSU,0x0C0,chk.port,Fixed,0x0C0F92A1,Check a byte port address.,P,14,,,7,,0x8E888
+LSU,0x0C4,chk.store,M 8/16/32,0x0C4E000F,"Validate guest store; d = 56, x = 0 or 62.",S,14,,,69,,
+LSU,0x0C4,chk.port,Fixed,0x0C4680A1,Check a byte port address.,P,14,,,69,,0x8F470
+LSU,0x0C4,chk.ram,Fixed,0x0C4700A1,Check 32 mapped RAM bytes.,P,14,,,69,,0x1798B8
+LSU,0x0D0,chk.in,M 16/32,0x0D00120F,Check PCI input range at y.,S,14,,,4,,
+LSU,0x0D4,chk.out,M 32,0x0D46800F,Require PCI address y = CF8 or CFC hex.,S,14,,,6,,
+LSU,0x0D8,chk.in,M 16/32,0x0D80120F,Check PCI input range at y − 4.,S,14,,,4,,
+LSU,0x0DC,chk.out,M 32,0x0DC6800F,Require PCI address y − 4 = CF8 or CFC hex.,S,14,,,6,,
+LSU,0x0E4,guest.check,M 16/32,0x0E4E009B,Check guest address before a separate transfer.,H,21,,,4,,0x90F40
+LSU,0x100,ld.trans,M 8/16/32,0x1000400F,Load guest data; preserve other lanes.,G,14,,,0,,
+LSU,0x104,st.trans,M 8/16/32,0x1040420F,"Store guest data; d = 0, 1 or 3.",G,14,,,0,,
+LSU,0x108,ld.trans,M 8/16/32,0x1080400F,Load guest data; preserve other lanes.,G,14,,,0,,
+LSU,0x140,ld.trans,M 8/16/32,0x1400400F,Load guest data; preserve other lanes.,G,14,,,0,,
+LSU,0x144,st.trans,M 8/16/32,0x1440420F,"Store guest data; d = 0, 1 or 3.",G,14,,,0,,
