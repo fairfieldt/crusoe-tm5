@@ -470,6 +470,7 @@ def build_multiboot_elf(
     enable_pci: bool = False,
     ram_mb: int = 64,
     fb_shadow: bool = True,
+    bootargs_extra: str = "",
 ) -> dict[str, object]:
     mode_id = {"probe": 0, "vliw-hello": 1, "rv32": 2, "stage1-install": 5, "rv32-wrmsr": 6}[mode]
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=hop_limit)
@@ -533,6 +534,8 @@ def build_multiboot_elf(
             if is_linux
             else None
         )
+        if bootargs and bootargs_extra:
+            bootargs = f"{bootargs} {bootargs_extra}"
         fb_spec = (0xF0000000, 1280, 600, 1280 * 4, "x8r8g8b8") if enable_fb else None
         fdt_blob = build_fdt(
             ram_base=RAM_BASE,
@@ -689,6 +692,7 @@ def main() -> int:
     parser.add_argument("--pci", action="store_true", help="Enable Bus-0 PCI ECAM + #86a MMIO + PCI IRQ 9 -> PLIC 11")
     parser.add_argument("--ram-mb", type=int, default=64, help="RV32 RAM size in MiB (64 default; 106 with FB shadow; 109 direct)")
     parser.add_argument("--no-fb-shadow", action="store_true", help="Disable DRAM FB shadow (direct Radeon VRAM, unlocks 109 MiB)")
+    parser.add_argument("--bootargs-extra", type=str, default="", help="Extra Linux kernel cmdline arguments")
     parser.add_argument("--debug-vga", action="store_true", help="Enable Stage-2 VGA text diagnostic markers & early trap dump")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -706,6 +710,7 @@ def main() -> int:
         enable_pci=args.pci,
         ram_mb=args.ram_mb,
         fb_shadow=not args.no_fb_shadow,
+        bootargs_extra=args.bootargs_extra,
     )
     print(f"[vaio_warm_boot] built {info}")
     return 0
