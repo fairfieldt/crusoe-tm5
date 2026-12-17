@@ -44,7 +44,7 @@ def audit_tm5_blob(
 ) -> dict[str, int]:
     """Audit every 8-byte TM5800 molecule emitted by TM5Asm against real CMS 4.3.0#7 encodings."""
     assert len(blob) % 8 == 0, f"{name}: length {len(blob)} not 8-byte aligned"
-    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "ld_mmio": 0, "in8": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0, "calls": 0}
+    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "ld_guest_va": 0, "ld_mmio": 0, "ld_local6": 0, "in8": 0, "st_cms": 0, "st_phys": 0, "st_guest_va": 0, "st_vga": 0, "st_local6": 0, "out8": 0, "calls": 0}
     flush_pending = False
     call_targets: set[int] = set()
     st_cms_dist = 999
@@ -92,6 +92,8 @@ def audit_tm5_blob(
                     stats["ld_cms"] += 1
                 elif op == 0x040 and x == 16 and k in (1, 2, 3):
                     stats["ld_phys"] += 1
+                elif op == 0x040 and x == 32 and k in (1, 2, 3):
+                    stats["ld_guest_va"] += 1  # TM5800 HW-TLB user-space guest VA load (CMS 4.3.0#7)
                 elif op == 0x040 and x == 17 and k in (1, 2, 3):
                     stats["ld_mmio"] += 1
                 elif op == 0x040 and x == 18 and k == 1:
@@ -101,8 +103,20 @@ def audit_tm5_blob(
                 else:
                     raise AssertionError(
                         f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (w1=0x{w1:08x}); "
-                        "real CMS 4.3.0#7 uses (0x50, x=20) for #p95, (0x40, x=16) for #x86 phys, and (0x40, x=17) for #86a MMIO"
+                        "real CMS 4.3.0#7 uses (0x50, x=20) for #p95, (0x40, x=16) for #x86 phys, (0x40, x=32) for HW-TLB VA, and (0x40, x=17) for #86a MMIO"
                     )
+            elif op == 0x043:
+                imm8 = atom & 0xFF
+                assert x == 6 and imm8 in (0x08,), (
+                    f"{name}+0x{off:x}: unexpected local load op=0x043 x={x} imm=0x{imm8:02x} (w1=0x{w1:08x})"
+                )
+                stats["ld_local6"] += 1
+            elif op == 0x047:
+                imm8 = atom & 0xFF
+                assert d == 14 and imm8 in (0x10, 0x18, 0x20, 0x40, 0x48, 0x59), (
+                    f"{name}+0x{off:x}: unexpected local store op=0x047 d={d} imm=0x{imm8:02x} (w1=0x{w1:08x})"
+                )
+                stats["st_local6"] += 1
             elif op in (0x044, 0x054, 0x05C):
                 if d in (12, 28):
                     stats["st_cms"] += 1
@@ -114,7 +128,7 @@ def audit_tm5_blob(
                 elif d == 10 and k in (1, 2, 3):
                     stats["out8"] += 1
                 elif d == 40:
-                    pass  # guest linear store (Stage-1 mailbox)
+                    stats["st_guest_va"] += 1  # guest linear store (Stage-1 mailbox / HW-TLB VA)
                 else:
                     raise AssertionError(
                         f"{name}+0x{off:x}: non-silicon store op=0x{op:03x} d={d} k={k} (w1=0x{w1:08x}); "
@@ -193,6 +207,26 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         self.assertGreater(st2j["flushc"], 0)
         self.assertGreater(st2j["fence"], 0)
         self.assertEqual(st2j["st_vga"], 5)
+
+        stage2_jit_hwtlb_code, _ = rv32_stage2_cms.build_rv32_stage2(
+            rv32_stage2_cms.STAGE2_CODE_BASE,
+            i8042_fifo=True,
+            hw_reboot=True,
+            enable_jit=True,
+            enable_hw_tlb=True,
+        )
+        st2h = audit_tm5_blob(
+            "STAGE2_JIT_HWTLB",
+            stage2_jit_hwtlb_code,
+            allow_vga_sel=(25,),
+            base=rv32_stage2_cms.STAGE2_CODE_BASE,
+        )
+        self.assertGreater(st2h["ld_phys"], 0)
+        self.assertGreater(st2h["st_phys"], 0)
+        self.assertGreater(st2h["st_local6"], 0, "HW-TLB Stage-2 must emit local6 TLB/IRAM control writes")
+        self.assertGreater(st2h["flushc"], 0)
+        self.assertGreater(st2h["fence"], 0)
+        self.assertEqual(st2h["st_vga"], 5)
 
         stage2_pci_code, _ = rv32_stage2_cms.build_rv32_stage2(
             rv32_stage2_cms.STAGE2_CODE_BASE,
