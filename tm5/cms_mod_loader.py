@@ -255,6 +255,10 @@ class TM5Asm:
         # Native CMS RAM 32-bit aligned store (space 12)
         self.lsu((0x44 << 20) | (12 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
+    def st32_cms_nm(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # Native CMS RAM 32-bit non-masked/non-speculative store (space 28: exact Bank-0 Trampoline B / Stage 3 / Stage 4 encoding)
+        self.lsu((0x44 << 20) | (28 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
     def ld32_phys(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
         # Direct x86 physical DRAM 32-bit load: real CMS 4.3.0#7 encoding (op=0x40, x=16, k=3; e.g. 0x001768C0)
         self.lsu((0x40 << 20) | ((d & 63) << 14) | (16 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
@@ -277,12 +281,30 @@ class TM5Asm:
         self.lsu((0x024 << 20) | (12 << 14) | (0 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
     def fence(self, *, commit: bool | None = None) -> None:
-        # Real TM5800 instruction/memory fence (0x02C00003, used after FLUSHC in Bank-0 ROM & CMS 4.3.0#7).
+        # Real TM5800 FLUSHB / store-buffer fence (0x02C00003, used before FLUSHC in Bank-0 ROM & CMS 4.3.0#7).
         self.lsu(0x02C00003, commit=commit)
+
+    def inval(self, *, commit: bool | None = None) -> None:
+        # Real TM5800 INVAL (ALU1/SYS 0x44800000): invalidates the 64-byte L1 I-cache line at sr58 (%link).
+        # Exact CMS 4.3.0#7 (0x08e2a8) & Bank-0 Stage-3/4 (0x052060, 0x055bd8) encoding: 44800000 d4b00000.
+        self.alu1(0x44800000, commit=commit)
 
     def out8(self, port_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
         # ISA I/O port 8-bit write (space 10)
         self.lsu((0x44 << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port_reg & 63) << 2) | 1, commit=commit)
+
+    def out32(self, port_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # PCI / ISA I/O port 32-bit write low/head atom (real CMS 4.3.0#7 encoding: op=0x054, d=10 (#io), k=3; e.g. 0x099540, 0x15da78).
+        # MUST be followed by out32_hi(port+4, val) (op=0x05c, d=10, k=3) on real TM5800 silicon!
+        self.lsu((0x54 << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port_reg & 63) << 2) | 3, commit=commit)
+
+    def out32_hi(self, port4_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # PCI / ISA I/O port 32-bit write high/tail atom (real CMS 4.3.0#7 encoding: op=0x05c, d=10 (#io), k=3; e.g. 0x099548, 0x15daa8).
+        self.lsu((0x5C << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port4_reg & 63) << 2) | 3, commit=commit)
+
+    def rdcsr_sr8(self, d: int, *, commit: bool | None = None) -> None:
+        # Read %pci_status (sr8): exact Bank-0 Stage 1 (0x71d88: 460a4803) & CMS 4.3.0#7 encoding
+        self.alu1(0x46000803 | ((d & 63) << 14), commit=commit)
 
     # --- BRU / Branch (form=3) ---
 

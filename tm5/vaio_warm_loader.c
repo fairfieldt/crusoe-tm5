@@ -366,6 +366,24 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
         puts_both("  CPUID 0x80860000 (TM vendor) : "); puts_both(tm_vendor); putc_both('\n');
         puts_both("  CPUID 0x80860003..06 (64 B)  : "); puts_both(tm_disp); putc_both('\n');
         puts_both("  Exact 64-byte match          : "); puts_both(exact_match ? "YES\n" : "NO\n");
+        /* Read ALi M7101 watchdog reg 0xCC BEFORE Pass 2 re-arms it (proves Bank-0 P1 WDT!). */
+        uint32_t pre_wdt = pci_read32(0, 0x11, 0, 0xCC);
+        puts_both("  Pre-WDT regCC (00:11.0:CC)   : "); put_hex32(pre_wdt); putc_both('\n');
+        /* Temporarily shrink 0x4C (AFTER CPUID!) to read persistent RAM breadcrumbs @ PA 0x07100500. */
+        uint16_t rb_4a = pci_read16(0, 0, 0, 0x4A);
+        uint16_t rb_4c = pci_read16(0, 0, 0, 0x4C);
+        uint32_t rb_base = (((uint32_t)rb_4a) << 16) + 0x00100000U;
+        pci_write16(0, 0, 0, 0x4C, 0x0080);
+        volatile const uint32_t *bread = (volatile const uint32_t *)(uintptr_t)(rb_base + 0x00000500U);
+        uint32_t d0 = *(volatile const uint32_t *)(uintptr_t)(rb_base + 0x00000400U);
+        uint32_t bv[6];
+        for (int i = 0; i < 6; i++) bv[i] = bread[i];
+        pci_write16(0, 0, 0, 0x4C, rb_4c);
+        puts_both("  rb_base="); put_hex32(rb_base); puts_both(" desc[0]="); put_hex32(d0); putc_both('\n');
+        puts_both("  BREAD[0..2] : ");
+        put_hex32(bv[0]); putc_both(' '); put_hex32(bv[1]); putc_both(' '); put_hex32(bv[2]); putc_both('\n');
+        puts_both("  BREAD[3..5] : ");
+        put_hex32(bv[3]); putc_both(' '); put_hex32(bv[4]); putc_both(' '); put_hex32(bv[5]); putc_both('\n');
         puts_both("\n  Arming 30s ALi M7101 watchdog -> automatic reboot into Windows XP!\n");
         /* Explicitly arm 30-second hardware watchdog (0x5E = seconds mode, 30s) so Pass 2
          * ALWAYS reboots cleanly to XP even if booted standalone without GRUB's watchdog. */
@@ -566,6 +584,8 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
         puts_both(" B) @ PA "); put_hex32(cms_base + VLIW_HELLO_HI_VA); puts_both("...\n");
         memcpy_bytes((volatile uint8_t *)(uintptr_t)(cms_base + 0x00057070U), p1_src, p1_len);
         memcpy_bytes((volatile uint8_t *)(uintptr_t)(cms_base + VLIW_HELLO_HI_VA), hi_src, hi_len);
+        volatile uint32_t *bread_init = (volatile uint32_t *)(uintptr_t)(cms_base + 0x00000500U);
+        for (uint32_t i = 0; i < 8; i++) bread_init[i] = 0xA5A50000U + i;
         desc[0] = 0xCE4907EDU;
         desc[1] = 0x4F3ECA44U;
         desc[2] = 0x6D446F31U;

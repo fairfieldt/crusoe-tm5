@@ -67,14 +67,14 @@ def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (
                         f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (w1=0x{w1:08x}); "
                         "real CMS 4.3.0#7 uses (0x50, x=20) for #p95 and (0x40, x=16) for #x86 phys"
                     )
-            elif op in (0x044, 0x054):
-                if d == 12:
+            elif op in (0x044, 0x054, 0x05C):
+                if d in (12, 28):
                     stats["st_cms"] += 1
                 elif d == 24:
                     stats["st_phys"] += 1
                 elif d in allow_vga_sel:
                     stats["st_vga"] += 1
-                elif d == 10 and k == 1:
+                elif d == 10 and k in (1, 3):
                     stats["out8"] += 1
                 elif d == 40:
                     pass  # guest linear store (Stage-1 mailbox)
@@ -94,14 +94,15 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         self.assertLessEqual(len(hi), 0x1000)
 
         for name, blob in (
-            ("P1", p1),
-            ("P2", hi[0x000:0x060]),
-            ("P3", hi[0x200:0x260]),
-            ("P4", hi[0x400:0x460]),
-            ("P5", hi[0x600:]),
+            ("P1_stub", p1),
+            ("P1_body", hi[0x000:0x200]),
+            ("P2", hi[0x200:0x400]),
+            ("P3", hi[0x400:0x420]),
+            ("P4", hi[0x600:0x800]),
+            ("P5", hi[0x800:]),
         ):
             st = audit_tm5_blob(name, blob)
-            if name in ("P1", "P2", "P3", "P4"):
+            if name in ("P1_body", "P2", "P4"):
                 self.assertEqual(st["flushc"], 2, f"{name} must flush both 32B halves of 64B line")
                 self.assertGreaterEqual(st["fence"], 1, f"{name} must fence after FLUSHC")
 
@@ -162,8 +163,8 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         c = tm5_boot.loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=1)
         c.mem.banks[tm5.RAM] = []
         c.mem.map(tm5.RAM, 0, bytes(ram))
-        c.mem.map(tm5.CODE, 0x500000, bytes(ram[0x500000:0x502000]))
-        c.pc = vaio_warm_boot.WARM_HI_LADDER_VA + 0x600
+        c.mem.map(tm5.CODE, 0x30000, bytes(ram[0x30000:0x32000]))
+        c.pc = vaio_warm_boot.WARM_HI_LADDER_VA + 0x800
         c.regs[40], c.regs[41], c.regs[42] = 1, 0x07100000, 0x00EFF000
         c.csrs[tm5.LINK] = 0x11ADD0
         c.run((0x11ADD0,), budget=5000)
@@ -187,7 +188,10 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
             ("S1_BLOB", hi[0xC00:]),
         ):
             st = audit_tm5_blob(name, blob)
-            if name in ("S1_P1", "S1_P2", "S1_P3", "S1_P4", "S1_P5", "S1_BLOB"):
+            if name in ("S1_P1", "S1_P2"):
+                self.assertEqual(st["flushc"], 0)
+                self.assertGreaterEqual(st["fence"], 1)
+            elif name in ("S1_P3", "S1_P4", "S1_P5", "S1_BLOB"):
                 self.assertGreaterEqual(st["flushc"], 1)
                 self.assertGreaterEqual(st["fence"], 1)
 
@@ -211,7 +215,7 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         c = tm5_boot.loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=1)
         c.mem.banks[tm5.RAM] = []
         c.mem.map(tm5.RAM, 0, bytes(ram))
-        c.mem.map(tm5.CODE, 0x500000, bytes(ram[0x500000:0x503000]))
+        c.mem.map(tm5.CODE, 0x30000, bytes(ram[0x30000:0x33000]))
         c.pool_base = 0x080000
         c.pool_end = 0x200000
         c.pc = vaio_warm_boot.WARM_HI_LADDER_VA + 0x600
