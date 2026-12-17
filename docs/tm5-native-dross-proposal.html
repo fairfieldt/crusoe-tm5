@@ -1,0 +1,1329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>TM5-Native Dross: Architecture Proposal &amp; Feasibility Study</title>
+<style>
+  @page {
+    size: letter;
+    margin: 0.60in 0.58in 0.64in 0.58in;
+    @top-left {
+      content: "TM5-NATIVE DROSS — ARCHITECTURE PROPOSAL & FEASIBILITY STUDY";
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      font-size: 7pt;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: #64748B;
+      border-bottom: 0.5pt solid #CBD5E1;
+      padding-bottom: 4.5pt;
+      margin-bottom: 7pt;
+    }
+    @top-right {
+      content: "SONY VAIO PCG-C1MSX · CRUSOE TM5800";
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      font-size: 7pt;
+      font-weight: 500;
+      letter-spacing: 0.06em;
+      color: #64748B;
+      border-bottom: 0.5pt solid #CBD5E1;
+      padding-bottom: 4.5pt;
+      margin-bottom: 7pt;
+    }
+    @bottom-left {
+      content: "PRINCIPAL SYSTEMS ARCHITECTURE PROPOSAL · DECEMBER 2026";
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      font-size: 6.8pt;
+      color: #94A3B8;
+      border-top: 0.5pt solid #E2E8F0;
+      padding-top: 4.5pt;
+    }
+    @bottom-right {
+      content: "Page " counter(page) " of " counter(pages);
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      font-size: 7.3pt;
+      font-weight: 600;
+      color: #475569;
+      border-top: 0.5pt solid #E2E8F0;
+      padding-top: 4.5pt;
+    }
+  }
+
+  @page :first {
+    margin-top: 0.45in;
+    @top-left { content: none; border: none; }
+    @top-right { content: none; border: none; }
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", Arial, sans-serif;
+    font-size: 8.75pt;
+    line-height: 1.42;
+    color: #1E293B;
+    margin: 0;
+    padding: 0;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* Title Banner */
+  .doc-banner {
+    background: linear-gradient(135deg, #0F172A 0%, #1E293B 62%, #1E3A5F 100%);
+    color: #F8FAFC;
+    padding: 15pt 18pt 13pt 18pt;
+    border-radius: 5pt;
+    margin-bottom: 8.5pt;
+    border-left: 4.5pt solid #3B82F6;
+  }
+  .doc-banner code {
+    background: rgba(255, 255, 255, 0.14);
+    color: #F8FAFC;
+    border: 0.4pt solid rgba(255, 255, 255, 0.25);
+    font-size: 7.3pt;
+  }
+  .doc-kicker {
+    font-size: 7.3pt;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: #93C5FD;
+    margin-bottom: 4pt;
+  }
+  .doc-title {
+    font-size: 19pt;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+    margin: 0 0 5pt 0;
+    color: #FFFFFF;
+  }
+  .doc-subtitle {
+    font-size: 9.6pt;
+    font-weight: 400;
+    color: #CBD5E1;
+    margin: 0 0 10pt 0;
+    line-height: 1.36;
+  }
+  .meta-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 13pt;
+    border-top: 0.6pt solid rgba(148, 163, 184, 0.35);
+    padding-top: 7pt;
+    font-size: 7.6pt;
+    color: #CBD5E1;
+  }
+  .meta-strip strong {
+    color: #FFFFFF;
+    font-weight: 600;
+  }
+
+  /* Tasteful Epigraph */
+  .epigraph {
+    margin: 0 0 11pt 0;
+    padding: 6pt 11pt;
+    background: #F8FAFC;
+    border-left: 2.5pt solid #64748B;
+    border-radius: 0 3pt 3pt 0;
+    font-size: 8.3pt;
+    color: #334155;
+    font-style: italic;
+    line-height: 1.38;
+  }
+  .epigraph cite {
+    display: block;
+    margin-top: 2.5pt;
+    font-style: normal;
+    font-size: 7.4pt;
+    font-weight: 600;
+    color: #64748B;
+  }
+
+  /* Headings */
+  h1 {
+    font-size: 13pt;
+    font-weight: 800;
+    color: #0F172A;
+    margin: 14pt 0 6pt 0;
+    padding-bottom: 3pt;
+    border-bottom: 1.5pt solid #1D4ED8;
+    letter-spacing: -0.01em;
+    page-break-after: avoid;
+    break-after: avoid;
+  }
+  .sec-num {
+    color: #1D4ED8;
+    margin-right: 5pt;
+    font-weight: 800;
+  }
+  h2 {
+    font-size: 10.3pt;
+    font-weight: 700;
+    color: #0F172A;
+    margin: 10pt 0 4pt 0;
+    page-break-after: avoid;
+    break-after: avoid;
+  }
+  h3 {
+    font-size: 9pt;
+    font-weight: 700;
+    color: #1E3A8A;
+    margin: 7pt 0 3pt 0;
+    page-break-after: avoid;
+    break-after: avoid;
+  }
+
+  p {
+    margin: 0 0 6pt 0;
+    text-align: left;
+  }
+
+  ul, ol {
+    margin: 0 0 6.5pt 0;
+    padding-left: 14pt;
+  }
+  li {
+    margin-bottom: 2.8pt;
+  }
+  li strong {
+    color: #0F172A;
+  }
+
+  code {
+    font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    font-size: 7.7pt;
+    background: #F1F5F9;
+    color: #0F172A;
+    padding: 0.7pt 2.6pt;
+    border-radius: 2pt;
+    border: 0.4pt solid #E2E8F0;
+  }
+
+  pre {
+    font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    font-size: 7.3pt;
+    line-height: 1.36;
+    background: #0F172A;
+    color: #E2E8F0;
+    padding: 7pt 9pt;
+    border-radius: 3.5pt;
+    margin: 5pt 0 7pt 0;
+    white-space: pre-wrap;
+    break-inside: avoid;
+  }
+  pre code {
+    background: none;
+    border: none;
+    color: inherit;
+    padding: 0;
+    font-size: inherit;
+  }
+
+  /* Verdict / Callout Boxes */
+  .verdict-box {
+    background: #EFF6FF;
+    border: 1pt solid #93C5FD;
+    border-left: 4pt solid #1D4ED8;
+    border-radius: 4pt;
+    padding: 9pt 11pt;
+    margin: 7pt 0 10pt 0;
+    break-inside: avoid;
+  }
+  .verdict-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 4.5pt;
+  }
+  .verdict-title {
+    font-size: 9.4pt;
+    font-weight: 800;
+    color: #1E3A8A;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+  .badge {
+    display: inline-block;
+    font-size: 6.9pt;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 1.8pt 5.5pt;
+    border-radius: 2.5pt;
+    vertical-align: middle;
+  }
+  .badge-cond { background: #FEF3C7; color: #92400E; border: 0.6pt solid #F59E0B; }
+  .badge-go   { background: #D1FAE5; color: #065F46; border: 0.6pt solid #10B981; }
+  .badge-no   { background: #FEE2E2; color: #991B1B; border: 0.6pt solid #EF4444; }
+  .badge-info { background: #DBEAFE; color: #1E40AF; border: 0.6pt solid #60A5FA; }
+  .badge-hi   { background: #FEE2E2; color: #991B1B; border: 0.5pt solid #F87171; }
+  .badge-med  { background: #FEF3C7; color: #92400E; border: 0.5pt solid #FBBF24; }
+  .badge-low  { background: #E0F2FE; color: #075985; border: 0.5pt solid #38BDF8; }
+
+  .callout {
+    background: #F8FAFC;
+    border: 0.7pt solid #CBD5E1;
+    border-left: 3.5pt solid #475569;
+    border-radius: 3.5pt;
+    padding: 7.5pt 10pt;
+    margin: 6.5pt 0 8.5pt 0;
+    break-inside: avoid;
+  }
+  .callout-warn {
+    background: #FFFBEB;
+    border-color: #FCD34D;
+    border-left-color: #D97706;
+  }
+  .callout-crit {
+    background: #FEF2F2;
+    border-color: #FECACA;
+    border-left-color: #DC2626;
+  }
+  .callout-title {
+    font-size: 8.2pt;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 3pt;
+    color: #0F172A;
+  }
+  .callout-warn .callout-title { color: #92400E; }
+  .callout-crit .callout-title { color: #991B1B; }
+
+  /* KPI Strip */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6.5pt;
+    margin: 7pt 0 10pt 0;
+    break-inside: avoid;
+  }
+  .kpi-card {
+    background: #F8FAFC;
+    border: 0.7pt solid #CBD5E1;
+    border-top: 2.2pt solid #1D4ED8;
+    border-radius: 3.5pt;
+    padding: 6.5pt 7.5pt;
+  }
+  .kpi-val {
+    font-size: 12.5pt;
+    font-weight: 800;
+    color: #0F172A;
+    line-height: 1.15;
+  }
+  .kpi-label {
+    font-size: 6.9pt;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #475569;
+    margin-top: 2pt;
+  }
+  .kpi-sub {
+    font-size: 7.1pt;
+    color: #64748B;
+    margin-top: 2pt;
+    line-height: 1.24;
+  }
+
+  /* Tables */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 5pt 0 8.5pt 0;
+    font-size: 7.7pt;
+    line-height: 1.33;
+    break-inside: auto;
+  }
+  table.keep-together {
+    break-inside: avoid;
+  }
+  tr {
+    break-inside: avoid;
+  }
+  thead {
+    display: table-header-group;
+  }
+  th {
+    background: #0F172A;
+    color: #F8FAFC;
+    font-weight: 700;
+    text-align: left;
+    padding: 4.3pt 5.5pt;
+    font-size: 7.1pt;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    border: 0.5pt solid #0F172A;
+  }
+  th code {
+    background: rgba(255, 255, 255, 0.16);
+    color: #FFFFFF;
+    border: 0.4pt solid rgba(255, 255, 255, 0.28);
+    font-size: 7pt;
+  }
+  td {
+    padding: 4pt 5.5pt;
+    border: 0.5pt solid #CBD5E1;
+    vertical-align: top;
+  }
+  tbody tr:nth-child(even) {
+    background: #F8FAFC;
+  }
+  tr.highlight-row {
+    background: #EFF6FF !important;
+  }
+  tr.highlight-row td {
+    border-color: #93C5FD;
+  }
+  .num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* Figures */
+  .figure {
+    margin: 7pt 0 10pt 0;
+    padding: 7pt 9pt 5.5pt 9pt;
+    background: #FFFFFF;
+    border: 0.7pt solid #CBD5E1;
+    border-radius: 4pt;
+    break-inside: avoid;
+  }
+  .figure svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .fig-caption {
+    font-size: 7.4pt;
+    color: #475569;
+    margin-top: 4.5pt;
+    padding-top: 3.5pt;
+    border-top: 0.5pt solid #E2E8F0;
+    line-height: 1.33;
+  }
+  .fig-caption strong {
+    color: #0F172A;
+  }
+
+  /* Two-column compact blocks */
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 9pt;
+    margin: 5.5pt 0 8.5pt 0;
+    break-inside: avoid;
+  }
+  .panel {
+    background: #F8FAFC;
+    border: 0.7pt solid #CBD5E1;
+    border-radius: 3.5pt;
+    padding: 7pt 8.5pt;
+  }
+  .panel h3 {
+    margin-top: 0;
+  }
+
+  .page-break {
+    page-break-before: always;
+    break-before: page;
+  }
+
+  .small-note {
+    font-size: 7.4pt;
+    color: #64748B;
+  }
+</style>
+</head>
+<body>
+
+<!-- ==================== HEADER BANNER ==================== -->
+<div class="doc-banner">
+  <div class="doc-kicker">Principal Systems Architecture Proposal · Feasibility &amp; Engineering Specification</div>
+  <div class="doc-title">TM5-Native Dross: Running Dross Directly on the Transmeta Crusoe TM5800 VLIW Engine</div>
+  <div class="doc-subtitle">Eliminating Code Morphing Software on Physical Sony VAIO PCG-C1MSX Silicon via Phased AOT VLIW Compilation, Hardware Data-MMU Isolation, and Zero-Fork Microkernel Drivers</div>
+  <div class="meta-strip">
+    <div><strong>Silicon Target:</strong> Transmeta Crusoe TM5800 @ 867 MHz · 128 MiB SDRAM · Mobility Radeon M6</div>
+    <div><strong>Baseline:</strong> Resident Dross <code>i586</code> on CMS 4.3.0#7 · <code>qemu-system-tm5</code></div>
+    <div><strong>Date:</strong> December 2026</div>
+    <div><strong>Verdict:</strong> Conditional Go (Phase-0 Gated)</div>
+  </div>
+</div>
+
+<!-- Tasteful Opening Epigraph -->
+<div class="epigraph">
+  "The native mode is not very pleasant at all, and it really is designed for translation (and with a x86 flavour, too). You might as well think of it as a microcode on steroids... going to native mode is not necessarily a performance improvement."
+  <cite>— Linus Torvalds, LKML (April &amp; June 2003), explaining why Linux should not target Crusoe's raw VLIW engine directly</cite>
+</div>
+
+<!-- ==================== SECTION 1: EXECUTIVE SUMMARY ==================== -->
+<h1><span class="sec-num">1.</span>Executive Summary &amp; Architectural Verdict</h1>
+
+<p>
+  Linus Torvalds' 2003 skepticism of running Linux directly on Crusoe's VLIW engine rested on concrete hardware facts that remain true today: the TM5800 native core has <strong>no instruction-fetch MMU, no hardware privilege rings, and severe VLIW code-density pressure</strong>. Unlike monolithic Linux in 2003, however, Dross is a clean-slate 14.5 kLOC Rust microkernel with a single-codebase userland, zero legacy x86 binary compatibility mandate, a frozen single-chip target (the Sony VAIO PCG-C1MSX TM5800), a differential <code>qemu-system-tm5</code> simulator, and a zero-flash RAM-only warm-reset harness already verified on real silicon. This proposal defines how to exploit those advantages without walking into the physical traps Torvalds identified.
+</p>
+
+<div class="verdict-box">
+  <div class="verdict-header">
+    <div class="verdict-title">Recommendation: Phased Conditional Go (Phase 0 Probes → Option 2 → Option 3 AOT VLIW)</div>
+    <span class="badge badge-cond">CONDITIONAL GO · GATE G0 REQUIRED</span>
+  </div>
+  <p style="margin-bottom:4pt;">
+    <strong>Do not start with an LLVM backend or assume native VLIW is automatically faster or smaller than stock CMS.</strong> Execute a strict <strong>2-week Phase 0 bare-metal silicon probe campaign</strong> (verifying standalone hardware <code>#40</code> data-MMU paging, external PIC IRQ delivery to <code>IRAM+0x38</code>, sync trap vector control, 128-bit bundle latency, and full 128 MiB SDRAM reclamation). If Phase 0 passes:
+  </p>
+  <ol style="margin-bottom:0;">
+    <li><strong>Phase 1 (3 wks — Option 2 Milestone):</strong> Boot 32-bit RV32 Dross on our already-prototyped Stage-2 native TM5800 RV32GC+Sv32 CMS (~19.7 KiB), proving non-x86 VAIO boot and validating the zero-fork <code>SYS_IOPORT_*</code> driver HAL.</li>
+    <li><strong>Phase 2–3 (13 wks — Option 3 Primary Architecture):</strong> Build <code>tm5-aot</code> (~5 kLOC Rust), an ahead-of-time static compiler translating upstream <code>rustc</code> RV32IMAFD (or Cranelift CLIF) output into packed 64/128-bit TM5800 VLIW bundles with <strong>kernel-verified Software Fault Isolation (SFI) + hardware <code>#40</code> data MMU</strong>. Keep cold/<code>unixd</code> utilities as compact RV32C code so VLIW bloat does not eat the reclaimed 16 MiB CMS RAM.</li>
+    <li><strong>Phase 4 (8–12 wks — Optional):</strong> Build a native <code>rustc_codegen_cranelift</code> backend (<code>tm5800-unknown-dross</code>) <em>only if</em> Phase 3 desktop benchmarks prove net RAM/latency wins and show RV32's 32-register boundary is the remaining bottleneck. Never fork LLVM.</li>
+  </ol>
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-val">14.5 kLOC</div>
+    <div class="kpi-label">Core Dross Kernel</div>
+    <div class="kpi-sub"><code>arch/i586</code> = 1,589 LOC; <code>arch/riscv64</code> = 633 LOC; <code>platform/pc</code> = 3,011 LOC</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-val">112 → 126 MiB</div>
+    <div class="kpi-label">Gross RAM Reclaimed</div>
+    <div class="kpi-sub">Frees 16 MiB CMS carve-out; nets +5 to +9 MiB free <em>only</em> with packed 128b VLIW + hybrid tiering</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-val">64 GPRs</div>
+    <div class="kpi-label">Asymmetric Shadow File</div>
+    <div class="kpi-sub"><code>r0..r31</code> rolled back on trap; <code>r32..r61</code> survive rollback; <code>r62</code> sink, <code>r63=0</code></div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-val">0 Flash Writes</div>
+    <div class="kpi-label">Zero-Brick Loop</div>
+    <div class="kpi-sub">PCI <code>0x4c</code> shrink + <code>0x057070</code> warm-reset + 6s Linux netboot agent + M7101 WDT</div>
+  </div>
+</div>
+
+<h2 class="page-break" style="margin-top:0;">Measured Physical Baseline on Sony VAIO PCG-C1MSX (Stock CMS 4.3.0#7)</h2>
+<p>
+  Every claim of improvement must be judged against hard measurements already recorded on our physical VAIO running resident <code>i586</code> Dross (<code>dross/vaio/HARDWARE.md</code>, <code>dross/desktop/oscar/platforms/vaio.toml</code>):
+</p>
+<table>
+  <thead>
+    <tr>
+      <th style="width:24%;">Measured VAIO Metric</th>
+      <th style="width:24%;">Stock CMS i586 Baseline</th>
+      <th style="width:24%;">TM5-Native Target (Gate G3)</th>
+      <th style="width:28%;">Root Bottleneck Under Stock CMS</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Usable Physical RAM</strong></td>
+      <td>112 MiB visible (110.9 MiB managed); <strong>45.4–47.6 MiB free</strong> w/ Terminal (16-bit RGB565)</td>
+      <td>~126 MiB managed; <strong>≥ 52 MiB free</strong> w/ Terminal (net ≥ +5 MiB after VLIW <code>.text</code>)</td>
+      <td>CMS reserves <code>0x07000000–0x08000000</code> (16 MiB) for translator + code cache.</td>
+    </tr>
+    <tr>
+      <td><strong>Boot Bundle Footprint</strong></td>
+      <td>30.0 MiB (8.3 MiB fonts, 6.3 MiB root, 2.9 MiB Terminal pack, 2.6 MiB <code>netd</code>, etc.)</td>
+      <td>≤ 37 MiB total (hot desktop native VLIW ≤ 1.85×; cold/POSIX compact RV32C)</td>
+      <td>Unpacked 8-byte VLIW molecules would add +15–20 MiB and wipe out the 16 MiB gain.</td>
+    </tr>
+    <tr>
+      <td><strong>Window Drag p95 / Frame</strong></td>
+      <td><strong>36.9–37.5 ms</strong> w/ Radeon M6 2D accel (missed 33 ms target; 48% CPU busy)</td>
+      <td><strong>≤ 33.0 ms</strong> p95 (&lt; 40% CPU busy)</td>
+      <td>x86 8-GPR register spills + CMS translation cache thrash during compositing bursts.</td>
+    </tr>
+    <tr>
+      <td><strong>Warm App First Frame</strong></td>
+      <td>Terminal <strong>482 ms</strong> · Notepad 934 ms · Settings 1,344 ms</td>
+      <td>Terminal <strong>&lt; 400 ms</strong> · Notepad &lt; 750 ms</td>
+      <td>Cold-block x86 interpretation + translation-unit warmup + page-guard checks on launch.</td>
+    </tr>
+    <tr>
+      <td><strong>Storage &amp; Power Baseline</strong></td>
+      <td>ALi M5229 UDMA5: <strong>35.65 MB/s</strong> @ 36% CPU; Idle 6.6% @ 367 MHz; LongRun hold 2.34 ms</td>
+      <td>Zero regression on UDMA5, 1280×600 scanout, shared IRQ 9, LongRun &amp; restartability</td>
+      <td><code>powerd</code> LongRun hold traps x86 MSRs through CMS; native writes <code>LOCAL+6:0x47c</code> directly.</td>
+    </tr>
+  </tbody>
+</table>
+
+<!-- ==================== SECTION 2: TM5800 HARDWARE ARCHITECTURE ==================== -->
+<h1><span class="sec-num">2.</span>TM5800 Native Hardware Architecture &amp; Recovered Constraints</h1>
+
+<p>
+  Every architectural invariant below is empirically verified from our disassembly of Sony VAIO CMS 4.3.0#7 (249 embedded ISA mnemonics in <code>docs/TM5-cms-embedded-isa.csv</code>, 533 decoded opcode forms in <code>docs/TM5-opcodes.csv</code>), the differential QEMU target (<code>qemu/target/tm5/execute.c</code>, <code>sony.c.inc</code>), and real-silicon audits (<code>tm5/test_vaio_real_silicon_audit.py</code>, <code>tm5/vaio_warm_boot.py</code>).
+</p>
+
+<!-- FIGURE 1: TM5800 EXECUTION & MEMORY ARCHITECTURE -->
+<div class="figure">
+  <svg viewBox="0 0 740 245" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <defs>
+      <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+      </marker>
+      <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1D4ED8"/>
+      </marker>
+    </defs>
+
+    <!-- Left: VLIW Molecule Fetch & Issue -->
+    <rect x="6" y="8" width="236" height="108" rx="4" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1"/>
+    <rect x="6" y="8" width="236" height="20" rx="4" fill="#0F172A"/>
+    <text x="14" y="21.5" fill="#FFFFFF" font-size="8.4" font-weight="700">1. VLIW MOLECULE FETCH (NO I-MMU)</text>
+    <text x="14" y="40" fill="#1E293B" font-size="7.7" font-weight="700">64-bit (2-atom) · form = w1[30:29] ∈ {1,2,3}</text>
+    <rect x="14" y="45" width="108" height="17" rx="2" fill="#DBEAFE" stroke="#3B82F6" stroke-width="0.7"/>
+    <text x="68" y="56.5" text-anchor="middle" fill="#1E3A8A" font-size="7.2" font-weight="600">w0: ALU1 / LIT / BRU</text>
+    <rect x="124" y="45" width="110" height="17" rx="2" fill="#E0E7FF" stroke="#4F46E5" stroke-width="0.7"/>
+    <text x="179" y="56.5" text-anchor="middle" fill="#312E81" font-size="7.2" font-weight="600">w1: [C] form | ALU0/LSU</text>
+
+    <text x="14" y="75" fill="#1E293B" font-size="7.7" font-weight="700">128-bit (4-atom) · form = 0 (w1[31]: BRU vs LIT)</text>
+    <rect x="14" y="80" width="53" height="17" rx="2" fill="#FEF3C7" stroke="#D97706" stroke-width="0.7"/>
+    <text x="40.5" y="91.5" text-anchor="middle" fill="#92400E" font-size="7" font-weight="600">BRU/LIT</text>
+    <rect x="69" y="80" width="53" height="17" rx="2" fill="#DBEAFE" stroke="#2563EB" stroke-width="0.7"/>
+    <text x="95.5" y="91.5" text-anchor="middle" fill="#1E3A8A" font-size="7" font-weight="600">ALU0</text>
+    <rect x="124" y="80" width="54" height="17" rx="2" fill="#E0E7FF" stroke="#4F46E5" stroke-width="0.7"/>
+    <text x="151" y="91.5" text-anchor="middle" fill="#312E81" font-size="7" font-weight="600">ALU1/FP</text>
+    <rect x="180" y="80" width="54" height="17" rx="2" fill="#D1FAE5" stroke="#059669" stroke-width="0.7"/>
+    <text x="207" y="91.5" text-anchor="middle" fill="#065F46" font-size="7" font-weight="600">[C] LSU</text>
+    <text x="14" y="109" fill="#64748B" font-size="6.9">Direct branch reach: 23-bit (target &gt;&gt; 3) = 64 MiB flat PC</text>
+
+    <!-- Bottom Left: Commit & Shadow File -->
+    <rect x="6" y="128" width="236" height="109" rx="4" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1"/>
+    <rect x="6" y="128" width="236" height="20" rx="4" fill="#1E3A8A"/>
+    <text x="14" y="141.5" fill="#FFFFFF" font-size="8.4" font-weight="700">2. REGISTER FILE &amp; ATOMIC COMMIT</text>
+
+    <rect x="14" y="154" width="106" height="44" rx="2.5" fill="#EFF6FF" stroke="#2563EB" stroke-width="0.8"/>
+    <text x="67" y="166" text-anchor="middle" fill="#1E3A8A" font-size="7.5" font-weight="700">r0 .. r31 (Shadowed)</text>
+    <text x="67" y="177" text-anchor="middle" fill="#334155" font-size="6.8">+ Flags, %link (sr58), Segs</text>
+    <text x="67" y="188" text-anchor="middle" fill="#1D4ED8" font-size="6.8" font-weight="600">Rolled back on Trap!</text>
+
+    <rect x="126" y="154" width="108" height="44" rx="2.5" fill="#FEF2F2" stroke="#DC2626" stroke-width="0.8"/>
+    <text x="180" y="166" text-anchor="middle" fill="#991B1B" font-size="7.5" font-weight="700">r32 .. r61 (Unshadowed)</text>
+    <text x="180" y="177" text-anchor="middle" fill="#334155" font-size="6.8">r62 = sink · r63 = zero</text>
+    <text x="180" y="188" text-anchor="middle" fill="#DC2626" font-size="6.8" font-weight="600">Survives Trap Rollback</text>
+
+    <rect x="14" y="204" width="220" height="25" rx="2.5" fill="#F1F5F9" stroke="#64748B" stroke-width="0.7"/>
+    <text x="124" y="214.5" text-anchor="middle" fill="#0F172A" font-size="6.4" font-weight="700">Commit [31]=1 → Drain Store Buf + Snapshot r0..r31</text>
+    <text x="124" y="224.5" text-anchor="middle" fill="#475569" font-size="6.1">32×80b Wide/FPU/MMX · 64K L1I + 64K L1D + 512K L2</text>
+
+    <!-- Center: Execution & Cache Coherency Gate -->
+    <rect x="266" y="8" width="192" height="229" rx="4" fill="#FFFFFF" stroke="#475569" stroke-width="1"/>
+    <rect x="266" y="8" width="192" height="20" rx="4" fill="#334155"/>
+    <text x="274" y="21.5" fill="#FFFFFF" font-size="8.2" font-weight="700">3. EXECUTION, TRAPS &amp; COHERENCY</text>
+
+    <rect x="275" y="36" width="174" height="48" rx="3" fill="#FFFBEB" stroke="#D97706" stroke-width="0.8"/>
+    <text x="362" y="48" text-anchor="middle" fill="#92400E" font-size="7.3" font-weight="700">Code Publication Discipline (Silicon)</text>
+    <text x="362" y="58.5" text-anchor="middle" fill="#78350F" font-size="6.4">FLUSHB (0x02C00003) → FLUSHC (d=12, +0/+32)</text>
+    <text x="362" y="68" text-anchor="middle" fill="#78350F" font-size="6.4">→ MTLR line → INVAL (0x44800000)</text>
+    <text x="362" y="78.5" text-anchor="middle" fill="#DC2626" font-size="6.1" font-weight="700">HAZARD: LOCAL+6:0x59=0xCC deadlocks #p95!</text>
+
+    <rect x="275" y="92" width="174" height="62" rx="3" fill="#F0FDF4" stroke="#16A34A" stroke-width="0.8"/>
+    <text x="362" y="104" text-anchor="middle" fill="#166534" font-size="7.3" font-weight="700">Hardware Data-Side x86 MMU</text>
+    <text x="362" y="114.5" text-anchor="middle" fill="#14532D" font-size="6.4">Active ONLY on #40 / LDAM / STAM / XLATE</text>
+    <text x="362" y="124.5" text-anchor="middle" fill="#14532D" font-size="6.2">CR0=loc[0x23] · CR3=loc[0x25] · PSE=loc[0x26]</text>
+    <text x="362" y="134.5" text-anchor="middle" fill="#14532D" font-size="6.3">User mode: cfg[0x02] bit 3 · Enforces P/W/U</text>
+    <text x="362" y="145.5" text-anchor="middle" fill="#15803D" font-size="6.4" font-weight="700">Fault → Rollback r0..31 → Trap Vec 14 / 0x84</text>
+
+    <rect x="275" y="162" width="174" height="66" rx="3" fill="#FEF2F2" stroke="#DC2626" stroke-width="0.8"/>
+    <text x="362" y="174.5" text-anchor="middle" fill="#991B1B" font-size="7.5" font-weight="700">Asynchronous Interrupts &amp; Traps</text>
+    <text x="362" y="185.5" text-anchor="middle" fill="#7F1D1D" font-size="6.8">External PIC INTR / SMI / LongRun (0x400)</text>
+    <text x="362" y="195.5" text-anchor="middle" fill="#7F1D1D" font-size="6.8">Gated by s49=3, csr[0].IF, csr[33] shadow</text>
+    <text x="362" y="205.5" text-anchor="middle" fill="#7F1D1D" font-size="6.8">Entry: IRAM+0x38 (IRQ) · 0x11a8a0 (Sync Trap)</text>
+    <text x="362" y="216" text-anchor="middle" fill="#991B1B" font-size="6.7" font-weight="700">Saves return PC → ext[59], fault PC → ext[56]</text>
+
+    <!-- Right: 5 Verified Memory Spaces -->
+    <rect x="482" y="8" width="252" height="229" rx="4" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1"/>
+    <rect x="482" y="8" width="252" height="20" rx="4" fill="#047857"/>
+    <text x="490" y="21.5" fill="#FFFFFF" font-size="8.4" font-weight="700">4. VERIFIED MEMORY SPACES (SILICON)</text>
+
+    <rect x="491" y="35" width="234" height="33" rx="2.5" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="0.8"/>
+    <text x="498" y="47" fill="#1E3A8A" font-size="7.6" font-weight="700">#p95 — Private CMS SDRAM (16 MiB @ 0x07000000)</text>
+    <text x="498" y="58.5" fill="#475569" font-size="6.8">LD op=0x50 x=20 · ST op=0x44 d=12 (spec) / d=28 (nm)</text>
+
+    <rect x="491" y="73" width="234" height="33" rx="2.5" fill="#FFFFFF" stroke="#059669" stroke-width="0.8"/>
+    <text x="498" y="85" fill="#065F46" font-size="7.6" font-weight="700">#p80 — Direct Physical DRAM (Bypass MMU/TLB)</text>
+    <text x="498" y="96.5" fill="#475569" font-size="6.8">LD op=0x40 x=16 k=1|2|3 · ST op=0x44 d=24 k=1|2|3</text>
+
+    <rect x="491" y="111" width="234" height="33" rx="2.5" fill="#FFFFFF" stroke="#16A34A" stroke-width="0.8"/>
+    <text x="498" y="123" fill="#166534" font-size="7.6" font-weight="700">#40 — Virtual Guest Linear (Hardware 2-Lvl MMU)</text>
+    <text x="498" y="134.5" fill="#475569" font-size="6.8">ST d=40 · LDAM 0x140 · STAM 0x144 · XLATE 0x010</text>
+
+    <rect x="491" y="149" width="234" height="33" rx="2.5" fill="#FFFFFF" stroke="#D97706" stroke-width="0.8"/>
+    <text x="498" y="161" fill="#92400E" font-size="7.6" font-weight="700">#86a — Uncached PCI / VGA MMIO (Radeon, OHCI)</text>
+    <text x="498" y="172.5" fill="#475569" font-size="6.8">ST op=0x44 d=25 k=1|2|3 (ordered at commit)</text>
+
+    <rect x="491" y="187" width="234" height="42" rx="2.5" fill="#FFFFFF" stroke="#7C3AED" stroke-width="0.8"/>
+    <text x="498" y="199" fill="#5B21B6" font-size="7.6" font-weight="700">#io (d=10) &amp; LOCAL+6 Config (x=6 / d=14)</text>
+    <text x="498" y="210" fill="#475569" font-size="6.8">OUT8: 0x44 d=10 k=1 · OUT32: split 0x54 + 0x5c (+4)!</text>
+    <text x="498" y="220.5" fill="#475569" font-size="6.8">LOCAL+6: 0x4dc/0x4fc (TSC), 0x47c (LongRun/Halt)</text>
+
+    <!-- Arrows -->
+    <line x1="242" y1="62" x2="264" y2="62" stroke="#334155" stroke-width="1.2" marker-end="url(#arr)"/>
+    <line x1="242" y1="178" x2="264" y2="178" stroke="#1D4ED8" stroke-width="1.2" marker-end="url(#arr-b)"/>
+    <line x1="458" y1="122" x2="480" y2="122" stroke="#334155" stroke-width="1.2" marker-end="url(#arr)"/>
+    <line x1="458" y1="52" x2="480" y2="52" stroke="#334155" stroke-width="1.2" marker-end="url(#arr)"/>
+    <line x1="458" y1="196" x2="480" y2="196" stroke="#334155" stroke-width="1.2" marker-end="url(#arr)"/>
+  </svg>
+  <div class="fig-caption">
+    <strong>Figure 1. Verified TM5800 Native Microarchitecture, Shadow Commit Engine, and Memory Spaces.</strong> Synthesized from CMS 4.3.0#7 disassembly, <code>qemu-system-tm5</code>, and physical VAIO silicon audits. Hardware virtual memory (<code>#40</code>) enforces data protection, while instruction fetch operates on flat physical CMS RAM—requiring SFI verification for untrusted native code (Section 4.1).
+  </div>
+</div>
+
+<h2>2.1 Empirically Verified Silicon Reference Table</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width:18%;">Mechanism</th>
+      <th style="width:47%;">Verified TM5800 Silicon &amp; CMS 4.3.0#7 Behavior</th>
+      <th style="width:35%;">Architectural Constraint on TM5-Dross</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>VLIW Molecules &amp; Issue Slots</strong></td>
+      <td>64-bit (2-atom, <code>form ∈ {1,2,3}</code>: ALU1+LSU, ALU1/LIT+ALU0, BRU+ALU0) and 128-bit (4-atom, <code>form = 0</code>: BRU/LIT + ALU0 + ALU1/FPU/MMX + LSU). Strictly in-order issue; no out-of-order hardware. ALU1 hosts shifts (<code>SHL/SRL/SRA/SHLD</code>), conditional selects (<code>ASEL*</code>), CSRs (<code>RDCSR/WRCSR</code>), 80-bit FPU (<code>FADD/FMUL/FDIV</code>), and MMX (<code>IMULS/PMUL*</code>). ALU0 supports <code>SHLADD</code> and 32-bit literal forms.</td>
+      <td>Unpacked 8-byte single-atom bundles waste 50–75% of fetch bandwidth and L1I capacity (64 KiB). A real scheduler packing 128-bit molecules is mandatory for both speed and RAM fit.</td>
+    </tr>
+    <tr>
+      <td><strong>Shadow Register File &amp; Commit</strong></td>
+      <td>Bit 31 of the final control word (<code>w1</code> in 64-bit, <code>w3</code> in 128-bit) commits execution: drains pending speculative stores and snapshots <code>r0..r31</code>, flags, <code>%link</code> (<code>sr58</code>), EFLAGS (<code>csr[0]</code>), and segment registers. Synchronous faults atomically roll back <code>r0..r31</code> while preserving unshadowed <code>r32..r61</code>. <code>r63</code> is hardwired zero; <code>r62</code> is discard sink (except early-ROM link-spill quirk at <code>0x03ff00a8</code>).</td>
+      <td>Never keep live cross-commit user state in unshadowed <code>r32..r46</code>; reserve unshadowed <code>r47..r61</code> exclusively for kernel SP, trap entry, and SFI constants so trap handlers never clobber rolled-back user registers.</td>
+    </tr>
+    <tr>
+      <td><strong>Memory Spaces &amp; Selectors</strong></td>
+      <td>Real silicon strictly rejects QEMU aliases (<code>x=0</code>, <code>d=8</code>). Proven selectors: <code>#p95</code> CMS RAM (<code>LD 0x50 x=20</code>; <code>ST 0x44 d=12</code> speculative / <code>d=28</code> non-masked); <code>#p80</code> direct physical DRAM (<code>LD 0x40 x=16</code>; <code>ST 0x44 d=24</code>); <code>#86a</code> PCI/VGA MMIO (<code>ST 0x44 d=25</code>); <code>#40</code> virtual linear (<code>ST d=40</code>, <code>LDAM 0x140</code>, <code>STAM 0x144</code>, <code>XLATE 0x010</code>); <code>#io</code> (<code>OUT8 0x44 d=10 k=1</code>; <strong><code>OUT32</code> requires split pair <code>0x54</code> at <code>port</code> + <code>0x5c</code> at <code>port+4</code></strong>).</td>
+      <td>All emitted binaries must pass an automated silicon-selector audit (extending <code>test_vaio_real_silicon_audit.py</code>). Userland is restricted strictly to <code>#40</code>; kernel mediates <code>#io</code>, <code>#86a</code>, and <code>#p80</code>.</td>
+    </tr>
+    <tr>
+      <td><strong>Cache Coherency &amp; <code>0x59</code> Deadlock</strong></td>
+      <td>Split 64 KiB L1I + 64 KiB L1D + 512 KiB L2. Publishing new code requires: <code>FLUSHB</code> (<code>0x02C00003</code>) → two <code>FLUSHC</code> (<code>op=0x024 d=12 x=0 k=3</code> at <code>line+0</code>, <code>line+32</code>) → <code>MTLR line</code> → <code>INVAL</code> (<code>0x44800000</code>) → <code>FLUSHB</code>. <strong>Real-silicon discovery:</strong> <code>LOCAL+6:0x59</code> transitions <code>0x8C → 0xCC → 0xEC</code> during boot; <code>#p95</code> RAM stores <strong>deadlock under <code>0xCC</code></strong>.</td>
+      <td>Bootstrap and runtime code publication (<code>VM_CONTROL(SYNC_ICACHE)</code>) must operate strictly under <code>0x8C</code> or <code>0xEC</code> and execute the exact 64-byte line flush/invalidate sequence.</td>
+    </tr>
+    <tr>
+      <td><strong>Traps, IRQs, Timers &amp; LongRun</strong></td>
+      <td>Sync traps (page fault <code>14</code>/<code>0x84</code>, limit <code>15</code>, unassigned <code>30</code>) save commit PC in <code>ext[59]</code>, fault PC in <code>ext[56]</code>, fault VA in <code>cfg[0x08]</code>, vector in <code>r48</code>, and jump to trap entry (<code>0x11a8a0</code> in CMS). External 8259 PIC <code>INTR</code> / <code>SMI</code> / LongRun timer (<code>0x400</code>) gate on <code>s49 == 3</code> and vector to <code>IRAM+0x38</code>. Native 64-bit clock reads <code>LOCAL+6:0x4dc/0x4fc</code>; LongRun P-states + halt write <code>LOCAL+6:0x47c</code>.</td>
+      <td>Directly supports Dross's <code>IRQ_BIND</code>, monotonic clock, preemption tick, and <code>powerd</code> frequency control—subject to Phase-0 verification of standalone trap/IRQ vector setup without stock CMS.</td>
+    </tr>
+    <tr>
+      <td><strong>Sony VAIO PCG-C1MSX Hardware</strong></td>
+      <td>128 MiB soldered SDRAM (no DIMM fitted; top 16 MiB hidden at <code>0x07000000</code> via northbridge <code>00:00.0:0x4c=0x0100</code>); dual 8259 PICs (<strong>all 15 PCI functions + ACPI SCI share IRQ 9</strong>); ALi M1535+ southbridge (<em>never write config <code>0x79</code></em>); ALi M5229 IDE (UDMA5, LBA28 Toshiba MK8026GAX); 2× ALi M5237 OHCI; Radeon M6 8 MiB (1280×600 LVDS, 18-bit FRC); ALi M7101 PMU (PM timer <code>0x8008</code>, WDT <code>0xCC</code>); H8S EC (<code>0x62/0x66</code>, SPIC IRQ 11); MB86393 camera; ALi M5451 audio.</td>
+      <td>Zero new hardware reverse-engineering required for peripherals: every single VAIO device quirk is already solved, tested, and running in Dross's existing userland driver suite.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>2.2 The 128 MiB RAM Reclamation vs. VLIW Code-Density Equation</h2>
+<p>
+  Replacing stock CMS reclaims up to <strong>14–15 MiB</strong> of physical SDRAM (reserving 1–2 MiB for native kernel text, IRAM overlays, and static tables). However, VLIW code density directly competes with that gain. Dross's current <code>i586</code> VAIO boot bundle is <strong>30.0 MiB</strong>, of which ~16.5 MiB is non-code assets (8.3 MiB fonts, resource packs, configs, data) and <strong>~13.5 MiB is executable <code>.text</code></strong> across kernel, drivers, desktop toolkit, and <code>unixd</code> root. Table 2.2 quantifies the exact net RAM budget as a function of VLIW packing density:
+</p>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width:27%;">Code Generation / Packing Strategy</th>
+      <th class="num" style="width:12%;">Avg Atoms / Molecule</th>
+      <th class="num" style="width:13%;"><code>.text</code> Ratio vs. <code>i586</code></th>
+      <th class="num" style="width:14%;">Bundle <code>.text</code> Size</th>
+      <th class="num" style="width:16%;">Net Free RAM (w/ Terminal)</th>
+      <th style="width:18%;">RAM Verdict vs. Stock (47.6 MiB)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Stock CMS 4.3.0#7 (<code>i586</code> Baseline)</strong></td>
+      <td class="num">Dyn. JIT</td>
+      <td class="num">1.00×</td>
+      <td class="num">13.5 MiB</td>
+      <td class="num"><strong>47.6 MiB</strong></td>
+      <td>Baseline (112 MiB cap)</td>
+    </tr>
+    <tr>
+      <td>Naive Unpacked 8-Byte VLIW (1 atom/bundle)</td>
+      <td class="num">1.0</td>
+      <td class="num">3.10×</td>
+      <td class="num">41.9 MiB</td>
+      <td class="num">33.2 MiB</td>
+      <td><span class="badge badge-no">-14.4 MiB FAIL</span></td>
+    </tr>
+    <tr>
+      <td>All-Native Packed 64/128-bit VLIW (Option 3)</td>
+      <td class="num">2.1–2.4</td>
+      <td class="num">1.75×</td>
+      <td class="num">23.6 MiB</td>
+      <td class="num"><strong>51.5 MiB</strong></td>
+      <td><span class="badge badge-med">+3.9 MiB MARGINAL</span></td>
+    </tr>
+    <tr class="highlight-row">
+      <td><strong>Hybrid Tiered Option 3 (Hot Native VLIW + Cold RV32C) ★</strong></td>
+      <td class="num">2.2+ (hot)</td>
+      <td class="num">1.32× (blend)</td>
+      <td class="num">17.8 MiB</td>
+      <td class="num"><strong>55.8 MiB</strong></td>
+      <td><span class="badge badge-go">+8.2 MiB STRONG WIN</span></td>
+    </tr>
+    <tr>
+      <td>Native Cranelift Backend (Option 4, Hybrid)</td>
+      <td class="num">2.5–2.9</td>
+      <td class="num">1.18× (blend)</td>
+      <td class="num">15.9 MiB</td>
+      <td class="num"><strong>57.7 MiB</strong></td>
+      <td><span class="badge badge-go">+10.1 MiB OPTIMAL</span></td>
+    </tr>
+  </tbody>
+</table>
+<p class="small-note">
+  *Hybrid Tiering assumption: ~7.5 MiB of hot <code>i586</code> equivalent (kernel, drivers, <code>windowd</code>, launcher, Terminal, <code>fsd</code>, <code>netd</code>) compiles to packed 64/128-bit native VLIW (~13.1 MiB at 1.75×), while ~6.0 MiB of cold CLI/POSIX root utilities (<code>busybox</code>, <code>dropbear</code>, infrequent daemons) stays as compact RV32C (~4.7 MiB at 0.78×) executing on the ~1.5 MiB resident Stage-2 RV32 CMS fallback.
+</p>
+
+<!-- ==================== SECTION 3: ARCHITECTURE OPTIONS ==================== -->
+<h1><span class="sec-num">3.</span>Execution &amp; Compiler Options: Trade-off Matrix</h1>
+
+<p>
+  Four concrete architectures can run Dross on the VAIO's TM5800. We evaluate each on engineering cost, realistic steady-state and burst performance, net usable RAM, isolation guarantees, and long-term maintenance tax within Dross's single-repository build discipline.
+</p>
+
+<!-- FIGURE 2: STACK COMPARISON -->
+<div class="figure">
+  <svg viewBox="0 0 740 198" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <!-- Option 1 -->
+    <rect x="6" y="8" width="172" height="182" rx="4" fill="#F8FAFC" stroke="#94A3B8" stroke-width="0.9"/>
+    <text x="92" y="23" text-anchor="middle" fill="#475569" font-size="8.1" font-weight="800">OPT 1: STOCK CMS (BASELINE)</text>
+    <rect x="16" y="31" width="152" height="28" rx="3" fill="#E2E8F0" stroke="#64748B" stroke-width="0.7"/>
+    <text x="92" y="43" text-anchor="middle" fill="#0F172A" font-size="7.4" font-weight="700">Dross Userland + Drivers</text>
+    <text x="92" y="53.5" text-anchor="middle" fill="#475569" font-size="6.7">i586 ELF · 8 GPRs · Ring 3</text>
+    <rect x="16" y="64" width="152" height="28" rx="3" fill="#CBD5E1" stroke="#64748B" stroke-width="0.7"/>
+    <text x="92" y="76" text-anchor="middle" fill="#0F172A" font-size="7.4" font-weight="700">Dross i586 Kernel (Ring 0)</text>
+    <text x="92" y="86.5" text-anchor="middle" fill="#475569" font-size="6.7">112 MiB visible · 2-level x86 PT</text>
+    <rect x="16" y="97" width="152" height="44" rx="3" fill="#FEE2E2" stroke="#DC2626" stroke-width="0.9"/>
+    <text x="92" y="110" text-anchor="middle" fill="#991B1B" font-size="7.5" font-weight="800">Stock CMS 4.3.0#7 (x86 JIT)</text>
+    <text x="92" y="121" text-anchor="middle" fill="#7F1D1D" font-size="6.7">16 MiB Private RAM Carve-out</text>
+    <text x="92" y="132" text-anchor="middle" fill="#7F1D1D" font-size="6.7">Runtime x86→VLIW translation</text>
+    <rect x="16" y="146" width="152" height="20" rx="3" fill="#0F172A"/>
+    <text x="92" y="159" text-anchor="middle" fill="#FFFFFF" font-size="7.2" font-weight="700">TM5800 128-bit VLIW Silicon</text>
+    <text x="92" y="181" text-anchor="middle" fill="#64748B" font-size="6.9" font-weight="700">112 MiB · 1.0× Perf · Zero Risk</text>
+
+    <!-- Option 2 -->
+    <rect x="191" y="8" width="172" height="182" rx="4" fill="#F8FAFC" stroke="#94A3B8" stroke-width="0.9"/>
+    <text x="277" y="23" text-anchor="middle" fill="#1E40AF" font-size="8.1" font-weight="800">OPT 2: RV32 STAGE-2 CMS</text>
+    <rect x="201" y="31" width="152" height="28" rx="3" fill="#DBEAFE" stroke="#3B82F6" stroke-width="0.7"/>
+    <text x="277" y="43" text-anchor="middle" fill="#1E3A8A" font-size="7.4" font-weight="700">Dross Userland + Drivers</text>
+    <text x="277" y="53.5" text-anchor="middle" fill="#1E40AF" font-size="6.7">RV32GC ELF · 32 GPRs · U-Mode</text>
+    <rect x="201" y="64" width="152" height="28" rx="3" fill="#BFDBFE" stroke="#2563EB" stroke-width="0.7"/>
+    <text x="277" y="76" text-anchor="middle" fill="#1E3A8A" font-size="7.4" font-weight="700">Dross RV32 Kernel (S-Mode)</text>
+    <text x="277" y="86.5" text-anchor="middle" fill="#1E40AF" font-size="6.7">Sv32 MMU · OpenSBI / HAL</text>
+    <rect x="201" y="97" width="152" height="44" rx="3" fill="#FEF3C7" stroke="#D97706" stroke-width="0.9"/>
+    <text x="277" y="110" text-anchor="middle" fill="#92400E" font-size="7.5" font-weight="800">Our Stage-2 RV32 CMS</text>
+    <text x="277" y="121" text-anchor="middle" fill="#78350F" font-size="6.7">~40 KiB code + SW TLB (Prototyped)</text>
+    <text x="277" y="132" text-anchor="middle" fill="#78350F" font-size="6.7">Interp ~0.04× / JIT ~0.5–0.7×</text>
+    <rect x="201" y="146" width="152" height="20" rx="3" fill="#0F172A"/>
+    <text x="277" y="159" text-anchor="middle" fill="#FFFFFF" font-size="7.2" font-weight="700">TM5800 128-bit VLIW Silicon</text>
+    <text x="277" y="181" text-anchor="middle" fill="#B45309" font-size="6.9" font-weight="700">~124 MiB · Fast Bringup · Slow Interp</text>
+
+    <!-- Option 3 (RECOMMENDED) -->
+    <rect x="376" y="4" width="174" height="190" rx="4" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.8"/>
+    <rect x="376" y="4" width="174" height="17" rx="3" fill="#1D4ED8"/>
+    <text x="463" y="15.5" text-anchor="middle" fill="#FFFFFF" font-size="7.7" font-weight="800">OPT 3: AOT STATIC VLIW ★ REC</text>
+    <rect x="386" y="28" width="154" height="40" rx="3" fill="#D1FAE5" stroke="#059669" stroke-width="0.9"/>
+    <text x="463" y="40" text-anchor="middle" fill="#065F46" font-size="7.3" font-weight="800">Native VLIW Userland (SFI)</text>
+    <text x="463" y="50.5" text-anchor="middle" fill="#065F46" font-size="6.6">AOT RV32/CLIF → 128b VLIW</text>
+    <text x="463" y="61" text-anchor="middle" fill="#047857" font-size="6.5">+ Compact RV32C for cold / unixd</text>
+    <rect x="386" y="74" width="154" height="42" rx="3" fill="#BFDBFE" stroke="#1D4ED8" stroke-width="0.9"/>
+    <text x="463" y="86.5" text-anchor="middle" fill="#1E3A8A" font-size="7.4" font-weight="800">Native TM5 Dross Kernel</text>
+    <text x="463" y="97" text-anchor="middle" fill="#1E40AF" font-size="6.6">HW #40 Data MMU + SFI Verifier</text>
+    <text x="463" y="107.5" text-anchor="middle" fill="#1E40AF" font-size="6.6">Direct #io / #86a / #p80 HAL</text>
+    <rect x="386" y="122" width="154" height="19" rx="3" fill="#E0F2FE" stroke="#0284C7" stroke-width="0.7" stroke-dasharray="3,2"/>
+    <text x="463" y="134.5" text-anchor="middle" fill="#0369A1" font-size="6.8" font-weight="700">NO STOCK CMS (+14 MiB GROSS)</text>
+    <rect x="386" y="146" width="154" height="20" rx="3" fill="#0F172A"/>
+    <text x="463" y="159" text-anchor="middle" fill="#FFFFFF" font-size="7.2" font-weight="700">TM5800 128-bit VLIW Silicon</text>
+    <text x="463" y="182" text-anchor="middle" fill="#1D4ED8" font-size="6.9" font-weight="800">~126 MiB · +8 MiB Net · Zero Fork</text>
+
+    <!-- Option 4 -->
+    <rect x="562" y="8" width="172" height="182" rx="4" fill="#F8FAFC" stroke="#94A3B8" stroke-width="0.9"/>
+    <text x="648" y="23" text-anchor="middle" fill="#475569" font-size="8.1" font-weight="800">OPT 4: NATIVE COMPILER</text>
+    <rect x="572" y="31" width="152" height="44" rx="3" fill="#EDE9FE" stroke="#7C3AED" stroke-width="0.8"/>
+    <text x="648" y="44" text-anchor="middle" fill="#5B21B6" font-size="7.3" font-weight="700">rustc_codegen_cranelift / LLVM</text>
+    <text x="648" y="55" text-anchor="middle" fill="#6D28D9" font-size="6.6">tm5800-unknown-dross target</text>
+    <text x="648" y="65.5" text-anchor="middle" fill="#6D28D9" font-size="6.6">Full 64-GPR alloc + SW pipelining</text>
+    <rect x="572" y="81" width="152" height="36" rx="3" fill="#DDD6FE" stroke="#7C3AED" stroke-width="0.8"/>
+    <text x="648" y="94" text-anchor="middle" fill="#4C1D95" font-size="7.4" font-weight="700">Native TM5 Dross Kernel</text>
+    <text x="648" y="105" text-anchor="middle" fill="#5B21B6" font-size="6.6">Same SFI + #40 MMU as Option 3</text>
+    <rect x="572" y="122" width="152" height="19" rx="3" fill="#E0F2FE" stroke="#0284C7" stroke-width="0.7" stroke-dasharray="3,2"/>
+    <text x="648" y="134.5" text-anchor="middle" fill="#0369A1" font-size="6.8" font-weight="700">NO STOCK CMS (+14 MiB GROSS)</text>
+    <rect x="572" y="146" width="152" height="20" rx="3" fill="#0F172A"/>
+    <text x="648" y="159" text-anchor="middle" fill="#FFFFFF" font-size="7.2" font-weight="700">TM5800 128-bit VLIW Silicon</text>
+    <text x="648" y="181" text-anchor="middle" fill="#6D28D9" font-size="6.9" font-weight="700">Peak ILP · High Maint · Phase 4 Only</text>
+  </svg>
+  <div class="fig-caption">
+    <strong>Figure 2. Execution Stack Comparison Across Options 1–4.</strong> Options 3 and 4 share the identical native TM5800 kernel ABI, <code>#40</code> data MMU, and SFI verification contract—allowing Option 4 to swap in purely as an upgraded compiler for hot crates with zero OS rewrite.
+  </div>
+</div>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width:14%;">Dimension</th>
+      <th style="width:20%;">Option 1: Stock CMS<br>(Status Quo Baseline)</th>
+      <th style="width:21%;">Option 2: Stage-2 RV32<br>CMS (Transitive / Hybrid)</th>
+      <th style="width:24%;">Option 3: AOT Static VLIW<br>(RV32/CLIF → TM5800)</th>
+      <th style="width:21%;">Option 4: Native Backend<br>(Cranelift / LLVM)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Execution Model</strong></td>
+      <td><code>i586</code> ELF dynamically JIT-translated by Transmeta CMS 4.3.0#7.</td>
+      <td><code>riscv32gc</code> ELF run by our Stage-2 native TM5800 CMS (interpreter now, optional JIT).</td>
+      <td>Upstream <code>rustc</code> emits RV32IMAFD (or CLIF); host <code>tm5-aot</code> statically lowers &amp; packs 64/128-bit VLIW ELF.</td>
+      <td>Custom <code>rustc_codegen_cranelift</code> (or LLVM) backend compiles Rust MIR directly to TM5800 VLIW.</td>
+    </tr>
+    <tr>
+      <td><strong>Engineering Effort</strong></td>
+      <td><strong>0 wks</strong> (already resident &amp; verified on VAIO).</td>
+      <td><strong>3 wks</strong> (Stage-2 CMS built at 19.7 KiB; add <code>arch/riscv32</code> + PCI/IO bridge).</td>
+      <td><strong>13 wks</strong> after Phase 0 (7w <code>tm5-aot</code> + SFI + <code>arch/tm5</code>; 6w full VAIO desktop).</td>
+      <td><strong>22–36+ wks</strong> (Cranelift ~22w; full LLVM target + <code>rustc</code> fork 36–52w).</td>
+    </tr>
+    <tr>
+      <td><strong>Steady-State &amp; Burst Perf</strong></td>
+      <td><strong>1.00×</strong> baseline (37.5 ms drag p95, 482 ms warm launch).</td>
+      <td><strong>0.03–0.06×</strong> (interp); <strong>0.45–0.70×</strong> with basic JIT (unusable for 60 Hz desktop).</td>
+      <td><strong>0.95–1.35×</strong> steady-state; <strong>1.5–2.5× faster cold launch &amp; IPC</strong> (zero JIT warmup; 32+ GPRs vs 8).</td>
+      <td><strong>1.20–1.60×</strong> steady-state (64-GPR coloring, 4-wide SW pipelining, native FPU/MMX).</td>
+    </tr>
+    <tr>
+      <td><strong>Isolation Strength</strong></td>
+      <td><strong>Strong</strong> (CMS enforces full x86 Ring-0/3 + paging).</td>
+      <td><strong>Strong</strong> (Stage-2 CMS enforces RV32 U/S-mode + Sv32 MMU in software).</td>
+      <td><strong>Strong</strong> (HW <code>#40</code> data MMU + kernel-verified SFI for native; RV32 CMS for untrusted <code>unixd</code>).</td>
+      <td><strong>Identical to Option 3</strong> (hardware still lacks I-fetch MMU and privilege rings).</td>
+    </tr>
+    <tr>
+      <td><strong>Toolchain Maintenance</strong></td>
+      <td><strong>Zero</strong> (upstream Tier-2 <code>i586</code>).</td>
+      <td><strong>Low</strong> (upstream <code>riscv32gc</code> + ~40 KiB CMS).</td>
+      <td><strong>Low</strong> (~5 kLOC standalone Rust crate in <code>dross/toolchain/</code>; zero compiler fork).</td>
+      <td><strong>High</strong> (tracks Cranelift/LLVM IR &amp; Rust nightly churn continuously).</td>
+    </tr>
+    <tr class="highlight-row">
+      <td><strong>Consultant Verdict</strong></td>
+      <td><strong>Retain as A/B Benchmark</strong> (dual-boot on D:).</td>
+      <td><span class="badge badge-info">PHASE 1 STEPPING STONE</span><br>Fastest non-x86 VAIO boot; permanent cold/<code>unixd</code> fallback.</td>
+      <td><span class="badge badge-go">PRIMARY TARGET ★</span><br>Captures ~85% of native VLIW value at ~25% of compiler cost.</td>
+      <td><span class="badge badge-cond">PHASE 4 OPTIONAL</span><br>Authorize only if Option 3 hits a proven ILP bottleneck at Gate G3.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>3.1 Why Option 3 (<code>tm5-aot</code> Static Recompiler) Is the Engineering Sweet Spot</h2>
+<p>
+  Building a production LLVM backend for an in-order 128-bit VLIW ISA with non-orthogonal slot rules, 32-bit literal stealing of <code>w0</code>, and hardware shadow-register commit boundaries is a 9–12 month compiler project before the kernel prints its first character—and creates an unacceptable maintenance tax against Dross's single-tree build rules (<code>AGENTS.md</code>). Conversely, Option 3 exploits a structural isomorphism:
+</p>
+<ul>
+  <li><strong>1:1 Register Mapping Without Spills:</strong> Upstream <code>rustc</code> targeting <code>riscv32imafc-unknown-none-elf</code> (LLVM-optimized!) already produces high-quality, register-allocated 32-bit RISC code using 32 architectural GPRs (<code>x0..x31</code>). Those map <strong>1:1 onto TM5800's 32 hardware-shadowed GPRs (<code>r0..r31</code>)</strong>, while TM5800's unshadowed <code>r32..r46</code> act as intra-commit VLIW micro-scratch (eliminating register pressure for 64-bit ops, address formation, and SFI branch masking).</li>
+  <li><strong>Basic-Block &amp; Superblock 128-bit Packing:</strong> <code>tm5-aot</code> lifts each RV32 function's CFG into a typed SSA micro-IR, fuses idiomatic sequences (e.g., <code>LUI+ADDI</code> → single TM5800 32-bit literal <code>MOVL</code>/<code>ADDL</code>; <code>SLLI+ADD</code> → single <code>SHLADD</code>; compare+branch → single <code>ASUB</code>+<code>BRCC</code>; <code>SLT+MUX</code> → <code>ASEL*</code>), and runs list scheduling with exact TM5800 slot constraints (ALU0, ALU1, LSU, BRU) to pack 2–4 atoms per molecule.</li>
+  <li><strong>Zero Compiler Fork &amp; Clean Cranelift On-Ramp:</strong> Every Dross Rust crate—including <code>core</code>, <code>alloc</code>, <code>acpid</code>, <code>radeond</code>, and <code>netstack3</code>—compiles with stock upstream <code>rustc</code>. If Phase 4 later adds a Cranelift backend, it emits the exact same ELF/ABI/SFI format and can be enabled per-crate (e.g., <code>windowd</code> and <code>fsd</code> first).</li>
+</ul>
+
+<!-- ==================== SECTION 4: NATIVE OS ARCHITECTURE ==================== -->
+<h1 class="page-break" style="margin-top:0;"><span class="sec-num">4.</span>Native TM5-Dross OS Architecture Specification</h1>
+
+<h2>4.1 Memory Protection &amp; Isolation Without Hardware Privilege Rings</h2>
+
+<p>
+  Because TM5800 native instruction fetch operates on flat physical CMS SDRAM with <strong>zero hardware Ring-0/Ring-3 distinction and zero I-fetch MMU</strong>, unverified native userland code could issue <code>#p95</code>/<code>#p80</code> stores, mutate CR3 (<code>local[0x25]</code>), touch <code>#io</code>, or branch into kernel text. Dross solves this cleanly by pairing TM5800's <strong>verified hardware 2-level x86 data MMU (<code>#40</code> / <code>LDAM</code> / <code>STAM</code>)</strong> with <strong>load-time kernel SFI verification</strong>:
+</p>
+
+<div class="two-col">
+  <div class="panel">
+    <h3>Kernel-Enforced SFI + Hardware Data MMU</h3>
+    <ul>
+      <li><strong>Data Protection (Zero Software Overhead):</strong> All userland loads/stores use space <code>#40</code> (<code>LDAM</code>/<code>STAM</code>). Before resuming userland, the kernel loads the process's page directory into <code>local[0x25]</code> (CR3) and sets <code>cfg[0x02] |= 8</code> (User mode). Hardware checks P/W/U bits on every access and traps faults to vec <code>14</code>/<code>0x84</code>.</li>
+      <li><strong>Instruction Allowlist at Code Publication:</strong> Because TM5800's split L1I is non-coherent, newly loaded code cannot execute until the kernel executes <code>FLUSHC+INVAL</code> via <code>SPAWN</code> / <code>VM_CONTROL(SYNC_ICACHE)</code>. The kernel's linear-time verifier (~400 LOC) scans every bundle before publication:
+        <ul>
+          <li><em>Rejects</em> selectors <code>#p95</code>, <code>#p80</code>, <code>#86a</code>, <code>#io</code>, <code>LOCAL+6</code>, and system ops (<code>WRCSR</code>, <code>INVAL</code>, <code>FLUSHC</code>, <code>ROLLBK</code>).</li>
+          <li><em>Rejects</em> writes to reserved kernel registers <code>r47..r61</code>.</li>
+          <li><em>Bounds</em> all direct branches inside the process's 16-byte-aligned code arena <code>[code_base, code_end)</code>.</li>
+          <li><em>Mandates 16-byte Indirect-Branch Alignment:</em> Every indirect jump/return must execute the atomic 3-atom sandbox sequence <code>ANDL rT, rT, arena_mask</code> (clearing bits <code>[3:0]</code> so no jump can land mid-128-bit molecule!) → <code>ORL rT, rT, arena_base</code> → <code>MTLR rT; RET</code>.</li>
+        </ul>
+      </li>
+      <li><strong>Syscall Gate:</strong> Allowed userland <code>CALL</code> to one fixed kernel trampoline address (e.g., <code>0x00090000</code>), which clears <code>cfg[0x02]</code> bit 3 and switches to kernel stack <code>r47</code>.</li>
+    </ul>
+  </div>
+  <div class="panel">
+    <h3>Phase-0 Silicon Unknowns (Must Probe Before Phase 2)</h3>
+    <p class="small-note" style="margin-bottom:4pt;">Observed in CMS 4.3.0#7 &amp; QEMU, but <strong>unproven standalone on physical VAIO silicon</strong> without stock CMS initialization:</p>
+    <ul>
+      <li><strong>U1 — Sync Trap Vector Base:</strong> Stock CMS takes traps at <code>0x11a8a0</code>. Probe which CSR/LOCAL register configures this base (or whether <code>0x11a8a0</code> is fixed/IRAM-routed) so Dross owns fault entry cleanly.</li>
+      <li><strong>U2 — Standalone <code>#40</code> Hardware Page Walk vs. SW TLB:</strong> Confirm whether <code>LDAM/STAM/#40</code> performs a full hardware 2-level x86 page walk or traps to CMS on TLB miss (<code>0a XLATE failed</code>). If SW-walked, implement a ~40-bundle TLB refill handler in fast 8 KiB IRAM.</li>
+      <li><strong>U3 — Full 128 MiB DRAM Unlock:</strong> Verify reprogramming northbridge <code>00:00.0:0x4c</code> and <code>LOCAL+6:0x09/0x53/0x01</code> so <code>0x07000000–0x07EFFFFF</code> is ordinary mapped DRAM while keeping only 1–2 MiB for kernel/IRAM.</li>
+      <li><strong>U4 — 128-bit Issue Latency &amp; Hazard Rules:</strong> Measure exact load-use latency, ALU→BRU flag bypass, and ALU1/FPU/LSU pairing constraints on real TM5800 silicon to tune <code>tm5-aot</code>'s scheduler accurately.</li>
+      <li><strong>U5 — Standalone <code>s49</code> PIC IRQ Delivery:</strong> Verify the minimal CSR sequence that enables 8259 PIC <code>INTR</code> delivery to <code>IRAM+0x38</code> outside CMS's translation pool.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- FIGURE 3: AOT COMPILER + SFI + DRIVER HAL PIPELINE -->
+<div class="figure">
+  <svg viewBox="0 0 740 162" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <defs>
+      <marker id="ar3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1D4ED8"/>
+      </marker>
+    </defs>
+    <!-- Top Pipeline: Build Time -->
+    <rect x="6" y="6" width="728" height="72" rx="4" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="0.9"/>
+    <text x="14" y="19" fill="#475569" font-size="7.4" font-weight="800" letter-spacing="0.06em">HOST BUILD PIPELINE (SINGLE-TREE DROSS · ZERO RUSTC / LLVM FORK)</text>
+
+    <rect x="14" y="26" width="136" height="44" rx="3" fill="#FFFFFF" stroke="#475569" stroke-width="0.9"/>
+    <text x="82" y="40" text-anchor="middle" fill="#0F172A" font-size="7.7" font-weight="700">Unforked Dross Tree</text>
+    <text x="82" y="51" text-anchor="middle" fill="#475569" font-size="6.7">Kernel + radeond, atad, usbd,</text>
+    <text x="82" y="61" text-anchor="middle" fill="#475569" font-size="6.7">acpid, i8042d, powerd, apps</text>
+
+    <line x1="150" y1="48" x2="170" y2="48" stroke="#1D4ED8" stroke-width="1.3" marker-end="url(#ar3)"/>
+
+    <rect x="172" y="26" width="128" height="44" rx="3" fill="#DBEAFE" stroke="#2563EB" stroke-width="0.9"/>
+    <text x="236" y="40" text-anchor="middle" fill="#1E3A8A" font-size="7.7" font-weight="700">Upstream rustc</text>
+    <text x="236" y="51" text-anchor="middle" fill="#1E40AF" font-size="6.7">riscv32imafc-unknown-none</text>
+    <text x="236" y="61" text-anchor="middle" fill="#1E40AF" font-size="6.7">(LLVM O2 + 32 GPR alloc)</text>
+
+    <line x1="300" y1="48" x2="320" y2="48" stroke="#1D4ED8" stroke-width="1.3" marker-end="url(#ar3)"/>
+
+    <rect x="322" y="26" width="194" height="44" rx="3" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.2"/>
+    <text x="419" y="39.5" text-anchor="middle" fill="#1E3A8A" font-size="7.7" font-weight="800">tm5-aot Static Compiler (~5 kLOC Rust)</text>
+    <text x="419" y="50.5" text-anchor="middle" fill="#334155" font-size="6.6">• 1:1 x0..x31 → r0..r31 + micro-scratch r32..r46</text>
+    <text x="419" y="61" text-anchor="middle" fill="#334155" font-size="6.6">• DAG scheduler → packed 64/128b VLIW + SFI</text>
+
+    <line x1="516" y1="48" x2="536" y2="48" stroke="#1D4ED8" stroke-width="1.3" marker-end="url(#ar3)"/>
+
+    <rect x="538" y="26" width="186" height="44" rx="3" fill="#D1FAE5" stroke="#059669" stroke-width="1"/>
+    <text x="631" y="40" text-anchor="middle" fill="#065F46" font-size="7.7" font-weight="800">Hybrid Tiered Boot Bundle</text>
+    <text x="631" y="51" text-anchor="middle" fill="#047857" font-size="6.6">Hot OS/GUI: Native TM5 VLIW ELF</text>
+    <text x="631" y="61" text-anchor="middle" fill="#047857" font-size="6.6">Cold / unixd: Compact RV32C ELF</text>
+
+    <!-- Bottom Pipeline: Runtime on VAIO -->
+    <rect x="6" y="86" width="728" height="70" rx="4" fill="#FFFFFF" stroke="#94A3B8" stroke-width="0.9"/>
+    <text x="14" y="99" fill="#475569" font-size="7.4" font-weight="800" letter-spacing="0.06em">RUNTIME ON SONY VAIO PCG-C1MSX (ZERO-FORK DRIVER HAL &amp; SFI ENFORCEMENT)</text>
+
+    <rect x="14" y="106" width="176" height="42" rx="3" fill="#FEF3C7" stroke="#D97706" stroke-width="0.9"/>
+    <text x="102" y="119.5" text-anchor="middle" fill="#92400E" font-size="7.5" font-weight="700">Kernel SFI Verifier &amp; Publisher</text>
+    <text x="102" y="130" text-anchor="middle" fill="#78350F" font-size="6.6">Allowlist + 16B-aligned branch mask</text>
+    <text x="102" y="140" text-anchor="middle" fill="#78350F" font-size="6.6">Publishes via FLUSHB→FLUSHC→INVAL</text>
+
+    <line x1="190" y1="127" x2="210" y2="127" stroke="#1D4ED8" stroke-width="1.3" marker-end="url(#ar3)"/>
+
+    <rect x="212" y="106" width="234" height="42" rx="3" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="0.9"/>
+    <text x="329" y="119.5" text-anchor="middle" fill="#1E3A8A" font-size="7.5" font-weight="700">Unforked Userland Drivers (dross_rt::port)</text>
+    <text x="329" y="130" text-anchor="middle" fill="#334155" font-size="6.6">MMIO (radeond, usbd) → #40 mapped to BAR PA</text>
+    <text x="329" y="140" text-anchor="middle" fill="#334155" font-size="6.6">Port I/O (atad, i8042d, acpid) → SYS_IOPORT_*</text>
+
+    <line x1="446" y1="127" x2="466" y2="127" stroke="#1D4ED8" stroke-width="1.3" marker-end="url(#ar3)"/>
+
+    <rect x="468" y="106" width="256" height="42" rx="3" fill="#0F172A"/>
+    <text x="596" y="119.5" text-anchor="middle" fill="#93C5FD" font-size="7.5" font-weight="700">Native TM5 Kernel HAL (arch/tm5 · ~1.6 kLOC)</text>
+    <text x="596" y="130" text-anchor="middle" fill="#E2E8F0" font-size="6.6">Executes #io (split 0x54+0x5c OUT32), #86a, #p80</text>
+    <text x="596" y="140" text-anchor="middle" fill="#E2E8F0" font-size="6.6">Routes 8259 PIC IRQ 1/9/11/12/14 → Dross IRQ_BIND</text>
+  </svg>
+  <div class="fig-caption">
+    <strong>Figure 3. Option-3 Build, Verification, and Zero-Fork Driver Execution Pipeline.</strong> Every existing VAIO driver compiles untouched from the shared Dross repository; only <code>dross/user/rt/src/port.rs</code> (89 LOC) adds a TM5 syscall backend for I/O ports.
+  </div>
+</div>
+
+<h2>4.2 Native TM5800 ABI, 64-GPR Partitioning &amp; Commit-Point Rules</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width:15%;">Registers</th>
+      <th style="width:14%;">Hardware Shadow</th>
+      <th style="width:23%;">Role in TM5-Dross ABI</th>
+      <th style="width:48%;">Calling Convention, SFI Constraint &amp; Rollback Semantics</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>r0</code></td>
+      <td>Shadowed</td>
+      <td>Zero mirror (<code>x0</code>)</td>
+      <td>Constant 0 in Option 3 (free caller-saved reg in Option 4); hardware zero operand is <code>r63</code>.</td>
+    </tr>
+    <tr>
+      <td><code>r1 – r7</code></td>
+      <td>Shadowed</td>
+      <td>RA, SP, GP, TLS, Temps</td>
+      <td><code>r1</code>=RA (synced w/ <code>%link</code>), <code>r2</code>=User SP, <code>r3</code>=GP, <code>r4</code>=TLS (<code>set_tls</code>), <code>r5–r7</code>=caller-saved temps.</td>
+    </tr>
+    <tr>
+      <td><code>r8–r9</code>, <code>r18–r27</code></td>
+      <td>Shadowed</td>
+      <td>Callee-saved (12 regs)</td>
+      <td>Preserved across calls; maps 1:1 to RV32 <code>s0–s11</code>. Automatically restored on synchronous fault rollback.</td>
+    </tr>
+    <tr>
+      <td><code>r10 – r17</code></td>
+      <td>Shadowed</td>
+      <td>Args / Return (8 regs)</td>
+      <td>Maps 1:1 to RV32 <code>a0–a7</code>. Dross syscalls pass syscall number in <code>r17</code> and args via <code>r10–r15</code> / pointer (matching <code>dross-abi</code> 6×<code>u64</code> contract).</td>
+    </tr>
+    <tr>
+      <td><code>r28 – r31</code></td>
+      <td>Shadowed</td>
+      <td>Caller-saved temps (4)</td>
+      <td>Maps 1:1 to RV32 <code>t3–t6</code>; clobbered across calls.</td>
+    </tr>
+    <tr>
+      <td><code>r32 – r46</code></td>
+      <td><strong>Unshadowed</strong></td>
+      <td>Intra-commit micro-scratch</td>
+      <td>Used <em>strictly within a single commit-free window</em> (addressing, 64-bit split ops, SFI masks). <strong>Must be dead across every commit and every <code>#40</code> memory op</strong> so fault rollback never sees torn state.</td>
+    </tr>
+    <tr>
+      <td><code>r47</code></td>
+      <td><strong>Unshadowed</strong></td>
+      <td>Kernel Stack Pointer</td>
+      <td>Matches stock CMS 4.3.0#7. <strong>Write-forbidden by SFI verifier</strong>; immediately valid on trap/IRQ entry.</td>
+    </tr>
+    <tr>
+      <td><code>r48 – r55</code></td>
+      <td><strong>Unshadowed</strong></td>
+      <td>Trap / IRQ Scratch</td>
+      <td>Hardware writes trap vector to <code>r48</code> (status to <code>r49</code>); kernel spills user frame via <code>r47</code> before re-enabling traps.</td>
+    </tr>
+    <tr>
+      <td><code>r56 – r61</code></td>
+      <td><strong>Unshadowed</strong></td>
+      <td>Kernel / SFI Constants</td>
+      <td>Hold per-CPU struct pointer, current SFI code-arena base &amp; 16-byte-aligned mask, syscall entry table. <strong>Write-forbidden by SFI verifier.</strong></td>
+    </tr>
+    <tr>
+      <td><code>r62</code>, <code>r63</code>, <code>sr58</code></td>
+      <td>Special</td>
+      <td>Sink, Zero, <code>%link</code></td>
+      <td><code>r62</code>=discard (cmp/test); <code>r63</code>=0; <code>sr58</code> (<code>%link</code>)=shadowed branch/call link.</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>
+  <strong>Commit-Point &amp; Demand-Paging Atomicity:</strong> Every basic block boundary, function call/return, and potentially faulting <code>#40</code> memory molecule sets <code>bit 31 = 1</code> (commit). When a user page fault occurs (e.g., <code>MEM_CREATE_PAGED</code>, COW, or stack growth), hardware rolls <code>r0..r31</code>, flags, and <code>%link</code> back to the exact committed state and discards pending store-buffer writes. Because <code>r32..r46</code> are guaranteed dead at every commit boundary, Dross handles the fault, installs the PTE, and resumes <code>ext[59]</code> with <strong>exact, deterministic exception precision</strong>—and full Rust <code>panic!</code> / unwind compatibility.
+</p>
+
+<h2>4.3 Interrupts, Shared IRQ 9, Timers &amp; Context Switch</h2>
+<ul>
+  <li><strong>8259 PIC &amp; Shared IRQ 9 Path:</strong> With <code>s49 == 3</code> and interrupts unmasked, an external 8259 PIC <code>INTR</code> saves return PC to <code>ext[59]</code>, flags to <code>csr[1]</code>, sets <code>s49 |= 8</code>, and vectors to <code>IRAM+0x38</code>. The native IRAM stub spills user state to the kernel stack (<code>r47</code>), clears <code>cfg[0x02]</code> bit 3, reads the 8259 ISR via <code>#io</code>, and dispatches directly into Dross's existing <code>kernel/src/platform/pc/irq.rs</code> (506 LOC), preserving the exact shared level-triggered IRQ 9 acknowledgement semantics already proven across <code>acpid</code>, both <code>usbd</code> instances, <code>audiod</code>, and <code>mb86393d</code>.</li>
+  <li><strong>Clocks &amp; Native LongRun:</strong> <code>SYS_CLOCK</code> reads TM5800's 64-bit hardware counter (<code>LOCAL+6:0x4dc/0x4fc</code>) calibrated against the 3.579545 MHz ALi M7101 ACPI PM timer (<code>#io</code> port <code>0x8008</code>). Preemption uses 8254 PIT IRQ 0 or TM5800's internal LongRun timer IRQ (<code>s49</code> bit <code>0x400</code>). <code>SYS_CPU_PERFORMANCE</code> writes <code>LOCAL+6:0x47c</code> directly—giving <code>powerd</code> sub-millisecond frequency control without CMS MSR traps.</li>
+  <li><strong>Context-Switch Frame:</strong> User integer trap frame = 32 GPRs + <code>%link</code> + <code>PC</code> + <code>flags</code> + <code>tls</code> = <strong>144 bytes</strong> (+ 48 B syscall-arg buffer = <strong>192 B</strong> total vs. 120 B on <code>i586</code>). The 32 × 80-bit FPU/MMX wide registers (<strong>320 bytes</strong>) are saved/restored lazily on first FP trap, reusing <code>arch/i586/context.rs</code>'s <code>switch_extended</code> architecture.</li>
+</ul>
+
+<h2>4.4 Zero-Fork Device Driver &amp; Kernel Port Footprint</h2>
+<p>
+  Inspecting the Dross repository (<code>/Users/fairfieldt/dev/dross</code>) confirms how remarkably small the architecture-dependent surface is compared to the 46+ kLOC of reusable VAIO drivers (<code>radeond</code> 2.9k, <code>usbd</code> 13.0k, <code>atad</code> 5.9k, <code>i8042d</code> 2.5k, <code>acpid</code> 3.1k, <code>filedisk</code> 3.7k, <code>powerd</code> 15.9k, <code>audiod</code> 8.4k, <code>btd</code> 1.1k):
+</p>
+<ul>
+  <li><strong>Single-File Port I/O HAL (<code>dross/user/rt/src/port.rs</code>, 89 LOC):</strong> On <code>i586</code>, <code>Ports::claim</code> invokes <code>SYS_IOPORT_ENABLE</code> (syscall 21, TSS bitmap) and executes inline <code>in</code>/<code>out</code>/<code>rep insw</code>/<code>rep outsw</code>. On TM5800, <code>Ports</code> routes those 8 methods to capability-checked <code>SYS_IOPORT_IO</code> syscalls; the kernel checks the process's port grant and emits silicon-audited <code>#io</code> (<code>d=10</code>) atoms—including the mandatory <strong>split <code>0x054</code> + <code>0x05c</code> OUT32 pair</strong> for 32-bit PCI config/bus-master ports. <em>Zero lines change in <code>atad</code>, <code>i8042d</code>, <code>acpid</code>, <code>pcid</code>, or <code>radeond</code>.</em></li>
+  <li><strong>MMIO &amp; DMA Untouched:</strong> BAR mappings via <code>MEM_PHYSICAL</code> + <code>VM_MAP</code> automatically map uncached BAR pages to <code>#86a</code> / PCD-PWT attributes; physical DMA keeps Dross's verified <code>resource/dma-physical</code> contract (including <code>atad</code>'s 64 MiB UDMA5 read/write qualification).</li>
+  <li><strong>Estimated New Kernel Code:</strong> <code>dross/kernel/src/arch/tm5/</code> (~1,600 LOC Rust: <code>paging.rs</code> reusing 2-level non-PAE tables from <code>arch/i586/paging.rs</code>, <code>context.rs</code>, <code>interrupts.rs</code>, <code>sfi_verify.rs</code>, <code>cpu.rs</code>) + ~350 lines of TM5 VLIW assembly stubs + ~250 LOC glue in <code>platform/pc/</code>.</li>
+</ul>
+
+<h2>4.5 Zero-Flash Boot, Recovery &amp; CI Iteration Architecture</h2>
+<p>
+  Development carries <strong>zero brick risk</strong> because flash ROM is never erased or written across Phases 0–3:
+</p>
+<ol>
+  <li><strong>CI Gate (<code>qemu-system-tm5</code>):</strong> All kernel, <code>tm5-aot</code>, SFI verifier, and selftest commits run deterministically in QEMU with automated silicon-selector auditing (<code>test_vaio_real_silicon_audit.py</code>).</li>
+  <li><strong>15-Second Physical VAIO Turnaround:</strong> Our 6-second Linux 6.12.20 netboot agent (<code>tm5/vaio_netboot_agent.c</code> over direct AX88179 Ethernet <code>192.168.77.2</code>) stages <code>vaio_warm_loader.c</code> + the TM5-Dross image onto <code>C:</code>, arms the ALi M7101 watchdog (<code>00:11.0:0xCC</code>), and performs an ACPI S4 + RTC day-of-month alarm (<code>CMOS 0x0D</code>) cold-start cycle (avoiding the BIOS's post-USB "0211: Keyboard error" warm-reset hang).</li>
+  <li><strong>RAM-Only Native Takeover:</strong> The Multiboot1 loader places TM5-Dross in low physical DRAM, shrinks PCI <code>00:00.0:0x4c</code> (<code>0x0100 → 0x0080</code>) to expose lower 8 MiB of CMS SDRAM, writes our v20 <code>0x8C</code>-safe bypass ladder at <code>0x057070</code> / <code>0x030200</code> + one-shot self-erasing resume descriptor (<code>ce4907ed 4f3eca44 6d446f31 12eb5b6d</code>, <code>flags=7</code>) at <code>0x000400</code>, executes <code>WBINVD</code>, and warm-resets (<code>outb(0x64, 0xFE)</code>). Any hang auto-recovers via the M7101 watchdog back to the netboot agent or resident <code>i586</code> Dross.</li>
+</ol>
+
+<!-- ==================== SECTION 5: ROADMAP & RISK REGISTER ==================== -->
+<h1><span class="sec-num">5.</span>Phased Execution Roadmap, Effort Estimates &amp; Risk Register</h1>
+
+<!-- FIGURE 4: ROADMAP & GATES -->
+<div class="figure">
+  <svg viewBox="0 0 740 166" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, Helvetica Neue, Arial, sans-serif">
+    <!-- Timeline Header -->
+    <rect x="6" y="6" width="728" height="20" rx="3" fill="#0F172A"/>
+    <text x="16" y="19" fill="#FFFFFF" font-size="7.7" font-weight="700">PHASE &amp; WORKSTREAM</text>
+    <text x="235" y="19" fill="#93C5FD" font-size="7.4" font-weight="700">W1–2</text>
+    <text x="295" y="19" fill="#93C5FD" font-size="7.4" font-weight="700">W3–5</text>
+    <text x="380" y="19" fill="#93C5FD" font-size="7.4" font-weight="700">W6–12</text>
+    <text x="505" y="19" fill="#93C5FD" font-size="7.4" font-weight="700">W13–18</text>
+    <text x="615" y="19" fill="#93C5FD" font-size="7.4" font-weight="700">W19–30 (OPT.)</text>
+
+    <!-- Grid lines -->
+    <line x1="220" y1="26" x2="220" y2="158" stroke="#CBD5E1" stroke-width="0.7"/>
+    <line x1="280" y1="26" x2="280" y2="158" stroke="#E2E8F0" stroke-width="0.7" stroke-dasharray="2,2"/>
+    <line x1="355" y1="26" x2="355" y2="158" stroke="#E2E8F0" stroke-width="0.7" stroke-dasharray="2,2"/>
+    <line x1="485" y1="26" x2="485" y2="158" stroke="#E2E8F0" stroke-width="0.7" stroke-dasharray="2,2"/>
+    <line x1="595" y1="26" x2="595" y2="158" stroke="#E2E8F0" stroke-width="0.7" stroke-dasharray="2,2"/>
+
+    <!-- Row 0 -->
+    <rect x="6" y="29" width="728" height="23" fill="#FEF2F2"/>
+    <text x="14" y="43.5" fill="#991B1B" font-size="7.7" font-weight="800">P0: Silicon Unknowns Probes (2w)</text>
+    <rect x="223" y="33" width="54" height="15" rx="2.5" fill="#DC2626"/>
+    <text x="250" y="43.5" text-anchor="middle" fill="#FFFFFF" font-size="6.9" font-weight="700">GATE G0</text>
+    <text x="285" y="43.5" fill="#7F1D1D" font-size="6.9">Hardware #40 MMU, trap vector, IRAM+0x38 IRQ, 128 MiB unlock, 128b bundles</text>
+
+    <!-- Row 1 -->
+    <rect x="6" y="55" width="728" height="23" fill="#FFFFFF"/>
+    <text x="14" y="69.5" fill="#1E3A8A" font-size="7.7" font-weight="700">P1: Option 2 RV32-CMS Bringup (3w)</text>
+    <rect x="282" y="59" width="70" height="15" rx="2.5" fill="#3B82F6"/>
+    <text x="317" y="69.5" text-anchor="middle" fill="#FFFFFF" font-size="6.9" font-weight="700">GATE G1</text>
+    <text x="360" y="69.5" fill="#334155" font-size="6.9">RV32 Dross kernel + shell on Stage-2 CMS; proves zero-flash non-x86 VAIO boot</text>
+
+    <!-- Row 2 -->
+    <rect x="6" y="81" width="728" height="23" fill="#EFF6FF"/>
+    <text x="14" y="95.5" fill="#1E3A8A" font-size="7.7" font-weight="800">P2: Option 3 AOT VLIW + Kernel (7w)</text>
+    <rect x="357" y="85" width="125" height="15" rx="2.5" fill="#1D4ED8"/>
+    <text x="419.5" y="95.5" text-anchor="middle" fill="#FFFFFF" font-size="6.9" font-weight="700">tm5-aot + SFI + arch/tm5 · G2</text>
+    <text x="490" y="95.5" fill="#1E40AF" font-size="6.9">Native VLIW Dross boots to Terminal + QEMU CI</text>
+
+    <!-- Row 3 -->
+    <rect x="6" y="107" width="728" height="23" fill="#FFFFFF"/>
+    <text x="14" y="121.5" fill="#065F46" font-size="7.7" font-weight="800">P3: VAIO Desktop &amp; Benchmarks (6w)</text>
+    <rect x="487" y="111" width="105" height="15" rx="2.5" fill="#059669"/>
+    <text x="539.5" y="121.5" text-anchor="middle" fill="#FFFFFF" font-size="6.9" font-weight="700">Full Desktop · GATE G3</text>
+    <text x="600" y="121.5" fill="#065F46" font-size="6.9">A/B vs Stock CMS (RAM, drag, launch)</text>
+
+    <!-- Row 4 -->
+    <rect x="6" y="133" width="728" height="23" fill="#F8FAFC"/>
+    <text x="14" y="147.5" fill="#5B21B6" font-size="7.7" font-weight="700">P4: Native Cranelift Backend (8–12w)</text>
+    <rect x="597" y="137" width="130" height="15" rx="2.5" fill="#7C3AED" fill-opacity="0.2" stroke="#7C3AED" stroke-width="1" stroke-dasharray="3,2"/>
+    <text x="662" y="147.5" text-anchor="middle" fill="#5B21B6" font-size="6.9" font-weight="700">CONDITIONAL ON G3 WIN</text>
+  </svg>
+  <div class="fig-caption">
+    <strong>Figure 4. Phased Delivery Schedule &amp; Go/No-Go Decision Gates (18 Weeks Core to Native VAIO Desktop; 26–30 Weeks Including Optional Phase 4).</strong> Each gate enforces a quantitative real-silicon exit criterion to bound risk and prevent sunk-cost escalation.
+  </div>
+</div>
+
+<h2>5.1 Phase Deliverables, Effort &amp; Hard Exit / Kill Criteria</h2>
+
+<table class="breakable">
+  <thead>
+    <tr>
+      <th style="width:12%;">Phase</th>
+      <th style="width:9%;">Effort</th>
+      <th style="width:41%;">Concrete Deliverables</th>
+      <th style="width:38%;">Hard Go/No-Go Exit &amp; Kill Criteria</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Phase 0:<br>Silicon Probes</strong></td>
+      <td class="num">2 wks<br>(1 eng)</td>
+      <td>Deliver 5 bare-metal micro-probes via <code>vaio_warm_boot.py</code> on physical VAIO: (<code>U1</code>) sync trap vector base; (<code>U2</code>) standalone <code>#40</code>/<code>LDAM</code> page walk + U/W fault trap; (<code>U3</code>) 128 MiB DRAM unlock (<code>0x4c</code> + <code>LOCAL+6</code>); (<code>U4</code>) 128-bit 4-atom molecule throughput &amp; stall latencies; (<code>U5</code>) live 8259 PIT IRQ 0 at <code>IRAM+0x38</code>.</td>
+      <td><strong>GO (G0):</strong> All 5 mechanisms proven on physical silicon (IRAM SW TLB refill accepted if <code>#40</code> misses trap).<br><strong>KILL:</strong> If sync traps or external PIC IRQs cannot be routed outside stock CMS without undocumented locks, <strong>abort native OS</strong> and pivot to Option 2.</td>
+    </tr>
+    <tr>
+      <td><strong>Phase 1:<br>Option 2 RV32</strong></td>
+      <td class="num">3 wks<br>(1 eng)</td>
+      <td>Add 8259 PIC/PCI/MMIO pass-through to <code>rv32_stage2_cms.py</code>; bring up 32-bit <code>arch/riscv32</code> Dross kernel + serial/VGA shell on physical VAIO; land <code>SYS_IOPORT_*</code> in <code>dross_rt::port</code>.</td>
+      <td><strong>GO (G1):</strong> RV32 Dross boots to interactive shell on VAIO LCD + passes <code>qemu-system-tm5</code> CI. Permanently retains value as the compact RV32C cold/<code>unixd</code> tier for Option 3.</td>
+    </tr>
+    <tr>
+      <td><strong>Phase 2:<br>Option 3 Core</strong></td>
+      <td class="num">7 wks<br>(1–2 eng)</td>
+      <td>(a) Build <code>dross/toolchain/tm5-aot/</code> (~5 kLOC Rust): RV32IMAFD ELF → SSA micro-IR → DAG list scheduler emitting packed 64/128-bit molecules + 16-byte-aligned SFI masks; (b) Build <code>kernel/src/arch/tm5/</code> (~1.6 kLOC Rust + 350 LOC VLIW stubs + linear-time SFI verifier + <code>FLUSHC+INVAL</code> publisher); (c) Boot native TM5-Dross + <code>init</code> + <code>selftest</code> on VAIO.</td>
+      <td><strong>GO (G2):</strong> Packed <code>.text</code> ≤ <strong>1.85×</strong> vs <code>i586</code>; ≥ <strong>2.0 atoms/molecule</strong> on hot loops; SFI verifier blocks 100% of fuzz-mutated privilege escapes (including mid-128-bit jumps); demand-paging + IPC selftests pass on physical VAIO.<br><strong>KILL:</strong> Net free RAM regresses below stock 47.6 MiB even with hybrid RV32C tiering.</td>
+    </tr>
+    <tr>
+      <td><strong>Phase 3:<br>VAIO Desktop</strong></td>
+      <td class="num">6 wks<br>(1–2 eng)</td>
+      <td>Build full <code>vaio.toml</code> graph via <code>tm5-aot</code> + hybrid RV32C root: <code>radeond</code> (1280×600 RGB565 + 2D engine), <code>atad</code> (UDMA5 64 MiB proof), <code>usbd</code> (OHCI + AX88179), <code>i8042d</code>, <code>acpid</code>, <code>powerd</code> (native <code>0x47c</code> LongRun), <code>fsd</code>, <code>netd</code>, session + Terminal + <code>webb3</code>. Run matched A/B <code>vaio/perf/perf.py</code> vs stock <code>i586</code> Dross.</td>
+      <td><strong>GO (G3 — Production):</strong> 100% pass on VAIO hardware checklist (driver restarts, UDMA5 SHA-256, SSH); <strong>≥ 52 MiB free RAM</strong> w/ Terminal (+5 MiB net); warm Terminal launch <strong>&lt; 450 ms</strong> and drag p95 <strong>≤ 33 ms</strong>.<br><strong>STOP HERE IF SUFFICIENT:</strong> Skip Phase 4 if G3 targets are met.</td>
+    </tr>
+    <tr>
+      <td><strong>Phase 4 (Opt.):<br>Cranelift</strong></td>
+      <td class="num">8–12 wks<br>(1–2 eng)</td>
+      <td>Native TM5800 ISLE backend in <code>rustc_codegen_cranelift</code> (<code>tm5800-unknown-dross</code>): 64-GPR coloring, native FPU/MMX, trace/modulo scheduling for hot crates (<code>kernel</code>, <code>windowd</code>, <code>fsd</code>, <code>netd</code>), sharing the exact Option 3 ABI &amp; SFI verifier.</td>
+      <td><strong>Trigger:</strong> Authorize <em>only</em> if G3 passes AND profiling confirms RV32's 32-reg / basic-block boundary leaves &gt;20% desktop ILP headroom uncaptured. Never fork LLVM.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>5.2 Ruthless Risk Register ("What Could Kill This Project")</h2>
+
+<table class="breakable">
+  <thead>
+    <tr>
+      <th style="width:16%;">Risk</th>
+      <th style="width:9%;">Sev / Prob</th>
+      <th style="width:30%;">Concrete Technical Failure Mode</th>
+      <th style="width:27%;">Engineering Mitigation</th>
+      <th style="width:18%;">Hard Kill Criterion</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>R1. Undocumented Trap / TLB Silicon</strong></td>
+      <td><span class="badge badge-hi">CRIT</span><br>Med</td>
+      <td>Real TM5800 hardwires trap entry or requires undocumented northbridge/CSR unlocks for standalone <code>#40</code> MMU or PIC <code>INTR</code>.</td>
+      <td>Front-load all 5 silicon unknowns into the 2-week Phase 0 physical probe campaign before writing OS/compiler code.</td>
+      <td>Unresolved trap/IRQ redirection at Week 2 → Pivot permanently to Option 2.</td>
+    </tr>
+    <tr>
+      <td><strong>R2. VLIW Code-Density Blowup</strong></td>
+      <td><span class="badge badge-hi">HIGH</span><br>High</td>
+      <td>Unpacked VLIW inflates Dross's 13.5 MiB <code>.text</code> by 2.5–3.5× (+20–34 MiB), wiping out the 16 MiB CMS RAM reclamation.</td>
+      <td>Mandatory 128-bit 4-atom packer in <code>tm5-aot</code> + <strong>hybrid tiering</strong> (hot desktop native VLIW; cold/<code>unixd</code> compact RV32C).</td>
+      <td>Net free RAM w/ Terminal &lt; 47.6 MiB baseline at Gate G2.</td>
+    </tr>
+    <tr>
+      <td><strong>R3. Dynamic Speculation Deficit</strong></td>
+      <td><span class="badge badge-med">MED</span><br>Med</td>
+      <td>Stock CMS's runtime alias-speculation &amp; hot trace superblocks beat static basic-block VLIW on tight CPU loops (ext4, software draw, crypto).</td>
+      <td>Exploit 32–64 GPRs (eliminating x86 stack spills), intra-function superblock trace scheduling, and VAIO PGO traces in <code>tm5-aot</code>.</td>
+      <td>Drag p95 or warm launch regresses &gt; 15% vs stock CMS at Gate G3.</td>
+    </tr>
+    <tr>
+      <td><strong>R4. Silicon Quirk Deadlocks (<code>0xCC</code>-class)</strong></td>
+      <td><span class="badge badge-hi">HIGH</span><br>Med</td>
+      <td>Undiscovered TM5800 hardware hazards (like <code>0x59=0xCC</code> store deadlock or split <code>0x54+0x5c</code> OUT32) cause hard silicon hangs absent in QEMU.</td>
+      <td>Extend <code>test_vaio_real_silicon_audit.py</code> to allow <em>only</em> opcode/selector forms verified in stock CMS 4.3.0#7; arm M7101 WDT on every run.</td>
+      <td>Unexplained non-deterministic silicon hang rate &gt; 1% in 24h soak test.</td>
+    </tr>
+    <tr>
+      <td><strong>R5. SFI Verifier Bypass</strong></td>
+      <td><span class="badge badge-hi">HIGH</span><br>Low</td>
+      <td>An indirect jump lands mid-128-bit molecule (at <code>+8</code>), causing <code>w2/w3</code> or a 32-bit literal to decode as a privileged <code>#p95</code>/<code>WRCSR</code> atom.</td>
+      <td><strong>Hard 16-byte indirect-target alignment</strong> (<code>mask &amp; ~0xF</code>) + forbid privileged bit-patterns in literal words + continuous differential fuzzing.</td>
+      <td>Any unpatchable mid-molecule decode escape found in Phase 2 audit.</td>
+    </tr>
+    <tr>
+      <td><strong>R6. Rollback vs. Unshadowed State</strong></td>
+      <td><span class="badge badge-med">MED</span><br>Low</td>
+      <td>A <code>#40</code> page fault rolls back <code>r0..r31</code> while leaving unshadowed <code>r32..r46</code> mutated, corrupting execution upon trap return.</td>
+      <td>Compile-time &amp; verifier invariant: <code>r32..r46</code> are strictly dead at every commit boundary and every <code>#40</code> load/store.</td>
+      <td>Caught deterministically in Phase 2 fault-injection suite.</td>
+    </tr>
+    <tr>
+      <td><strong>R7. Compiler Maintenance Tax</strong></td>
+      <td><span class="badge badge-med">MED</span><br>High</td>
+      <td>An out-of-tree LLVM/Cranelift fork rots on Rust upgrades, violating Dross's single-checkout buildability rule (<code>AGENTS.md</code>).</td>
+      <td>Option 3 requires zero compiler fork: <code>tm5-aot</code> is a self-contained ~5 kLOC crate consuming stable upstream <code>riscv32</code> ELF.</td>
+      <td>Never fork LLVM; Phase 4 Cranelift only as an isolated plugin crate.</td>
+    </tr>
+    <tr>
+      <td><strong>R8. Physical VAIO Loss / Brick</strong></td>
+      <td><span class="badge badge-low">LOW</span><br>Low</td>
+      <td>Accidental flash ROM or NTFS corruption disables the sole physical Sony VAIO PCG-C1MSX test unit.</td>
+      <td>Strict zero-flash RAM-only warm-reset discipline; untouched MBR/XP recovery; M7101 watchdog + S4/RTC cold-cycle harness.</td>
+      <td><strong>Zero tolerance:</strong> No flash writes authorized in Phases 0–3.</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout" style="margin-top:7pt;">
+  <div class="callout-title">Immediate Kickoff Action (Week 1 — Phase 0 Authorization)</div>
+  <p style="margin-bottom:0;">
+    Authorize <strong>Phase 0 (2 weeks, 1 engineer, zero flash writes, zero OS forks)</strong>: extend <code>tm5/vaio_warm_boot.py</code> with probes <code>U1–U5</code>, validate each in <code>qemu-system-tm5</code>, and execute them on the physical Sony VAIO PCG-C1MSX via the 6-second netboot agent. The resulting Phase-0 Silicon Report provides hard physical evidence to green-light—or cleanly terminate—the 16-week TM5-Native Dross build.
+  </p>
+</div>
+
+</body>
+</html>
