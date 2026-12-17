@@ -934,8 +934,10 @@ static int cmd_wait_net(int max_secs) {
                     fclose(f);
                 }
                 if (strncasecmp(buf, "f8:e4:3b:ea:49:bb", 17) == 0) {
+                    char matched[64];
+                    snprintf(matched, sizeof(matched), "%s", de->d_name);
                     closedir(d);
-                    printf("%s\n", de->d_name);
+                    printf("%s\n", matched);
                     return 0;
                 }
                 if (!best[0]) snprintf(best, sizeof(best), "%s", de->d_name);
