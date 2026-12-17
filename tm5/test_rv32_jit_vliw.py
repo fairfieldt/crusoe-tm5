@@ -533,6 +533,8 @@ class Stage2TestCPU(tm5.CPU):
         self._shift_ctrl_mode: dict[int, int] = {} # reg -> 0x07B imm mode (0x0B/0x0F/0x07)
         self._steps_since_mtlr: int = 100
         self._fence_since_mtlr: bool = True
+        self._just_called: bool = False            # Rule 8: CALL -> MFLR hazard
+        self._steps_since_st_cms: int = 100        # Rule 9: st32_cms -> ld32_cms turnaround >= 3
 
         # Rule 7: strict FLUSHC + INVAL + FENCE tracking for [JIT_CODE_BASE, JIT_CODE_END)
         self._flushed32: set[int] = set()
@@ -542,14 +544,18 @@ class Stage2TestCPU(tm5.CPU):
         self.jit_bundles = 0
         self.static_bundles = 0
 
-    def _check_silicon_before_exec(self, b: tm5.Bundle) -> tuple[set[int], set[int], dict[int, int], bool, bool]:
-        """Verify all 7 real-silicon rules for bundle `b` before execution.
-        Returns (written_regs, loaded_regs, new_shift_modes, is_mtlr, is_fence)."""
+    def _check_silicon_before_exec(
+        self, b: tm5.Bundle
+    ) -> tuple[set[int], set[int], dict[int, int], bool, bool, bool, bool]:
+        """Verify all 9 real-silicon rules for bundle `b` before execution.
+        Returns (written_regs, loaded_regs, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms)."""
         written: set[int] = set()
         loaded: set[int] = set()
         new_shift_modes: dict[int, int] = {}
         is_mtlr = False
         is_fence = False
+        is_call = False
+        is_st_cms = False
         in_jit_cache = self.pool_base <= self.pc < self.pool_end
 
         if in_jit_cache:
@@ -569,7 +575,7 @@ class Stage2TestCPU(tm5.CPU):
             self.static_bundles += 1
 
         if not self.enforce_silicon:
-            return written, loaded, new_shift_modes, is_mtlr, is_fence
+            return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms
 
         load_haz = set().union(*self._recent_loads[-2:]) if self._recent_loads else set()
         write_haz = set().union(*self._recent_writes[-2:]) if self._recent_writes else set()
@@ -618,6 +624,10 @@ class Stage2TestCPU(tm5.CPU):
                         raise SiliconViolation(f"Rule 7: INVAL %link=0x{line64:08x} not 64B aligned")
                     self._inval64.add(line64)
                 elif (atom & 0xFFF00000) in (0x46000000, 0x4E000000):  # MFLR / RDCSR
+                    if (atom & 0xFFF00000) == 0x46000000 and self._just_called:
+                        raise SiliconViolation(
+                            f"Rule 8 (CALL->MFLR): PC=0x{self.pc:08x} executes MFLR at molecule 0 of callee"
+                        )
                     if d not in (62, 63):
                         written.add(d)
                 elif (atom >> 29) == 0:
@@ -653,6 +663,11 @@ class Stage2TestCPU(tm5.CPU):
                 self._flushed32.add(addr)
             elif op in (0x040, 0x050):  # Load
                 chk_lsu(y, f"LD op=0x{op:03x} addr")
+                if x == 20 and self._steps_since_st_cms < 3:
+                    raise SiliconViolation(
+                        f"Rule 9 (#p95 st->ld): PC=0x{self.pc:08x} ld_cms only {self._steps_since_st_cms} "
+                        f"molecules after st_cms (need >= 3)"
+                    )
                 if d not in (62, 63):
                     written.add(d)
                     loaded.add(d)
@@ -660,6 +675,7 @@ class Stage2TestCPU(tm5.CPU):
                 chk_lsu(x, f"ST op=0x{op:03x} val")
                 chk_lsu(y, f"ST op=0x{op:03x} addr")
                 if op == 0x044 and d in (12, 28):
+                    is_st_cms = True
                     addr = self.read_reg(y)
                     if self.pool_base <= addr < self.pool_end:
                         # Dirtying a JIT code line invalidates publication until FLUSHC+INVAL+FENCE!
@@ -669,6 +685,8 @@ class Stage2TestCPU(tm5.CPU):
 
         if b.branch is not None:
             w = b.branch
+            if w == 0x02000000 or (w & 0xFE000000) == 0x82000000:
+                is_call = True
             if w in (0, 0x02000000):  # RET or CALL_LINK
                 if self._steps_since_mtlr < 4 or not self._fence_since_mtlr:
                     raise SiliconViolation(
@@ -676,7 +694,7 @@ class Stage2TestCPU(tm5.CPU):
                         f"(steps={self._steps_since_mtlr}, fence={self._fence_since_mtlr})"
                     )
 
-        return written, loaded, new_shift_modes, is_mtlr, is_fence
+        return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms
 
     def _update_silicon_after_exec(
         self,
@@ -685,6 +703,8 @@ class Stage2TestCPU(tm5.CPU):
         new_shift_modes: dict[int, int],
         is_mtlr: bool,
         is_fence: bool,
+        is_call: bool,
+        is_st_cms: bool,
     ) -> None:
         for r in written:
             self._shift_ctrl_mode.pop(r, None)
@@ -699,6 +719,13 @@ class Stage2TestCPU(tm5.CPU):
             self._fence_since_mtlr = False
         else:
             self._steps_since_mtlr += 1
+        self._just_called = is_call
+        if is_st_cms:
+            self._steps_since_st_cms = 1
+        elif is_fence:
+            self._steps_since_st_cms = 100
+        else:
+            self._steps_since_st_cms += 1
         if is_fence:
             self._fence_since_mtlr = True
             for line64 in list(self._inval64):
@@ -777,10 +804,10 @@ class Stage2TestCPU(tm5.CPU):
             b = tm5.decode((v & tm5.MASK, v >> 32))
         else:
             b = self.mem.fetch(self.pc)
-        w, ld, sm, is_mtlr, is_fence = self._check_silicon_before_exec(b)
+        w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms = self._check_silicon_before_exec(b)
         if not self._exec_stage2_lsu(b):
             self.execute(b)
-        self._update_silicon_after_exec(w, ld, sm, is_mtlr, is_fence)
+        self._update_silicon_after_exec(w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms)
 
     def run_until_halt(self, budget: int = 2_000_000) -> int:
         for _ in range(budget):
@@ -1472,11 +1499,93 @@ class TestRv32JitVliw(unittest.TestCase):
             p.sbi_shutdown()
             return p.finalize(), [(root_pa, bytes(l1)), (l0_pa, bytes(l0))]
 
+        def make_highreg_alu(iters: int) -> bytes:
+            # Exercises x16..x31 (a6..a7, s2..s7, t3..t5) heavily as GCC/Linux/Xorg code does!
+            p = RV32Prog(0x80000000)
+            p.li(S2, 0x12345678)
+            p.li(S3, 0x9ABCDEF0)
+            p.li(S4, 0x55AA33CC)
+            p.li(A6, 7)
+            p.li(T3, iters)
+            p.label("lh")
+            p.add(S5, S2, S3)
+            p.xor(S2, S3, S5)
+            p.add(S3, S5, S4)
+            p.xor(S4, S4, A6)
+            p.addi(T3, T3, -1)
+            p.bne(T3, ZERO, "lh")
+            p.sbi_shutdown()
+            return p.finalize()
+
+        def make_call_ret(iters: int) -> bytes:
+            # Exercises jal + ret (jalr x0, ra, 0) -> jit_dispatch hot path!
+            p = RV32Prog(0x80000000)
+            p.li(A0, 1)
+            p.li(S0, iters)
+            p.label("lc")
+            p.jal(RA, "leaf_add")
+            p.addi(S0, S0, -1)
+            p.bne(S0, ZERO, "lc")
+            p.sbi_shutdown()
+            p.label("leaf_add")
+            p.addi(A0, A0, 3)
+            p.xor(A0, A0, S0)
+            p.jalr(ZERO, RA, 0)
+            return p.finalize()
+
+        def make_sv32_highreg_blit(words: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            root_pa, l0_pa = 0x80030000, 0x80031000
+            l1 = bytearray(4096)
+            l0 = bytearray(4096)
+            struct.pack_into("<I", l1, 0x200 * 4, ((l0_pa >> 12) << 10) | 1)
+            struct.pack_into("<I", l0, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+            struct.pack_into("<I", l0, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0xC7)
+            struct.pack_into("<I", l0, 0x020 * 4, ((0x80020000 >> 12) << 10) | 0xC7)
+            p = RV32Prog(0x80000000)
+            p.li(T0, 0x80000000 | (root_pa >> 12))
+            p.csrrw(ZERO, 0x180, T0)
+            p.sfence_vma()
+            p.li(S2, 0x80010000)
+            p.li(S3, 0x80020000)
+            p.li(S4, 0x00102030)
+            p.li(T3, words)
+            p.label("lb")
+            p.lw(S5, 0, S2)
+            p.xor(S5, S5, S4)
+            p.sw(S5, 0, S3)
+            p.addi(S2, S2, 4)
+            p.addi(S3, S3, 4)
+            p.addi(T3, T3, -1)
+            p.bne(T3, ZERO, "lb")
+            p.sbi_shutdown()
+            return p.finalize(), [(root_pa, bytes(l1)), (l0_pa, bytes(l0))]
+
+        def make_poly_call_ret(iters: int) -> bytes:
+            # Calls `leaf_add` from TWO different call sites per iter (exercises polymorphic JALR -> jit_dispatch!)
+            p = RV32Prog(0x80000000)
+            p.li(A0, 1)
+            p.li(S0, iters)
+            p.label("lpc")
+            p.jal(RA, "leaf_poly")
+            p.jal(RA, "leaf_poly")
+            p.addi(S0, S0, -1)
+            p.bne(S0, ZERO, "lpc")
+            p.sbi_shutdown()
+            p.label("leaf_poly")
+            p.addi(A0, A0, 3)
+            p.xor(A0, A0, S0)
+            p.jalr(ZERO, RA, 0)
+            return p.finalize()
+
         workloads = [
             ("RV32I compute (1000 iters)", lambda n: (make_compute(n), []), 1000, 15.0),
             ("RV32I memcpy (512 words)", lambda n: (make_memcpy(n), []), 512, 12.0),
             ("RV32C mixed loop (800 iters)", lambda n: (make_rv32c_loop(n), []), 800, 14.0),
             ("Sv32 paged memcpy (512 words)", make_sv32_memcpy, 512, 10.0),
+            ("RV32I high-reg ALU (500 iters)", lambda n: (make_highreg_alu(n), []), 500, 15.0),
+            ("RV32I call/ret (400 iters)", lambda n: (make_call_ret(n), []), 400, 15.0),
+            ("RV32I poly call/ret (200 iters)", lambda n: (make_poly_call_ret(n), []), 200, 8.0),
+            ("Sv32 high-reg blit (400 words)", make_sv32_highreg_blit, 400, 10.0),
         ]
 
         print("\n=== Phase 2 TM5800 VLIW JIT Benchmark (Exact tm5.py Bundle Counts) ===")
