@@ -2769,7 +2769,13 @@ def _emit_compressed(a: RV32Asm) -> None:
     a.br("exec_fstore")
 
 
-def _emit_main_loop(a: RV32Asm, *, vga_sel: int = 25, debug_vga: bool = False) -> None:
+def _emit_main_loop(
+    a: RV32Asm,
+    *,
+    vga_sel: int = 25,
+    debug_vga: bool = False,
+    wfi_fast_forward: bool = True,
+) -> None:
     """Entry initialization, instruction fetch, 32-bit decode/execute, and retire loop."""
     # =========================================================================
     # Stage-2 Entry Point (offset 0):
@@ -3528,21 +3534,24 @@ def _emit_main_loop(a: RV32Asm, *, vga_sel: int = 25, debug_vga: bool = False) -
     # WFI (0x10500073)
     a.cmpl(R_INSN, 0x10500073)
     a.br_cc(CC_NE, "sys_not_wfi")
-    # Fast-forward time to stimecmp if armed (< 0xFFFFFFFF_FFFFFFFF) and time < stimecmp
-    a.cmpl(R_STCMP_HI, MASK32)
-    a.br_cc(CC_NE, "wfi_armed")
-    a.cmpl(R_STCMP_LO, MASK32)
-    a.br_cc(CC_E, "wfi_done")
-    a.label("wfi_armed")
-    a.cmp(R_TIME_HI, R_STCMP_HI)
-    a.br_cc(CC_A, "wfi_done")
-    a.br_cc(CC_B, "wfi_ff")
-    a.cmp(R_TIME_LO, R_STCMP_LO)
-    a.br_cc(CC_AE, "wfi_done")
-    a.label("wfi_ff")
-    a.mov(R_TIME_LO, R_STCMP_LO)
-    a.mov(R_TIME_HI, R_STCMP_HI)
-    a.label("wfi_done")
+    if wfi_fast_forward:
+        # Fast-forward time to stimecmp if armed (< 0xFFFFFFFF_FFFFFFFF) and time < stimecmp
+        # (used by headless QEMU tests; disabled for interactive real-hardware builds so real
+        # hardware timers like i8042 PS/2 handshakes and UI hold timers run at wall-clock pace).
+        a.cmpl(R_STCMP_HI, MASK32)
+        a.br_cc(CC_NE, "wfi_armed")
+        a.cmpl(R_STCMP_LO, MASK32)
+        a.br_cc(CC_E, "wfi_done")
+        a.label("wfi_armed")
+        a.cmp(R_TIME_HI, R_STCMP_HI)
+        a.br_cc(CC_A, "wfi_done")
+        a.br_cc(CC_B, "wfi_ff")
+        a.cmp(R_TIME_LO, R_STCMP_LO)
+        a.br_cc(CC_AE, "wfi_done")
+        a.label("wfi_ff")
+        a.mov(R_TIME_LO, R_STCMP_LO)
+        a.mov(R_TIME_HI, R_STCMP_HI)
+        a.label("wfi_done")
     a.addi(R_PC, R_PC, 4)
     a.br("retire_and_check_irq")
 
@@ -3605,13 +3614,19 @@ def build_rv32_stage2(
     vga_wait_sr8: bool = True,
     vga_text_mirror: bool = True,
     debug_vga: bool = False,
+    wfi_fast_forward: bool = True,
 ) -> tuple[bytes, dict[str, int]]:
     """Assemble the complete native TM5 VLIW Stage-2 RV32GC + Sv32 CMS frontend.
 
     vga_sel=25 emits real TM5800 CMS 4.3.0#7 #86a MMIO stores (e.g. 0x000AAB38).
     """
     a = RV32Asm()
-    _emit_main_loop(a, vga_sel=vga_sel, debug_vga=debug_vga)
+    _emit_main_loop(
+        a,
+        vga_sel=vga_sel,
+        debug_vga=debug_vga,
+        wfi_fast_forward=wfi_fast_forward,
+    )
     _emit_compressed(a)
     _emit_tlb_flush(a)
     _emit_sv32_walk(a)

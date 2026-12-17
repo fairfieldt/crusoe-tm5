@@ -525,6 +525,7 @@ def build_multiboot_elf(
             vga_wait_sr8=True,
             vga_text_mirror=not enable_fb,
             debug_vga=False,
+            wfi_fast_forward=not (enable_fb or no_wdt),
         )
         stage2_pkg = build_stage2_descriptor(
             stage2_bin,

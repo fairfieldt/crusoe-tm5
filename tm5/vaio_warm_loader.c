@@ -250,22 +250,26 @@ static void radeon_m6_set_1280x600_xrgb8888(void) {
     uint32_t v_sync_strt_wid = (604U - 1U) | ((610U - 604U) << 16) | vpol;               /* 0x0006025B */
     uint32_t pitch_reg       = (1280U / 8U) | ((1280U / 8U) << 16);                      /* 0x00A000A0 */
 
-    uint32_t fp_h_stretch = (RREG(0x28C) & 0xF0000000U) | ((1280U / 8U - 1U) << 16);
-    uint32_t fp_v_stretch = (RREG(0x290) & 0xF1000000U) | ((600U - 1U) << 12);
+    /* Zero HORZ_FP_LOOP_STRETCH / VERT_STRETCH_RESERVED left over from BIOS 80x25 VGA text mode!
+     * Native radeond sees 0x00000000 from GRUB VBE and writes pure 0x009F0000 / 0x00257000. */
+    uint32_t fp_h_stretch = (1280U / 8U - 1U) << 16;
+    uint32_t fp_v_stretch = (600U - 1U) << 12;
 
-    const uint32_t GEN_BITS = (1U << 0) | (1U << 1) | (1U << 4) | (0xFU << 8)
-                            | (1U << 24) | (1U << 25) | (1U << 26);
-    const uint32_t BLANK    = (1U << 8) | (1U << 9) | (1U << 10);
-    const uint32_t EXT_BITS = (1U << 3) | (1U << 6) | BLANK;
+    const uint32_t BLANK = (1U << 8) | (1U << 9) | (1U << 10);
 
-    uint32_t ctrl = (RREG(0x50) & ~GEN_BITS) | (1U << 24) | (1U << 25) | (6U << 8); /* EXT_DISP_EN | EN | 32bpp */
+    /* Clean graphics-mode CRTC_GEN_CNTL (0x03000600) and CRTC_EXT_CNTL (no stale VGA text/overscan bits) */
+    uint32_t ctrl = (1U << 24) | (1U << 25) | (6U << 8);               /* EXT_DISP_EN | EN | 32bpp */
     uint32_t off  = ctrl & ~(1U << 25);
-    uint32_t ext  = (RREG(0x54) & (1U << 15)) | (1U << 3) | (1U << 6);              /* CRT_ON | ATI_LINEAR | XCRT */
+    uint32_t ext  = (RREG(0x54) & (1U << 15)) | (1U << 3) | (1U << 6); /* CRT_ON | ATI_LINEAR | XCRT */
 
     /* Stop & blank CRTC while reprogramming */
     WREG(0x50, off | (1U << 26));
-    WREG(0x54, (RREG(0x54) & ~EXT_BITS) | ext | BLANK);
+    WREG(0x54, ext | BLANK);
     WREG(0x228, 0); /* CRTC_OFFSET_CNTL */
+    WREG(0x230, 0); /* OVR_CLR */
+    WREG(0x234, 0); /* OVR_WID_LEFT_RIGHT */
+    WREG(0x238, 0); /* OVR_WID_TOP_BOTTOM */
+    WREG(0xB00, 0); /* SURFACE_CNTL: linear XRGB8888, zero byte-swap/tiling */
 
     WREG(0x200, h_total_disp);
     WREG(0x204, h_sync_strt_wid);
@@ -314,10 +318,12 @@ static void radeon_m6_set_1280x600_xrgb8888(void) {
         vclk = radeon_pll_read(mmio8, 0x08);
         radeon_pll_write(mmio8, 0x08, (vclk & ~3U) | 3U); /* PPLLCLK */
     }
+    /* Always clear fractional HTOTAL_CNTL left from BIOS VGA text mode */
+    radeon_pll_write(mmio8, 0x09, 0);
 
-    /* Identity 256-entry 10-bit DAC palette ramp for XRGB8888 */
+    /* Identity 256-entry 10-bit DAC palette ramp for XRGB8888 (clear DAC_VGA_ADR_EN bit 13) */
     WREG(0x7C, RREG(0x7C) & ~(1U << 5));
-    WREG(0x58, RREG(0x58) | (1U << 8) | 0xFF000000U);
+    WREG(0x58, (RREG(0x58) & ~(1U << 13)) | (1U << 8) | 0xFF000000U);
     for (uint32_t i = 0; i < 256U; i++) {
         mmio8[0xB0] = (uint8_t)i;
         uint32_t ten = (i << 2) | (i >> 6);
@@ -334,7 +340,7 @@ static void radeon_m6_set_1280x600_xrgb8888(void) {
 
     /* Turn CRTC back on in 1280x600x32 linear mode! */
     WREG(0x50, ctrl);
-    WREG(0x54, (RREG(0x54) & ~EXT_BITS) | ext);
+    WREG(0x54, ext);
     #undef RREG
     #undef WREG
 }
