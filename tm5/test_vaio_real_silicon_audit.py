@@ -144,6 +144,19 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
             "Stage-2 must use d=25 (#86a) at both VGA text sites and all three FB VRAM (8/16/32-bit) write sites",
         )
 
+        stage2_jit_code, _ = rv32_stage2_cms.build_rv32_stage2(
+            rv32_stage2_cms.STAGE2_CODE_BASE,
+            i8042_fifo=True,
+            hw_reboot=True,
+            enable_jit=True,
+        )
+        st2j = audit_tm5_blob("STAGE2_JIT", stage2_jit_code, allow_vga_sel=(25,))
+        self.assertGreater(st2j["ld_phys"], 0)
+        self.assertGreater(st2j["st_phys"], 0)
+        self.assertGreater(st2j["flushc"], 0)
+        self.assertGreater(st2j["fence"], 0)
+        self.assertEqual(st2j["st_vga"], 5)
+
     def test_loader_c_pass2_and_reset_invariants(self) -> None:
         src = (Path(__file__).resolve().parent / "vaio_warm_loader.c").read_text(encoding="utf-8")
         pos_readback = src.index("if (mode == 4 || mode == 6)")

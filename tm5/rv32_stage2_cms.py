@@ -159,11 +159,12 @@ OFF_PLIC_THR_M = 0x0DC     # ctx 0 threshold
 OFF_PLIC_CLM_M = 0x0E0     # ctx 0 claimed
 OFF_VGA_POS = 0x0E4        # 80x25 VGA text console cursor (0..1999)
 OFF_F_BASE = 0x100         # f0..f31 (32 * 8 = 256 bytes, +0x100..+0x1FC)
-# CMS-side 256-entry PS/2 ring buffer (drains hardware i8042 port 0x64/0x60 during redraws)
-OFF_PS2_HEAD = 0x200       # read index (0..255)
-OFF_PS2_TAIL = 0x204       # write index (0..255)
-OFF_PS2_POLL = 0x208       # periodic poll divider in check_irqs
-OFF_PS2_BUF = 0x300        # 256 x 4B entries: (hw_status << 8) | data_byte (+0x300..+0x6FF)
+# CMS-side 256-entry PS/2 ring buffer (drains hardware i8042 port 0x64/0x60 during redraws).
+# Placed at +0xC00..+0x10FF to leave +0x200..+0xBFF clear for Phase 2 JIT state & stub queue.
+OFF_PS2_HEAD = 0xC00       # read index (0..255)
+OFF_PS2_TAIL = 0xC04       # write index (0..255)
+OFF_PS2_POLL = 0xC08       # periodic poll divider in check_irqs / jit_check_irqs
+OFF_PS2_BUF = 0xD00        # 256 x 4B entries: (hw_status << 8) | data_byte (+0xD00..+0x10FF)
 
 # RISC-V architectural constants
 SSTATUS_SIE = 1 << 1
@@ -428,9 +429,35 @@ class RV32Asm(TM5Asm):
 # Helper subroutines: TLB flush, Sv32 MMU, MMIO, Traps, SBI, MULDIV, FP, CSR
 # =============================================================================
 
-def _emit_tlb_flush(a: RV32Asm) -> None:
-    """Leaf subroutine `tlb_flush`: zeroes all 1024 valid tags in ITLB, DTLB_R, DTLB_W."""
+def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False) -> None:
+    """Leaf subroutine `tlb_flush`: zeroes all 1024 valid tags in ITLB, DTLB_R, DTLB_W.
+
+    When `enable_jit=True`, also performs O(1) generation-tagged JIT TB/cache flush
+    (covers SFENCE.VMA, SBI RFNC, and `csrw satp`) while preserving `%link` and r1..r15.
+    """
     a.label("tlb_flush")
+    if enable_jit:
+        from rv32_jit_vliw import JIT_CODE_BASE, OFF_JIT_CURSOR, OFF_JIT_FLUSHES, OFF_JIT_GEN
+
+        a.movl(R_M0, JIT_CODE_BASE)
+        a.st_state(OFF_JIT_CURSOR, R_M0)
+        a.ld_state(R_M0, OFF_JIT_FLUSHES)
+        a.addi(R_M0, R_M0, 1)
+        a.st_state(OFF_JIT_FLUSHES, R_M0)
+        a.ld_state(R_M0, OFF_JIT_GEN)
+        a.addi(R_M0, R_M0, 1)
+        a.shli(R_TMP, R_M0, 3)
+        no_wrap = a.uid("tlb_jgen_ok")
+        a.cmpi(R_TMP, 0)
+        a.br_cc(CC_NE, no_wrap)
+        a.mflr(R_LR_SAVE)
+        a.push(R_LR_SAVE)
+        a.call("jit_zero_tb_table")
+        a.pop(R_LR_SAVE)
+        a.mtlr(R_LR_SAVE)
+        a.addi(R_M0, 63, 1)
+        a.label(no_wrap)
+        a.st_state(OFF_JIT_GEN, R_M0)
     a.mov(R_M0, R_ITLB)
     a.addl(R_M1, R_ITLB, TLB_ENTRIES * 8 * 3)  # ITLB + DTLB_R + DTLB_W are contiguous!
     a.label("tlb_flush_loop")
@@ -2923,6 +2950,7 @@ def _emit_main_loop(
     vga_sel: int = 25,
     debug_vga: bool = False,
     wfi_fast_forward: bool = True,
+    enable_jit: bool = False,
 ) -> None:
     """Entry initialization, instruction fetch, 32-bit decode/execute, and retire loop."""
     # =========================================================================
@@ -2943,14 +2971,17 @@ def _emit_main_loop(
     a.movl(R_RAM_OFF, RV_RAM_OFF)
     a.movl(R_RAM_SIZE, RV_RAM_SIZE)
 
-    # Zero RV32 state struct (0x00440000 .. +0x300, including PS/2 FIFO head/tail/poll)
+    # Zero RV32 state struct (0x00440000 .. +0x220) plus PS/2 FIFO head/tail/poll at +0xC00
     a.mov(R_T0, R_STATE)
-    a.addl(R_T1, R_STATE, 0x300)
+    a.addl(R_T1, R_STATE, 0x220)
     a.label("init_zero_state")
     a.st32_cms(R_T0, 63, commit=True)
     a.addi(R_T0, R_T0, 4)
     a.cmp(R_T0, R_T1)
     a.br_cc(CC_B, "init_zero_state")
+    a.st_state(OFF_PS2_HEAD, 63, commit=True)
+    a.st_state(OFF_PS2_TAIL, 63, commit=True)
+    a.st_state(OFF_PS2_POLL, 63, commit=True)
     if debug_vga:
         a.vga_mark(1, "1", vga_sel=vga_sel)
 
@@ -2976,13 +3007,21 @@ def _emit_main_loop(
     # =========================================================================
     # Main Fetch-Decode-Execute Loop
     # =========================================================================
+    if enable_jit:
+        a.call("jit_init")
     a.label("main_loop")
-    # Single commit per retired RV32 instruction keeps s->pending small and avoids commit-snap spam
-    a.addi(R_IRQ_CNT, R_IRQ_CNT, -1, commit=True)
-    a.cmpi(R_IRQ_CNT, 0)
-    a.br_cc(CC_LE, "check_irqs")
+    if enable_jit:
+        a.br("jit_main_entry")
+    else:
+        # Single commit per retired RV32 instruction keeps s->pending small and avoids commit-snap spam
+        a.addi(R_IRQ_CNT, R_IRQ_CNT, -1, commit=True)
+        a.cmpi(R_IRQ_CNT, 0)
+        a.br_cc(CC_LE, "check_irqs")
 
     a.label("main_loop_after_irq")
+    if enable_jit:
+        a.br("jit_main_entry")
+        a.label("interp_main_step")
     # Alignment check: PC & 1 != 0 -> CAUSE_INSN_MISALIGNED
     a.testi(R_PC, 1)
     a.br_cc(CC_E, "fetch_aligned")
@@ -3594,6 +3633,14 @@ def _emit_main_loop(
 
     # --- FENCE / FENCE.I (0x0F) ---
     a.label("op_fence")
+    if enable_jit:
+        skip_fi = a.uid("fence_not_i")
+        a.shri(R_TMP, R_INSN, 12)
+        a.andi(R_TMP, R_TMP, 7)
+        a.cmpi(R_TMP, 1)
+        a.br_cc(CC_NE, skip_fi)
+        a.call("jit_flush")
+        a.label(skip_fi)
     a.br("retire")
 
     # --- FLOAD32 (0x07) & FSTORE32 (0x27) ---
@@ -3765,10 +3812,13 @@ def build_rv32_stage2(
     wfi_fast_forward: bool = True,
     i8042_fifo: bool = False,
     hw_reboot: bool = False,
+    enable_jit: bool = False,
 ) -> tuple[bytes, dict[str, int]]:
     """Assemble the complete native TM5 VLIW Stage-2 RV32GC + Sv32 CMS frontend.
 
     vga_sel=25 emits real TM5800 CMS 4.3.0#7 #86a MMIO stores (e.g. 0x000AAB38).
+    When `enable_jit=True`, appends the Phase 2 native RV32IMAC -> TM5800 VLIW
+    dynamic binary translator (JIT) and translation cache runtime.
     """
     a = RV32Asm()
     _emit_main_loop(
@@ -3776,9 +3826,10 @@ def build_rv32_stage2(
         vga_sel=vga_sel,
         debug_vga=debug_vga,
         wfi_fast_forward=wfi_fast_forward,
+        enable_jit=enable_jit,
     )
     _emit_compressed(a)
-    _emit_tlb_flush(a)
+    _emit_tlb_flush(a, enable_jit=enable_jit)
     _emit_sv32_walk(a)
     _emit_mmio(
         a,
@@ -3801,7 +3852,16 @@ def build_rv32_stage2(
     _emit_muldiv(a)
     _emit_fp(a)
     _emit_csr(a)
+    syms = None
+    if enable_jit:
+        from rv32_jit_vliw import emit_rv32_jit
+
+        syms = emit_rv32_jit(a, i8042_fifo=i8042_fifo)
     code, labels = a.finalize(dest_addr)
+    if syms is not None:
+        buf = bytearray(code)
+        syms.patch_binary(buf, labels)
+        code = bytes(buf)
     return code, labels
 
 

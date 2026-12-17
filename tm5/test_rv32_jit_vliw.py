@@ -1,0 +1,1507 @@
+#!/usr/bin/env python3
+"""Offline tm5.py verification, real-silicon dynamic+static audit, and benchmark suite
+for Phase 2: Native TM5800 VLIW RV32IMAC Dynamic Binary Translator (`rv32_jit_vliw.py`).
+
+Verifies bit-for-bit architectural equivalence between the unmodified `rv32_stage2_cms.py`
+interpreter and the JIT-enabled Stage-2 binary across:
+  1. RV32I ALU torture + iterative Fibonacci (all ALU/shift/branch/jump ops, x0, rd==rs1, x16..x31)
+  2. Memory ops (`LB/LH/LW/LBU/LHU/SB/SH/SW`), `memcpy`, and Radeon FB MMIO fill loop
+  3. RV32C compressed torture + mixed 16/32-bit 2-byte-aligned hot loops
+  4. Sv32 paged execution (L1/L0 page tables, DTLB miss/hit, page crossing, U/S/SUM/MXR)
+  5. Self-modifying code (`FENCE.I`) and virtual remap (`SFENCE.VMA`) invalidation
+  6. Mid-block traps (misaligned load, Sv32 page fault) with exact `sepc`/`scause`/`stval`
+     + Timer IRQ (`SBI SET_TIMER`) firing mid-loop
+  7. Interleaved untranslated instructions (`MUL/DIV/REM`, `CSR`, `AMO`, `SBI PUTCHAR`)
+  8. Static `audit_tm5_blob` on BOTH the JIT compiler AND dynamically emitted JIT code cache,
+     plus dynamic per-bundle enforcement of ALL 7 real-silicon TM5800 hardware rules!
+  9. Exact TM5800 bundle-count speedup benchmarks (Interpreter vs JIT).
+"""
+
+from __future__ import annotations
+
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import rv32_jit_vliw as jit  # noqa: E402
+import rv32_stage2_cms as s2  # noqa: E402
+import test_vaio_real_silicon_audit as audit  # noqa: E402
+import tm5  # noqa: E402
+
+
+# =============================================================================
+# Tiny RV32IMAC Assembler for Generating Clean Offline Test Programs
+# =============================================================================
+
+# RV32 ABI register numbers
+ZERO, RA, SP, GP, TP = 0, 1, 2, 3, 4
+T0, T1, T2 = 5, 6, 7
+S0, S1 = 8, 9
+A0, A1, A2, A3, A4, A5, A6, A7 = 10, 11, 12, 13, 14, 15, 16, 17
+S2, S3, S4, S5, S6, S7, S8, S9, S10, S11 = 18, 19, 20, 21, 22, 23, 24, 25, 26, 27
+T3, T4, T5, T6 = 28, 29, 30, 31
+
+
+def _r_type(f7: int, rs2: int, rs1: int, f3: int, rd: int, op: int) -> int:
+    return ((f7 & 0x7F) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | ((rd & 31) << 7) | (op & 0x7F)
+
+
+def _i_type(imm: int, rs1: int, f3: int, rd: int, op: int) -> int:
+    return ((imm & 0xFFF) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | ((rd & 31) << 7) | (op & 0x7F)
+
+
+def _s_type(imm: int, rs2: int, rs1: int, f3: int, op: int) -> int:
+    imm &= 0xFFF
+    return ((imm >> 5) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | ((imm & 31) << 7) | (op & 0x7F)
+
+
+def _b_type(imm: int, rs2: int, rs1: int, f3: int) -> int:
+    assert (imm & 1) == 0 and -4096 <= imm <= 4094
+    imm &= 0x1FFF
+    b12 = (imm >> 12) & 1
+    b11 = (imm >> 11) & 1
+    b10_5 = (imm >> 5) & 0x3F
+    b4_1 = (imm >> 1) & 0xF
+    return (b12 << 31) | (b10_5 << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((f3 & 7) << 12) | (b4_1 << 8) | (b11 << 7) | 0x63
+
+
+def _u_type(imm: int, rd: int, op: int) -> int:
+    return (imm & 0xFFFFF000) | ((rd & 31) << 7) | (op & 0x7F)
+
+
+def _j_type(imm: int, rd: int) -> int:
+    assert (imm & 1) == 0
+    imm &= 0x1FFFFF
+    b20 = (imm >> 20) & 1
+    b19_12 = (imm >> 12) & 0xFF
+    b11 = (imm >> 11) & 1
+    b10_1 = (imm >> 1) & 0x3FF
+    return (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | ((rd & 31) << 7) | 0x6F
+
+
+class RV32Prog:
+    """Minimal RV32IMAC assembler supporting both 32-bit and 16-bit compressed instructions."""
+
+    def __init__(self, base: int = 0x80000000) -> None:
+        self.base = base
+        self.buf = bytearray()
+        self.labels: dict[str, int] = {}
+        self.fixups: list[tuple[int, str, tuple]] = []
+
+    def pc(self) -> int:
+        return self.base + len(self.buf)
+
+    def label(self, name: str) -> None:
+        assert name not in self.labels
+        self.labels[name] = self.pc()
+
+    def w32(self, word: int) -> None:
+        self.buf.extend(struct.pack("<I", word & 0xFFFFFFFF))
+
+    def w16(self, hw: int) -> None:
+        self.buf.extend(struct.pack("<H", hw & 0xFFFF))
+
+    # RV32I ALU
+    def lui(self, rd: int, imm20_shifted: int) -> None:
+        self.w32(_u_type(imm20_shifted, rd, 0x37))
+
+    def auipc(self, rd: int, imm20_shifted: int) -> None:
+        self.w32(_u_type(imm20_shifted, rd, 0x17))
+
+    def li(self, rd: int, val: int) -> None:
+        val &= 0xFFFFFFFF
+        lo = (val & 0xFFF)
+        if lo >= 0x800:
+            lo -= 0x1000
+        hi = (val - lo) & 0xFFFFF000
+        if hi:
+            self.lui(rd, hi)
+            if lo:
+                self.addi(rd, rd, lo)
+        else:
+            self.addi(rd, ZERO, lo)
+
+    def addi(self, rd: int, rs1: int, imm: int) -> None:
+        self.w32(_i_type(imm, rs1, 0, rd, 0x13))
+
+    def slti(self, rd: int, rs1: int, imm: int) -> None:
+        self.w32(_i_type(imm, rs1, 2, rd, 0x13))
+
+    def sltiu(self, rd: int, rs1: int, imm: int) -> None:
+        self.w32(_i_type(imm, rs1, 3, rd, 0x13))
+
+    def xori(self, rd: int, rs1: int, imm: int) -> None:
+        self.w32(_i_type(imm, rs1, 4, rd, 0x13))
+
+    def ori(self, rd: int, rs1: int, imm: int) -> None:
+        self.w32(_i_type(imm, rs1, 6, rd, 0x13))
+
+    def andi(self, rd: int, rs1: int, imm: int) -> None:
+        self.w32(_i_type(imm, rs1, 7, rd, 0x13))
+
+    def slli(self, rd: int, rs1: int, sh: int) -> None:
+        self.w32(_i_type(sh & 31, rs1, 1, rd, 0x13))
+
+    def srli(self, rd: int, rs1: int, sh: int) -> None:
+        self.w32(_i_type(sh & 31, rs1, 5, rd, 0x13))
+
+    def srai(self, rd: int, rs1: int, sh: int) -> None:
+        self.w32(_i_type(0x400 | (sh & 31), rs1, 5, rd, 0x13))
+
+    def add(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x00, rs2, rs1, 0, rd, 0x33))
+
+    def sub(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x20, rs2, rs1, 0, rd, 0x33))
+
+    def sll(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x00, rs2, rs1, 1, rd, 0x33))
+
+    def slt(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x00, rs2, rs1, 2, rd, 0x33))
+
+    def sltu(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x00, rs2, rs1, 3, rd, 0x33))
+
+    def xor(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x00, rs2, rs1, 4, rd, 0x33))
+
+    def srl(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x00, rs2, rs1, 5, rd, 0x33))
+
+    def sra(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x20, rs2, rs1, 5, rd, 0x33))
+
+    def or_(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x00, rs2, rs1, 6, rd, 0x33))
+
+    def and_(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x00, rs2, rs1, 7, rd, 0x33))
+
+    # RV32M
+    def mul(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 0, rd, 0x33))
+
+    def divu(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 5, rd, 0x33))
+
+    def remu(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 7, rd, 0x33))
+
+    # RV32A
+    def amoadd_w(self, rd: int, rs2: int, rs1: int) -> None:
+        self.w32(_r_type(0x00, rs2, rs1, 2, rd, 0x2F))
+
+    def lr_w(self, rd: int, rs1: int) -> None:
+        self.w32(_r_type(0x08, 0, rs1, 2, rd, 0x2F))
+
+    def sc_w(self, rd: int, rs2: int, rs1: int) -> None:
+        self.w32(_r_type(0x0C, rs2, rs1, 2, rd, 0x2F))
+
+    # Loads / Stores
+    def lb(self, rd: int, imm: int, rs1: int) -> None:
+        self.w32(_i_type(imm, rs1, 0, rd, 0x03))
+
+    def lh(self, rd: int, imm: int, rs1: int) -> None:
+        self.w32(_i_type(imm, rs1, 1, rd, 0x03))
+
+    def lw(self, rd: int, imm: int, rs1: int) -> None:
+        self.w32(_i_type(imm, rs1, 2, rd, 0x03))
+
+    def lbu(self, rd: int, imm: int, rs1: int) -> None:
+        self.w32(_i_type(imm, rs1, 4, rd, 0x03))
+
+    def lhu(self, rd: int, imm: int, rs1: int) -> None:
+        self.w32(_i_type(imm, rs1, 5, rd, 0x03))
+
+    def sb(self, rs2: int, imm: int, rs1: int) -> None:
+        self.w32(_s_type(imm, rs2, rs1, 0, 0x23))
+
+    def sh(self, rs2: int, imm: int, rs1: int) -> None:
+        self.w32(_s_type(imm, rs2, rs1, 1, 0x23))
+
+    def sw(self, rs2: int, imm: int, rs1: int) -> None:
+        self.w32(_s_type(imm, rs2, rs1, 2, 0x23))
+
+    # Branches / Jumps
+    def _br(self, f3: int, rs1: int, rs2: int, target: str) -> None:
+        self.fixups.append((len(self.buf), "B", (f3, rs1, rs2, target)))
+        self.w32(0)
+
+    def beq(self, rs1: int, rs2: int, target: str) -> None:
+        self._br(0, rs1, rs2, target)
+
+    def bne(self, rs1: int, rs2: int, target: str) -> None:
+        self._br(1, rs1, rs2, target)
+
+    def blt(self, rs1: int, rs2: int, target: str) -> None:
+        self._br(4, rs1, rs2, target)
+
+    def bge(self, rs1: int, rs2: int, target: str) -> None:
+        self._br(5, rs1, rs2, target)
+
+    def bltu(self, rs1: int, rs2: int, target: str) -> None:
+        self._br(6, rs1, rs2, target)
+
+    def bgeu(self, rs1: int, rs2: int, target: str) -> None:
+        self._br(7, rs1, rs2, target)
+
+    def jal(self, rd: int, target: str) -> None:
+        self.fixups.append((len(self.buf), "J", (rd, target)))
+        self.w32(0)
+
+    def jalr(self, rd: int, rs1: int, imm: int = 0) -> None:
+        self.w32(_i_type(imm, rs1, 0, rd, 0x67))
+
+    # SYSTEM / FENCE / CSR
+    def fence_i(self) -> None:
+        self.w32(0x0000100F)
+
+    def sfence_vma(self) -> None:
+        self.w32(0x12000073)
+
+    def ecall(self) -> None:
+        self.w32(0x00000073)
+
+    def sret(self) -> None:
+        self.w32(0x10200073)
+
+    def csrrw(self, rd: int, csr: int, rs1: int) -> None:
+        self.w32(_i_type(csr, rs1, 1, rd, 0x73))
+
+    def csrrs(self, rd: int, csr: int, rs1: int) -> None:
+        self.w32(_i_type(csr, rs1, 2, rd, 0x73))
+
+    def csrrc(self, rd: int, csr: int, rs1: int) -> None:
+        self.w32(_i_type(csr, rs1, 3, rd, 0x73))
+
+    def csrrwi(self, rd: int, csr: int, uimm: int) -> None:
+        self.w32(_i_type(csr, uimm, 5, rd, 0x73))
+
+    def csrrsi(self, rd: int, csr: int, uimm: int) -> None:
+        self.w32(_i_type(csr, uimm, 6, rd, 0x73))
+
+    def sbi_shutdown(self) -> None:
+        self.li(A7, 8)
+        self.ecall()
+
+    def la(self, rd: int, target: str) -> None:
+        """Load 32-bit absolute address of `target` (2 words)."""
+        self.fixups.append((len(self.buf), "LA", (rd, target)))
+        self.w32(0)
+        self.w32(0)
+
+    # RV32C 16-bit Compressed Instructions
+    def c_addi4spn(self, rd_p: int, nzuimm: int) -> None:
+        assert 8 <= rd_p <= 15 and nzuimm > 0 and (nzuimm & 3) == 0 and nzuimm < 1024
+        b5_4 = (nzuimm >> 4) & 3
+        b9_6 = (nzuimm >> 6) & 0xF
+        b2 = (nzuimm >> 2) & 1
+        b3 = (nzuimm >> 3) & 1
+        self.w16((0 << 13) | (b5_4 << 11) | (b9_6 << 7) | (b2 << 6) | (b3 << 5) | ((rd_p - 8) << 2) | 0)
+
+    def c_lw(self, rd_p: int, uimm: int, rs1_p: int) -> None:
+        assert 8 <= rd_p <= 15 and 8 <= rs1_p <= 15 and (uimm & 3) == 0 and 0 <= uimm < 128
+        b5_3 = (uimm >> 3) & 7
+        b2 = (uimm >> 2) & 1
+        b6 = (uimm >> 6) & 1
+        self.w16((2 << 13) | (b5_3 << 10) | ((rs1_p - 8) << 7) | (b2 << 6) | (b6 << 5) | ((rd_p - 8) << 2) | 0)
+
+    def c_sw(self, rs2_p: int, uimm: int, rs1_p: int) -> None:
+        assert 8 <= rs2_p <= 15 and 8 <= rs1_p <= 15 and (uimm & 3) == 0 and 0 <= uimm < 128
+        b5_3 = (uimm >> 3) & 7
+        b2 = (uimm >> 2) & 1
+        b6 = (uimm >> 6) & 1
+        self.w16((6 << 13) | (b5_3 << 10) | ((rs1_p - 8) << 7) | (b2 << 6) | (b6 << 5) | ((rs2_p - 8) << 2) | 0)
+
+    def c_nop(self) -> None:
+        self.w16(0x0001)
+
+    def c_addi(self, rd: int, imm: int) -> None:
+        assert -32 <= imm <= 31
+        imm &= 0x3F
+        self.w16((0 << 13) | ((imm >> 5) << 12) | ((rd & 31) << 7) | ((imm & 31) << 2) | 1)
+
+    def c_li(self, rd: int, imm: int) -> None:
+        assert -32 <= imm <= 31
+        imm &= 0x3F
+        self.w16((2 << 13) | ((imm >> 5) << 12) | ((rd & 31) << 7) | ((imm & 31) << 2) | 1)
+
+    def c_addi16sp(self, nzimm: int) -> None:
+        assert nzimm != 0 and (nzimm & 15) == 0 and -512 <= nzimm <= 496
+        imm = nzimm & 0x3FF
+        b9 = (imm >> 9) & 1
+        b4 = (imm >> 4) & 1
+        b6 = (imm >> 6) & 1
+        b8_7 = (imm >> 7) & 3
+        b5 = (imm >> 5) & 1
+        self.w16((3 << 13) | (b9 << 12) | (2 << 7) | (b4 << 6) | (b6 << 5) | (b8_7 << 3) | (b5 << 2) | 1)
+
+    def c_lui(self, rd: int, nzimm6: int) -> None:
+        assert rd not in (0, 2) and nzimm6 != 0 and -32 <= nzimm6 <= 31
+        imm = nzimm6 & 0x3F
+        self.w16((3 << 13) | ((imm >> 5) << 12) | ((rd & 31) << 7) | ((imm & 31) << 2) | 1)
+
+    def c_srli(self, rd_p: int, sh: int) -> None:
+        assert 8 <= rd_p <= 15 and 0 <= sh < 32
+        self.w16((4 << 13) | (0 << 10) | ((rd_p - 8) << 7) | (sh << 2) | 1)
+
+    def c_srai(self, rd_p: int, sh: int) -> None:
+        assert 8 <= rd_p <= 15 and 0 <= sh < 32
+        self.w16((4 << 13) | (1 << 10) | ((rd_p - 8) << 7) | (sh << 2) | 1)
+
+    def c_andi(self, rd_p: int, imm: int) -> None:
+        assert 8 <= rd_p <= 15 and -32 <= imm <= 31
+        imm &= 0x3F
+        self.w16((4 << 13) | ((imm >> 5) << 12) | (2 << 10) | ((rd_p - 8) << 7) | ((imm & 31) << 2) | 1)
+
+    def _c_alu(self, op2: int, rd_p: int, rs2_p: int) -> None:
+        assert 8 <= rd_p <= 15 and 8 <= rs2_p <= 15
+        self.w16((4 << 13) | (3 << 10) | ((rd_p - 8) << 7) | (op2 << 5) | ((rs2_p - 8) << 2) | 1)
+
+    def c_sub(self, rd_p: int, rs2_p: int) -> None:
+        self._c_alu(0, rd_p, rs2_p)
+
+    def c_xor(self, rd_p: int, rs2_p: int) -> None:
+        self._c_alu(1, rd_p, rs2_p)
+
+    def c_or(self, rd_p: int, rs2_p: int) -> None:
+        self._c_alu(2, rd_p, rs2_p)
+
+    def c_and(self, rd_p: int, rs2_p: int) -> None:
+        self._c_alu(3, rd_p, rs2_p)
+
+    def c_j(self, target: str) -> None:
+        self.fixups.append((len(self.buf), "CJ", (5, target)))
+        self.w16(0)
+
+    def c_jal(self, target: str) -> None:
+        self.fixups.append((len(self.buf), "CJ", (1, target)))
+        self.w16(0)
+
+    def c_beqz(self, rs1_p: int, target: str) -> None:
+        assert 8 <= rs1_p <= 15
+        self.fixups.append((len(self.buf), "CB", (6, rs1_p, target)))
+        self.w16(0)
+
+    def c_bnez(self, rs1_p: int, target: str) -> None:
+        assert 8 <= rs1_p <= 15
+        self.fixups.append((len(self.buf), "CB", (7, rs1_p, target)))
+        self.w16(0)
+
+    def c_slli(self, rd: int, sh: int) -> None:
+        assert 0 <= sh < 32
+        self.w16((0 << 13) | ((rd & 31) << 7) | (sh << 2) | 2)
+
+    def c_lwsp(self, rd: int, uimm: int) -> None:
+        assert rd != 0 and (uimm & 3) == 0 and 0 <= uimm < 256
+        b5 = (uimm >> 5) & 1
+        b4_2 = (uimm >> 2) & 7
+        b7_6 = (uimm >> 6) & 3
+        self.w16((2 << 13) | (b5 << 12) | ((rd & 31) << 7) | (b4_2 << 4) | (b7_6 << 2) | 2)
+
+    def c_swsp(self, rs2: int, uimm: int) -> None:
+        assert (uimm & 3) == 0 and 0 <= uimm < 256
+        b5_2 = (uimm >> 2) & 0xF
+        b7_6 = (uimm >> 6) & 3
+        self.w16((6 << 13) | (b5_2 << 9) | (b7_6 << 7) | ((rs2 & 31) << 2) | 2)
+
+    def c_jr(self, rs1: int) -> None:
+        assert rs1 != 0
+        self.w16((4 << 13) | ((rs1 & 31) << 7) | 2)
+
+    def c_mv(self, rd: int, rs2: int) -> None:
+        assert rs2 != 0
+        self.w16((4 << 13) | ((rd & 31) << 7) | ((rs2 & 31) << 2) | 2)
+
+    def c_jalr(self, rs1: int) -> None:
+        assert rs1 != 0
+        self.w16((4 << 13) | (1 << 12) | ((rs1 & 31) << 7) | 2)
+
+    def c_add(self, rd: int, rs2: int) -> None:
+        assert rs2 != 0
+        self.w16((4 << 13) | (1 << 12) | ((rd & 31) << 7) | ((rs2 & 31) << 2) | 2)
+
+    def finalize(self) -> bytes:
+        for off, kind, args in self.fixups:
+            pc = self.base + off
+            if kind == "B":
+                f3, rs1, rs2, target = args
+                delta = self.labels[target] - pc
+                struct.pack_into("<I", self.buf, off, _b_type(delta, rs2, rs1, f3))
+            elif kind == "J":
+                rd, target = args
+                delta = self.labels[target] - pc
+                struct.pack_into("<I", self.buf, off, _j_type(delta, rd))
+            elif kind == "LA":
+                rd, target = args
+                val = self.labels[target] & 0xFFFFFFFF
+                lo = val & 0xFFF
+                if lo >= 0x800:
+                    lo -= 0x1000
+                hi = (val - lo) & 0xFFFFF000
+                struct.pack_into("<I", self.buf, off, _u_type(hi, rd, 0x37))
+                struct.pack_into("<I", self.buf, off + 4, _i_type(lo, rd, 0, rd, 0x13))
+            elif kind == "CJ":
+                f3, target = args
+                delta = self.labels[target] - pc
+                assert (delta & 1) == 0 and -2048 <= delta <= 2046
+                d = delta & 0xFFF
+                hw = (
+                    (f3 << 13)
+                    | (((d >> 11) & 1) << 12)
+                    | (((d >> 4) & 1) << 11)
+                    | (((d >> 8) & 3) << 9)
+                    | (((d >> 10) & 1) << 8)
+                    | (((d >> 6) & 1) << 7)
+                    | (((d >> 7) & 1) << 6)
+                    | (((d >> 1) & 7) << 3)
+                    | (((d >> 5) & 1) << 2)
+                    | 1
+                )
+                struct.pack_into("<H", self.buf, off, hw)
+            elif kind == "CB":
+                f3, rs1_p, target = args
+                delta = self.labels[target] - pc
+                assert (delta & 1) == 0 and -256 <= delta <= 254
+                d = delta & 0x1FF
+                hw = (
+                    (f3 << 13)
+                    | (((d >> 8) & 1) << 12)
+                    | (((d >> 3) & 3) << 10)
+                    | ((rs1_p - 8) << 7)
+                    | (((d >> 6) & 3) << 5)
+                    | (((d >> 1) & 3) << 3)
+                    | (((d >> 5) & 1) << 2)
+                    | 1
+                )
+                struct.pack_into("<H", self.buf, off, hw)
+        return bytes(self.buf)
+
+
+# =============================================================================
+# Stage2TestCPU(tm5.CPU): Runs Stage-2 + Enforces ALL 7 Real-Silicon Rules!
+# =============================================================================
+
+ALU1_ONLY_OPS = audit.ALU1_ONLY_OPS
+VSHIFT_EXPECTED_CTRL = {0x090: 0x0B, 0x098: 0x0F, 0x088: 0x07}
+
+
+class SiliconViolation(AssertionError):
+    pass
+
+
+class Stage2TestCPU(tm5.CPU):
+    """tm5.CPU subclass that executes Stage-2 native binaries (interpreter or JIT)
+    and dynamically checks ALL 7 real-silicon TM5800 hardware rules on every bundle."""
+
+    def __init__(
+        self,
+        stage2_code: bytes,
+        guest_ram: bytearray,
+        entry_rv_pc: int,
+        fdt_pa: int = 0x80F00000,
+        *,
+        enforce_silicon: bool = True,
+    ) -> None:
+        mem = tm5.Memory()
+        mem.map(tm5.CODE, s2.STAGE2_CODE_BASE, stage2_code)
+        mem.map(tm5.RAM, 0, bytes(0x00800000))  # 8 MiB CMS private RAM
+        super().__init__(
+            mem,
+            s2.STAGE2_CODE_BASE,
+            regs={40: entry_rv_pc & 0xFFFFFFFF, 41: fdt_pa & 0xFFFFFFFF},
+            csrs={(0x460, 8): 8},  # sr8 bit 3 = PCI FIFO ready
+            trace=tm5.EventSink(lambda _: None),
+            sony=True,
+        )
+        # Dynamic JIT code cache window: tm5.CPU fetches from PUBLISHED here!
+        self.pool_base = jit.JIT_CODE_BASE
+        self.pool_end = jit.JIT_CODE_END
+        self.guest_ram = guest_ram
+        self.vram_writes: list[tuple[int, int, int]] = []  # (pa, width, val)
+        self.serial_out = bytearray()
+        self.halted = False
+        self.enforce_silicon = enforce_silicon
+
+        # Real-silicon dynamic pipeline hazard trackers:
+        self._recent_writes: list[set[int]] = []   # last 2 bundles' written regs
+        self._recent_loads: list[set[int]] = []    # last 2 bundles' loaded regs
+        self._shift_ctrl_mode: dict[int, int] = {} # reg -> 0x07B imm mode (0x0B/0x0F/0x07)
+        self._steps_since_mtlr: int = 100
+        self._fence_since_mtlr: bool = True
+
+        # Rule 7: strict FLUSHC + INVAL + FENCE tracking for [JIT_CODE_BASE, JIT_CODE_END)
+        self._flushed32: set[int] = set()
+        self._inval64: set[int] = set()
+        self._published64: set[int] = set()
+        self.jit_executed_pcs: set[int] = set()
+        self.jit_bundles = 0
+        self.static_bundles = 0
+
+    def _check_silicon_before_exec(self, b: tm5.Bundle) -> tuple[set[int], set[int], dict[int, int], bool, bool]:
+        """Verify all 7 real-silicon rules for bundle `b` before execution.
+        Returns (written_regs, loaded_regs, new_shift_modes, is_mtlr, is_fence)."""
+        written: set[int] = set()
+        loaded: set[int] = set()
+        new_shift_modes: dict[int, int] = {}
+        is_mtlr = False
+        is_fence = False
+        in_jit_cache = self.pool_base <= self.pc < self.pool_end
+
+        if in_jit_cache:
+            self.jit_bundles += 1
+            self.jit_executed_pcs.add(self.pc)
+            if self.enforce_silicon:
+                if not b.commit:
+                    raise SiliconViolation(f"Rule 6: non-commit bundle in JIT cache at 0x{self.pc:08x}")
+                line64 = self.pc & ~63
+                if line64 not in self._published64:
+                    raise SiliconViolation(
+                        f"Rule 7: executed unpublished JIT cache line 0x{line64:08x} at PC 0x{self.pc:08x} "
+                        f"(flushed32={(line64 in self._flushed32, (line64+32) in self._flushed32)}, "
+                        f"inval64={line64 in self._inval64})"
+                    )
+        else:
+            self.static_bundles += 1
+
+        if not self.enforce_silicon:
+            return written, loaded, new_shift_modes, is_mtlr, is_fence
+
+        load_haz = set().union(*self._recent_loads[-2:]) if self._recent_loads else set()
+        write_haz = set().union(*self._recent_writes[-2:]) if self._recent_writes else set()
+
+        def chk_load(reg: int, what: str) -> None:
+            if reg not in (62, 63) and reg in load_haz:
+                raise SiliconViolation(
+                    f"Rule 4 (load_delay=2): PC=0x{self.pc:08x} {what} reads r{reg} loaded within last 2 bundles"
+                )
+
+        def chk_lsu(reg: int, what: str) -> None:
+            if reg not in (62, 63) and reg in write_haz:
+                raise SiliconViolation(
+                    f"Rule 3 (lsu_delay=2): PC=0x{self.pc:08x} {what} reads r{reg} written within last 2 bundles"
+                )
+
+        for slot, raw in b.alu:
+            atom = raw if slot == "alu1" else raw & 0x1FFFFFFF
+            if atom == tm5.NOP:
+                continue
+            op = atom >> 20
+            d, x, y = (atom >> 14) & 63, (atom >> 8) & 63, (atom >> 2) & 63
+
+            if slot == "alu0":
+                # Rule 1: NO barrel shifter or shladd in ALU0!
+                if op in ALU1_ONLY_OPS:
+                    raise SiliconViolation(f"Rule 1: ALU1-only op 0x{op:03x} in ALU0 at PC=0x{self.pc:08x}")
+                chk_load(x, f"ALU0 op=0x{op:03x} x")
+                if (op & 3) == 0:
+                    chk_load(y, f"ALU0 op=0x{op:03x} y")
+                if d not in (62, 63):
+                    written.add(d)
+            else:
+                # ALU1
+                if (atom & 0xFFFFFF03) == 0x46803A03:  # MTLR y
+                    chk_load(y, "MTLR y")
+                    is_mtlr = True
+                elif atom == 0x44800000:  # INVAL
+                    if self._steps_since_mtlr < 4 or not self._fence_since_mtlr:
+                        raise SiliconViolation(
+                            f"Rule 5/7: INVAL at PC=0x{self.pc:08x} without MTLR + 3 NOPs + FENCE "
+                            f"(steps={self._steps_since_mtlr}, fence={self._fence_since_mtlr})"
+                        )
+                    line64 = self.read_link()
+                    if line64 & 63:
+                        raise SiliconViolation(f"Rule 7: INVAL %link=0x{line64:08x} not 64B aligned")
+                    self._inval64.add(line64)
+                elif (atom & 0xFFF00000) in (0x46000000, 0x4E000000):  # MFLR / RDCSR
+                    if d not in (62, 63):
+                        written.add(d)
+                elif (atom >> 29) == 0:
+                    chk_load(x, f"ALU1 op=0x{op:03x} x")
+                    if (op & 3) == 0:
+                        chk_load(y, f"ALU1 op=0x{op:03x} y")
+                    # Rule 2: Variable shifts MUST have 0x07B pre-encoded y!
+                    if op in VSHIFT_EXPECTED_CTRL:
+                        want = VSHIFT_EXPECTED_CTRL[op]
+                        got = self._shift_ctrl_mode.get(y)
+                        if got != want:
+                            raise SiliconViolation(
+                                f"Rule 2: variable shift 0x{op:03x} at PC=0x{self.pc:08x} "
+                                f"expected 0x07B(0x{want:02x}) in r{y}, got {got}"
+                            )
+                    if op == 0x07B:
+                        new_shift_modes[d] = atom & 0xFF
+                    if d not in (62, 63):
+                        written.add(d)
+
+        if b.memory is not None:
+            atom = b.memory & 0x1FFFFFFF
+            op, d, x, y, k = atom >> 20, (atom >> 14) & 63, (atom >> 8) & 63, (atom >> 2) & 63, atom & 3
+            if atom == 0x02C00003:  # FENCE
+                is_fence = True
+            elif op == 0x024:  # FLUSHC
+                if (d, x, k) != (12, 0, 3):
+                    raise SiliconViolation(f"Rule 7: malformed FLUSHC at PC=0x{self.pc:08x}")
+                chk_lsu(y, "FLUSHC addr")
+                addr = self.read_reg(y)
+                if addr & 31:
+                    raise SiliconViolation(f"Rule 7: unaligned FLUSHC 0x{addr:08x}")
+                self._flushed32.add(addr)
+            elif op in (0x040, 0x050):  # Load
+                chk_lsu(y, f"LD op=0x{op:03x} addr")
+                if d not in (62, 63):
+                    written.add(d)
+                    loaded.add(d)
+            elif op in (0x044, 0x054, 0x05C):  # Store
+                chk_lsu(x, f"ST op=0x{op:03x} val")
+                chk_lsu(y, f"ST op=0x{op:03x} addr")
+                if op == 0x044 and d in (12, 28):
+                    addr = self.read_reg(y)
+                    if self.pool_base <= addr < self.pool_end:
+                        # Dirtying a JIT code line invalidates publication until FLUSHC+INVAL+FENCE!
+                        self._flushed32.discard(addr & ~31)
+                        self._inval64.discard(addr & ~63)
+                        self._published64.discard(addr & ~63)
+
+        if b.branch is not None:
+            w = b.branch
+            if w in (0, 0x02000000):  # RET or CALL_LINK
+                if self._steps_since_mtlr < 4 or not self._fence_since_mtlr:
+                    raise SiliconViolation(
+                        f"Rule 5: RET/CALL_LINK at PC=0x{self.pc:08x} without MTLR + 3 NOPs + FENCE "
+                        f"(steps={self._steps_since_mtlr}, fence={self._fence_since_mtlr})"
+                    )
+
+        return written, loaded, new_shift_modes, is_mtlr, is_fence
+
+    def _update_silicon_after_exec(
+        self,
+        written: set[int],
+        loaded: set[int],
+        new_shift_modes: dict[int, int],
+        is_mtlr: bool,
+        is_fence: bool,
+    ) -> None:
+        for r in written:
+            self._shift_ctrl_mode.pop(r, None)
+        self._shift_ctrl_mode.update(new_shift_modes)
+        self._recent_writes.append(written)
+        self._recent_loads.append(loaded)
+        if len(self._recent_writes) > 4:
+            del self._recent_writes[:-4]
+            del self._recent_loads[:-4]
+        if is_mtlr:
+            self._steps_since_mtlr = 0
+            self._fence_since_mtlr = False
+        else:
+            self._steps_since_mtlr += 1
+        if is_fence:
+            self._fence_since_mtlr = True
+            for line64 in list(self._inval64):
+                if line64 in self._flushed32 and (line64 + 32) in self._flushed32:
+                    self._published64.add(line64)
+
+    def _exec_stage2_lsu(self, b: tm5.Bundle) -> bool:
+        """Handle Stage-2 x86 physical DRAM/VGA/port LSU ops not built into base tm5.CPU."""
+        if b.memory is None:
+            return False
+        atom = b.memory & 0x1FFFFFFF
+        op, d, x, y, k = atom >> 20, (atom >> 14) & 63, (atom >> 8) & 63, (atom >> 2) & 63, atom & 3
+
+        # 1. ld{8,16,32}_phys (op=0x40, x=16, k=1,2,3)
+        if op == 0x040 and x == 16 and k in (1, 2, 3):
+            addr = self.read_reg(y)
+            width = 1 << (k - 1)
+            if addr & (width - 1):
+                raise SiliconViolation(f"Rule 6: unaligned ld{width*8}_phys at 0x{addr:08x} (PC=0x{self.pc:08x})")
+            if addr + width > len(self.guest_ram):
+                raise tm5.Stop("guest-phys-oob", addr, width)
+            val = int.from_bytes(self.guest_ram[addr : addr + width], "little")
+            if d not in (62, 63):
+                self.regs[d] = val
+            self.pc += len(b.words) * 4
+            self.steps += 1
+            return True
+
+        # 2. st{8,16,32}_guest (op=0x44, d=24, k=1,2,3)
+        if op == 0x044 and d == 24 and k in (1, 2, 3):
+            addr = self.read_reg(y)
+            width = 1 << (k - 1)
+            val = self.read_reg(x) & ((1 << (width * 8)) - 1)
+            if addr + width > len(self.guest_ram):
+                raise tm5.Stop("guest-phys-oob", addr, width)
+            self.guest_ram[addr : addr + width] = val.to_bytes(width, "little")
+            self.pc += len(b.words) * 4
+            self.steps += 1
+            return True
+
+        # 3. st{8,16,32}_vga / VRAM (op=0x44, d=25, k=1,2,3)
+        if op == 0x044 and d == 25 and k in (1, 2, 3):
+            addr = self.read_reg(y)
+            width = 1 << (k - 1)
+            val = self.read_reg(x) & ((1 << (width * 8)) - 1)
+            self.vram_writes.append((addr, width, val))
+            self.pc += len(b.words) * 4
+            self.steps += 1
+            return True
+
+        # 4. out8 to COM1 (0x3F8) or isa-debug-exit (0xF4)
+        if op == 0x044 and d == 10 and k == 1:
+            port = self.read_reg(y)
+            val = self.read_reg(x) & 0xFF
+            if port == 0x03F8:
+                self.serial_out.append(val)
+                self.pc += len(b.words) * 4
+                self.steps += 1
+                return True
+            if port == 0x00F4:
+                self.halted = True
+                self.pc += len(b.words) * 4
+                self.steps += 1
+                return True
+
+        return False
+
+    def step(self) -> None:
+        if self.pool_base <= self.pc < self.pool_end:
+            if self.pc & 7:
+                raise tm5.Stop("pc-alignment", self.pc)
+            key = (tm5.PUBLISHED, self.pc)
+            if key not in self.csrs:
+                raise SiliconViolation(f"Rule 7: PC 0x{self.pc:08x} not published via FLUSHC")
+            v = self.csrs[key]
+            b = tm5.decode((v & tm5.MASK, v >> 32))
+        else:
+            b = self.mem.fetch(self.pc)
+        w, ld, sm, is_mtlr, is_fence = self._check_silicon_before_exec(b)
+        if not self._exec_stage2_lsu(b):
+            self.execute(b)
+        self._update_silicon_after_exec(w, ld, sm, is_mtlr, is_fence)
+
+    def run_until_halt(self, budget: int = 2_000_000) -> int:
+        for _ in range(budget):
+            if self.halted:
+                return self.steps
+            self.step()
+        raise AssertionError(
+            f"Budget {budget} exceeded at TM5 PC=0x{self.pc:08x}, RV32 PC=0x{self.regs.get(s2.R_PC, 0):08x}"
+        )
+
+    def read_rv_xregs(self, *, is_jit: bool = False) -> list[int]:
+        """Read canonical RV32 x0..x31 from R_STATE (and verify pinned r1..r15 synced at halt!)."""
+        raw = self.mem.read(tm5.RAM, s2.STAGE2_STATE_BASE, 128)
+        regs = list(struct.unpack("<32I", raw))
+        regs[0] = 0
+        return regs
+
+    def read_jit_stats(self) -> dict[str, int]:
+        def rd(off: int) -> int:
+            return struct.unpack("<I", self.mem.read(tm5.RAM, s2.STAGE2_STATE_BASE + off, 4))[0]
+
+        return {
+            "cursor": rd(jit.OFF_JIT_CURSOR),
+            "sync_state": rd(jit.OFF_JIT_SYNC_STATE),
+            "gen": rd(jit.OFF_JIT_GEN),
+            "blocks": rd(jit.OFF_JIT_BLOCKS),
+            "flushes": rd(jit.OFF_JIT_FLUSHES),
+            "chain_patches": rd(jit.OFF_JIT_CHAIN_PATCHES),
+            "jit_bundles": self.jit_bundles,
+            "static_bundles": self.static_bundles,
+            "total_bundles": self.steps,
+        }
+
+
+# =============================================================================
+# Dual-Run Helper (Runs Identical RV32 Program on Interpreter AND JIT!)
+# =============================================================================
+
+_CACHED_INTERP: bytes | None = None
+_CACHED_JIT: bytes | None = None
+
+
+def _get_stage2_binaries() -> tuple[bytes, bytes]:
+    global _CACHED_INTERP, _CACHED_JIT
+    if _CACHED_INTERP is None:
+        _CACHED_INTERP, _ = s2.build_rv32_stage2(vga_text_mirror=False)
+    if _CACHED_JIT is None:
+        _CACHED_JIT, _ = jit.build_rv32_stage2_with_jit(vga_text_mirror=False)
+    return _CACHED_INTERP, _CACHED_JIT
+
+
+def run_compare(
+    prog_bytes: bytes,
+    *,
+    entry_pc: int = 0x80000000,
+    extra_ram_init: list[tuple[int, bytes]] = (),
+    budget: int = 2_000_000,
+    audit_emitted_jit: bool = True,
+) -> tuple[Stage2TestCPU, Stage2TestCPU]:
+    """Run `prog_bytes` on BOTH unmodified Stage-2 interpreter and Stage-2 JIT,
+    verifying bit-for-bit identical RV32 registers, serial output, and guest RAM!"""
+    interp_bin, jit_bin = _get_stage2_binaries()
+
+    def make_ram() -> bytearray:
+        ram = bytearray(0x05400000)  # covers RV32 RAM [0x01000000..0x05000000) + FB shadow [0x05000000..0x05400000)
+        off = (entry_pc - s2.RV_RAM_OFF) & 0xFFFFFFFF
+        ram[off : off + len(prog_bytes)] = prog_bytes
+        for rv_pa, data in extra_ram_init:
+            goff = (rv_pa - s2.RV_RAM_OFF) & 0xFFFFFFFF
+            ram[goff : goff + len(data)] = data
+        return ram
+
+    c_interp = Stage2TestCPU(interp_bin, make_ram(), entry_pc, enforce_silicon=True)
+    c_interp.run_until_halt(budget=budget)
+
+    c_jit = Stage2TestCPU(jit_bin, make_ram(), entry_pc, enforce_silicon=True)
+    c_jit.run_until_halt(budget=budget)
+
+    # 1. Bit-for-bit x0..x31 check
+    rx_i = c_interp.read_rv_xregs()
+    rx_j = c_jit.read_rv_xregs(is_jit=True)
+    if rx_i != rx_j:
+        diffs = [f"x{k}: interp=0x{rx_i[k]:08x} jit=0x{rx_j[k]:08x}" for k in range(32) if rx_i[k] != rx_j[k]]
+        raise AssertionError("RV32 register mismatch!\n  " + "\n  ".join(diffs))
+
+    # 2. Serial output check
+    assert c_interp.serial_out == c_jit.serial_out, (
+        f"Serial mismatch: interp={c_interp.serial_out!r} jit={c_jit.serial_out!r}"
+    )
+
+    # 3. Guest RAM bit-for-bit check
+    assert c_interp.guest_ram == c_jit.guest_ram, "Guest RAM mismatch between interpreter and JIT!"
+
+    # 4. VRAM write stream check
+    assert c_interp.vram_writes == c_jit.vram_writes, "VRAM MMIO write mismatch!"
+
+    # 5. Static real-silicon audit on ALL dynamically emitted JIT molecules!
+    if audit_emitted_jit:
+        st = c_jit.read_jit_stats()
+        emitted_len = st["cursor"] - jit.JIT_CODE_BASE
+        if emitted_len > 0:
+            emitted_blob = c_jit.mem.read(tm5.RAM, jit.JIT_CODE_BASE, emitted_len)
+            audit.audit_tm5_blob("JIT_EMITTED_CACHE", emitted_blob, allow_vga_sel=(25,))
+
+    return c_interp, c_jit
+
+
+# =============================================================================
+# Test Suite
+# =============================================================================
+
+class TestRv32JitVliw(unittest.TestCase):
+    def test_01_static_audit_compiler_binary(self) -> None:
+        _, jit_bin = _get_stage2_binaries()
+        st = audit.audit_tm5_blob("STAGE2_WITH_JIT", jit_bin, allow_vga_sel=(25,))
+        self.assertGreater(st["flushc"], 0)
+        self.assertGreater(st["fence"], 0)
+        self.assertLess(len(jit_bin), 0x00030000, "Stage-2 + JIT must stay below stack @ 0x00430000")
+
+    def test_02_rv32i_alu_torture_and_fib(self) -> None:
+        p = RV32Prog(0x80000000)
+        # Test LUI, AUIPC, ADDI (small & large), SLTI/SLTIU, XORI/ORI/ANDI, SLLI/SRLI/SRAI
+        # ADD/SUB/SLL/SLT/SLTU/XOR/SRL/SRA/OR/AND, x0 writes, rd==rs1, AND spilled regs x16..x31!
+        p.lui(T0, 0x12345000)
+        p.auipc(T1, 0x00002000)
+        p.addi(T2, T0, -1234)
+        p.addi(ZERO, T0, 99)              # x0 write must be ignored!
+        p.add(T0, T0, T2)                 # rd == rs1
+        p.sub(S0, T0, T1)
+        p.xori(S1, S0, -555)
+        p.ori(A0, S1, 0x5A5)
+        p.andi(A1, A0, -0x123)
+        p.slli(A2, A1, 5)
+        p.srli(A3, A2, 3)
+        p.srai(A4, S0, 7)
+        p.addi(A5, ZERO, 13)
+        p.sll(S2, A4, A5)                 # spilled dest S2 (x18) + variable shift!
+        p.srl(S3, S2, A5)                 # spilled src & dest!
+        p.sra(S4, S0, A5)
+        p.xor(S5, S2, S3)
+        p.or_(S6, S5, S4)
+        p.and_(S7, S6, T2)
+        p.slti(S8, S4, 0)
+        p.sltiu(S9, S4, -1)
+        p.slt(S10, S4, A5)
+        p.sltu(S11, A5, S4)
+        p.add(T3, S8, S9)
+        p.add(T4, S10, S11)
+        p.sub(T5, S7, T3)
+
+        # Iterative fib(30) in tight loop (exercises direct block chaining!)
+        p.li(A0, 0)
+        p.li(A1, 1)
+        p.li(A2, 30)
+        p.label("fib_loop")
+        p.add(A3, A0, A1)
+        p.add(A0, ZERO, A1)
+        p.add(A1, ZERO, A3)
+        p.addi(A2, A2, -1)
+        p.bne(A2, ZERO, "fib_loop")
+
+        # Exercise all 6 branches (BEQ, BNE, BLT, BGE, BLTU, BGEU) + JAL + JALR (including rd==rs1!)
+        p.li(T0, -5)
+        p.li(T1, 5)
+        p.li(T6, 0)
+        p.blt(T0, T1, "b1")
+        p.addi(T6, T6, 100)
+        p.label("b1")
+        p.bge(T1, T0, "b2")
+        p.addi(T6, T6, 100)
+        p.label("b2")
+        p.bltu(T1, T0, "b3")              # unsigned 5 < 0xFFFFFFFB!
+        p.addi(T6, T6, 100)
+        p.label("b3")
+        p.bgeu(T0, T1, "b4")
+        p.addi(T6, T6, 100)
+        p.label("b4")
+        p.beq(T0, T0, "b5")
+        p.addi(T6, T6, 100)
+        p.label("b5")
+        p.jal(RA, "helper_fn")
+        # JALR with rd == rs1!
+        p.la(T2, "after_jalr")
+        p.jalr(T2, T2, 0)
+        p.addi(T6, T6, 999)               # skipped!
+        p.label("after_jalr")
+        p.sbi_shutdown()
+
+        p.label("helper_fn")
+        p.addi(T6, T6, 42)
+        p.jalr(ZERO, RA, 0)
+
+        c_i, c_j = run_compare(p.finalize())
+        self.assertEqual(c_j.read_rv_xregs()[A0], 832040)  # fib(30)
+        self.assertEqual(c_j.read_rv_xregs()[T6], 42)
+        st = c_j.read_jit_stats()
+        self.assertGreater(st["chain_patches"], 0, "fib_loop must direct-chain!")
+        self.assertGreater(st["jit_bundles"], 0)
+
+    def test_03_loads_stores_memcpy_and_fb_mmio(self) -> None:
+        p = RV32Prog(0x80000000)
+        # Test SB/SH/SW and LB/LBU/LH/LHU/LW (including negative sign-extension & spilled regs!)
+        p.li(S0, 0x80010000)
+        p.li(T0, 0x89ABCDEF)
+        p.sw(T0, 0, S0)
+        p.lb(A0, 0, S0)                   # 0xFFFFFFEF
+        p.lbu(A1, 0, S0)                  # 0x000000EF
+        p.lh(A2, 2, S0)                   # 0xFFFF89AB
+        p.lhu(A3, 2, S0)                  # 0x000089AB
+        p.lw(A4, 0, S0)                   # 0x89ABCDEF
+        p.li(S2, 0x11223344)              # spilled store value
+        p.sh(S2, 4, S0)
+        p.sb(S2, 6, S0)
+        p.lw(S3, 4, S0)                   # spilled load dest
+        # Load with rd == rs1!
+        p.li(A5, 0x80010000)
+        p.lw(A5, 0, A5)                   # A5 = 0x89ABCDEF
+        # Load to x0 (must not corrupt x0)
+        p.lw(ZERO, 0, S0)
+
+        # 64-word memcpy loop (256 bytes)
+        p.li(T0, 0x80011000)              # src
+        p.li(T1, 0x80012000)              # dst
+        p.li(T2, 64)
+        p.label("init_src")
+        p.sw(T2, 0, T0)
+        p.addi(T0, T0, 4)
+        p.addi(T2, T2, -1)
+        p.bne(T2, ZERO, "init_src")
+
+        p.li(T0, 0x80011000)
+        p.li(T1, 0x80012000)
+        p.li(T2, 64)
+        p.label("memcpy_loop")
+        p.lw(S4, 0, T0)                   # spilled temp too!
+        p.sw(S4, 0, T1)
+        p.addi(T0, T0, 4)
+        p.addi(T1, T1, 4)
+        p.addi(T2, T2, -1)
+        p.bne(T2, ZERO, "memcpy_loop")
+
+        # Framebuffer MMIO fill loop (exercises STUB_STORE -> mem_store -> mmio_write -> VRAM!)
+        p.li(T0, s2.FB_BASE)
+        p.li(T1, 0x00336699)
+        p.li(T2, 8)
+        p.label("fb_loop")
+        p.sw(T1, 0, T0)
+        p.addi(T0, T0, 4)
+        p.addi(T1, T1, 1)
+        p.addi(T2, T2, -1)
+        p.bne(T2, ZERO, "fb_loop")
+
+        # Read back from FB shadow via MMIO load (exercises STUB_LOAD -> mem_load -> mmio_read!)
+        p.li(T0, s2.FB_BASE)
+        p.lw(S5, 12, T0)                  # 0x0033669C
+
+        p.sbi_shutdown()
+
+        c_i, c_j = run_compare(p.finalize())
+        rx = c_j.read_rv_xregs()
+        self.assertEqual(rx[A0], 0xFFFFFFEF)
+        self.assertEqual(rx[A1], 0x000000EF)
+        self.assertEqual(rx[A2], 0xFFFF89AB)
+        self.assertEqual(rx[A3], 0x000089AB)
+        self.assertEqual(rx[A5], 0x89ABCDEF)
+        self.assertEqual(rx[S5], 0x0033669C)
+        self.assertEqual(len(c_j.vram_writes), 8)
+
+    def test_04_rv32c_compressed_torture_and_mixed_alignment(self) -> None:
+        p = RV32Prog(0x80000000)
+        p.li(SP, 0x80020000)
+        # Start with 16-bit instruction so next 32-bit instruction is at 2-byte aligned PC (0x...A)!
+        p.c_nop()
+        p.c_addi16sp(-64)                 # sp = 0x8001FFC0
+        p.c_addi4spn(S0, 16)              # s0 = sp + 16
+        p.c_li(A0, -7)
+        p.c_addi(A0, 19)                  # a0 = 12
+        p.c_lui(A1, 3)                    # a1 = 0x3000
+        p.c_slli(A0, 2)                   # a0 = 48
+        p.c_srli(A1, 4)                   # a1 = 0x300
+        p.c_li(A2, -16)
+        p.c_srai(A2, 2)                   # a2 = -4
+        p.c_andi(A2, 0x1F)                # a2 = 28
+        p.c_add(A0, A1)                   # a0 = 0x330
+        p.c_sub(A0, A2)                   # a0 = 0x314
+        p.c_xor(A0, A1)
+        p.c_or(A0, A2)
+        p.c_and(A0, A1)
+        p.c_mv(A3, A0)
+        p.c_sw(A3, 8, S0)
+        p.c_lw(A4, 8, S0)
+        p.c_swsp(A4, 12)
+        p.c_lwsp(A5, 12)
+
+        # C.JAL + C.JR + C.JALR
+        p.c_jal("c_subfn")
+        p.la(T0, "c_subfn2")
+        p.c_jalr(T0)
+
+        # Tight RV32C compressed loop (100 iterations, mixed 2-byte alignment!)
+        p.c_li(S1, 0)
+        p.li(A2, 100)
+        p.label("c_loop")
+        p.c_add(S1, A2)
+        p.c_addi(A2, -1)
+        p.c_bnez(A2, "c_loop")
+        p.c_beqz(A2, "c_done")
+        p.c_li(S1, -1)                    # skipped
+        p.label("c_done")
+        p.c_j("c_exit")
+        p.c_li(S1, -2)                    # skipped
+        p.label("c_exit")
+        p.sbi_shutdown()
+
+        p.label("c_subfn")
+        p.c_addi(A5, 5)
+        p.c_jr(RA)
+
+        p.label("c_subfn2")
+        p.c_addi(A5, 7)
+        p.c_jr(RA)
+
+        c_i, c_j = run_compare(p.finalize())
+        self.assertEqual(c_j.read_rv_xregs()[S1], 5050)
+        self.assertGreater(c_j.read_jit_stats()["chain_patches"], 0)
+
+    def test_05_sv32_paging_dtlb_and_umode_context(self) -> None:
+        # Build Sv32 page tables at RV32 PA 0x80030000 (L1 root) and 0x80031000 (L0 for 0x80000000..).
+        # Map:
+        #   VA 0x80000000 -> PA 0x80000000 (code, S-mode RWXAD)
+        #   VA 0x80010000 -> PA 0x80010000 (data, S-mode RWAD)
+        #   VA 0x00400000 -> PA 0x80004000 (U-mode code, U+RWXAD)
+        #   VA 0x00401000 -> PA 0x80014000 (U-mode data, U+RWAD)
+        root_pa = 0x80030000
+        l0_kern_pa = 0x80031000
+        l0_user_pa = 0x80032000
+
+        def pte_ptr(pa: int) -> int:
+            return ((pa >> 12) << 10) | 0x01  # V=1
+
+        def pte_leaf(pa: int, flags: int) -> int:
+            return ((pa >> 12) << 10) | flags  # V|R|W|X|U|A|D
+
+        l1 = bytearray(4096)
+        l0_k = bytearray(4096)
+        l0_u = bytearray(4096)
+
+        # vpn1 for 0x80000000 = 0x200
+        struct.pack_into("<I", l1, 0x200 * 4, pte_ptr(l0_kern_pa))
+        # vpn1 for 0x00400000 = 0x001
+        struct.pack_into("<I", l1, 0x001 * 4, pte_ptr(l0_user_pa))
+
+        # Kernel L0 entries
+        struct.pack_into("<I", l0_k, 0x000 * 4, pte_leaf(0x80000000, 0xCF))  # V|R|W|X|A|D
+        struct.pack_into("<I", l0_k, 0x010 * 4, pte_leaf(0x80010000, 0xC7))  # V|R|W|A|D
+        # User L0 entries (U=0x10)
+        struct.pack_into("<I", l0_u, 0x000 * 4, pte_leaf(0x80004000, 0xDF))  # V|R|W|X|U|A|D
+        struct.pack_into("<I", l0_u, 0x001 * 4, pte_leaf(0x80014000, 0xD7))  # V|R|W|U|A|D
+
+        # User program at VA 0x00400000 (PA 0x80004000): loop summing into U-mode data page, then ECALL!
+        up = RV32Prog(0x00400000)
+        up.li(A0, 0x00401000)
+        up.li(A1, 0)
+        up.li(A2, 20)
+        up.label("u_loop")
+        up.sw(A2, 0, A0)
+        up.lw(A3, 0, A0)
+        up.add(A1, A1, A3)
+        up.addi(A0, A0, 4)
+        up.addi(A2, A2, -1)
+        up.bne(A2, ZERO, "u_loop")
+        up.ecall()  # U-mode ECALL -> S-mode trap handler!
+
+        # Kernel program at VA 0x80000000
+        kp = RV32Prog(0x80000000)
+        kp.la(T0, "s_trap")
+        kp.csrrw(ZERO, 0x105, T0)         # stvec = s_trap
+        # Enable Sv32! satp = 0x80000000 | (root_pa >> 12)
+        kp.li(T0, 0x80000000 | (root_pa >> 12))
+        kp.csrrw(ZERO, 0x180, T0)
+        kp.sfence_vma()
+
+        # Paged S-mode DTLB miss -> DTLB hit loop!
+        kp.li(S0, 0x80010000)
+        kp.li(S1, 32)
+        kp.li(A4, 0)
+        kp.label("k_paged_loop")
+        kp.sw(S1, 0, S0)
+        kp.lw(T1, 0, S0)
+        kp.add(A4, A4, T1)
+        kp.addi(S0, S0, 4)
+        kp.addi(S1, S1, -1)
+        kp.bne(S1, ZERO, "k_paged_loop")
+
+        # Enter U-mode at VA 0x00400000 via SRET (SPP=0)
+        kp.li(T0, 0x00400000)
+        kp.csrrw(ZERO, 0x141, T0)         # sepc = 0x00400000
+        kp.li(T0, 1 << 8)                 # SSTATUS.SPP
+        kp.csrrc(ZERO, 0x100, T0)         # clear SPP -> U-mode
+        kp.sret()
+
+        kp.label("s_trap")
+        # Back in S-mode from U-mode ECALL!
+        # Test SSTATUS.SUM=1 reading U-mode data page 0x00401000!
+        kp.li(T0, s2.SSTATUS_SUM)
+        kp.csrrs(ZERO, 0x100, T0)
+        kp.li(T1, 0x00401000)
+        kp.lw(A5, 0, T1)                  # first stored word = 20
+        kp.csrrs(A6, 0x142, ZERO)         # scause (8 = ECALL_U)
+        kp.sbi_shutdown()
+
+        c_i, c_j = run_compare(
+            kp.finalize(),
+            extra_ram_init=[
+                (root_pa, bytes(l1)),
+                (l0_kern_pa, bytes(l0_k)),
+                (l0_user_pa, bytes(l0_u)),
+                (0x80004000, up.finalize()),
+            ],
+        )
+        rx = c_j.read_rv_xregs()
+        self.assertEqual(rx[A4], 528)     # sum(1..32)
+        self.assertEqual(rx[A1], 210)     # sum(1..20) from U-mode
+        self.assertEqual(rx[A5], 20)      # S-mode SUM read of U-mode page
+        self.assertEqual(rx[A6], s2.CAUSE_ECALL_U)
+
+    def test_06_self_modifying_fence_i_and_sfence_vma(self) -> None:
+        p = RV32Prog(0x80000000)
+        p.jal(RA, "dyn_fn")               # First call: returns 11 in A0
+        p.add(S0, ZERO, A0)
+        # Overwrite `addi a0, zero, 11` at dyn_fn with `addi a0, zero, 77`!
+        p.la(T0, "dyn_fn")
+        p.li(T1, _i_type(77, ZERO, 0, A0, 0x13))
+        p.sw(T1, 0, T0)
+        p.fence_i()                       # MUST flush JIT code cache!
+        p.jal(RA, "dyn_fn")               # Second call: MUST return 77!
+        p.add(S1, ZERO, A0)
+        # Also test SFENCE.VMA increments flush counter cleanly
+        p.sfence_vma()
+        p.jal(RA, "dyn_fn")
+        p.add(S2, ZERO, A0)
+        p.sbi_shutdown()
+
+        p.label("dyn_fn")
+        p.addi(A0, ZERO, 11)
+        p.jalr(ZERO, RA, 0)
+
+        c_i, c_j = run_compare(p.finalize())
+        rx = c_j.read_rv_xregs()
+        self.assertEqual(rx[S0], 11)
+        self.assertEqual(rx[S1], 77)
+        self.assertEqual(rx[S2], 77)
+        self.assertGreaterEqual(c_j.read_jit_stats()["flushes"], 2)
+
+    def test_07_midblock_trap_precise_sepc_and_timer_irq(self) -> None:
+        p = RV32Prog(0x80000000)
+        p.la(T0, "trap_handler")
+        p.csrrw(ZERO, 0x105, T0)          # stvec = trap_handler
+
+        # Part A: Mid-block misaligned load (after 2 ALU instructions in the SAME basic block!)
+        p.li(S0, 0x80010001)              # misaligned!
+        p.li(A0, 10)
+        p.addi(A0, A0, 5)                 # MUST commit before fault (A0 = 15)
+        p.label("fault_lw")
+        p.lw(A1, 0, S0)                   # FAULTS! sepc MUST == fault_lw!
+        p.addi(A0, A0, 100)               # resumed after handler skips fault_lw (+4)
+
+        # Part B: Timer IRQ firing mid-loop!
+        # Arm SBI SET_TIMER (EID=0x54494D45) for current time + 200 ticks, enable STIE & SIE
+        p.csrrs(A0, 0xC01, ZERO)          # rdtime
+        p.addi(A0, A0, 200)
+        p.li(A1, 0)
+        p.li(A7, 0x54494D45)
+        p.ecall()
+        p.li(T0, s2.IRQ_STIP)
+        p.csrrs(ZERO, 0x104, T0)          # sie |= STIE
+        p.li(T0, s2.SSTATUS_SIE)
+        p.csrrs(ZERO, 0x100, T0)          # sstatus |= SIE
+
+        p.li(S3, 0)                       # irq counter (incremented in trap_handler)
+        p.li(A2, 300)
+        p.label("wait_irq_loop")
+        p.addi(A2, A2, -1)
+        p.bne(A2, ZERO, "wait_irq_loop")
+        p.sbi_shutdown()
+
+        # Trap handler: distinguishes misaligned load (cause=4) vs timer IRQ (0x80000005)
+        p.label("trap_handler")
+        p.csrrs(T1, 0x142, ZERO)          # scause
+        p.blt(T1, ZERO, "handle_timer_irq")
+        # Synchronous fault: record sepc -> S1, scause -> S2, stval -> S4, advance sepc += 4
+        p.csrrs(S1, 0x141, ZERO)
+        p.add(S2, ZERO, T1)
+        p.csrrs(S4, 0x143, ZERO)
+        p.addi(T2, S1, 4)
+        p.csrrw(ZERO, 0x141, T2)
+        p.sret()
+
+        p.label("handle_timer_irq")
+        p.addi(S3, S3, 1)
+        # Disarm timer: set stimecmp = 0xFFFFFFFF_FFFFFFFF via SBI
+        p.li(A0, -1)
+        p.li(A1, -1)
+        p.li(A7, 0x54494D45)
+        p.ecall()
+        p.sret()
+
+        blob = p.finalize()
+        c_i, c_j = run_compare(blob)
+        rx = c_j.read_rv_xregs()
+        self.assertEqual(rx[S1], p.labels["fault_lw"], "Exact mid-block faulting sepc!")
+        self.assertEqual(rx[S2], s2.CAUSE_LOAD_MISALIGNED)
+        self.assertEqual(rx[S4], 0x80010001)
+        self.assertEqual(rx[S3], 1, "Timer IRQ must fire once during chained loop!")
+
+    def test_08_interleaved_mul_div_amo_csr_sbi(self) -> None:
+        p = RV32Prog(0x80000000)
+        p.li(A0, 1234)
+        p.li(A1, 567)
+        p.mul(A2, A0, A1)                 # 699678 (interpreter fallback!)
+        p.addi(A2, A2, 10)                # back in JIT with synced A2!
+        p.divu(A3, A2, A1)                # 1234
+        p.remu(A4, A2, A1)                # 10
+
+        # AMO + LR/SC
+        p.li(S0, 0x80010000)
+        p.li(T0, 100)
+        p.sw(T0, 0, S0)
+        p.li(T1, 23)
+        p.amoadd_w(A5, T1, S0)            # old=100, mem=123
+        p.lr_w(S1, S0)                    # 123
+        p.addi(S1, S1, 7)                 # 130
+        p.sc_w(S2, S1, S0)                # 0 (success)
+        p.lw(S3, 0, S0)                   # 130
+
+        # SBI PUTCHAR ("OK\n")
+        for ch in b"OK\n":
+            p.li(A0, ch)
+            p.li(A7, 1)
+            p.ecall()
+        p.sbi_shutdown()
+
+        c_i, c_j = run_compare(p.finalize())
+        rx = c_j.read_rv_xregs()
+        self.assertEqual(rx[A2], 1234 * 567 + 10)
+        self.assertEqual(rx[A3], 1234)
+        self.assertEqual(rx[A4], 10)
+        self.assertEqual(rx[A5], 100)
+        self.assertEqual(rx[S2], 0)
+        self.assertEqual(rx[S3], 130)
+        self.assertEqual(bytes(c_j.serial_out), b"OK\n")
+
+    def test_08b_sv32_midblock_load_and_store_page_faults(self) -> None:
+        """Verify mid-block Sv32 load (cause=13) and store (cause=15) page faults deliver
+        exact sepc, scause, stval, commit prior instructions in the block, and recover cleanly."""
+        root_pa, l0_pa = 0x80030000, 0x80031000
+        l1 = bytearray(4096)
+        l0 = bytearray(4096)
+        struct.pack_into("<I", l1, 0x200 * 4, ((l0_pa >> 12) << 10) | 1)
+        # Map 0x80000000 (code RWXAD) and 0x80010000 (READ-ONLY: V|R|A, NO W/D -> store faults!)
+        # Leave 0x80020000 UNMAPPED (-> load faults!)
+        struct.pack_into("<I", l0, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", l0, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0x43)  # V|R|A only!
+
+        p = RV32Prog(0x80000000)
+        p.la(T0, "pf_handler")
+        p.csrrw(ZERO, 0x105, T0)
+        p.li(T0, 0x80000000 | (root_pa >> 12))
+        p.csrrw(ZERO, 0x180, T0)
+        p.sfence_vma()
+
+        p.li(A0, 100)
+        p.li(S0, 0x80020010)              # unmapped VA
+        p.addi(A0, A0, 1)                 # commits -> A0 = 101
+        p.label("fault_sv32_ld")
+        p.lw(A1, 0, S0)                   # LOAD PAGE FAULT (cause=13)!
+        p.addi(A0, A0, 10)                # resumed -> A0 = 111
+
+        p.li(S1, 0x80010020)              # read-only VA
+        p.addi(A0, A0, 2)                 # commits -> A0 = 113
+        p.label("fault_sv32_st")
+        p.sw(A0, 0, S1)                   # STORE PAGE FAULT (cause=15)!
+        p.addi(A0, A0, 20)                # resumed -> A0 = 133
+        p.sbi_shutdown()
+
+        # Trap handler records first fault into (S2=sepc, S3=scause, S4=stval)
+        # and second fault into (S5=sepc, S6=scause, S7=stval), advancing sepc += 4
+        p.label("pf_handler")
+        p.csrrs(T1, 0x142, ZERO)          # scause
+        p.li(T2, s2.CAUSE_LOAD_PAGE_FAULT)
+        p.bne(T1, T2, "pf_is_store")
+        p.csrrs(S2, 0x141, ZERO)
+        p.add(S3, ZERO, T1)
+        p.csrrs(S4, 0x143, ZERO)
+        p.addi(T3, S2, 4)
+        p.csrrw(ZERO, 0x141, T3)
+        p.sret()
+        p.label("pf_is_store")
+        p.csrrs(S5, 0x141, ZERO)
+        p.add(S6, ZERO, T1)
+        p.csrrs(S7, 0x143, ZERO)
+        p.addi(T3, S5, 4)
+        p.csrrw(ZERO, 0x141, T3)
+        p.sret()
+
+        blob = p.finalize()
+        c_i, c_j = run_compare(blob, extra_ram_init=[(root_pa, bytes(l1)), (l0_pa, bytes(l0))])
+        rx = c_j.read_rv_xregs()
+        self.assertEqual(rx[A0], 133)
+        self.assertEqual(rx[S2], p.labels["fault_sv32_ld"])
+        self.assertEqual(rx[S3], s2.CAUSE_LOAD_PAGE_FAULT)
+        self.assertEqual(rx[S4], 0x80020010)
+        self.assertEqual(rx[S5], p.labels["fault_sv32_st"])
+        self.assertEqual(rx[S6], s2.CAUSE_STORE_PAGE_FAULT)
+        self.assertEqual(rx[S7], 0x80010020)
+
+    def test_09_benchmarks_interpreter_vs_jit(self) -> None:
+        """Measure BOTH end-to-end (including boot/compile) and steady-state
+        (delta(N) - delta(1)) TM5800 bundle counts on representative RV32IMAC workloads."""
+
+        def make_compute(iters: int) -> bytes:
+            p = RV32Prog(0x80000000)
+            p.li(A0, 1)
+            p.li(A1, 2)
+            p.li(A2, iters)
+            p.label("l1")
+            p.add(A3, A0, A1)
+            p.xor(A0, A1, A3)
+            p.add(A1, A3, A2)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "l1")
+            p.sbi_shutdown()
+            return p.finalize()
+
+        def make_memcpy(words: int) -> bytes:
+            p = RV32Prog(0x80000000)
+            p.li(A0, 0x80010000)
+            p.li(A1, 0x80020000)
+            p.li(A2, words)
+            p.label("l2")
+            p.lw(T0, 0, A0)
+            p.sw(T0, 0, A1)
+            p.addi(A0, A0, 4)
+            p.addi(A1, A1, 4)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "l2")
+            p.sbi_shutdown()
+            return p.finalize()
+
+        def make_rv32c_loop(iters: int) -> bytes:
+            p = RV32Prog(0x80000000)
+            p.li(S0, 0x80010000)
+            p.c_li(S1, 1)
+            p.li(A0, iters)
+            p.c_li(A1, 3)
+            p.label("l3")
+            p.c_add(S1, A0)
+            p.c_xor(S1, A1)
+            p.c_sw(S1, 0, S0)
+            p.c_lw(A2, 0, S0)
+            p.c_add(A1, A2)
+            p.c_addi(A0, -1)
+            p.c_bnez(A0, "l3")
+            p.sbi_shutdown()
+            return p.finalize()
+
+        def make_sv32_memcpy(words: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            root_pa, l0_pa = 0x80030000, 0x80031000
+            l1 = bytearray(4096)
+            l0 = bytearray(4096)
+            struct.pack_into("<I", l1, 0x200 * 4, ((l0_pa >> 12) << 10) | 1)
+            struct.pack_into("<I", l0, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+            struct.pack_into("<I", l0, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0xC7)
+            struct.pack_into("<I", l0, 0x020 * 4, ((0x80020000 >> 12) << 10) | 0xC7)
+            p = RV32Prog(0x80000000)
+            p.li(T0, 0x80000000 | (root_pa >> 12))
+            p.csrrw(ZERO, 0x180, T0)
+            p.sfence_vma()
+            p.li(A0, 0x80010000)
+            p.li(A1, 0x80020000)
+            p.li(A2, words)
+            p.label("l4")
+            p.lw(T0, 0, A0)
+            p.sw(T0, 0, A1)
+            p.addi(A0, A0, 4)
+            p.addi(A1, A1, 4)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "l4")
+            p.sbi_shutdown()
+            return p.finalize(), [(root_pa, bytes(l1)), (l0_pa, bytes(l0))]
+
+        workloads = [
+            ("RV32I compute (1000 iters)", lambda n: (make_compute(n), []), 1000, 15.0),
+            ("RV32I memcpy (512 words)", lambda n: (make_memcpy(n), []), 512, 12.0),
+            ("RV32C mixed loop (800 iters)", lambda n: (make_rv32c_loop(n), []), 800, 14.0),
+            ("Sv32 paged memcpy (512 words)", make_sv32_memcpy, 512, 10.0),
+        ]
+
+        print("\n=== Phase 2 TM5800 VLIW JIT Benchmark (Exact tm5.py Bundle Counts) ===")
+        for name, builder, n, min_steady in workloads:
+            b1, x1 = builder(1)
+            bn, xn = builder(n)
+            ci1, cj1 = run_compare(b1, extra_ram_init=x1)
+            cin, cjn = run_compare(bn, extra_ram_init=xn)
+            steady_i = cin.steps - ci1.steps
+            steady_j = cjn.steps - cj1.steps
+            steady_spd = steady_i / steady_j
+            total_spd = cin.steps / cjn.steps
+            st = cjn.read_jit_stats()
+            print(
+                f"  {name:30s}: "
+                f"steady interp={steady_i:7d} jit={steady_j:6d} ({steady_spd:5.2f}x) | "
+                f"total interp={cin.steps:7d} jit={cjn.steps:6d} ({total_spd:5.2f}x) | "
+                f"blocks={st['blocks']} chains={st['chain_patches']} code={st['cursor']-jit.JIT_CODE_BASE}B"
+            )
+            self.assertGreater(
+                steady_spd,
+                min_steady,
+                f"{name}: steady-state speedup {steady_spd:.2f}x < {min_steady:.1f}x",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

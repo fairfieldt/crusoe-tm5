@@ -462,6 +462,7 @@ def build_multiboot_elf(
     hop_limit: int = 4,
     enable_fb: bool = False,
     no_wdt: bool = False,
+    enable_jit: bool = False,
 ) -> dict[str, object]:
     mode_id = {"probe": 0, "vliw-hello": 1, "rv32": 2, "stage1-install": 5, "rv32-wrmsr": 6}[mode]
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=hop_limit)
@@ -528,6 +529,7 @@ def build_multiboot_elf(
             wfi_fast_forward=not (enable_fb or no_wdt),
             i8042_fifo=enable_fb,
             hw_reboot=enable_fb,
+            enable_jit=enable_jit,
         )
         stage2_pkg = build_stage2_descriptor(
             stage2_bin,
@@ -537,7 +539,7 @@ def build_multiboot_elf(
             arg0=entry_pc,
             arg1=fdt_pa,
         )
-        entry_shim = build_rv32_entry_shim(entry_pc=entry_pc, fdt_pa=fdt_pa)
+        entry_shim = build_rv32_entry_shim(entry_pc=entry_pc, fdt_pa=fdt_pa, stage2_len=len(stage2_bin))
 
     header_src = "\n".join([
         f"#define DEFAULT_MODE {mode_id}",
@@ -633,6 +635,7 @@ def main() -> int:
     parser.add_argument("--hop-limit", type=int, default=4)
     parser.add_argument("--fb", action="store_true", help="Enable 1280x600x32 Radeon M6 simple-framebuffer")
     parser.add_argument("--no-wdt", action="store_true", help="Disable 60s Stage-2 safety watchdog (interactive demo)")
+    parser.add_argument("--jit", action="store_true", help="Enable Phase 2 native RV32->TM5800 VLIW JIT")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     info = build_multiboot_elf(
@@ -644,6 +647,7 @@ def main() -> int:
         hop_limit=args.hop_limit,
         enable_fb=args.fb,
         no_wdt=args.no_wdt,
+        enable_jit=args.jit,
     )
     print(f"[vaio_warm_boot] built {info}")
     return 0

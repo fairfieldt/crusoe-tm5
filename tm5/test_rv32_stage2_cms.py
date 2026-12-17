@@ -324,6 +324,7 @@ def build_rv32_boot_disk(
     bundle: bytes | None = None,
     bootargs: str | None = None,
     ram_size: int = RV_RAM_SIZE,
+    enable_jit: bool = False,
 ) -> tuple[bytes, dict[str, object]]:
     """Build a complete IDE disk image containing MBR + load table + Stage-2 RV32 CMS
     + RV32 kernel + optional bundle/initramfs + synthesized FDT."""
@@ -335,7 +336,7 @@ def build_rv32_boot_disk(
     dtb = build_fdt(ram_base=RAM_BASE, ram_size=ram_size, initrd=initrd, bootargs=bootargs)
     dtb_pa = RAM_BASE + ram_size - 0x00100000
 
-    stage2_code, stage2_labels = build_rv32_stage2(STAGE2_CODE_BASE)
+    stage2_code, stage2_labels = build_rv32_stage2(STAGE2_CODE_BASE, enable_jit=enable_jit)
     stage2_desc = build_stage2_descriptor(
         stage2_code,
         dest_cms_addr=STAGE2_CODE_BASE,
@@ -399,6 +400,7 @@ def run_rv32_on_tm5(
     save_mbr: Path | None = None,
     load_mbr: Path | None = None,
     stream_serial: bool = False,
+    enable_jit: bool = False,
 ) -> dict[str, object]:
     """Boot Stage-1 Modded VAIO CMS + Stage-2 Native TM5 RV32 CMS on qemu-system-tm5."""
     modded_flash, _container, flash_report = build_modded_flash(evidence_dir)
@@ -406,6 +408,7 @@ def run_rv32_on_tm5(
         kernel_path.read_bytes(),
         bundle=bundle_path.read_bytes() if bundle_path is not None else None,
         bootargs=bootargs,
+        enable_jit=enable_jit,
     )
 
     with tempfile.TemporaryDirectory(prefix="rv32-stage2-test-") as tmpdir:
@@ -567,6 +570,7 @@ def main() -> int:
     parser.add_argument("--save-mbr", type=Path, default=None)
     parser.add_argument("--load-mbr", type=Path, default=None)
     parser.add_argument("--timeout", type=float, default=240.0)
+    parser.add_argument("--jit", action="store_true", help="Enable Phase 2 native TM5800 VLIW JIT")
     args, remaining = parser.parse_known_args()
     if args.run:
         if args.run == "dross":
@@ -579,6 +583,7 @@ def main() -> int:
                 save_mbr=args.save_mbr,
                 load_mbr=args.load_mbr,
                 stream_serial=True,
+                enable_jit=args.jit,
             )
             ok = "init: all checks passed" in str(res["serial"])
         else:
@@ -592,6 +597,7 @@ def main() -> int:
                 save_mbr=args.save_mbr,
                 load_mbr=args.load_mbr,
                 stream_serial=True,
+                enable_jit=args.jit,
             )
             ok = "=== RV32 LINUX BOOT PASSED" in str(res["serial"])
         print(
