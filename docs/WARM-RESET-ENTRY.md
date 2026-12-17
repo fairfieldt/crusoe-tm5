@@ -48,6 +48,45 @@ Notice that **`0x057070`** (unlike `0x057270` on CMS 4.5.2) is the exact target 
 4. Flush caches and trigger a warm reset (e.g., `outb(0xfe, 0x64)`).
 5. The Bank-0 boot ROM resets `0x4c` back to `0x0100`, verifies the magic at `0x400`, erases it (`flags & 1`), sets `%link = 0x00400000`, and branches to `0x057070` → Stage-2 RV32 CMS → boots RV32 Dross or RV32 Linux directly on VAIO COM1 (`0x3f8`).
 
-## Next step
+## Empirically Verified Real-Silicon TM5800 Microarchitecture Rules
 
-Model dynamic PCI `00:00.0:0x4c` reservation shrink + warm-reset SDRAM persistence in `qemu-tm5` (in `!strict` mode so strict differential mode remains unchanged) and add an automated cold-reset → warm-reset E2E test before running on physical VAIO hardware.
+Bringing up zero-flash native TM5800 VLIW payloads—from the Stage-1 `RDMSR/WRMSR` hook through Stage-2 RV32GC+Sv32 booting both **RV32 Dross** and **RV32 Linux 6.12.20** live on the physical Sony VAIO PCG-C1MSX—exposed seven real-silicon microarchitecture rules that naive functional models (`tm5.py`, early `qemu-tm5`) did not initially enforce:
+
+1. **Heterogeneous ALUs — barrel shifter & `shladd` exist strictly in ALU1 (`w0`), never ALU0 (`w1`):**
+   - **ALU0 (`w1`)** executes basic integer/logic/compare operations and the 32-bit immediate literal pipe (`addl`, `andl`, `orl`, `testl`, `cmpl`), but has **no barrel shifter and no `shladd` hardware**.
+   - **ALU1 (`w0`)** executes basic integer operations plus the **barrel shifter** (`shli 0x093`, `shri 0x09B`, `srai 0x08B`, `sll 0x090`, `srl 0x098`, `sra 0x088`), **`shladd`** (`0x048`, `0x050`, `0x058`), and special-register/CSR transfers.
+   - Confirmed across all 1.1 MiB of stock Sony VAIO CMS 4.3.0#7: all nine shift/`shladd` opcodes occur **0 times in ALU0 (`w1`)** and **2,467 times in ALU1 (`w0`)**. Emitting any of those nine opcodes in `w1` silently produces wrong results / traps on real silicon even when software models accept them.
+
+2. **Variable shifts require ALU1 `op=0x07B` pre-encoded shift control words:**
+   - Variable shift opcodes (`sll 0x090`, `srl 0x098`, `sra 0x088`) do **not** take a raw integer shift count in `y`.
+   - 100% of variable shifts in stock Sony CMS pre-encode the count with **ALU1 `op=0x07B`** (`imm=0x0B` for `sll`, `0x0F` for `srl`, `0x07` for `sra`, valid with 1-bundle spacing). Feeding a raw shift count directly into `0x090/0x098/0x088` evaluates as shift-by-0 on real silicon.
+
+3. **Missing immediate producer→LSU forwarding (`lsu_delay = 2`):**
+   - Producer ALU or load results are not forwarded immediately to a dependent LSU address, store-data, or `FLUSHC` operand in the next molecule; at least 2 bundles of separation are required (otherwise the LSU consumes the stale pre-update register value).
+
+4. **Load→consumer latency (`load_delay = 2`) persists across branches and returns:**
+   - Loads (`ld*`) require at least 2 bundles before a dependent ALU/compare/`MTLR` consumer—including across taken `br`, `br_cc`, `call`, and `ret` edges. Branch emission must drain pending load hazards (and record the branch's patch offset *after* inserting any delay NOPs).
+
+5. **`MTLR` → `CALL_LINK` / `RET` pipeline synchronization:**
+   - Writing `%link` (`MTLR`) before an indirect branch/return requires `3 NOPs + FENCE`, matching Bank-0 Stage-4 (`0x052658..0x052680`).
+
+6. **Strict alignment on physical memory loads and `commit=True` stability:**
+   - `ld32_phys` (`op=0x40, x=16, k=3`) strictly requires 4-byte alignment on real silicon; all 2-byte-aligned RV32C instruction fetches (`(PC & 2) != 0`) must route through naturally aligned `ld16_phys` straddle loads.
+   - Setting `commit=True` on Stage-2 bundles avoids speculative store-buffer stalls and rollbacks.
+
+7. **Off-core PCI / VGA / VRAM FIFO pacing (`sr8` poll) and `LOCAL+6:0x59 == 0xCC` cache-maintenance hazard:**
+   - `FLUSHB`/`FENCE` drains the on-core store buffer, **not** the off-core PCI write FIFO. Unpaced `op=0x44, d=25` writes to VGA text memory (`0xB8000`) or ATI Mobility Radeon M6 VRAM (`0xF0000000`) overflow the FIFO and drop/corrupt cells (causing blinking text artifacts). Polling `RDCSR sr8 (0x46000803) → TESTI 8 → BR.E` before each off-core PCI store (exact Sony CMS `0x1162b8` pattern) eliminates all artifacts.
+   - Native `#p95` RAM stores (`st32_cms_nm`) during Bank-0's `LOCAL+6:0x59 == 0xCC` cache-tag maintenance phase stall/deadlock; hook installation must occur under `0x8C` (Stage 1) or `0xEC` (Stage 4), never `0xCC`, and modified code lines must be published with `FLUSHC` + `INVAL` (not `FLUSHB` alone).
+
+## Verified Zero-Flash Real-Hardware Milestones (Physical Sony VAIO PCG-C1MSX)
+
+All runs below executed on the stock physical Sony VAIO PCG-C1MSX (`867 MHz TM5800`, `256 MiB RAM`, `ATI Mobility Radeon M6 1002:4c59`, `1280×600` LVDS panel) with **zero flash writes** (`flags = 1`, ALi M7101 safety watchdog auto-returning to netboot):
+
+| Milestone | Payload | Observed Real-Hardware Result |
+|---|---|---|
+| **VLIW Hello + Live `fib(20)`** | `v25` Stage-1/4 hook | `CPUID = "20020207 23:55 ZERO-FLASH fib(20) = 6765!"` + emerald-green LCD |
+| **Stage-1 Live MSR Hook** | `mode=stage1-install` | `RDMSR 0x8086C0DE = TM5M`, `WRMSR 0x8086C0DF` live handoff to Stage-2 at `CMS 0x00400000` |
+| **RV32 Dross (CLI)** | `dross` + `selftest.bundle` | Full Sv32 MMU + userspace `init` + `memory-check exited with Ok(0)` + `init: all checks passed` |
+| **RV32 Linux 6.12.20 (CLI)** | `vmlinux` + BusyBox `1.37.0` | Full boot to `/bin/sh` (`=== RV32 LINUX BOOT PASSED ===`) in **6 seconds** |
+| **RV32 Linux 6.12.20 (GUI)** | `vmlinux-rv32-fb` + `rv32_desktop` | Full-bleed **1280×600×32 XRGB8888** Radeon M6 `simple-framebuffer` (`Tux` + 3-window desktop running `uname -a`, `/proc/cpuinfo`, `free -m`, `ps`, `dmesg`) |
+| **RV32 Dross (GUI)** | `dross` (`simple-framebuffer`) + `oscar-session`/`oscar-windowd`/`oscar-uidemo` | Full-bleed **1280×600×32 XRGB8888** Dross desktop (`oscar-windowd` wallpaper, taskbar, cursor, `Oscar` + `Save File` windows with live TrueType rendering) |

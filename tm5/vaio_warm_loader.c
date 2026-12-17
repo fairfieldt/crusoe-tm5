@@ -194,6 +194,151 @@ static int check_cms_base(uint32_t base) {
             s0 == 0x6E617254U && s1 == 0x74656D73U);
 }
 
+static void io_delay_ms(uint32_t ms) {
+    /* ~1 us per port 0x80 read on ALi M1535+ southbridge (independent of LongRun clock) */
+    for (uint32_t i = 0; i < ms * 1000U; i++) {
+        (void)inb(0x80);
+    }
+}
+
+static uint32_t radeon_pll_read(volatile uint8_t *mmio, uint8_t idx) {
+    mmio[0x08] = (uint8_t)(idx & 0x3FU);
+    uint32_t val = *(volatile uint32_t *)(mmio + 0x0C);
+    io_delay_ms(5);
+    return val;
+}
+
+static void radeon_pll_write(volatile uint8_t *mmio, uint8_t idx, uint32_t val) {
+    mmio[0x08] = (uint8_t)((idx & 0x3FU) | 0x80U);
+    *(volatile uint32_t *)(mmio + 0x0C) = val;
+    io_delay_ms(5);
+}
+
+/* Switch Sony VAIO PCG-C1MSX ATI Mobility Radeon M6 (1002:4c59 @ 00:0c.0) directly
+ * to native full-bleed 1280x600x32 XRGB8888 linear framebuffer at BAR 0 (0xF0000000),
+ * using the exact register & PLL sequence proven in dross/user/radeond/src/main.rs. */
+static void radeon_m6_set_1280x600_xrgb8888(void) {
+    uint8_t rdev = 0xFFU;
+    for (uint8_t d = 0; d < 32; d++) {
+        uint32_t id = pci_read32(0, d, 0, 0x00);
+        if ((id & 0xFFFFU) == 0x1002U) {
+            rdev = d;
+            break;
+        }
+    }
+    if (rdev == 0xFFU) {
+        return;
+    }
+    uint16_t cmd = pci_read16(0, rdev, 0, 0x04);
+    pci_write16(0, rdev, 0, 0x04, (uint16_t)(cmd | 0x0002U));
+    uint32_t fb_pa   = pci_read32(0, rdev, 0, 0x10) & ~0x0FU;
+    uint32_t mmio_pa = pci_read32(0, rdev, 0, 0x18) & ~0x0FU;
+    if (fb_pa == 0 || mmio_pa == 0) {
+        return;
+    }
+    volatile uint8_t  *mmio8  = (volatile uint8_t *)(uintptr_t)mmio_pa;
+    volatile uint32_t *mmio32 = (volatile uint32_t *)(uintptr_t)mmio_pa;
+    #define RREG(off)       (mmio32[(off) >> 2])
+    #define WREG(off, val)  (mmio32[(off) >> 2] = (uint32_t)(val))
+
+    /* Preserve BIOS flat-panel sync polarities (bit 23) */
+    uint32_t hpol = RREG(0x2C4) & (1U << 23);
+    uint32_t vpol = RREG(0x2C8) & (1U << 23);
+    uint32_t h_total_disp    = ((1280U / 8U - 1U) << 16) | (1688U / 8U - 1U);            /* 0x009F00D2 */
+    uint32_t h_sync_strt_wid = (1432U - 8U) | (((1544U - 1432U) / 8U) << 16) | hpol;     /* 0x000E0590 */
+    uint32_t v_total_disp    = ((600U - 1U) << 16) | (640U - 1U);                        /* 0x0257027F */
+    uint32_t v_sync_strt_wid = (604U - 1U) | ((610U - 604U) << 16) | vpol;               /* 0x0006025B */
+    uint32_t pitch_reg       = (1280U / 8U) | ((1280U / 8U) << 16);                      /* 0x00A000A0 */
+
+    uint32_t fp_h_stretch = (RREG(0x28C) & 0xF0000000U) | ((1280U / 8U - 1U) << 16);
+    uint32_t fp_v_stretch = (RREG(0x290) & 0xF1000000U) | ((600U - 1U) << 12);
+
+    const uint32_t GEN_BITS = (1U << 0) | (1U << 1) | (1U << 4) | (0xFU << 8)
+                            | (1U << 24) | (1U << 25) | (1U << 26);
+    const uint32_t BLANK    = (1U << 8) | (1U << 9) | (1U << 10);
+    const uint32_t EXT_BITS = (1U << 3) | (1U << 6) | BLANK;
+
+    uint32_t ctrl = (RREG(0x50) & ~GEN_BITS) | (1U << 24) | (1U << 25) | (6U << 8); /* EXT_DISP_EN | EN | 32bpp */
+    uint32_t off  = ctrl & ~(1U << 25);
+    uint32_t ext  = (RREG(0x54) & (1U << 15)) | (1U << 3) | (1U << 6);              /* CRT_ON | ATI_LINEAR | XCRT */
+
+    /* Stop & blank CRTC while reprogramming */
+    WREG(0x50, off | (1U << 26));
+    WREG(0x54, (RREG(0x54) & ~EXT_BITS) | ext | BLANK);
+    WREG(0x228, 0); /* CRTC_OFFSET_CNTL */
+
+    WREG(0x200, h_total_disp);
+    WREG(0x204, h_sync_strt_wid);
+    WREG(0x208, v_total_disp);
+    WREG(0x20C, v_sync_strt_wid);
+    WREG(0x224, 0);         /* CRTC_OFFSET = 0 */
+    WREG(0x22C, pitch_reg); /* CRTC_PITCH = 1280 px */
+
+    /* Flat-panel unscaled native 1280x600 registers */
+    WREG(0x28C, fp_h_stretch);
+    WREG(0x290, fp_v_stretch);
+    WREG(0x27C, 0); /* CRTC_MORE_CNTL */
+    WREG(0x278, 0); /* FP_HORZ_VERT_ACTIVE */
+    WREG(0x250, h_total_disp);
+    WREG(0x2C4, h_sync_strt_wid);
+    WREG(0x254, v_total_disp);
+    WREG(0x2C8, v_sync_strt_wid);
+
+    WREG(0xD60, RREG(0xD60) & ~(1U << 8)); /* DISP_MERGE_CNTL: clear RGB_OFFSET_EN */
+    WREG(0x50, off);
+
+    /* Ensure PPLL is 8/77/4 (64.969 MHz VAIO 1280x600 panel clock) on PPLL_DIV_3 */
+    uint32_t cur_sel = (RREG(0x08) >> 8) & 3U;
+    uint32_t cur_ref = radeon_pll_read(mmio8, 0x03) & 0x3FFU;
+    uint32_t cur_div = radeon_pll_read(mmio8, (uint8_t)(0x04U + cur_sel));
+    if (cur_ref != 8U || (cur_div & 0x7FFU) != 77U || ((cur_div >> 16) & 7U) != 2U) {
+        uint32_t vclk = radeon_pll_read(mmio8, 0x08);
+        radeon_pll_write(mmio8, 0x08, vclk & ~3U); /* CPUCLK while updating */
+        uint32_t pcntl = radeon_pll_read(mmio8, 0x02);
+        const uint32_t upd = (1U << 0) | (1U << 16) | (1U << 17);
+        radeon_pll_write(mmio8, 0x02, (pcntl & ~(upd | (7U << 11))) | upd | (4U << 11));
+        WREG(0x08, RREG(0x08) | (3U << 8)); /* select PPLL_DIV_3 */
+        uint32_t rdiv = radeon_pll_read(mmio8, 0x03);
+        radeon_pll_write(mmio8, 0x03, (rdiv & ~0x3FFU) | 8U);
+        uint32_t div3 = radeon_pll_read(mmio8, 0x07);
+        radeon_pll_write(mmio8, 0x07, (div3 & ~(0x7FFU | (7U << 16))) | 77U | (2U << 16));
+        rdiv = radeon_pll_read(mmio8, 0x03);
+        radeon_pll_write(mmio8, 0x03, rdiv | (1U << 15)); /* PPLL_ATOMIC_UPDATE */
+        for (int i = 0; i < 40; i++) {
+            if ((radeon_pll_read(mmio8, 0x03) & (1U << 15)) == 0) break;
+        }
+        radeon_pll_write(mmio8, 0x09, 0); /* HTOTAL_CNTL = 0 */
+        pcntl = radeon_pll_read(mmio8, 0x02);
+        radeon_pll_write(mmio8, 0x02, pcntl & ~(upd | (1U << 1))); /* clear RESET, ATOMIC_UPDATE, PPLL_SLEEP */
+        io_delay_ms(50); /* exact radeond 50 ms PLL lock delay before switching VCLK to PPLLCLK */
+        vclk = radeon_pll_read(mmio8, 0x08);
+        radeon_pll_write(mmio8, 0x08, (vclk & ~3U) | 3U); /* PPLLCLK */
+    }
+
+    /* Identity 256-entry 10-bit DAC palette ramp for XRGB8888 */
+    WREG(0x7C, RREG(0x7C) & ~(1U << 5));
+    WREG(0x58, RREG(0x58) | (1U << 8) | 0xFF000000U);
+    for (uint32_t i = 0; i < 256U; i++) {
+        mmio8[0xB0] = (uint8_t)i;
+        uint32_t ten = (i << 2) | (i >> 6);
+        WREG(0xB8, (ten << 20) | (ten << 10) | ten);
+    }
+
+    /* Clear 1280x600x32 VRAM + DRAM shadow (0x05000000) to dark slate before unblanking */
+    volatile uint32_t *fb   = (volatile uint32_t *)(uintptr_t)fb_pa;
+    volatile uint32_t *shad = (volatile uint32_t *)(uintptr_t)0x05000000U;
+    for (uint32_t i = 0; i < 1280U * 600U; i++) {
+        fb[i]   = 0x000D1117U;
+        shad[i] = 0x000D1117U;
+    }
+
+    /* Turn CRTC back on in 1280x600x32 linear mode! */
+    WREG(0x50, ctrl);
+    WREG(0x54, (RREG(0x54) & ~EXT_BITS) | ext);
+    #undef RREG
+    #undef WREG
+}
+
 static void arm_ali_m7101_watchdog(uint8_t val_low) {
     for (uint8_t dev = 0; dev < 32; dev++) {
         for (uint8_t fn = 0; fn < 8; fn++) {
@@ -328,8 +473,13 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
                          stage2_pkg_bin, STAGE2_PKG_LEN);
             /* Arm 60-second ALi M7101 safety watchdog (0x7C = 60s) -> guaranteed return to netboot! */
             arm_ali_m7101_watchdog(0x7CU);
-            /* Clear ATI 80x25 VGA text screen to crisp blue for Stage-2 output */
-            for (uint32_t i = 0; i < 80 * 25; i++) VGA[i] = 0x1720;
+            if (RV32_FB_WIDTH > 0) {
+                /* Native 1280x600x32 Radeon M6 linear framebuffer at 0xF0000000 */
+                radeon_m6_set_1280x600_xrgb8888();
+            } else {
+                /* Clear ATI 80x25 VGA text screen to crisp blue for Stage-2 output */
+                for (uint32_t i = 0; i < 80 * 25; i++) VGA[i] = 0x1720;
+            }
             __asm__ volatile("cli");
             wbinvd();
             /* Fire WRMSR 0x8086C0DF (CALL or TAKEOVER into Stage-2!) */

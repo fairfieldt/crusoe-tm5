@@ -68,13 +68,17 @@ TLB_ENTRIES = 1024
 
 # RV32 physical memory & MMIO map
 RV_RAM_BASE = 0x80000000
-RV_RAM_SIZE = 32 << 20        # 32 MiB (0x02000000)
+RV_RAM_SIZE = 64 << 20        # 64 MiB (0x04000000; x86 guest PA 0x01000000..0x05000000)
 RV_GUEST_BASE = 0x01000000    # x86 guest physical base for RV32 RAM
 RV_RAM_OFF = (RV_RAM_BASE - RV_GUEST_BASE) & MASK32  # 0x7F000000
 UART_BASE = 0x10000000
 PLIC_BASE = 0x0C000000
 PLIC_SIZE = 0x00600000
 UART_IRQ = 10
+# ATI Mobility Radeon M6 linear framebuffer aperture (4 MiB @ 0xF0000000, mirrored in DRAM @ 0x05000000)
+FB_BASE = 0xF0000000
+FB_SIZE = 0x00400000
+FB_SHADOW_BASE = 0x05000000
 
 # Permanent pinned TM5 native registers (r16..r31, never clobbered)
 R_PC = 16
@@ -188,8 +192,58 @@ class RV32Asm(TM5Asm):
     """Extended TM5 VLIW assembler with full integer/shift/guest-mem macros."""
 
     def __init__(self) -> None:
-        super().__init__(commit_default=False, lsu_delay=2, load_delay=2)
+        super().__init__(commit_default=True, lsu_delay=2, load_delay=2)
         self._uid = 0
+
+    def mtlr(self, y: int, *, commit: bool | None = None) -> None:
+        # Real TM5800 silicon requires Bank-0 Stage-4 0x052658..0x052680 spacing
+        # (3 NOPs + FENCE) between MTLR and RET/CALL_LINK.
+        super().mtlr(y, commit=commit)
+        self.nop(commit=commit)
+        self.nop(commit=commit)
+        self.nop(commit=commit)
+        self.fence(commit=commit)
+
+    def _br_raw(self, word: int, *, commit: bool | None = None) -> int:
+        # Real TM5800 silicon load latency (load_delay=2) crosses branches/calls/rets,
+        # and ALU->LSU delay (lsu_delay=2) can cross unconditional br/call/ret.
+        # Never insert between cmp/test and conditional br_cc unless a load is still in flight.
+        while self.load_delay > 0 and any(r is not None for r in self._recent_loads[-self.load_delay:]):
+            self.nop(commit=commit)
+        if ((word >> 29) & 7) != 5 and self.lsu_delay > 0:
+            while any(r is not None for r in self._recent_writes[-self.lsu_delay:]):
+                self.nop(commit=commit)
+        return super()._br_raw(word, commit=commit)
+
+    def vga_mark(self, col: int, ch: str, *, vga_sel: int = 25, attr: int = 0x2F) -> None:
+        """Write a single diagnostic marker char at row 24, `col` (clobbers R_TMP, R_TMP2)."""
+        self.movl(R_TMP, 0x000B8000 + (24 * 80 + col) * 2)
+        self.movl(R_TMP2, (attr << 8) | (ord(ch) & 0xFF))
+        self.st16_vga(R_TMP, R_TMP2, vga_sel=vga_sel, commit=True)
+        self.fence(commit=True)
+
+    def vga_hex32_at(self, row: int, col: int, val_reg: int, *, vga_sel: int = 25, attr: int = 0x0F, step: int = 4) -> None:
+        """Write 8 hex digits of `val_reg` at `(row, col)` (clobbers R_M0..R_M3, R_TMP, R_TMP2)."""
+        self.mov(R_M0, val_reg)
+        self.movl(R_M1, 0x000B8000 + (row * 80 + col) * 2)
+        self.addi(R_M2, 63, 8)
+        loop = self.uid("vhx_l")
+        dig = self.uid("vhx_d")
+        self.label(loop)
+        self.shri(R_M3, R_M0, 28)
+        self.shli(R_M0, R_M0, 4)
+        self.cmpi(R_M3, 10)
+        self.br_cc(CC_B, dig)
+        self.addi(R_M3, R_M3, 7)
+        self.label(dig)
+        self.addi(R_M3, R_M3, ord("0"))
+        self.orl(R_M3, R_M3, attr << 8)
+        self.st16_vga(R_M1, R_M3, vga_sel=vga_sel, commit=True)
+        self.fence(commit=True)
+        self.addi(R_M1, R_M1, step)
+        self.addi(R_M2, R_M2, -1)
+        self.cmpi(R_M2, 0)
+        self.br_cc(CC_NE, loop)
 
     def uid(self, prefix: str = "L") -> str:
         self._uid += 1
@@ -220,26 +274,32 @@ class RV32Asm(TM5Asm):
         self.alu0_lit(_imm(0x1E3, 62, x, 0), lit, commit=commit)
 
     def srai(self, d: int, x: int, sh: int, *, commit: bool | None = None) -> None:
+        # Real TM5800 shifter & shladd live strictly in ALU1 (w0) — 0 hits in ALU0 in Sony CMS!
         assert 0 <= sh <= 31
-        self.alu0(_imm(0x08B, d, x, sh), commit=commit)
+        self.alu1(_imm(0x08B, d, x, sh), commit=commit)
 
     def sll(self, d: int, x: int, y: int, *, commit: bool | None = None) -> None:
-        self.alu0(_rr(0x090, d, x, y), commit=commit)
+        # Real TM5800 silicon variable shifts require pre-encoded shift control via
+        # ALU1 op 0x07B (imm=0x0B for sll, 0x0F for srl, 0x07 for sra; 100% of Sony CMS).
+        tmp = R_TMP2 if R_TMP in (d, x, y) else R_TMP
+        self.alu1(_imm(0x07B, tmp, y, 0x0B), commit=commit)
+        self.alu1(_rr(0x090, d, x, tmp), commit=commit)
 
     def srl(self, d: int, x: int, y: int, *, commit: bool | None = None) -> None:
-        self.alu0(_rr(0x098, d, x, y), commit=commit)
+        tmp = R_TMP2 if R_TMP in (d, x, y) else R_TMP
+        self.alu1(_imm(0x07B, tmp, y, 0x0F), commit=commit)
+        self.alu1(_rr(0x098, d, x, tmp), commit=commit)
 
     def sra(self, d: int, x: int, y: int, *, commit: bool | None = None) -> None:
-        self.alu0(_rr(0x088, d, x, y), commit=commit)
+        tmp = R_TMP2 if R_TMP in (d, x, y) else R_TMP
+        self.alu1(_imm(0x07B, tmp, y, 0x07), commit=commit)
+        self.alu1(_rr(0x088, d, x, tmp), commit=commit)
 
     def shladd(self, d: int, x: int, y: int, shift: int, *, commit: bool | None = None) -> None:
-        # d = (x << shift) + y  (shift in 1, 2, 3)
+        # d = (x << shift) + y  (shift in 1, 2, 3) — ALU1 (w0) only on real TM5800 silicon!
         assert shift in (1, 2, 3)
         op = 0x040 + 8 * shift
-        self.alu0(_rr(op, d, x, y), commit=commit)
-
-    def not_(self, d: int, x: int, *, commit: bool | None = None) -> None:
-        self.alu0(_rr(0x0E0, d, x, 63), commit=commit)
+        self.alu1(_rr(op, d, x, y), commit=commit)
 
     def nop(self, *, commit: bool | None = None) -> None:
         self.alu0(TM5_NOP, commit=commit)
@@ -262,11 +322,16 @@ class RV32Asm(TM5Asm):
     def st32_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
         self.lsu((0x44 << 20) | (24 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
+    def st8_vga(self, addr_reg: int, val_reg: int, *, vga_sel: int = 25, commit: bool | None = None) -> None:
+        self.lsu((0x44 << 20) | ((vga_sel & 63) << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+
+    def st32_vga(self, addr_reg: int, val_reg: int, *, vga_sel: int = 25, commit: bool | None = None) -> None:
+        self.lsu((0x44 << 20) | ((vga_sel & 63) << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
     # --- Call direct label (writes return PC to link) ---
 
     def call(self, label: str, *, commit: bool | None = None) -> None:
-        off = len(self.code)
-        self._br_raw(0x82000000, commit=commit)
+        off = self._br_raw(0x82000000, commit=commit)
         self._patches.append((off, 0x82000000, label))
 
     # --- High-level state & register-file macros ---
@@ -278,7 +343,7 @@ class RV32Asm(TM5Asm):
             self.addl(tmp, R_STATE, off)
         self.ld32_cms(d, tmp)
 
-    def st_state(self, off: int, val_reg: int, tmp: int = R_TMP, *, commit: bool = False) -> None:
+    def st_state(self, off: int, val_reg: int, tmp: int = R_TMP, *, commit: bool | None = None) -> None:
         if tmp == val_reg:
             tmp = R_TMP2
         assert tmp != val_reg
@@ -531,7 +596,15 @@ def _emit_sv32_walk(a: RV32Asm) -> None:
     a.ret()
 
 
-def _emit_mmio(a: RV32Asm, *, vga_sel: int = 25) -> None:
+def _emit_mmio(
+    a: RV32Asm,
+    *,
+    vga_sel: int = 25,
+    emit_com1: bool = True,
+    vga_wait_sr8: bool = True,
+    vga_text_mirror: bool = True,
+    debug_vga: bool = False,
+) -> None:
     """Leaf subroutines `mmio_read` and `mmio_write`:
     Inputs:
       R_A0 = rv_pa
@@ -543,7 +616,29 @@ def _emit_mmio(a: RV32Asm, *, vga_sel: int = 25) -> None:
     """
     # --- mmio_read ---
     a.label("mmio_read")
+    # Check Radeon M6 linear framebuffer [0xF0000000, 0xF0400000) -> fast DRAM shadow read!
+    a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
+    a.cmpl(R_M2, FB_SIZE)
+    a.br_cc(CC_AE, "mmio_r_uart")
+    a.addl(R_TMP, R_M2, FB_SHADOW_BASE)
+    a.mov(R_M0, 63)
+    a.cmpi(R_A1, 4)
+    a.br_cc(CC_NE, "fb_r_12")
+    a.ld32_phys(R_M1, R_TMP)
+    a.ret()
+    a.label("fb_r_12")
+    a.cmpi(R_A1, 2)
+    a.br_cc(CC_NE, "fb_r_1")
+    a.ld16_phys(R_M1, R_TMP)
+    a.andl(R_M1, R_M1, 0xFFFF)
+    a.ret()
+    a.label("fb_r_1")
+    a.ld8_phys(R_M1, R_TMP)
+    a.andl(R_M1, R_M1, 0xFF)
+    a.ret()
+
     # Check UART [0x10000000, 0x10001000)
+    a.label("mmio_r_uart")
     a.addl(R_M2, R_A0, (-UART_BASE) & MASK32)
     a.cmpl(R_M2, 0x1000)
     a.br_cc(CC_AE, "mmio_r_plic")
@@ -680,6 +775,34 @@ def _emit_mmio(a: RV32Asm, *, vga_sel: int = 25) -> None:
 
     # --- mmio_write ---
     a.label("mmio_write")
+    # Fast path: Radeon M6 linear framebuffer [0xF0000000, 0xF0400000) -> DRAM shadow + PCI VRAM!
+    a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
+    a.cmpl(R_M2, FB_SIZE)
+    a.br_cc(CC_AE, "mmio_w_uart")
+    a.addl(R_TMP, R_M2, FB_SHADOW_BASE)
+    a.mov(R_M0, 63)
+    if vga_wait_sr8:
+        a.label("fb_w_sr8")
+        a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+        a.testi(R_TMP2, 8, commit=True)
+        a.br_cc(CC_E, "fb_w_sr8", commit=True)
+    a.cmpi(R_A1, 4)
+    a.br_cc(CC_NE, "fb_w_12")
+    a.st32_guest(R_TMP, R_A2, commit=True)
+    a.st32_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+    a.ret()
+    a.label("fb_w_12")
+    a.cmpi(R_A1, 2)
+    a.br_cc(CC_NE, "fb_w_1")
+    a.st16_guest(R_TMP, R_A2, commit=True)
+    a.st16_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+    a.ret()
+    a.label("fb_w_1")
+    a.st8_guest(R_TMP, R_A2, commit=True)
+    a.st8_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+    a.ret()
+
+    a.label("mmio_w_uart")
     a.addl(R_M2, R_A0, (-UART_BASE) & MASK32)
     a.cmpl(R_M2, 0x1000)
     a.br_cc(CC_AE, "mmio_w_plic")
@@ -740,20 +863,28 @@ def _emit_mmio(a: RV32Asm, *, vga_sel: int = 25) -> None:
     a.label("uw_ret")
     a.ret()
 
-    # --- console_putc(R_M3 = byte): COM1 0x3f8 + 80x25 VGA text 0xB8000 mirror ---
+    # --- console_putc(R_M3 = byte): VGA 0xB8000 mirror (+ optional COM1 0x3f8) ---
     # Preserves R_M0 and R_T0..R_T8; clobbers R_M3, R_M4, R_M5, R_TMP, R_TMP2.
-    # Paces off-core PCI/VGA/IO stores via sr8 (%pci_status) bit 3 so real TM5800
-    # silicon never stalls its off-core write FIFO (QEMU sets sr8=0x400a, bit 3=1).
     a.label("console_putc")
     a.andl(R_M3, R_M3, 0xFF)
-    a.label("cp_w_io")
-    a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)  # RDCSR R_TMP2, sr8
-    a.testi(R_TMP2, 8, commit=True)
-    a.br_cc(CC_E, "cp_w_io", commit=True)
-    a.movl(R_TMP, 0x03F8)
-    a.out8(R_TMP, R_M3, commit=True)
+    if debug_vga:
+        a.vga_mark(7, "P", vga_sel=vga_sel)
+    if emit_com1:
+        a.label("cp_w_io")
+        if vga_wait_sr8:
+            a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)  # RDCSR R_TMP2, sr8
+            a.testi(R_TMP2, 8, commit=True)
+            a.br_cc(CC_E, "cp_w_io", commit=True)
+        a.movl(R_TMP, 0x03F8)
+        a.out8(R_TMP, R_M3, commit=True)
+    if not vga_text_mirror:
+        a.ret()
     a.cmpi(R_M3, 0x0D)
     a.br_cc(CC_E, "cp_ret")
+    a.cmpi(R_M3, 0x09)
+    a.br_cc(CC_NE, "cp_not_tab")
+    a.addi(R_M3, 63, 0x20)
+    a.label("cp_not_tab")
     a.ld_state(R_M4, OFF_VGA_POS)
     a.cmpi(R_M3, 0x0A)
     a.br_cc(CC_E, "cp_nl")
@@ -761,13 +892,15 @@ def _emit_mmio(a: RV32Asm, *, vga_sel: int = 25) -> None:
     a.movl(R_TMP2, 0x000B8000)
     a.shladd(R_TMP, R_M4, R_TMP2, 1)
     a.orl(R_M5, R_M3, 0x1E00)
-    a.label("cp_w_vga")
-    a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
-    a.testi(R_TMP2, 8, commit=True)
-    a.br_cc(CC_E, "cp_w_vga", commit=True)
+    if vga_wait_sr8:
+        a.label("cp_w_vga")
+        a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+        a.testi(R_TMP2, 8, commit=True)
+        a.br_cc(CC_E, "cp_w_vga", commit=True)
     a.st16_vga(R_TMP, R_M5, vga_sel=vga_sel, commit=True)
+    a.fence(commit=True)
     a.addi(R_M4, R_M4, 1)
-    a.cmpl(R_M4, 2000)
+    a.cmpl(R_M4, 24 * 80 if debug_vga else 2000)
     a.br_cc(CC_B, "cp_save")
     a.mov(R_M4, 63)
     a.label("cp_save")
@@ -776,13 +909,13 @@ def _emit_mmio(a: RV32Asm, *, vga_sel: int = 25) -> None:
     a.ret()
 
     a.label("cp_nl")
-    # Advance to start of next 80-col row (wrapping at 2000) and clear that row
+    # Advance to start of next 80-col row (wrapping at 1920/2000) and clear that row
     a.mov(R_M5, 63)
     a.label("cp_nl_row")
     a.addi(R_M5, R_M5, 80)
     a.cmp(R_M5, R_M4)
     a.br_cc(CC_BE, "cp_nl_row")
-    a.cmpl(R_M5, 2000)
+    a.cmpl(R_M5, 24 * 80 if debug_vga else 2000)
     a.br_cc(CC_B, "cp_nl_clr")
     a.mov(R_M5, 63)
     a.label("cp_nl_clr")
@@ -792,11 +925,13 @@ def _emit_mmio(a: RV32Asm, *, vga_sel: int = 25) -> None:
     a.movl(R_M4, 0x1720)
     a.addi(R_M3, 63, 80)
     a.label("cp_clr_loop")
-    a.label("cp_w_clr")
-    a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
-    a.testi(R_TMP2, 8, commit=True)
-    a.br_cc(CC_E, "cp_w_clr", commit=True)
+    if vga_wait_sr8:
+        a.label("cp_w_clr")
+        a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+        a.testi(R_TMP2, 8, commit=True)
+        a.br_cc(CC_E, "cp_w_clr", commit=True)
     a.st16_vga(R_TMP, R_M4, vga_sel=vga_sel, commit=True)
+    a.fence(commit=True)
     a.addi(R_TMP, R_TMP, 2)
     a.addi(R_M3, R_M3, -1)
     a.cmpi(R_M3, 0)
@@ -944,10 +1079,12 @@ def _emit_mem_accessors(a: RV32Asm) -> None:
     a.cmpi(R_A1, 2)
     a.br_cc(CC_NE, "ml_ram_1")
     a.ld16_phys(R_M1, R_M1)
+    a.andl(R_M1, R_M1, 0xFFFF)
     a.mov(R_M0, 63)
     a.ret()
     a.label("ml_ram_1")
     a.ld8_phys(R_M1, R_M1)
+    a.andl(R_M1, R_M1, 0xFF)
     a.mov(R_M0, 63)
     a.ret()
 
@@ -1069,10 +1206,32 @@ def _emit_mem_accessors(a: RV32Asm) -> None:
     a.ret()
 
 
-def _emit_traps_irqs_sbi(a: RV32Asm) -> None:
+def _emit_traps_irqs_sbi(
+    a: RV32Asm,
+    *,
+    vga_sel: int = 25,
+    emit_com1: bool = True,
+    debug_vga: bool = False,
+) -> None:
     """Trap entry, interrupt poll, and OpenSBI shim."""
     # --- take_trap_entry: R_T0 = cause, R_T1 = tval ---
     a.label("take_trap_entry")
+    if debug_vga:
+        a.vga_mark(8, "T", vga_sel=vga_sel, attr=0x4F)
+        # If stvec == 0 (unhandled early trap), dump PC / CAUSE / TVAL / INSN on row 23 and halt!
+        a.ld_state(R_TMP, OFF_STVEC)
+        skip_dump = a.uid("tt_has_stvec")
+        a.cmpi(R_TMP, 0)
+        a.br_cc(CC_NE, skip_dump)
+        a.vga_hex32_at(8, 10, R_PC, vga_sel=vga_sel)
+        a.vga_hex32_at(10, 10, R_T0, vga_sel=vga_sel)
+        a.vga_hex32_at(12, 10, R_T1, vga_sel=vga_sel)
+        a.vga_hex32_at(14, 10, R_INSN, vga_sel=vga_sel)
+        a.vga_hex32_at(16, 10, R_TIME_LO, vga_sel=vga_sel)
+        halt_t = a.uid("tt_halt")
+        a.label(halt_t)
+        a.br(halt_t, commit=True)
+        a.label(skip_dump)
     # Reset native SP cleanly (in case we branched here from inside mem_load/mem_store)
     a.movl(R_SP, STAGE2_STACK_TOP)
     a.andl(R_T2, R_SSTATUS, SSTATUS_SIE)
@@ -1165,6 +1324,8 @@ def _emit_traps_irqs_sbi(a: RV32Asm) -> None:
 
     # --- OpenSBI handler (entered from S-mode ECALL) ---
     a.label("handle_sbi")
+    if debug_vga:
+        a.vga_mark(6, "S", vga_sel=vga_sel)
     a.ld_xreg_imm(R_T0, 17)            # a7 = eid
     a.ld_xreg_imm(R_T1, 16)            # a6 = fid
     a.ld_xreg_imm(R_T2, 10)            # a0
@@ -1241,9 +1402,12 @@ def _emit_traps_irqs_sbi(a: RV32Asm) -> None:
     a.cmpl(R_T0, 0x53525354)
     a.br_cc(CC_NE, "sbi_not_srst")
     a.label("sbi_shutdown")
-    # Write 0 to isa-debug-exit port 0xF4 (exits QEMU with rc=1), then spin on real HW
-    a.movl(R_TMP, 0x00F4)
-    a.out8(R_TMP, 63, commit=True)
+    if debug_vga:
+        a.vga_mark(9, "H", vga_sel=vga_sel, attr=0x2E)
+    if emit_com1:
+        # Write 0 to isa-debug-exit port 0xF4 (exits QEMU with rc=1), then spin on real HW
+        a.movl(R_TMP, 0x00F4)
+        a.out8(R_TMP, 63, commit=True)
     a.label("sbi_halt_spin")
     a.br("sbi_halt_spin", commit=True)
 
@@ -2545,7 +2709,7 @@ def _emit_compressed(a: RV32Asm) -> None:
     a.br("exec_fstore")
 
 
-def _emit_main_loop(a: RV32Asm) -> None:
+def _emit_main_loop(a: RV32Asm, *, vga_sel: int = 25, debug_vga: bool = False) -> None:
     """Entry initialization, instruction fetch, 32-bit decode/execute, and retire loop."""
     # =========================================================================
     # Stage-2 Entry Point (offset 0):
@@ -2555,6 +2719,8 @@ def _emit_main_loop(a: RV32Asm) -> None:
     a.label("stage2_entry")
     a.mov(R_PC, 40)                    # RV32 PC = arg0
     a.mov(R_T8, 41)                    # save FDT pa in R_T8 temporarily
+    if debug_vga:
+        a.vga_mark(0, "0", vga_sel=vga_sel)
     a.movl(R_SP, STAGE2_STACK_TOP)
     a.movl(R_STATE, STAGE2_STATE_BASE)
     a.movl(R_ITLB, STAGE2_ITLB_BASE)
@@ -2571,9 +2737,13 @@ def _emit_main_loop(a: RV32Asm) -> None:
     a.addi(R_T0, R_T0, 4)
     a.cmp(R_T0, R_T1)
     a.br_cc(CC_B, "init_zero_state")
+    if debug_vga:
+        a.vga_mark(1, "1", vga_sel=vga_sel)
 
     # Flush all 3 TLBs
     a.call("tlb_flush")
+    if debug_vga:
+        a.vga_mark(2, "2", vga_sel=vga_sel)
 
     # Initialize architectural state: priv=S(1), satp=0, sstatus=FS, a0=0, a1=dtb_pa
     a.addi(R_PRIV, 63, 1)
@@ -2607,10 +2777,12 @@ def _emit_main_loop(a: RV32Asm) -> None:
     a.br("take_trap_entry")
 
     a.label("fetch_aligned")
-    # Fast fetch: check if (PC & 0xFFF) == 0xFFE (possible page-straddling 32-bit insn)
+    # Real TM5800 silicon requires 4-byte alignment for ld32_phys (k=3)!
+    # Route all 2-byte-aligned PCs ((PC & 2) != 0, including 0xFFE page straddles)
+    # through fetch_straddle which uses naturally-aligned ld16_phys loads.
+    a.testi(R_PC, 2)
+    a.br_cc(CC_NE, "fetch_straddle")
     a.andl(R_T0, R_PC, 0xFFF)
-    a.cmpl(R_T0, 0xFFE)
-    a.br_cc(CC_E, "fetch_straddle")
 
     # Non-straddling fetch (99.95% of instructions): translate PC once, load 32 bits!
     a.cmpi(R_SATP, 0)
@@ -2688,6 +2860,7 @@ def _emit_main_loop(a: RV32Asm) -> None:
     a.br_cc(CC_AE, "f16_access")
     a.sub(R_M1, R_A0, R_RAM_OFF)
     a.ld16_phys(R_M1, R_M1)
+    a.andl(R_M1, R_M1, 0xFFFF)
     a.ret()
     a.label("f16_sv32")
     a.mflr(R_LR_SAVE)
@@ -2704,6 +2877,7 @@ def _emit_main_loop(a: RV32Asm) -> None:
     a.cmpi(R_M0, 0)
     a.br_cc(CC_NE, "f16_err")
     a.ld16_phys(R_M1, R_M1)
+    a.andl(R_M1, R_M1, 0xFFFF)
     a.ret()
     a.label("f16_err")
     a.cmpi(R_M0, 2)
@@ -2718,6 +2892,12 @@ def _emit_main_loop(a: RV32Asm) -> None:
 
     # Have 32-bit word in R_INSN; check if compressed (low 2 bits != 3)
     a.label("fetch_have_word")
+    if debug_vga:
+        skip3 = a.uid("dbg3")
+        a.cmpi(R_TIME_LO, 0)
+        a.br_cc(CC_NE, skip3)
+        a.vga_mark(3, "3", vga_sel=vga_sel)
+        a.label(skip3)
     a.andi(R_TMP, R_INSN, 3)
     a.cmpi(R_TMP, 3)
     a.br_cc(CC_E, "fetch_is_32")
@@ -3333,6 +3513,17 @@ def _emit_main_loop(a: RV32Asm) -> None:
 
     a.label("retire_taken")
     a.addi(R_TIME_LO, R_TIME_LO, 1)
+    if debug_vga:
+        skip4 = a.uid("dbg4")
+        a.cmpi(R_TIME_LO, 1)
+        a.br_cc(CC_NE, skip4)
+        a.vga_mark(4, "4", vga_sel=vga_sel)
+        a.label(skip4)
+        skip5 = a.uid("dbg5")
+        a.cmpi(R_TIME_LO, 16)
+        a.br_cc(CC_NE, skip5)
+        a.vga_mark(5, "R", vga_sel=vga_sel)
+        a.label(skip5)
     a.cmpi(R_TIME_LO, 0)
     a.br_cc(CC_NE, "main_loop")
     a.addi(R_TIME_HI, R_TIME_HI, 1)
@@ -3350,19 +3541,30 @@ def build_rv32_stage2(
     dest_addr: int = STAGE2_CODE_BASE,
     *,
     vga_sel: int = 25,
+    emit_com1: bool = True,
+    vga_wait_sr8: bool = True,
+    vga_text_mirror: bool = True,
+    debug_vga: bool = False,
 ) -> tuple[bytes, dict[str, int]]:
     """Assemble the complete native TM5 VLIW Stage-2 RV32GC + Sv32 CMS frontend.
 
     vga_sel=25 emits real TM5800 CMS 4.3.0#7 #86a MMIO stores (e.g. 0x000AAB38).
     """
     a = RV32Asm()
-    _emit_main_loop(a)
+    _emit_main_loop(a, vga_sel=vga_sel, debug_vga=debug_vga)
     _emit_compressed(a)
     _emit_tlb_flush(a)
     _emit_sv32_walk(a)
-    _emit_mmio(a, vga_sel=vga_sel)
+    _emit_mmio(
+        a,
+        vga_sel=vga_sel,
+        emit_com1=emit_com1,
+        vga_wait_sr8=vga_wait_sr8,
+        vga_text_mirror=vga_text_mirror,
+        debug_vga=debug_vga,
+    )
     _emit_mem_accessors(a)
-    _emit_traps_irqs_sbi(a)
+    _emit_traps_irqs_sbi(a, vga_sel=vga_sel, emit_com1=emit_com1, debug_vga=debug_vga)
     _emit_muldiv(a)
     _emit_fp(a)
     _emit_csr(a)

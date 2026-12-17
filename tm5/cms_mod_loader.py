@@ -202,12 +202,22 @@ class TM5Asm:
 
     def alu1(self, slot1_word: int, *, commit: bool | None = None) -> None:
         w = slot1_word & MASK32
-        if self.load_delay > 0 and (w & 0xFFFFFF03) == 0x46803A03:  # mtlr y
-            self._wait_loads([(w >> 2) & 63], commit=commit)
+        top3 = (w >> 29) & 7
+        op = (w >> 20) & 0x1FF
+        if self.load_delay > 0:
+            if (w & 0xFFFFFF03) == 0x46803A03:  # mtlr y
+                self._wait_loads([(w >> 2) & 63], commit=commit)
+            elif top3 == 0 and op != 0x14B:     # ALU1 integer / shift / shladd atom
+                used = [(w >> 8) & 63]
+                if (op & 3) == 0:
+                    used.append((w >> 2) & 63)
+                self._wait_loads(used, commit=commit)
         self.code.extend(
             struct.pack("<II", w, self._cbit(commit) | 0x40000000 | TM5_NOP)
         )
         if (w & 0xFFF00000) in (0x46000000, 0x4E000000):
+            self._record_write((w >> 14) & 63)
+        elif top3 == 0 and op != 0x14B:
             self._record_write((w >> 14) & 63)
         else:
             self._record_write(None)
@@ -233,14 +243,16 @@ class TM5Asm:
         self.alu0(_imm(0x123, d, x, imm8), commit=commit)
 
     def shri(self, d: int, x: int, sh: int, *, commit: bool | None = None) -> None:
+        # Real TM5800 barrel shifter lives in ALU1 (w0) only — 0 hits in ALU0 in Sony CMS!
         if not 0 <= sh <= 31:
             raise ModLoaderError(f"shift out of range: {sh}")
-        self.alu0(_imm(0x09B, d, x, sh), commit=commit)
+        self.alu1(_imm(0x09B, d, x, sh), commit=commit)
 
     def shli(self, d: int, x: int, sh: int, *, commit: bool | None = None) -> None:
+        # Real TM5800 barrel shifter lives in ALU1 (w0) only — 0 hits in ALU0 in Sony CMS!
         if not 0 <= sh <= 31:
             raise ModLoaderError(f"shift out of range: {sh}")
-        self.alu0(_imm(0x093, d, x, sh), commit=commit)
+        self.alu1(_imm(0x093, d, x, sh), commit=commit)
 
     def cmp(self, x: int, y: int, *, commit: bool | None = None) -> None:
         self.alu0(_rr(0x170, 62, x, y), commit=commit)
@@ -364,9 +376,11 @@ class TM5Asm:
 
     # --- BRU / Branch (form=3) ---
 
-    def _br_raw(self, word: int, *, commit: bool | None = None) -> None:
+    def _br_raw(self, word: int, *, commit: bool | None = None) -> int:
+        off = len(self.code)
         self.code.extend(struct.pack("<II", word & MASK32, self._cbit(commit) | 0x60000000 | TM5_NOP))
         self._record_write(None)
+        return off
 
     def br_abs(self, target: int, *, commit: bool | None = None) -> None:
         if target & 7:
@@ -379,14 +393,12 @@ class TM5Asm:
         self._br_raw((5 << 29) | ((cc & 15) << 25) | ((target >> 3) & 0x7FFFFF), commit=commit)
 
     def br(self, label: str, *, commit: bool | None = None) -> None:
-        off = len(self.code)
-        self._br_raw(0x80000000, commit=commit)
+        off = self._br_raw(0x80000000, commit=commit)
         self._patches.append((off, 0x80000000, label))
 
     def br_cc(self, cc: int, label: str, *, commit: bool | None = None) -> None:
-        off = len(self.code)
         prefix = (5 << 29) | ((cc & 15) << 25)
-        self._br_raw(prefix, commit=commit)
+        off = self._br_raw(prefix, commit=commit)
         self._patches.append((off, prefix, label))
 
     def call_link(self, *, commit: bool | None = None) -> None:

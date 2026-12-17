@@ -96,6 +96,7 @@ def build_fdt(
     bootargs: str | None = None,
     seed: bytes = b"TM5-RV32-CMS-ENTROPY-SEED-32BYTE",
     model: str = "riscv-virtio,qemu",
+    fb: tuple[int, int, int, int, str] | None = None,
 ) -> bytes:
     """Build a valid FDT v17 blob matching Dross `platform/riscv32` and RV32 Linux expectations."""
     f = _FdtBuilder()
@@ -166,6 +167,19 @@ def build_fdt(
     f.prop_u32("#address-cells", 0)
     f.prop_u32("#interrupt-cells", 1)
     f.end()
+
+    if fb is not None:
+        fb_base, fb_w, fb_h, fb_stride, fb_fmt = fb
+        fb_size = (fb_stride * fb_h + 0xFFF) & ~0xFFF
+        f.begin(f"framebuffer@{fb_base:x}")
+        f.prop_str("compatible", "simple-framebuffer")
+        f.prop_u32("reg", 0, fb_base, 0, fb_size)
+        f.prop_u32("width", fb_w)
+        f.prop_u32("height", fb_h)
+        f.prop_u32("stride", fb_stride)
+        f.prop_str("format", fb_fmt)
+        f.prop_str("status", "okay")
+        f.end()
 
     f.end()  # soc
     f.end()  # root

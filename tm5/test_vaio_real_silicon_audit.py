@@ -32,6 +32,9 @@ EVIDENCE_DIR = Path(
 EXPECTED_BANK0_SHA256 = "e4c31dba69a994446e15495e503b8632f9101c77fa0d4fd23aed2adb317db74a"
 
 
+ALU1_ONLY_OPS = frozenset((0x048, 0x050, 0x058, 0x088, 0x08B, 0x090, 0x093, 0x098, 0x09B))
+
+
 def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (25,)) -> dict[str, int]:
     """Audit every 8-byte TM5800 molecule emitted by TM5Asm against real CMS 4.3.0#7 encodings."""
     assert len(blob) % 8 == 0, f"{name}: length {len(blob)} not 8-byte aligned"
@@ -41,6 +44,12 @@ def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (
         w0, w1 = struct.unpack_from("<II", blob, off)
         t = (w1 >> 29) & 7
         stats["molecules"] += 1
+        if t in (0, 2, 4, 6):  # ALU0 in w1 (real TM5800 has NO barrel shifter or shladd in ALU0)
+            op0 = (w1 >> 20) & 0x1FF
+            assert op0 not in ALU1_ONLY_OPS, (
+                f"{name}+0x{off:x}: ALU1-only op 0x{op0:03x} emitted in ALU0 slot (w1=0x{w1:08x}); "
+                "real TM5800 barrel shifter and shladd exist strictly in ALU1 (w0)"
+            )
         if t in (1, 5):  # alu0 + lsu (TM5Asm.lsu, commit=False -> t=1, commit=True -> t=5)
             atom = w1 & 0x1FFFFFFF
             op = (atom >> 20) & 0x1FF
@@ -127,7 +136,11 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         st2 = audit_tm5_blob("STAGE2", stage2_code, allow_vga_sel=(25,))
         self.assertGreater(st2["ld_phys"], 0)
         self.assertGreater(st2["st_phys"], 0)
-        self.assertEqual(st2["st_vga"], 2, "Stage-2 console_putc must use d=25 (#86a) at both VGA write sites")
+        self.assertEqual(
+            st2["st_vga"],
+            5,
+            "Stage-2 must use d=25 (#86a) at both VGA text sites and all three FB VRAM (8/16/32-bit) write sites",
+        )
 
     def test_loader_c_pass2_and_reset_invariants(self) -> None:
         src = (Path(__file__).resolve().parent / "vaio_warm_loader.c").read_text(encoding="utf-8")

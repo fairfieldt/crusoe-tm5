@@ -460,6 +460,7 @@ def build_multiboot_elf(
     kernel_path: Path | None = None,
     initrd_path: Path | None = None,
     hop_limit: int = 4,
+    enable_fb: bool = False,
 ) -> dict[str, object]:
     mode_id = {"probe": 0, "vliw-hello": 1, "rv32": 2, "stage1-install": 5, "rv32-wrmsr": 6}[mode]
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=hop_limit)
@@ -498,21 +499,31 @@ def build_multiboot_elf(
             raise ValueError("RV32 kernel + initrd + FDT exceed 32 MiB RV32 RAM window")
 
         bootargs = (
-            "earlycon=sbi console=ttyS0,115200n8 rdinit=/init keep_bootcon"
+            ("console=tty0 earlycon=sbi console=ttyS0,115200n8 rdinit=/init"
+             if enable_fb
+             else "earlycon=sbi console=ttyS0,115200n8 rdinit=/init keep_bootcon")
             if is_linux
             else None
         )
+        fb_spec = (0xF0000000, 1280, 600, 1280 * 4, "x8r8g8b8") if enable_fb else None
         fdt_blob = build_fdt(
             ram_base=RAM_BASE,
             ram_size=RV_RAM_SIZE,
             initrd=(initrd_pa, initrd_pa + len(initrd_blob)),
             bootargs=bootargs,
+            fb=fb_spec,
         )
         k_guest_pa = (k_load_pa - RV_RAM_OFF) & MASK32
         initrd_guest_pa = (initrd_pa - RV_RAM_OFF) & MASK32
         fdt_guest_pa = (fdt_pa - RV_RAM_OFF) & MASK32
 
-        stage2_bin, _ = build_rv32_stage2(STAGE2_CODE_BASE)
+        stage2_bin, _ = build_rv32_stage2(
+            STAGE2_CODE_BASE,
+            emit_com1=False,
+            vga_wait_sr8=True,
+            vga_text_mirror=not enable_fb,
+            debug_vga=False,
+        )
         stage2_pkg = build_stage2_descriptor(
             stage2_bin,
             dest_cms_addr=STAGE2_CODE_BASE,
@@ -543,6 +554,8 @@ def build_multiboot_elf(
         f"#define RV32_INITRD_GUEST_PA 0x{initrd_guest_pa:08X}U",
         f"#define RV32_FDT_LEN {len(fdt_blob)}U",
         f"#define RV32_FDT_GUEST_PA 0x{fdt_guest_pa:08X}U",
+        f"#define RV32_FB_WIDTH {1280 if enable_fb else 0}U",
+        f"#define RV32_FB_HEIGHT {600 if enable_fb else 0}U",
         "",
         _c_array("vliw_hello_p1_bin", vliw_hello_p1),
         _c_array("vliw_hello_hi_bin", vliw_hello_hi),
@@ -612,6 +625,7 @@ def main() -> int:
     parser.add_argument("--kernel", type=Path, default=None)
     parser.add_argument("--initrd", type=Path, default=None)
     parser.add_argument("--hop-limit", type=int, default=4)
+    parser.add_argument("--fb", action="store_true", help="Enable 1280x600x32 Radeon M6 simple-framebuffer")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     info = build_multiboot_elf(
@@ -621,6 +635,7 @@ def main() -> int:
         kernel_path=args.kernel,
         initrd_path=args.initrd,
         hop_limit=args.hop_limit,
+        enable_fb=args.fb,
     )
     print(f"[vaio_warm_boot] built {info}")
     return 0
