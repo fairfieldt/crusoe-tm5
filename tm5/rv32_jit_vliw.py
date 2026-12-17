@@ -4,7 +4,7 @@
 Self-contained native TM5800 VLIW basic-block JIT compiler and translation-cache
 runtime designed to wire cleanly into `rv32_stage2_cms.py` via `enable_jit=True`.
 
-All 7 empirically verified real-silicon Sony VAIO PCG-C1MSX (TM5800, CMS 4.3.0#7)
+All 9 empirically verified real-silicon Sony VAIO PCG-C1MSX (TM5800, CMS 4.3.0#7)
 microarchitecture rules are enforced by construction for BOTH the JIT compiler
 itself AND every dynamically emitted VLIW molecule:
   1. Heterogeneous ALUs: all shifts (0x088/0x08B/0x090/0x093/0x098/0x09B),
@@ -24,7 +24,13 @@ itself AND every dynamically emitted VLIW molecule:
      all emitted bundles.
   7. Code publication: every written/patched 64-byte line in [0x00480000,
      0x00800000) is published with FENCE -> FLUSHC(line) -> FLUSHC(line+32) ->
-     MTLR(line); 3 NOPs; FENCE; INVAL -> FENCE before branching into it.
+     FENCE -> MTLR(line); 3 NOPs; FENCE; INVAL -> FENCE before branching into it.
+  8. CALL -> MFLR hazard: never execute MFLR at molecule 0 of a direct CALL
+     target (0/779 call targets in stock CMS 4.3.0#7 do so; min distance is 1).
+     Non-leaf prologues use `RV32Asm.push_lr()` (`addi R_SP,-4; mflr; st32_cms`).
+  9. Native #p95 store-to-load turnaround: >= 2 intervening molecules (or FENCE)
+     between `st32_cms` and `ld32_cms` (0/2068 stores in stock CMS violate this;
+     enforced automatically by `TM5Asm(st_cms_delay=2)`).
 
 CMS RAM Layout (inside lower 8 MiB exposed window [0x00400000, 0x00800000)):
   0x00400000..0x0042FFFF  Stage-2 interpreter + JIT compiler (~55 KiB)
@@ -280,7 +286,14 @@ class _JitTargetTable:
 # 1. Low-Level Runtime & Code Publication Subroutines
 # =============================================================================
 
-def _emit_jit_runtime(a: RV32Asm, syms: _JitTargetTable, *, i8042_fifo: bool = False) -> None:
+def _emit_jit_runtime(
+    a: RV32Asm,
+    syms: _JitTargetTable,
+    *,
+    i8042_fifo: bool = False,
+    debug_vga: bool = False,
+    vga_sel: int = 25,
+) -> None:
     """Emit `jit_init`, `jit_flush`, `jit_sync_to_mem`, `jit_sync_from_mem`,
     `jit_publish_range`, `jit_main_entry`, `jit_enter_interp`, `jit_dispatch`,
     and `jit_chain_dispatch`."""
@@ -344,8 +357,9 @@ def _emit_jit_runtime(a: RV32Asm, syms: _JitTargetTable, *, i8042_fifo: bool = F
 
     # --- jit_init (non-leaf): initialize JIT runtime state & load initial x1..x15 ---
     a.label("jit_init")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
+    if debug_vga:
+        a.vga_mark(10, "A", vga_sel=vga_sel, attr=0x4F)
     a.movl(R_M0, JIT_CODE_BASE)
     a.st_state(OFF_JIT_CURSOR, R_M0)
     a.st_state(OFF_JIT_SYNC_STATE, 63)
@@ -356,6 +370,8 @@ def _emit_jit_runtime(a: RV32Asm, syms: _JitTargetTable, *, i8042_fifo: bool = F
     a.st_state(OFF_JIT_CHAIN_PATCHES, 63)
     # Zero TB table once at boot (hardware CMS RAM may hold non-zero data across warm reset)
     a.call("jit_zero_tb_table")
+    if debug_vga:
+        a.vga_mark(12, "B", vga_sel=vga_sel, attr=0x2F)
     # Load initial x1..x15 (including a1 = FDT pa!) into pinned r1..r15
     a.call("jit_sync_from_mem")
     a.pop(J_LR)
@@ -366,8 +382,7 @@ def _emit_jit_runtime(a: RV32Asm, syms: _JitTargetTable, *, i8042_fifo: bool = F
     # Real-silicon Rule 7: FENCE -> (FLUSHC + FLUSHC+32 + MTLR; 3 NOPs; FENCE; INVAL) -> FENCE.
     # Preserves r1..r15, r16..r31, J_CUR..J_BLK_START; clobbers J_E0, J_E1, J_E2, J_LR, R_TMP, R_TMP2.
     a.label("jit_publish_range")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
     a.andl(J_E0, J_E0, 0xFFFFFFC0)
     a.addi(J_E1, J_E1, 63)
     a.andl(J_E1, J_E1, 0xFFFFFFC0)
@@ -378,8 +393,10 @@ def _emit_jit_runtime(a: RV32Asm, syms: _JitTargetTable, *, i8042_fifo: bool = F
     a.flushc(J_E0)
     a.addi(J_E2, J_E0, 32)
     a.flushc(J_E2)
+    a.fence()
     a.mtlr(J_E0)  # RV32Asm.mtlr emits MTLR + 3 NOPs + FENCE!
     a.inval()     # Invalidates 64-byte L1 I-cache line at %link
+    a.fence()
     a.addi(J_E0, J_E0, 64)
     a.br("jit_pub_loop")
     a.label("jit_pub_done")
@@ -441,12 +458,16 @@ def _emit_jit_runtime(a: RV32Asm, syms: _JitTargetTable, *, i8042_fifo: bool = F
     a.call("jit_compile_block")
     a.cmpi(J_E0, 0)
     a.br_cc(CC_E, "jit_enter_interp")
+    if debug_vga:
+        a.vga_mark(20, "F", vga_sel=vga_sel, attr=0x2F)
     a.mtlr(J_E0)
     a.ret()
 
     # --- jit_chain_dispatch: patch predecessor branch to direct-chain to target ---
     # Inputs: R_PC = target guest PC, R_T0 = patch_addr, R_T1 = patch_prefix
     a.label("jit_chain_dispatch")
+    if debug_vga:
+        a.vga_mark(22, "G", vga_sel=vga_sel, attr=0x4F)
     a.push(R_T0)                      # patch_addr
     a.push(R_T1)                      # patch_prefix
     a.ld_state(R_TMP, OFF_JIT_GEN)
@@ -523,6 +544,8 @@ def _emit_jit_runtime(a: RV32Asm, syms: _JitTargetTable, *, i8042_fifo: bool = F
 
     # --- jit_enter_interp: hand off 1 instruction to Stage-2 interpreter ---
     a.label("jit_enter_interp")
+    if debug_vga:
+        a.vga_mark(24, "H", vga_sel=vga_sel, attr=0x2F)
     a.addi(R_IRQ_CNT, R_IRQ_CNT, -1, commit=True)
     a.cmpi(R_IRQ_CNT, 0)
     a.br_cc(CC_LE, "check_irqs")
@@ -538,6 +561,8 @@ def _emit_jit_runtime(a: RV32Asm, syms: _JitTargetTable, *, i8042_fifo: bool = F
     # compiled block in ~15 bundles (avoiding check_irqs + jit_dispatch + MTLR!).
     # Whenever timer fired or UART_THRE/SIP is non-zero, falls through to full `check_irqs`.
     a.label("jit_check_irqs")
+    if debug_vga:
+        a.vga_mark(26, "I", vga_sel=vga_sel, attr=0x4F)
     a.addi(R_IRQ_CNT, 63, 64)
     if i8042_fifo:
         # Drain hardware PS/2 i8042 every 64th jit_check_irqs (4096 RV32 insns ≈ 0.1-0.2ms
@@ -549,8 +574,7 @@ def _emit_jit_runtime(a: RV32Asm, syms: _JitTargetTable, *, i8042_fifo: bool = F
         a.st_state(s2.OFF_PS2_POLL, R_M0)
         a.cmpi(R_M0, 0)
         a.br_cc(CC_NE, "jit_irq_nops2")
-        a.mflr(J_LR)
-        a.push(J_LR)
+        a.push_lr(J_LR)
         a.call("ps2_drain_hw")
         a.pop(J_LR)
         a.mtlr(J_LR)
@@ -717,8 +741,7 @@ def _emit_jit_molecule_helpers(a: RV32Asm) -> None:
     a.cmpi(J_E0, 16)
     a.br_cc(CC_B, "jls_pinned")
     # Spilled x16..x31: save link, rv_reg*4, scratch_host_reg
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
     a.push(J_E1)                      # save scratch_host_reg
     a.shli(J_E2, J_E0, 2)             # offset = rv_reg * 4 (64..124, fits simm8!)
     a.addi(J_E0, 63, R_TMP)           # d = R_TMP
@@ -747,8 +770,7 @@ def _emit_jit_molecule_helpers(a: RV32Asm) -> None:
     a.label("jit_store_dst")
     a.cmpi(J_E0, 16)
     a.br_cc(CC_B, "jsd_done")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
     a.push(J_E1)                      # save val_host_reg
     a.shli(J_E2, J_E0, 2)             # offset = rv_reg * 4 (64..124)
     a.addi(J_E0, 63, R_TMP)
@@ -790,7 +812,13 @@ def _emit_jit_molecule_helpers(a: RV32Asm) -> None:
 # 3. Canonical Codegen Helpers (Shared by BOTH RV32I and RV32C Decoders!)
 # =============================================================================
 
-def _emit_jit_codegen_helpers(a: RV32Asm, syms: _JitTargetTable) -> None:
+def _emit_jit_codegen_helpers(
+    a: RV32Asm,
+    syms: _JitTargetTable,
+    *,
+    debug_vga: bool = False,
+    vga_sel: int = 25,
+) -> None:
     """Emit canonical codegen subroutines:
       - `jcg_alu_imm`: J_OP=funct3 (0=add,2=slt,3=sltu,4=xor,6=or,7=and), J_RD, J_RS1, J_IMM
       - `jcg_shift_imm`: J_OP=tm5_alu1_op (0x093=shli, 0x09B=shri, 0x08B=srai), J_RD, J_RS1, J_IMM=shamt
@@ -819,8 +847,7 @@ def _emit_jit_codegen_helpers(a: RV32Asm, syms: _JitTargetTable) -> None:
     a.label("jcg_alu_imm")
     a.cmpi(J_RD, 0)
     a.br_cc(CC_E, "jcg_ret_immediate")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
     # Load rs1 -> host reg J_E4
     a.mov(J_E0, J_RS1)
     a.addi(J_E1, 63, R_T0)
@@ -948,8 +975,7 @@ def _emit_jit_codegen_helpers(a: RV32Asm, syms: _JitTargetTable) -> None:
     a.label("jcg_shift_imm")
     a.cmpi(J_RD, 0)
     a.br_cc(CC_E, "jcg_ret_immediate")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
     a.mov(J_E0, J_RS1)
     a.addi(J_E1, 63, R_T0)
     a.call("jit_load_src")
@@ -977,8 +1003,7 @@ def _emit_jit_codegen_helpers(a: RV32Asm, syms: _JitTargetTable) -> None:
     a.label("jcg_alu_rr")
     a.cmpi(J_RD, 0)
     a.br_cc(CC_E, "jcg_ret_immediate")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
     # Load rs1 -> J_E4 (scratch R_T0), rs2 -> J_E5 (scratch R_T2)
     a.mov(J_E0, J_RS1)
     a.addi(J_E1, 63, R_T0)
@@ -1096,8 +1121,7 @@ def _emit_jit_codegen_helpers(a: RV32Asm, syms: _JitTargetTable) -> None:
     # Inputs: J_OP = funct3 (0=lb, 1=lh, 2=lw, 4=lbu, 5=lhu), J_RD, J_RS1, J_IMM
     # =========================================================================
     a.label("jcg_load")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
     # 1. Load rs1 -> base_reg, compute va_reg in J_E4 (either pinned rs1 if imm==0, else R_T0)
     a.mov(J_E0, J_RS1)
     a.addi(J_E1, 63, R_T0)
@@ -1392,8 +1416,7 @@ def _emit_jit_codegen_helpers(a: RV32Asm, syms: _JitTargetTable) -> None:
     # Inputs: J_OP = funct3 (0=sb, 1=sh, 2=sw), J_RS1, J_RS2, J_IMM
     # =========================================================================
     a.label("jcg_store")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
     # 1. Compute va_reg in J_E4 (pinned rs1 if imm==0, else R_T0)
     a.mov(J_E0, J_RS1)
     a.addi(J_E1, 63, R_T0)
@@ -1619,8 +1642,7 @@ def _emit_jit_codegen_helpers(a: RV32Asm, syms: _JitTargetTable) -> None:
     # jcg_emit_time_epilogue: emit R_TIME_LO += J_INSNS + 32-bit carry stub
     # =========================================================================
     a.label("jcg_emit_time_epilogue")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
     # 1. addi R_TIME_LO, R_TIME_LO, J_INSNS
     a.addi(J_E0, 63, R_TIME_LO)
     a.addi(J_E1, 63, R_TIME_LO)
@@ -1657,8 +1679,7 @@ def _emit_jit_codegen_helpers(a: RV32Asm, syms: _JitTargetTable) -> None:
     # Emits a placeholder branch at J_CUR and queues a STUB_CHAIN for it!
     # =========================================================================
     a.label("jcg_queue_chain_br")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
     a.call("jcg_alloc_stub")
     a.st32_cms(J_S0, J_CUR)           # +0: br_addr
     a.addi(R_TMP, J_S0, 4)
@@ -1781,14 +1802,21 @@ def _emit_jit_codegen_helpers(a: RV32Asm, syms: _JitTargetTable) -> None:
 # 4. Main Basic-Block Compiler (`jit_compile_block`): RV32I + RV32C Decoders + Stub Emitter
 # =============================================================================
 
-def _emit_jit_compiler(a: RV32Asm, syms: _JitTargetTable) -> None:
+def _emit_jit_compiler(
+    a: RV32Asm,
+    syms: _JitTargetTable,
+    *,
+    debug_vga: bool = False,
+    vga_sel: int = 25,
+) -> None:
     """Emit `jit_compile_block`: translates a basic block starting at `R_PC` into
     native TM5800 VLIW bundles, publishes all touched 64B cache lines, inserts into
     the TB lookup table, and returns `J_E0 = blk_start` (or `0` to interpret)."""
 
     a.label("jit_compile_block")
-    a.mflr(J_LR)
-    a.push(J_LR)
+    a.push_lr(J_LR)
+    if debug_vga:
+        a.vga_mark(14, "C", vga_sel=vga_sel, attr=0x4F)
 
     # 1. Check code cache headroom; flush if cursor >= JIT_CODE_WATERMARK
     a.ld_state(J_CUR, OFF_JIT_CURSOR)
@@ -2443,6 +2471,8 @@ def _emit_jit_compiler(a: RV32Asm, syms: _JitTargetTable) -> None:
     # Finalize Block: Backpatch Prologue, Emit All Cold Stubs, Publish, Register TB
     # =========================================================================
     a.label("jit_finish_block")
+    if debug_vga:
+        a.vga_mark(16, "D", vga_sel=vga_sel, attr=0x2F)
     # 1. Backpatch bundle 0 at J_BLK_START (dual-issue ALU1+ALU0!):
     #    w0 (ALU1): addi R_IRQ_CNT, R_IRQ_CNT, -J_INSNS
     #    w1 (ALU0): commit | form=2 | cmpi R_IRQ_CNT, J_INSNS  (samples OLD R_IRQ_CNT!)
@@ -2674,6 +2704,8 @@ def _emit_jit_compiler(a: RV32Asm, syms: _JitTargetTable) -> None:
     a.mov(J_E0, J_BLK_START)
     a.mov(J_E1, J_CUR)
     a.call("jit_publish_range")
+    if debug_vga:
+        a.vga_mark(18, "E", vga_sel=vga_sel, attr=0x4F)
 
     # 4. Register block in direct-mapped TB table at hash(R_PC)
     a.shri(R_TMP, R_PC, 1)
@@ -2715,17 +2747,23 @@ def _emit_jit_compiler(a: RV32Asm, syms: _JitTargetTable) -> None:
 # Public Modular API
 # =============================================================================
 
-def emit_rv32_jit(a: RV32Asm, *, i8042_fifo: bool = False) -> _JitTargetTable:
+def emit_rv32_jit(
+    a: RV32Asm,
+    *,
+    i8042_fifo: bool = False,
+    debug_vga: bool = False,
+    vga_sel: int = 25,
+) -> _JitTargetTable:
     """Emit the complete native TM5800 VLIW RV32IMAC JIT compiler & runtime into `a`.
 
     Returns a `_JitTargetTable` whose `.patch_binary(buf, labels)` must be called
     after `a.finalize(dest_addr)` to resolve Stage-2 symbol literals.
     """
     syms = _JitTargetTable()
-    _emit_jit_runtime(a, syms, i8042_fifo=i8042_fifo)
+    _emit_jit_runtime(a, syms, i8042_fifo=i8042_fifo, debug_vga=debug_vga, vga_sel=vga_sel)
     _emit_jit_molecule_helpers(a)
-    _emit_jit_codegen_helpers(a, syms)
-    _emit_jit_compiler(a, syms)
+    _emit_jit_codegen_helpers(a, syms, debug_vga=debug_vga, vga_sel=vga_sel)
+    _emit_jit_compiler(a, syms, debug_vga=debug_vga, vga_sel=vga_sel)
     return syms
 
 

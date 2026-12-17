@@ -141,24 +141,28 @@ def _imm(op: int, d: int, x: int, n: int) -> int:
 class TM5Asm:
     """Minimal 8-byte bundle assembler for native TM5800 VLIW code."""
 
-    def __init__(self, *, commit_default: bool = True, lsu_delay: int = 0, load_delay: int = 0):
+    def __init__(self, *, commit_default: bool = True, lsu_delay: int = 0, load_delay: int = 0, st_cms_delay: int = 0):
         self.code = bytearray()
         self.commit_default = commit_default
         self.lsu_delay = lsu_delay
         self.load_delay = load_delay
+        self.st_cms_delay = st_cms_delay
         self._recent_writes: list[int | None] = []
         self._recent_loads: list[int | None] = []
+        self._recent_cms_stores: list[bool] = []
         self._labels: dict[str, int] = {}
         self._patches: list[tuple[int, int, str]] = []
 
-    def _record_write(self, reg: int | None, *, is_load: bool = False) -> None:
+    def _record_write(self, reg: int | None, *, is_load: bool = False, is_cms_store: bool = False) -> None:
         if reg in (62, 63):
             reg = None
         self._recent_writes.append(reg)
         self._recent_loads.append(reg if is_load else None)
+        self._recent_cms_stores.append(is_cms_store)
         if len(self._recent_writes) > 8:
             del self._recent_writes[:-8]
             del self._recent_loads[:-8]
+            del self._recent_cms_stores[:-8]
 
     def _wait_loads(self, regs: list[int], *, commit: bool | None = None) -> None:
         if self.load_delay <= 0:
@@ -312,8 +316,19 @@ class TM5Asm:
                 used = [x, y]
             while any(r != 63 and r in self._recent_writes[-self.lsu_delay:] for r in used):
                 self.nop(commit=commit)
+        # Real-silicon Rule 9: native #p95 store-to-load turnaround requires >=2 intervening
+        # molecules between st32_cms (op=0x044, d in {12, 28}) and ld32_cms (op=0x050, x=20).
+        if self.st_cms_delay > 0 and op == 0x050 and x == 20:
+            while any(self._recent_cms_stores[-self.st_cms_delay:]):
+                self.nop(commit=commit)
         self.code.extend(struct.pack("<II", TM5_NOP, self._cbit(commit) | 0x20000000 | atom))
-        self._record_write(d if op in (0x040, 0x050) else None, is_load=(op in (0x040, 0x050)))
+        if atom == 0x02C00003:  # FENCE drains store buffer
+            self._recent_cms_stores.clear()
+        self._record_write(
+            d if op in (0x040, 0x050) else None,
+            is_load=(op in (0x040, 0x050)),
+            is_cms_store=(op == 0x044 and d in (12, 28)),
+        )
 
     def ld32_cms(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
         # Native CMS RAM 32-bit aligned load: exact CMS 4.3.0#7 / Bank-0 ROM encoding (op=0x50, sel=20)
@@ -577,16 +592,23 @@ def build_stage1_code(base: int = STAGE1_CODE_BASE) -> tuple[bytes, dict[str, in
     a.br_cc(CC_NE, "err_bad_checksum")
 
     # Flush & invalidate every 64-byte cache line in [dest_cms_addr, dest_end).
-    # Exact Bank-0 Stage-4 / CMS 4.3.0#7 sequence: FENCE -> (MTLR + FLUSHC + FLUSHC+32 + INVAL) -> FENCE.
+    # Real TM5800 silicon requires draining BOTH FLUSHC lines with FENCE before INVAL,
+    # plus Bank-0 Stage-4 3 NOPs + FENCE after MTLR before INVAL, and FENCE after INVAL!
     a.fence()
     a.mov(42, 37)
     a.label("flush_loop")
+    a.flushc(42)
+    a.addi(44, 42, 32)
+    a.flushc(44)
+    a.fence()
     a.mtlr(42)
-    a.flushc(42)
-    a.addi(42, 42, 32)
-    a.flushc(42)
+    a.nop()
+    a.nop()
+    a.nop()
+    a.fence()
     a.inval()
-    a.addi(42, 42, 32)
+    a.fence()
+    a.addi(42, 42, 64)
     a.cmp(42, 43)
     a.br_cc(CC_B, "flush_loop")
     a.fence()

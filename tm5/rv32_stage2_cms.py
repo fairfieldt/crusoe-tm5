@@ -199,7 +199,7 @@ class RV32Asm(TM5Asm):
     """Extended TM5 VLIW assembler with full integer/shift/guest-mem macros."""
 
     def __init__(self) -> None:
-        super().__init__(commit_default=True, lsu_delay=2, load_delay=2)
+        super().__init__(commit_default=True, lsu_delay=2, load_delay=2, st_cms_delay=2)
         self._uid = 0
 
     def mtlr(self, y: int, *, commit: bool | None = None) -> None:
@@ -220,37 +220,72 @@ class RV32Asm(TM5Asm):
         if ((word >> 29) & 7) != 5 and self.lsu_delay > 0:
             while any(r is not None for r in self._recent_writes[-self.lsu_delay:]):
                 self.nop(commit=commit)
+        if ((word >> 29) & 7) != 5 and self.st_cms_delay > 0:
+            while any(self._recent_cms_stores[-self.st_cms_delay:]):
+                self.nop(commit=commit)
         return super()._br_raw(word, commit=commit)
 
     def vga_mark(self, col: int, ch: str, *, vga_sel: int = 25, attr: int = 0x2F) -> None:
-        """Write a single diagnostic marker char at row 24, `col` (clobbers R_TMP, R_TMP2)."""
+        """Write a single `sr8`-paced diagnostic marker char at row 24, `col` (clobbers R_TMP, R_TMP2)."""
+        w = self.uid("vmk_w")
+        self.label(w)
+        self.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+        self.testi(R_TMP2, 8, commit=True)
+        self.br_cc(CC_E, w, commit=True)
         self.movl(R_TMP, 0x000B8000 + (24 * 80 + col) * 2)
         self.movl(R_TMP2, (attr << 8) | (ord(ch) & 0xFF))
         self.st16_vga(R_TMP, R_TMP2, vga_sel=vga_sel, commit=True)
         self.fence(commit=True)
 
-    def vga_hex32_at(self, row: int, col: int, val_reg: int, *, vga_sel: int = 25, attr: int = 0x0F, step: int = 4) -> None:
-        """Write 8 hex digits of `val_reg` at `(row, col)` (clobbers R_M0..R_M3, R_TMP, R_TMP2)."""
-        self.mov(R_M0, val_reg)
-        self.movl(R_M1, 0x000B8000 + (row * 80 + col) * 2)
-        self.addi(R_M2, 63, 8)
+    def _vga_hex32(
+        self,
+        row: int,
+        col: int,
+        val_reg: int,
+        regs: tuple[int, int, int, int],
+        *,
+        vga_sel: int = 25,
+        attr: int = 0x0F,
+        step: int = 4,
+    ) -> None:
+        r_val, r_vram, r_cnt, r_dig = regs
+        self.mov(r_val, val_reg)
+        self.movl(r_vram, 0x000B8000 + (row * 80 + col) * 2)
+        self.addi(r_cnt, 63, 8)
         loop = self.uid("vhx_l")
         dig = self.uid("vhx_d")
         self.label(loop)
-        self.shri(R_M3, R_M0, 28)
-        self.shli(R_M0, R_M0, 4)
-        self.cmpi(R_M3, 10)
+        self.shri(r_dig, r_val, 28)
+        self.shli(r_val, r_val, 4)
+        self.cmpi(r_dig, 10)
         self.br_cc(CC_B, dig)
-        self.addi(R_M3, R_M3, 7)
+        self.addi(r_dig, r_dig, 7)
         self.label(dig)
-        self.addi(R_M3, R_M3, ord("0"))
-        self.orl(R_M3, R_M3, attr << 8)
-        self.st16_vga(R_M1, R_M3, vga_sel=vga_sel, commit=True)
+        self.addi(r_dig, r_dig, ord("0"))
+        self.orl(r_dig, r_dig, attr << 8)
+        w = self.uid("vhx_w")
+        self.label(w)
+        self.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+        self.testi(R_TMP2, 8, commit=True)
+        self.br_cc(CC_E, w, commit=True)
+        self.st16_vga(r_vram, r_dig, vga_sel=vga_sel, commit=True)
         self.fence(commit=True)
-        self.addi(R_M1, R_M1, step)
-        self.addi(R_M2, R_M2, -1)
-        self.cmpi(R_M2, 0)
+        self.addi(r_vram, r_vram, step)
+        self.addi(r_cnt, r_cnt, -1)
+        self.cmpi(r_cnt, 0)
         self.br_cc(CC_NE, loop)
+
+    def vga_hex32_at(self, row: int, col: int, val_reg: int, *, vga_sel: int = 25, attr: int = 0x0F, step: int = 4) -> None:
+        """Write 8 hex digits of `val_reg` at `(row, col)` (clobbers R_M0..R_M3, R_TMP2)."""
+        self._vga_hex32(row, col, val_reg, (R_M0, R_M1, R_M2, R_M3), vga_sel=vga_sel, attr=attr, step=step)
+
+    def vga_hex32_scratch(
+        self, row: int, col: int, val_reg: int, *, vga_sel: int = 25, attr: int = 0x0F, step: int = 4
+    ) -> None:
+        """Write 8 hex digits of `val_reg` at `(row, col)` without touching R_M0..R_M5/J_LR (clobbers R_T5..R_T8, R_TMP2)."""
+        if val_reg in (R_T5, R_T6, R_T7, R_T8, R_TMP2):
+            raise ValueError(f"vga_hex32_scratch val_reg={val_reg} conflicts with scratch registers")
+        self._vga_hex32(row, col, val_reg, (R_T5, R_T6, R_T7, R_T8), vga_sel=vga_sel, attr=attr, step=step)
 
     def uid(self, prefix: str = "L") -> str:
         self._uid += 1
@@ -424,6 +459,18 @@ class RV32Asm(TM5Asm):
         self.ld32_cms(reg, R_SP)
         self.addi(R_SP, R_SP, 4)
 
+    def push_lr(self, lr_reg: int) -> None:
+        """Save %link on the native CMS stack without triggering the TM5800 CALL -> MFLR hazard.
+
+        Real TM5800 silicon requires >= 1 intervening molecule after CALL before MFLR
+        (0/779 call targets in stock CMS 4.3.0#7 place MFLR at molecule 0; 10 place it at
+        molecule 1). Decrementing R_SP first is size-neutral (5 bundles, same as mflr+push)
+        while preserving lsu_delay=2 for both R_SP and lr_reg.
+        """
+        self.addi(R_SP, R_SP, -4)
+        self.mflr(lr_reg)
+        self.st32_cms(R_SP, lr_reg, commit=True)
+
 
 # =============================================================================
 # Helper subroutines: TLB flush, Sv32 MMU, MMIO, Traps, SBI, MULDIV, FP, CSR
@@ -450,8 +497,7 @@ def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False) -> None:
         no_wrap = a.uid("tlb_jgen_ok")
         a.cmpi(R_TMP, 0)
         a.br_cc(CC_NE, no_wrap)
-        a.mflr(R_LR_SAVE)
-        a.push(R_LR_SAVE)
+        a.push_lr(R_LR_SAVE)
         a.call("jit_zero_tb_table")
         a.pop(R_LR_SAVE)
         a.mtlr(R_LR_SAVE)
@@ -785,8 +831,7 @@ def _emit_mmio(
         # Read port 0x64 (status): drain any waiting hardware bytes into 256-entry CMS FIFO first.
         # If FIFO is non-empty, return head entry's status (preserves AUXB bit 5 + OBF bit 0, IBF=0).
         a.label("i8042_r_64")
-        a.mflr(R_LR_SAVE)
-        a.push(R_LR_SAVE)
+        a.push_lr(R_LR_SAVE)
         a.call("ps2_drain_hw")
         a.pop(R_LR_SAVE)
         a.mtlr(R_LR_SAVE)
@@ -1240,8 +1285,7 @@ def _emit_mem_accessors(a: RV32Asm) -> None:
     a.br("ml_do_ram")
 
     a.label("ml_tlb_miss")
-    a.mflr(R_LR_SAVE)
-    a.push(R_LR_SAVE)
+    a.push_lr(R_LR_SAVE)
     a.push(R_A1)                       # save width
     a.addi(R_A1, 63, 1)                # access = LOAD
     a.mov(R_A2, R_M2)                  # tag
@@ -1281,8 +1325,7 @@ def _emit_mem_accessors(a: RV32Asm) -> None:
 
     a.label("ml_do_mmio")
     # R_M1 = rv_pa, R_A0 = va, R_A1 = width
-    a.mflr(R_LR_SAVE)
-    a.push(R_LR_SAVE)
+    a.push_lr(R_LR_SAVE)
     a.push(R_A0)
     a.mov(R_A0, R_M1)
     a.call("mmio_read")
@@ -1342,8 +1385,7 @@ def _emit_mem_accessors(a: RV32Asm) -> None:
     a.br("ms_do_ram")
 
     a.label("ms_tlb_miss")
-    a.mflr(R_LR_SAVE)
-    a.push(R_LR_SAVE)
+    a.push_lr(R_LR_SAVE)
     a.push(R_A1)
     a.push(R_A2)
     a.addi(R_A1, 63, 2)                # access = STORE
@@ -1380,8 +1422,7 @@ def _emit_mem_accessors(a: RV32Asm) -> None:
     a.ret()
 
     a.label("ms_do_mmio")
-    a.mflr(R_LR_SAVE)
-    a.push(R_LR_SAVE)
+    a.push_lr(R_LR_SAVE)
     a.push(R_A0)
     a.mov(R_A0, R_M1)
     a.call("mmio_write")
@@ -3116,8 +3157,7 @@ def _emit_main_loop(
     a.andl(R_M1, R_M1, 0xFFFF)
     a.ret()
     a.label("f16_sv32")
-    a.mflr(R_LR_SAVE)
-    a.push(R_LR_SAVE)
+    a.push_lr(R_LR_SAVE)
     a.andl(R_A2, R_A0, 0xFFFFF000)
     a.shli(R_TMP, R_PRIV, 1)
     a.ori(R_TMP, R_TMP, 1)
@@ -3856,7 +3896,7 @@ def build_rv32_stage2(
     if enable_jit:
         from rv32_jit_vliw import emit_rv32_jit
 
-        syms = emit_rv32_jit(a, i8042_fifo=i8042_fifo)
+        syms = emit_rv32_jit(a, i8042_fifo=i8042_fifo, debug_vga=debug_vga, vga_sel=vga_sel)
     code, labels = a.finalize(dest_addr)
     if syms is not None:
         buf = bytearray(code)

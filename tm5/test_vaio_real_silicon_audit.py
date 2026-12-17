@@ -35,15 +35,30 @@ EXPECTED_BANK0_SHA256 = "e4c31dba69a994446e15495e503b8632f9101c77fa0d4fd23aed2ad
 ALU1_ONLY_OPS = frozenset((0x048, 0x050, 0x058, 0x088, 0x08B, 0x090, 0x093, 0x098, 0x09B))
 
 
-def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (25,)) -> dict[str, int]:
+def audit_tm5_blob(
+    name: str,
+    blob: bytes,
+    *,
+    allow_vga_sel: tuple[int, ...] = (25,),
+    base: int | None = None,
+) -> dict[str, int]:
     """Audit every 8-byte TM5800 molecule emitted by TM5Asm against real CMS 4.3.0#7 encodings."""
     assert len(blob) % 8 == 0, f"{name}: length {len(blob)} not 8-byte aligned"
-    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "in8": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0}
+    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "in8": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0, "calls": 0}
     flush_pending = False
+    call_targets: set[int] = set()
+    st_cms_dist = 999
     for off in range(0, len(blob), 8):
         w0, w1 = struct.unpack_from("<II", blob, off)
         t = (w1 >> 29) & 7
         stats["molecules"] += 1
+        st_cms_dist += 1
+        if t in (3, 7) and (w0 & 0xFE000000) == 0x82000000:
+            stats["calls"] += 1
+            if base is not None:
+                tgt = (w0 & 0x7FFFFF) << 3
+                if base <= tgt < base + len(blob):
+                    call_targets.add(tgt)
         if t in (0, 2, 4, 6):  # ALU0 in w1 (real TM5800 has NO barrel shifter or shladd in ALU0)
             op0 = (w1 >> 20) & 0x1FF
             assert op0 not in ALU1_ONLY_OPS, (
@@ -66,8 +81,14 @@ def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (
             elif atom == 0x02C00003:
                 stats["fence"] += 1
                 flush_pending = False
+                st_cms_dist = 999
             elif op in (0x040, 0x050):
                 if op == 0x050 and x == 20:
+                    if base is not None and name.startswith("STAGE2"):
+                        assert st_cms_dist >= 3, (
+                            f"{name}+0x{off:x}: native #p95 ld32_cms only {st_cms_dist} molecule(s) "
+                            "after st32_cms (Rule 9: real TM5800 requires >=2 intervening molecules)"
+                        )
                     stats["ld_cms"] += 1
                 elif op == 0x040 and x == 16 and k in (1, 2, 3):
                     stats["ld_phys"] += 1
@@ -81,6 +102,7 @@ def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (
             elif op in (0x044, 0x054, 0x05C):
                 if d in (12, 28):
                     stats["st_cms"] += 1
+                    st_cms_dist = 0
                 elif d == 24:
                     stats["st_phys"] += 1
                 elif d in allow_vga_sel:
@@ -95,6 +117,17 @@ def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (
                         "real CMS 4.3.0#7 forbids d=8 alias and uses d=12 (#p95), d=24 (#x86), d=25 (#86a VGA)"
                     )
     assert not flush_pending, f"{name}: emitted FLUSHC without a following FENCE (0x02C00003)"
+    if base is not None:
+        # Real-silicon Rule 8: never execute MFLR at molecule 0 of a direct CALL target
+        # (0/779 call targets in stock CMS 4.3.0#7 place MFLR at molecule 0; min distance is 1).
+        for tgt in sorted(call_targets):
+            toff = tgt - base
+            tw0, tw1 = struct.unpack_from("<II", blob, toff)
+            tform = (tw1 >> 29) & 3
+            assert not (tform == 2 and (tw0 & 0xFFC0FFFF) == 0x46003A03), (
+                f"{name}+0x{toff:x} (0x{tgt:08x}): CALL target begins immediately with MFLR "
+                f"(w0=0x{tw0:08x}, w1=0x{tw1:08x}); TM5800 requires >=1 molecule after CALL before MFLR"
+            )
     return stats
 
 
@@ -129,13 +162,13 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
 
     def test_stage1_and_stage2_real_silicon_selector_audit(self) -> None:
         stage1_code, _ = cms_mod_loader.build_stage1_code()
-        st1 = audit_tm5_blob("STAGE1", stage1_code)
+        st1 = audit_tm5_blob("STAGE1", stage1_code, base=cms_mod_loader.STAGE1_CODE_BASE)
         self.assertGreater(st1["ld_phys"], 0)
         self.assertGreater(st1["flushc"], 0)
         self.assertGreater(st1["fence"], 0)
 
         stage2_code, _ = rv32_stage2_cms.build_rv32_stage2(rv32_stage2_cms.STAGE2_CODE_BASE)
-        st2 = audit_tm5_blob("STAGE2", stage2_code, allow_vga_sel=(25,))
+        st2 = audit_tm5_blob("STAGE2", stage2_code, allow_vga_sel=(25,), base=rv32_stage2_cms.STAGE2_CODE_BASE)
         self.assertGreater(st2["ld_phys"], 0)
         self.assertGreater(st2["st_phys"], 0)
         self.assertEqual(
@@ -150,7 +183,7 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
             hw_reboot=True,
             enable_jit=True,
         )
-        st2j = audit_tm5_blob("STAGE2_JIT", stage2_jit_code, allow_vga_sel=(25,))
+        st2j = audit_tm5_blob("STAGE2_JIT", stage2_jit_code, allow_vga_sel=(25,), base=rv32_stage2_cms.STAGE2_CODE_BASE)
         self.assertGreater(st2j["ld_phys"], 0)
         self.assertGreater(st2j["st_phys"], 0)
         self.assertGreater(st2j["flushc"], 0)
