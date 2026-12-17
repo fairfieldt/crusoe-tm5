@@ -97,6 +97,7 @@ def build_fdt(
     seed: bytes = b"TM5-RV32-CMS-ENTROPY-SEED-32BYTE",
     model: str = "riscv-virtio,qemu",
     fb: tuple[int, int, int, int, str] | None = None,
+    i8042: bool = False,
 ) -> bytes:
     """Build a valid FDT v17 blob matching Dross `platform/riscv32` and RV32 Linux expectations."""
     f = _FdtBuilder()
@@ -178,6 +179,13 @@ def build_fdt(
         f.prop_u32("height", fb_h)
         f.prop_u32("stride", fb_stride)
         f.prop_str("format", fb_fmt)
+        f.prop_str("status", "okay")
+        f.end()
+
+    if i8042:
+        f.begin("i8042@10001000")
+        f.prop_str("compatible", "dross,i8042-mmio")
+        f.prop_u32("reg", 0, 0x10001000, 0, 0x1000)
         f.prop_str("status", "okay")
         f.end()
 

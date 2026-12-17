@@ -461,6 +461,7 @@ def build_multiboot_elf(
     initrd_path: Path | None = None,
     hop_limit: int = 4,
     enable_fb: bool = False,
+    no_wdt: bool = False,
 ) -> dict[str, object]:
     mode_id = {"probe": 0, "vliw-hello": 1, "rv32": 2, "stage1-install": 5, "rv32-wrmsr": 6}[mode]
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=hop_limit)
@@ -512,6 +513,7 @@ def build_multiboot_elf(
             initrd=(initrd_pa, initrd_pa + len(initrd_blob)),
             bootargs=bootargs,
             fb=fb_spec,
+            i8042=enable_fb,
         )
         k_guest_pa = (k_load_pa - RV_RAM_OFF) & MASK32
         initrd_guest_pa = (initrd_pa - RV_RAM_OFF) & MASK32
@@ -556,6 +558,7 @@ def build_multiboot_elf(
         f"#define RV32_FDT_GUEST_PA 0x{fdt_guest_pa:08X}U",
         f"#define RV32_FB_WIDTH {1280 if enable_fb else 0}U",
         f"#define RV32_FB_HEIGHT {600 if enable_fb else 0}U",
+        f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",
         "",
         _c_array("vliw_hello_p1_bin", vliw_hello_p1),
         _c_array("vliw_hello_hi_bin", vliw_hello_hi),
@@ -626,6 +629,7 @@ def main() -> int:
     parser.add_argument("--initrd", type=Path, default=None)
     parser.add_argument("--hop-limit", type=int, default=4)
     parser.add_argument("--fb", action="store_true", help="Enable 1280x600x32 Radeon M6 simple-framebuffer")
+    parser.add_argument("--no-wdt", action="store_true", help="Disable 60s Stage-2 safety watchdog (interactive demo)")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     info = build_multiboot_elf(
@@ -636,6 +640,7 @@ def main() -> int:
         initrd_path=args.initrd,
         hop_limit=args.hop_limit,
         enable_fb=args.fb,
+        no_wdt=args.no_wdt,
     )
     print(f"[vaio_warm_boot] built {info}")
     return 0

@@ -72,6 +72,7 @@ RV_RAM_SIZE = 64 << 20        # 64 MiB (0x04000000; x86 guest PA 0x01000000..0x0
 RV_GUEST_BASE = 0x01000000    # x86 guest physical base for RV32 RAM
 RV_RAM_OFF = (RV_RAM_BASE - RV_GUEST_BASE) & MASK32  # 0x7F000000
 UART_BASE = 0x10000000
+I8042_BASE = 0x10001000
 PLIC_BASE = 0x0C000000
 PLIC_SIZE = 0x00600000
 UART_IRQ = 10
@@ -327,6 +328,12 @@ class RV32Asm(TM5Asm):
 
     def st32_vga(self, addr_reg: int, val_reg: int, *, vga_sel: int = 25, commit: bool | None = None) -> None:
         self.lsu((0x44 << 20) | ((vga_sel & 63) << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    def in8_r0_r40(self, *, commit: bool | None = None) -> None:
+        # Exact Sony CMS 4.3.0#7 IN AL, DX encoding (op=0x040, d=0, x=18, y=40, k=1;
+        # matches CMS 0x152280..0x152288 and qemu-tm5 sony.c.inc:4096)
+        self.fence(commit=commit)
+        self.lsu(0x040012A1, commit=commit)
 
     # --- Call direct label (writes return PC to link) ---
 
@@ -711,8 +718,32 @@ def _emit_mmio(
     a.label("ur_ret")
     a.ret()
 
-    # Check PLIC [0x0C000000, 0x0C600000)
+    # Check i8042 PS/2 MMIO [0x10001000, 0x10002000): +0 = port 0x60, +4 = port 0x64
     a.label("mmio_r_plic")
+    a.addl(R_M2, R_A0, (-I8042_BASE) & MASK32)
+    a.cmpl(R_M2, 0x1000)
+    a.br_cc(CC_AE, "mmio_r_plic_real")
+    a.mov(R_M0, 63)
+    a.mov(R_M1, 63)
+    a.cmpi(R_M2, 0)
+    a.br_cc(CC_E, "i8042_r_60")
+    a.cmpi(R_M2, 4)
+    a.br_cc(CC_NE, "i8042_r_done")
+    a.mov(R_M4, R_T2)                  # preserve R_T2 (r40)
+    a.addi(R_T2, 63, 0x64)
+    a.br("i8042_r_do")
+    a.label("i8042_r_60")
+    a.mov(R_M4, R_T2)                  # preserve R_T2 (r40)
+    a.addi(R_T2, 63, 0x60)
+    a.label("i8042_r_do")
+    a.in8_r0_r40(commit=True)          # r0 = inb(r40)
+    a.mov(R_T2, R_M4)                  # restore R_T2 (r40)
+    a.andl(R_M1, 0, 0xFF)
+    a.label("i8042_r_done")
+    a.ret()
+
+    # Check PLIC [0x0C000000, 0x0C600000)
+    a.label("mmio_r_plic_real")
     a.addl(R_M2, R_A0, (-PLIC_BASE) & MASK32)
     a.cmpl(R_M2, PLIC_SIZE)
     a.br_cc(CC_AE, "mmio_r_unmapped")
@@ -938,7 +969,36 @@ def _emit_mmio(
     a.br_cc(CC_NE, "cp_clr_loop")
     a.ret()
 
+    # Check i8042 PS/2 MMIO [0x10001000, 0x10002000): +0 = port 0x60, +4 = port 0x64
     a.label("mmio_w_plic")
+    a.addl(R_M2, R_A0, (-I8042_BASE) & MASK32)
+    a.cmpl(R_M2, 0x1000)
+    a.br_cc(CC_AE, "mmio_w_plic_real")
+    a.mov(R_M0, 63)
+    a.andl(R_M4, R_A2, 0xFF)
+    a.cmpi(R_M2, 0)
+    a.br_cc(CC_E, "i8042_w_60")
+    a.cmpi(R_M2, 4)
+    a.br_cc(CC_NE, "i8042_w_done")
+    a.addi(R_M3, 63, 0x64)
+    a.br("i8042_w_do")
+    a.label("i8042_w_60")
+    a.addi(R_M3, 63, 0x60)
+    a.label("i8042_w_do")
+    if vga_wait_sr8:
+        a.label("i8042_w_sr8")
+        a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)  # RDCSR R_TMP2, sr8
+        a.testi(R_TMP2, 8, commit=True)
+        a.br_cc(CC_E, "i8042_w_sr8", commit=True)
+    a.out8(R_M3, R_M4, commit=True)    # exact Sony CMS 0x1162d0 / 0x0a1d40
+    a.nop(commit=True)
+    a.nop(commit=True)
+    a.alu1(0x72800003, commit=True)    # FLUSHB (exact Sony CMS 0x1162e8)
+    a.fence(commit=True)               # FENCE (exact Sony CMS 0x1162f8)
+    a.label("i8042_w_done")
+    a.ret()
+
+    a.label("mmio_w_plic_real")
     a.addl(R_M2, R_A0, (-PLIC_BASE) & MASK32)
     a.cmpl(R_M2, PLIC_SIZE)
     a.br_cc(CC_AE, "mmio_w_unmapped")

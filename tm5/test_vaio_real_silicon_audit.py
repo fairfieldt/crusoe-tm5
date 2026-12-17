@@ -38,7 +38,7 @@ ALU1_ONLY_OPS = frozenset((0x048, 0x050, 0x058, 0x088, 0x08B, 0x090, 0x093, 0x09
 def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (25,)) -> dict[str, int]:
     """Audit every 8-byte TM5800 molecule emitted by TM5Asm against real CMS 4.3.0#7 encodings."""
     assert len(blob) % 8 == 0, f"{name}: length {len(blob)} not 8-byte aligned"
-    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0}
+    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "in8": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0}
     flush_pending = False
     for off in range(0, len(blob), 8):
         w0, w1 = struct.unpack_from("<II", blob, off)
@@ -71,6 +71,8 @@ def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (
                     stats["ld_cms"] += 1
                 elif op == 0x040 and x == 16 and k in (1, 2, 3):
                     stats["ld_phys"] += 1
+                elif op == 0x040 and x == 18 and k == 1:
+                    stats["in8"] += 1
                 else:
                     raise AssertionError(
                         f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (w1=0x{w1:08x}); "

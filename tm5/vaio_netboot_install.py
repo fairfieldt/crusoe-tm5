@@ -303,6 +303,7 @@ def main() -> int:
     p_run.add_argument("--wdt", default="")
     p_run.add_argument("--wake", type=int, default=8)
     p_run.add_argument("--wait", action="store_true", default=True)
+    p_run.add_argument("--no-wait", action="store_false", dest="wait")
     p_run.add_argument("--timeout", type=int, default=120)
     p_run.set_defaults(func=cmd_run)
 
