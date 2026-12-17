@@ -82,8 +82,14 @@ PCI_ECAM_BASE = 0x30000000
 PCI_ECAM_SIZE = 0x00100000
 PCI_CFG_GUEST_PA = 0x00040000
 PCI_MASK_GUEST_PA = 0x00050000
-# ATI Mobility Radeon M6 linear framebuffer aperture (4 MiB @ 0xF0000000, mirrored in DRAM @ 0x05000000)
+# ATI Mobility Radeon M6 linear framebuffer aperture (4 MiB @ 0xF0000000, mirrored in DRAM @ 0x05000000).
+# When pci_passthru=True, Linux RV32 reserves [0xC03FF000..0xFFFFFFFF], so PCI MMIO windows are placed at
+# CPU PA 0x40000000..0x402FFFFF -> PCI 0xE8000000..0xE82FFFFF and 0x48000000..0x4FFFFFFF -> PCI 0xF0000000..0xF7FFFFFF
+# (both share the exact constant translation +0xA8000000!).
 FB_BASE = 0xF0000000
+FB_PCI_CPU_BASE = 0x48000000
+PCI_MMIO_CPU_BASE = 0x40000000
+PCI_MMIO_TRANSLATE = (0xE8000000 - PCI_MMIO_CPU_BASE) & MASK32  # 0xA8000000
 FB_SIZE = 0x00400000
 FB_VRAM_SIZE = 0x08000000
 FB_SHADOW_BASE = 0x05000000
@@ -735,10 +741,17 @@ def _emit_mmio(
     # --- mmio_read ---
     a.label("mmio_read")
     if fb_shadow:
-        # Check Radeon M6 linear framebuffer [0xF0000000, 0xF0000000 + fb_shadow_size) -> fast DRAM shadow read!
+        # Check Radeon M6 linear framebuffer -> fast DRAM shadow read!
+        # Supports both legacy 0xF0000000 and PCI CPU PA window 0x48000000 (when pci_passthru=True).
         a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
         a.cmpl(R_M2, fb_shadow_size)
-        a.br_cc(CC_AE, "mmio_r_uart")
+        a.br_cc(CC_B, "fb_r_hit")
+        if pci_passthru:
+            a.addl(R_M2, R_A0, (-FB_PCI_CPU_BASE) & MASK32)
+            a.cmpl(R_M2, fb_shadow_size)
+            a.br_cc(CC_B, "fb_r_hit")
+        a.br("mmio_r_uart")
+        a.label("fb_r_hit")
         a.addl(R_TMP, R_M2, fb_shadow_base)
         a.mov(R_M0, 63)
         a.cmpi(R_A1, 4)
@@ -1083,33 +1096,44 @@ def _emit_mmio(
         a.ret()
 
         # Direct uncached PCI MMIO (#86a, op=0x40 x=17):
-        #   [0xE8000000, 0xE8300000)  Radeon BAR2, OHCI #1, RTL8139, Audio, FireWire
-        #   [0x000C0000, 0x000E1000)  Radeon VBIOS ROM + OHCI #2 (00:14.0 @ 0x000E0000)
-        #   [0xF0000000, 0xF8000000)  Radeon M6 VRAM (above shadow or full aperture)
+        #   CPU [0x40000000, 0x40300000) -> PCI [0xE8000000, 0xE8300000) (+0xA8000000)
+        #   CPU [0x48000000, 0x50000000) -> PCI [0xF0000000, 0xF8000000) (+0xA8000000)
+        #   CPU [0x000C0000, 0x000E1000) -> PCI [0x000C0000, 0x000E1000) (VBIOS + OHCI #2 00:14.0)
+        #   CPU [0xE8000000, 0xE8300000) / [0xF0000000, 0xF8000000) -> identity
         a.label("mmio_r_pci_mmio")
-        a.addl(R_M2, R_A0, (-0xE8000000) & MASK32)
+        a.addl(R_M2, R_A0, (-PCI_MMIO_CPU_BASE) & MASK32)
         a.cmpl(R_M2, 0x00300000)
-        a.br_cc(CC_B, "mmio_r_pci_direct")
+        a.br_cc(CC_B, "mmio_r_pci_xlate")
+        a.addl(R_M2, R_A0, (-FB_PCI_CPU_BASE) & MASK32)
+        a.cmpl(R_M2, FB_VRAM_SIZE)
+        a.br_cc(CC_B, "mmio_r_pci_xlate")
+        a.mov(R_M4, R_A0)
         a.addl(R_M2, R_A0, (-0x000C0000) & MASK32)
         a.cmpl(R_M2, 0x00021000)
+        a.br_cc(CC_B, "mmio_r_pci_direct")
+        a.addl(R_M2, R_A0, (-0xE8000000) & MASK32)
+        a.cmpl(R_M2, 0x00300000)
         a.br_cc(CC_B, "mmio_r_pci_direct")
         a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
         a.cmpl(R_M2, FB_VRAM_SIZE)
         a.br_cc(CC_AE, "mmio_r_unmapped")
+        a.br("mmio_r_pci_direct")
+        a.label("mmio_r_pci_xlate")
+        a.addl(R_M4, R_A0, PCI_MMIO_TRANSLATE)
         a.label("mmio_r_pci_direct")
         a.mov(R_M0, 63)
         a.cmpi(R_A1, 4)
         a.br_cc(CC_NE, "pcid_r_12")
-        a.ld32_mmio(R_M1, R_A0, commit=True)
+        a.ld32_mmio(R_M1, R_M4, commit=True)
         a.ret()
         a.label("pcid_r_12")
         a.cmpi(R_A1, 2)
         a.br_cc(CC_NE, "pcid_r_1")
-        a.ld16_mmio(R_M1, R_A0, commit=True)
+        a.ld16_mmio(R_M1, R_M4, commit=True)
         a.andl(R_M1, R_M1, 0xFFFF)
         a.ret()
         a.label("pcid_r_1")
-        a.ld8_mmio(R_M1, R_A0, commit=True)
+        a.ld8_mmio(R_M1, R_M4, commit=True)
         a.andl(R_M1, R_M1, 0xFF)
         a.ret()
 
@@ -1120,11 +1144,18 @@ def _emit_mmio(
     # --- mmio_write ---
     a.label("mmio_write")
     if fb_shadow:
-        # Fast path: Radeon M6 linear framebuffer [0xF0000000, 0xF0000000 + fb_shadow_size) -> DRAM shadow + PCI VRAM!
+        # Fast path: Radeon M6 linear framebuffer -> DRAM shadow + PCI VRAM (0xF0000000 + off)!
         a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
         a.cmpl(R_M2, fb_shadow_size)
-        a.br_cc(CC_AE, "mmio_w_uart")
+        a.br_cc(CC_B, "fb_w_hit")
+        if pci_passthru:
+            a.addl(R_M2, R_A0, (-FB_PCI_CPU_BASE) & MASK32)
+            a.cmpl(R_M2, fb_shadow_size)
+            a.br_cc(CC_B, "fb_w_hit")
+        a.br("mmio_w_uart")
+        a.label("fb_w_hit")
         a.addl(R_TMP, R_M2, fb_shadow_base)
+        a.addl(R_M4, R_M2, FB_BASE)
         a.mov(R_M0, 63)
         if vga_wait_sr8:
             a.label("fb_w_sr8")
@@ -1134,17 +1165,17 @@ def _emit_mmio(
         a.cmpi(R_A1, 4)
         a.br_cc(CC_NE, "fb_w_12")
         a.st32_guest(R_TMP, R_A2, commit=True)
-        a.st32_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.st32_vga(R_M4, R_A2, vga_sel=vga_sel, commit=True)
         a.ret()
         a.label("fb_w_12")
         a.cmpi(R_A1, 2)
         a.br_cc(CC_NE, "fb_w_1")
         a.st16_guest(R_TMP, R_A2, commit=True)
-        a.st16_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.st16_vga(R_M4, R_A2, vga_sel=vga_sel, commit=True)
         a.ret()
         a.label("fb_w_1")
         a.st8_guest(R_TMP, R_A2, commit=True)
-        a.st8_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.st8_vga(R_M4, R_A2, vga_sel=vga_sel, commit=True)
         a.ret()
 
     a.label("mmio_w_uart")
@@ -1411,15 +1442,25 @@ def _emit_mmio(
 
         # Direct uncached PCI MMIO write (#86a, op=0x44 d=25 + FENCE)
         a.label("mmio_w_pci_mmio")
-        a.addl(R_M2, R_A0, (-0xE8000000) & MASK32)
+        a.addl(R_M2, R_A0, (-PCI_MMIO_CPU_BASE) & MASK32)
         a.cmpl(R_M2, 0x00300000)
-        a.br_cc(CC_B, "mmio_w_pci_direct")
+        a.br_cc(CC_B, "mmio_w_pci_xlate")
+        a.addl(R_M2, R_A0, (-FB_PCI_CPU_BASE) & MASK32)
+        a.cmpl(R_M2, FB_VRAM_SIZE)
+        a.br_cc(CC_B, "mmio_w_pci_xlate")
+        a.mov(R_M4, R_A0)
         a.addl(R_M2, R_A0, (-0x000E0000) & MASK32)
         a.cmpl(R_M2, 0x00001000)
+        a.br_cc(CC_B, "mmio_w_pci_direct")
+        a.addl(R_M2, R_A0, (-0xE8000000) & MASK32)
+        a.cmpl(R_M2, 0x00300000)
         a.br_cc(CC_B, "mmio_w_pci_direct")
         a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
         a.cmpl(R_M2, FB_VRAM_SIZE)
         a.br_cc(CC_AE, "mmio_w_unmapped")
+        a.br("mmio_w_pci_direct")
+        a.label("mmio_w_pci_xlate")
+        a.addl(R_M4, R_A0, PCI_MMIO_TRANSLATE)
         a.label("mmio_w_pci_direct")
         a.mov(R_M0, 63)
         if vga_wait_sr8:
@@ -1429,17 +1470,17 @@ def _emit_mmio(
             a.br_cc(CC_E, "pcid_w_sr8", commit=True)
         a.cmpi(R_A1, 4)
         a.br_cc(CC_NE, "pcid_w_12")
-        a.st32_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.st32_vga(R_M4, R_A2, vga_sel=vga_sel, commit=True)
         a.fence(commit=True)
         a.ret()
         a.label("pcid_w_12")
         a.cmpi(R_A1, 2)
         a.br_cc(CC_NE, "pcid_w_1")
-        a.st16_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.st16_vga(R_M4, R_A2, vga_sel=vga_sel, commit=True)
         a.fence(commit=True)
         a.ret()
         a.label("pcid_w_1")
-        a.st8_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.st8_vga(R_M4, R_A2, vga_sel=vga_sel, commit=True)
         a.fence(commit=True)
         a.ret()
 

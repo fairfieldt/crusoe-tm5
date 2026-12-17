@@ -536,7 +536,8 @@ def build_multiboot_elf(
         )
         if bootargs and bootargs_extra:
             bootargs = f"{bootargs} {bootargs_extra}"
-        fb_spec = (0xF0000000, 1280, 600, 1280 * 4, "x8r8g8b8") if enable_fb else None
+        fb_base_pa = 0x48000000 if enable_pci else 0xF0000000
+        fb_spec = (fb_base_pa, 1280, 600, 1280 * 4, "x8r8g8b8") if enable_fb else None
         fdt_blob = build_fdt(
             ram_base=RAM_BASE,
             ram_size=ram_size,

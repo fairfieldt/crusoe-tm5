@@ -206,12 +206,13 @@ def build_fdt(
         f.prop("dma-coherent", b"")
         f.prop_u32(
             "ranges",
-            # Non-prefetchable 32-bit MMIO: ALi M5237 OHCI #2 (00:14.0 BAR0 @ 0x000E0000)
+            # Non-prefetchable 32-bit MMIO: ALi M5237 OHCI #2 (00:14.0 BAR0 @ 0x000E0000 -> CPU 0x000E0000)
             0x02000000, 0, 0x000E0000, 0, 0x000E0000, 0, 0x00001000,
-            # Non-prefetchable 32-bit MMIO: Radeon BAR2, OHCI #1, RTL8139, Audio, FireWire
-            0x02000000, 0, 0xE8000000, 0, 0xE8000000, 0, 0x00300000,
-            # Prefetchable 32-bit MMIO: Radeon M6 BAR0 128 MiB VRAM aperture
-            0x42000000, 0, 0xF0000000, 0, 0xF0000000, 0, 0x08000000,
+            # Non-prefetchable 32-bit MMIO: PCI 0xE8000000..0xE82FFFFF -> CPU 0x40000000..0x402FFFFF
+            # (below RV32 Linux's 0xC03FF000..0xFFFFFFFF reserved range!)
+            0x02000000, 0, 0xE8000000, 0, 0x40000000, 0, 0x00300000,
+            # Prefetchable 32-bit MMIO: Radeon M6 BAR0 PCI 0xF0000000..0xF7FFFFFF -> CPU 0x48000000..0x4FFFFFFF
+            0x42000000, 0, 0xF0000000, 0, 0x48000000, 0, 0x08000000,
         )
         f.prop_u32(
             "dma-ranges",
