@@ -188,7 +188,7 @@ class RV32Asm(TM5Asm):
     """Extended TM5 VLIW assembler with full integer/shift/guest-mem macros."""
 
     def __init__(self) -> None:
-        super().__init__(commit_default=False, lsu_delay=2)
+        super().__init__(commit_default=False, lsu_delay=2, load_delay=2)
         self._uid = 0
 
     def uid(self, prefix: str = "L") -> str:

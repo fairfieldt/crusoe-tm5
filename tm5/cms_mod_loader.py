@@ -141,20 +141,30 @@ def _imm(op: int, d: int, x: int, n: int) -> int:
 class TM5Asm:
     """Minimal 8-byte bundle assembler for native TM5800 VLIW code."""
 
-    def __init__(self, *, commit_default: bool = True, lsu_delay: int = 0):
+    def __init__(self, *, commit_default: bool = True, lsu_delay: int = 0, load_delay: int = 0):
         self.code = bytearray()
         self.commit_default = commit_default
         self.lsu_delay = lsu_delay
+        self.load_delay = load_delay
         self._recent_writes: list[int | None] = []
+        self._recent_loads: list[int | None] = []
         self._labels: dict[str, int] = {}
         self._patches: list[tuple[int, int, str]] = []
 
-    def _record_write(self, reg: int | None) -> None:
+    def _record_write(self, reg: int | None, *, is_load: bool = False) -> None:
         if reg in (62, 63):
             reg = None
         self._recent_writes.append(reg)
+        self._recent_loads.append(reg if is_load else None)
         if len(self._recent_writes) > 8:
             del self._recent_writes[:-8]
+            del self._recent_loads[:-8]
+
+    def _wait_loads(self, regs: list[int], *, commit: bool | None = None) -> None:
+        if self.load_delay <= 0:
+            return
+        while any(r != 63 and r in self._recent_loads[-self.load_delay:] for r in regs):
+            self.nop(commit=commit)
 
     def _cbit(self, commit: bool | None) -> int:
         c = self.commit_default if commit is None else commit
@@ -171,22 +181,32 @@ class TM5Asm:
     # --- ALU0 (form=2) ---
 
     def alu0(self, atom: int, *, commit: bool | None = None) -> None:
-        self.code.extend(struct.pack("<II", TM5_NOP, self._cbit(commit) | 0x40000000 | atom))
         op = (atom >> 20) & 0x1FF
+        if op != 0x14B and self.load_delay > 0:
+            x = (atom >> 8) & 63
+            used = [x]
+            if (op & 3) == 0:  # register-register op (add, sub, xor, mov, and, or, cmp, sll, srl, ...)
+                used.append((atom >> 2) & 63)
+            self._wait_loads(used, commit=commit)
+        self.code.extend(struct.pack("<II", TM5_NOP, self._cbit(commit) | 0x40000000 | atom))
         self._record_write(None if op == 0x14B else ((atom >> 14) & 63))
 
     def alu0_lit(self, atom: int, literal: int, *, commit: bool | None = None) -> None:
+        op = (atom >> 20) & 0x1FF
+        if op != 0x14B and self.load_delay > 0:
+            self._wait_loads([(atom >> 8) & 63], commit=commit)
         self.code.extend(
             struct.pack("<II", literal & MASK32, self._cbit(commit) | 0x40000000 | atom)
         )
-        op = (atom >> 20) & 0x1FF
         self._record_write(None if op == 0x14B else ((atom >> 14) & 63))
 
     def alu1(self, slot1_word: int, *, commit: bool | None = None) -> None:
-        self.code.extend(
-            struct.pack("<II", slot1_word & MASK32, self._cbit(commit) | 0x40000000 | TM5_NOP)
-        )
         w = slot1_word & MASK32
+        if self.load_delay > 0 and (w & 0xFFFFFF03) == 0x46803A03:  # mtlr y
+            self._wait_loads([(w >> 2) & 63], commit=commit)
+        self.code.extend(
+            struct.pack("<II", w, self._cbit(commit) | 0x40000000 | TM5_NOP)
+        )
         if (w & 0xFFF00000) in (0x46000000, 0x4E000000):
             self._record_write((w >> 14) & 63)
         else:
@@ -281,7 +301,7 @@ class TM5Asm:
             while any(r != 63 and r in self._recent_writes[-self.lsu_delay:] for r in used):
                 self.nop(commit=commit)
         self.code.extend(struct.pack("<II", TM5_NOP, self._cbit(commit) | 0x20000000 | atom))
-        self._record_write(d if op in (0x040, 0x050) else None)
+        self._record_write(d if op in (0x040, 0x050) else None, is_load=(op in (0x040, 0x050)))
 
     def ld32_cms(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
         # Native CMS RAM 32-bit aligned load: exact CMS 4.3.0#7 / Bank-0 ROM encoding (op=0x50, sel=20)
@@ -443,7 +463,7 @@ def build_stage2_descriptor(
 
 def build_stage1_code(base: int = STAGE1_CODE_BASE) -> tuple[bytes, dict[str, int]]:
     """Assemble the Stage-1 Mod Loader native TM5 VLIW routines."""
-    a = TM5Asm(commit_default=True, lsu_delay=2)
+    a = TM5Asm(commit_default=True, lsu_delay=2, load_delay=2)
 
     # =========================================================================
     # 1. RDMSR hook (entered from 0xa7500 when ECX != 0x10)
@@ -544,12 +564,16 @@ def build_stage1_code(base: int = STAGE1_CODE_BASE) -> tuple[bytes, dict[str, in
     a.cmp(41, 40)
     a.br_cc(CC_NE, "err_bad_checksum")
 
-    # Flush/publish every 32-byte cache line in [dest_cms_addr, dest_end).
-    # Real TM5800: FLUSHC writes back D-cache and invalidates I-cache.
-    # qemu-system-tm5: copies 32 bytes from s->data to v->code and marks v->published[].
+    # Flush & invalidate every 64-byte cache line in [dest_cms_addr, dest_end).
+    # Exact Bank-0 Stage-4 / CMS 4.3.0#7 sequence: FENCE -> (MTLR + FLUSHC + FLUSHC+32 + INVAL) -> FENCE.
+    a.fence()
     a.mov(42, 37)
     a.label("flush_loop")
+    a.mtlr(42)
     a.flushc(42)
+    a.addi(42, 42, 32)
+    a.flushc(42)
+    a.inval()
     a.addi(42, 42, 32)
     a.cmp(42, 43)
     a.br_cc(CC_B, "flush_loop")
@@ -579,6 +603,11 @@ def build_stage1_code(base: int = STAGE1_CODE_BASE) -> tuple[bytes, dict[str, in
     a.mov(44, 36)                   # r44 = flags
 
     a.mtlr(45)
+    # Exact Bank-0 Stage-4 0x052658..0x052680 spacing: 3 NOPs + FENCE before CALL_LINK!
+    a.nop()
+    a.nop()
+    a.nop()
+    a.fence()
     a.call_link()
 
     # Stage-2 returned with results in r40 (-> EAX) and r41 (-> EDX).

@@ -290,7 +290,7 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             if (tm_raw[i] != expected_s1[i]) exact_s1 = 0;
         }
 
-        if (mode == 6 || (exact_s1 && RV32_KERNEL_LEN > 0 && STAGE2_PKG_LEN > 0)) {
+        if (mode == 6 || (exact_s1 && STAGE2_PKG_LEN > 0)) {
             uint32_t s1_lo = 0, s1_hi = 0;
             rdmsr(0x8086C0DEU, &s1_lo, &s1_hi);
             puts_both("=== STAGE-1 ZERO-FLASH RV32 LAUNCHER (ZERO 0x4C TOUCH) ===\n");
@@ -303,41 +303,44 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
                 arm_ali_m7101_watchdog(0x59U);
                 halt_spin();
             }
-            if (RV32_KERNEL_LEN == 0 || STAGE2_PKG_LEN == 0) {
-                puts_both("  Stage-1 LIVE (TM5M)! No RV32 payload embedded; holding 25s.\n");
+            if (STAGE2_PKG_LEN == 0) {
+                puts_both("  Stage-1 LIVE (TM5M)! No Stage-2 payload embedded; holding 25s.\n");
                 arm_ali_m7101_watchdog(0x59U);
                 halt_spin();
             }
-            puts_both("  STAGE-1 TM5M LIVE! Loading RV32 kernel/initrd/FDT + Stage-2 pkg...\n");
-            memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_KERNEL_GUEST_PA,
-                         rv32_kernel_bin, RV32_KERNEL_LEN);
-            if (RV32_KERNEL_BSS_LEN) {
-                memset_zero((volatile uint8_t *)(uintptr_t)(RV32_KERNEL_GUEST_PA + RV32_KERNEL_LEN),
-                            RV32_KERNEL_BSS_LEN);
+            puts_both("  STAGE-1 TM5M LIVE! Loading RV32/Stage-2 pkg...\n");
+            if (RV32_KERNEL_LEN > 0) {
+                memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_KERNEL_GUEST_PA,
+                             rv32_kernel_bin, RV32_KERNEL_LEN);
+                if (RV32_KERNEL_BSS_LEN) {
+                    memset_zero((volatile uint8_t *)(uintptr_t)(RV32_KERNEL_GUEST_PA + RV32_KERNEL_LEN),
+                                RV32_KERNEL_BSS_LEN);
+                }
+                if (RV32_INITRD_LEN) {
+                    memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_INITRD_GUEST_PA,
+                                 rv32_initrd_bin, RV32_INITRD_LEN);
+                }
+                memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_FDT_GUEST_PA,
+                             rv32_fdt_bin, RV32_FDT_LEN);
             }
-            if (RV32_INITRD_LEN) {
-                memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_INITRD_GUEST_PA,
-                             rv32_initrd_bin, RV32_INITRD_LEN);
-            }
-            memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_FDT_GUEST_PA,
-                         rv32_fdt_bin, RV32_FDT_LEN);
-            /* Copy checksummed Stage-2 descriptor + Stage-2 RV32 CMS to guest PA 0x00020000 */
+            /* Copy checksummed Stage-2 descriptor + Stage-2 payload to guest PA 0x00020000 */
             memcpy_bytes((volatile uint8_t *)(uintptr_t)0x00020000U,
                          stage2_pkg_bin, STAGE2_PKG_LEN);
             /* Arm 60-second ALi M7101 safety watchdog (0x7C = 60s) -> guaranteed return to netboot! */
             arm_ali_m7101_watchdog(0x7CU);
-            /* Clear ATI 80x25 VGA text screen to crisp blue for Stage-2 RV32 output */
+            /* Clear ATI 80x25 VGA text screen to crisp blue for Stage-2 output */
             for (uint32_t i = 0; i < 80 * 25; i++) VGA[i] = 0x1720;
             __asm__ volatile("cli");
             wbinvd();
-            /* Fire WRMSR 0x8086C0DF (takeover into Stage-2 Native TM5800 RV32GC+Sv32 CMS!) */
+            /* Fire WRMSR 0x8086C0DF (CALL or TAKEOVER into Stage-2!) */
             uint32_t rlo = 0x00020000U, rhi = 0U;
             wrmsr_ret(0x8086C0DFU, &rlo, &rhi);
-            /* Should never return on takeover; if Stage-1 returned an error, show EAX/EDX cleanly */
-            vga_pos = 0;
+            /* Print returned EAX/EDX on row 2 (leaving row 0 VGA probe markers intact!) */
+            vga_pos = 80 * 2;
             puts_both("  WRMSR 0x8086C0DF returned! EAX="); put_hex32(rlo);
             puts_both(" EDX="); put_hex32(rhi);
-            puts_both("\n  Waiting for 60s watchdog -> netboot.\n");
+            puts_both("\n  Arming 25s watchdog -> netboot.\n");
+            arm_ali_m7101_watchdog(0x59U);
             halt_spin();
         }
 
