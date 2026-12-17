@@ -903,7 +903,56 @@ static void serve_http(int port) {
     }
 }
 
+static int cmd_wait_net(int max_secs) {
+    struct timeval tv;
+    for (int s = 0; s < max_secs * 2; s++) {
+        DIR *d = opendir("/sys/class/net");
+        if (d) {
+            struct dirent *de;
+            char best[64] = {0};
+            while ((de = readdir(d)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                char p[256], buf[64];
+                snprintf(p, sizeof(p), "/sys/class/net/%s/type", de->d_name);
+                FILE *f = fopen(p, "r");
+                if (!f) continue;
+                int t = 0;
+                if (fscanf(f, "%d", &t) != 1 || t != 1) { fclose(f); continue; }
+                fclose(f);
+                /* Prefer the direct-cable AX88179/CDC-NCM NIC (f8:e4:3b:ea:49:bb or eth0) */
+                snprintf(p, sizeof(p), "/sys/class/net/%s/address", de->d_name);
+                f = fopen(p, "r");
+                buf[0] = '\0';
+                if (f) {
+                    if (fgets(buf, sizeof(buf), f)) {}
+                    fclose(f);
+                }
+                if (strncasecmp(buf, "f8:e4:3b:ea:49:bb", 17) == 0) {
+                    closedir(d);
+                    printf("%s\n", de->d_name);
+                    return 0;
+                }
+                if (!best[0]) snprintf(best, sizeof(best), "%s", de->d_name);
+            }
+            closedir(d);
+            /* If we found a non-matching Ethernet iface and waited >= 6s, return it */
+            if (best[0] && s >= 12) {
+                printf("%s\n", best);
+                return 0;
+            }
+        }
+        tv.tv_sec = 0;
+        tv.tv_usec = 500000;
+        (void)select(0, NULL, NULL, NULL, &tv);
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "wait-net") == 0) {
+        int s = (argc >= 3) ? atoi(argv[2]) : 25;
+        return cmd_wait_net(s);
+    }
     if (argc >= 2 && strcmp(argv[1], "s4-cycle") == 0) {
         uint32_t s = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 8U;
         return (do_s4_cycle(s) == 0) ? 0 : 1;
