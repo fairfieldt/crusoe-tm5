@@ -88,16 +88,17 @@ def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (
 
 
 class VaioRealSiliconAuditTests(unittest.TestCase):
-    def test_v23_stage1_bypass_and_rv32_shim_atom_audit(self) -> None:
-        p1, hi = vaio_warm_boot.build_vliw_hello_payload()
+    def test_v24_stage1_bypass_and_rv32_shim_atom_audit(self) -> None:
+        p1, hi, s4 = vaio_warm_boot.build_vliw_hello_payload()
         self.assertEqual(len(p1), 8, "P1 stub @ 0x057070 must be 8 bytes (BR P1_body)")
         self.assertLessEqual(len(hi), 0x1000)
+        self.assertEqual(len(s4), 64)
 
         for name, blob in (
             ("P1_STUB", p1),
             ("P1_BODY", hi[0x000:0x200]),
             ("P2", hi[0x200:0x400]),
-            ("S1_HOOK", hi[0x400:0x4B8]),
+            ("S1_HOOK", hi[0x400:0x4C8]),
         ):
             st = audit_tm5_blob(name, blob)
             self.assertEqual(st["out8"], 0, f"{name} must not emit speculative Bank-0 I/O")
@@ -155,17 +156,18 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
             self.assertEqual(struct.unpack_from(f"<{len(words)}I", bank0, off), words)
 
         flash = b"".join((EVIDENCE_DIR / f"transmeta-flash-bank{i}-run1-20261213.bin").read_bytes() for i in range(3))
-        p1, hi = vaio_warm_boot.build_vliw_hello_payload()
+        p1, hi, s4 = vaio_warm_boot.build_vliw_hello_payload()
         p2_va = vaio_warm_boot.WARM_HI_LADDER_VA + 0x200
-        exp_hook = hi[0x400:0x4B8]
+        exp_hook = hi[0x400:0x4C8]
 
         # TRUE end-to-end Bank-0 reset -> P1 (0x057070/0x030200) -> P2 (0x030400) -> 0x0500B0 -> Stage 4 (0x052240)
-        # for BOTH selector=0 and selector=1! Verifies ZERO premature triggers and ZERO code fetch from 0x030A00!
+        # for BOTH selector=0 and selector=1! Verifies ZERO premature triggers and ZERO code fetch from 0x00500000!
         for sel in (0, 1):
             ram = bytearray(0xF00000)
             struct.pack_into("<6I", ram, 0x400, 0xCE4907ED, 0x4F3ECA44, 0x6D446F31, 0x12EB5B6D, 1, 0x057070)
             ram[0x057070 : 0x057070 + len(p1)] = p1
             ram[vaio_warm_boot.WARM_HI_LADDER_VA : vaio_warm_boot.WARM_HI_LADDER_VA + len(hi)] = hi
+            ram[vaio_warm_boot.WARM_STAGE4_DATA_VA : vaio_warm_boot.WARM_STAGE4_DATA_VA + len(s4)] = s4
 
             c = tm5_boot.loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=sel)
             c.mem.banks[tm5.RAM] = []
@@ -201,12 +203,12 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
             self.assertEqual(c.mem.read(tm5.RAM, 0x0500B0, len(exp_hook)), exp_hook)
 
         # Execute the real Stage-4 0x0526E0 CALL 0x0500B0 (POST 0x17) -> self-contained 0x0500B0..0x050167 -> RET 0x0526F0!
-        # Critically: 0x030000 is NOT mapped as CODE — proves 0x030A00 is read strictly as DATA!
+        # Critically: 0x00500000 is NOT mapped as CODE — proves it is read strictly as DATA!
         ram = bytearray(0xF00000)
         ram[0x0500B0 : 0x0500B0 + len(exp_hook)] = exp_hook
         ram[0x001A8674 : 0x001A8674 + 64] = b"\xAA" * 64
         ram[0x0008E030 : 0x0008E050] = b"\x55" * 32
-        ram[vaio_warm_boot.WARM_HI_LADDER_VA : vaio_warm_boot.WARM_HI_LADDER_VA + len(hi)] = hi
+        ram[vaio_warm_boot.WARM_STAGE4_DATA_VA : vaio_warm_boot.WARM_STAGE4_DATA_VA + len(s4)] = s4
 
         c = tm5_boot.loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=1)
         c.mem.banks[tm5.RAM] = []
@@ -227,15 +229,15 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         self.assertEqual(c.mem.read(tm5.RAM, 0x0008E030, 32), b"\x55" * 32)
 
     def test_stage1_install_ladder_atom_audit_and_exact_ram_patch(self) -> None:
-        p1, hi = vaio_warm_boot.build_stage1_install_payload()
+        p1, hi, s4 = vaio_warm_boot.build_stage1_install_payload()
         self.assertLessEqual(len(p1), 0x0570C0 - 0x057070)
         for name, blob in (
             ("S1_P1_STUB", p1),
             ("S1_P1_BODY", hi[0x000:0x200]),
             ("S1_P2", hi[0x200:0x400]),
             ("S1_HOOK", hi[0x400:0x4C8]),
-            ("S1_P5", hi[0x800:0xE00]),
-            ("S1_BLOB", hi[0xE00:]),
+            ("S1_P5", s4[0x000:0x600]),
+            ("S1_BLOB", s4[0x600:]),
         ):
             st = audit_tm5_blob(name, blob)
             if name != "S1_P1_STUB":
@@ -258,12 +260,12 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         pad_off = 0x001A9000 - 0x08E000
         self.assertEqual(stock_payload[pad_off : pad_off + 0x1000], bytes(0x1000))
 
-        # Run Stage-1 in-place hook (0x0500B0) -> copies & publishes P5 to 0x001A9000 -> patches CMS!
-        # Critically: 0x030000 is NOT mapped as CODE — proves ZERO code fetch from 0x030A00!
+        # Run Stage-1 in-place hook (0x0500B0) -> copies & publishes P5 from 0x00500000 to 0x001A9000 -> patches CMS!
+        # Critically: 0x00500000 is NOT mapped as CODE — proves ZERO code fetch from 0x00500000!
         ram = bytearray(0xF00000)
         ram[0x08E000 : 0x08E000 + len(stock_payload)] = stock_payload
         ram[0x0500B0 : 0x0500B0 + 0xC8] = hi[0x400:0x4C8]
-        ram[vaio_warm_boot.WARM_HI_LADDER_VA : vaio_warm_boot.WARM_HI_LADDER_VA + len(hi)] = hi
+        ram[vaio_warm_boot.WARM_STAGE4_DATA_VA : vaio_warm_boot.WARM_STAGE4_DATA_VA + len(s4)] = s4
 
         c = tm5_boot.loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=1)
         c.mem.banks[tm5.RAM] = []

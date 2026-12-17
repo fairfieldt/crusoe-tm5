@@ -554,21 +554,26 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
         uint32_t p1_len       = is_stage1 ? STAGE1_INSTALL_P1_LEN : VLIW_HELLO_P1_LEN;
         const uint8_t *hi_src = is_stage1 ? stage1_install_hi_bin : vliw_hello_hi_bin;
         uint32_t hi_len       = is_stage1 ? STAGE1_INSTALL_HI_LEN : VLIW_HELLO_HI_LEN;
+        const uint8_t *s4_src = is_stage1 ? stage1_install_s4_bin : vliw_hello_s4_bin;
+        uint32_t s4_len       = is_stage1 ? STAGE1_INSTALL_S4_LEN : VLIW_HELLO_S4_LEN;
 
         /* Clear rows 0..17 to clean blue */
         for (uint32_t i = 0; i < 80 * 18; i++) {
             VGA[i] = 0x1720;
         }
         vga_pos = 18 * 80;
-        /* Plant Payload 1 at CMS 0x057070, Payloads 2..5 (+ Stage-1 if mode=5) at untouched high #p95 0x00500400,
-         * and one-shot descriptor (flags=1) at CMS 0x000400 */
+        /* Plant P1 at CMS 0x057070, P1_body/P2/hook at 0x030200, Stage-4 data at 0x00500000
+         * (untouched by Stage-4 decompressor workspace 0x020000..0x045FFF!), and one-shot desc at 0x000400 */
         puts_both(is_stage1 ? "PASS 1 (STAGE1-INSTALL): Planting P1 (" : "PASS 1: Planting P1 (");
         put_hex32(p1_len);
         puts_both(" B) @ PA "); put_hex32(cms_base + 0x00057070U);
         puts_both(" & HI ("); put_hex32(hi_len);
-        puts_both(" B) @ PA "); put_hex32(cms_base + VLIW_HELLO_HI_VA); puts_both("...\n");
+        puts_both(" B) @ PA "); put_hex32(cms_base + VLIW_HELLO_HI_VA);
+        puts_both(" & S4 ("); put_hex32(s4_len);
+        puts_both(" B) @ PA "); put_hex32(cms_base + WARM_STAGE4_DATA_VA); puts_both("...\n");
         memcpy_bytes((volatile uint8_t *)(uintptr_t)(cms_base + 0x00057070U), p1_src, p1_len);
         memcpy_bytes((volatile uint8_t *)(uintptr_t)(cms_base + VLIW_HELLO_HI_VA), hi_src, hi_len);
+        memcpy_bytes((volatile uint8_t *)(uintptr_t)(cms_base + WARM_STAGE4_DATA_VA), s4_src, s4_len);
         volatile uint32_t *bread_init = (volatile uint32_t *)(uintptr_t)(cms_base + 0x00000500U);
         for (uint32_t i = 0; i < 8; i++) bread_init[i] = 0xA5A50000U + i;
         desc[0] = 0xCE4907EDU;

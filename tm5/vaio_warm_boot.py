@@ -49,6 +49,9 @@ WARM_RESUME_PAD_VA = 0x00057070
 # Untouched low #p95 region (PA 0x07130200): inside the first 256 KiB (< 0x7FFF8)
 # right next to proven 0x057070, with ZERO writes across Bank-0 ROM, Trampoline B, Stages 2/3/4!
 WARM_HI_LADDER_VA = 0x00030200
+# Untouched high #p95 region (PA 0x07600000): 3.3 MiB above decompressed CMS 4.3.0#7
+# and 1 MiB below new_tom (0x07800000) — 100% untouched by Bank-0 and Stages 1..4!
+WARM_STAGE4_DATA_VA = 0x00500000
 # Persistent RAM breadcrumb array (PA 0x07100500..0x0710051F): right above warm-resume
 # descriptor 0x000400..0x000444, untouched by Bank-0, Stage 1-4, AND CMS 4.3.0#7!
 WARM_BREADCRUMB_VA = 0x00000500
@@ -125,17 +128,18 @@ def _build_stage1_bypass_ladder(
     p1_body, _ = ap1.finalize(p1_body_va)
     assert len(p1_body) <= (p2_va - p1_body_va), f"P1_body ({len(p1_body)} B) overlaps P2"
 
-    # 2) P2 @ 0x030400: proven v21 ld32_cms copy loop (hook_src_va -> 0x0500B0) + FLUSHC/INVAL under 0x8C
+    # 2) P2 @ 0x030400: ld32_cms copy loop (hook_src_va -> 0x0500B0) + FLUSHC/INVAL under 0x8C
+    #    Interleaves addi instructions between ld32_cms and st32_cms_nm for clean TM5800 LSU spacing.
     ap2 = TM5Asm()
     ap2.movl(24, hook_src_va, commit=True)
     ap2.movl(26, 0x000500B0, commit=True)
     ap2.movl(25, len(hook_code) // 4, commit=True)
     ap2.label("cp_hook")
     ap2.ld32_cms(27, 24, commit=True)
-    ap2.st32_cms_nm(26, 27, commit=True)
     ap2.addi(24, 24, 4, commit=True)
-    ap2.addi(26, 26, 4, commit=True)
     ap2.addi(25, 25, -1, commit=True)
+    ap2.st32_cms_nm(26, 27, commit=True)
+    ap2.addi(26, 26, 4, commit=True)
     ap2.cmpi(25, 0, commit=True)
     ap2.br_cc(CC_NE, "cp_hook", commit=True)
     ap2.fence(commit=True)
@@ -159,47 +163,53 @@ def build_vliw_hello_payload(
     hi_base_va: int = WARM_HI_LADDER_VA,
     *,
     hop_limit: int = 4,
-) -> tuple[bytes, bytes]:
-    """Build the v23 zero-flash self-contained in-place 0x0500B0..0x050167 payload (Daybreak Blue #2729):
+    s4_data_va: int = WARM_STAGE4_DATA_VA,
+) -> tuple[bytes, bytes, bytes]:
+    """Build the v24 zero-flash self-contained in-place 0x0500B0..0x050167 payload:
 
       - ALL executable code after 0x8C lives strictly inside published 0x0500B0..0x050167 (184 B)!
-      - ZERO jump to pre-planted 0x030A00 under 0xEC; 0x030A00 holds ONLY the 64-byte data template.
-      - On Stage-4's final CALL 0x0500B0 @ 0x0526E0 (POST r40 == 0x17 or 0x18, AFTER CMS 4.3.0#7
-        is decompressed & flushed), copies 64 bytes from 0x030A00 -> 0x001A8674 using only stock
-        0x0500B0 scratch regs (r41..r45), flushes 0x001A8660/80/A0, fences, and returns cleanly.
+      - Stage-4 persistent data template lives at 0x00500000 (PA 0x07600000, untouched by Stage 4's
+        0x00020000..0x00045FFF decompressor workspace!).
+      - On Stage-4's final CALL 0x0500B0 @ 0x0526E0 (POST r40 == 0x17 or 0x18), copies 64 bytes
+        from 0x00500000 -> 0x001A8674, flushes 0x001A8660/80/A0, fences, and returns cleanly.
 
-    Returns (p1_stub @ 0x057070, hi_blob @ 0x00030200).
+    Returns (p1_stub @ 0x057070, hi_blob @ 0x00030200, s4_data_blob @ 0x00500000).
     """
     p1_body_va = hi_base_va
     p2_va = hi_base_va + 0x200
     hook_src_va = hi_base_va + 0x400  # 0x030600
-    data_va = hi_base_va + 0x800      # 0x030A00 (DATA ONLY, never executed!)
 
-    # 184-byte self-contained in-place handler @ 0x0500B0..0x050167 (zero external code fetch!)
+    # 200-byte self-contained in-place handler @ 0x0500B0..0x050177 (zero external code fetch,
+    # with 2-3 bundle separation between every ALU/load producer and dependent LSU op — empirically
+    # required on real TM5800 silicon per Daybreak Blue #2729!)
     ah = TM5Asm()
     if hop_limit >= 4:
-        ah.cmpi(40, 0x17, commit=True)
-        ah.br_cc(CC_E, "do_patch", commit=True)
-        ah.cmpi(40, 0x18, commit=True)
-        ah.br_cc(CC_NE, "ret_now", commit=True)
+        ah.addi(41, 40, -0x17, commit=True)
+        ah.cmpi(41, 2, commit=True)
+        ah.br_cc(CC_B, "do_patch", commit=True)
+        ah.ret(commit=True)
         ah.label("do_patch")
-        ah.movl(41, data_va, commit=True)
+        ah.movl(41, s4_data_va, commit=True)
         ah.movl(42, 0x001A8674, commit=True)
         ah.addi(43, 63, 16, commit=True)
+        ah.nop(commit=True)
         ah.label("cp64")
         ah.ld32_cms(45, 41, commit=True)
-        ah.st32_cms_nm(42, 45, commit=True)
         ah.addi(41, 41, 4, commit=True)
-        ah.addi(42, 42, 4, commit=True)
         ah.addi(43, 43, -1, commit=True)
+        ah.nop(commit=True)
+        ah.st32_cms_nm(42, 45, commit=True)
+        ah.addi(42, 42, 4, commit=True)
         ah.cmpi(43, 0, commit=True)
         ah.br_cc(CC_NE, "cp64", commit=True)
         ah.fence(commit=True)
-        for line32 in (0x001A8660, 0x001A8680, 0x001A86A0):
-            ah.movl(41, line32, commit=True)
-            ah.flushc(41, commit=True)
+        ah.movl(41, 0x001A8660, commit=True)
+        ah.movl(42, 0x001A8680, commit=True)
+        ah.movl(43, 0x001A86A0, commit=True)
+        ah.flushc(41, commit=True)
+        ah.flushc(42, commit=True)
+        ah.flushc(43, commit=True)
         ah.fence(commit=True)
-    ah.label("ret_now")
     ah.ret(commit=True)
     hook_code, _ = ah.finalize(0x0500B0)
 
@@ -208,7 +218,7 @@ def build_vliw_hello_payload(
     ver = b"20020207 23:55 ZERO-FLASH fib(20) = 6765!\x00" + bytes(22)
     assert len(ver) == 64
 
-    hi_buf = bytearray(0x0840)
+    hi_buf = bytearray(0x0500)
 
     def place_hi(va: int, blob: bytes) -> None:
         off = va - hi_base_va
@@ -218,24 +228,26 @@ def build_vliw_hello_payload(
     place_hi(p1_body_va, p1_body)
     place_hi(p2_va, p2)
     place_hi(hook_src_va, hook_code)
-    place_hi(data_va, ver)
-    return p1, bytes(hi_buf)
+    return p1, bytes(hi_buf), ver
 
 
 def build_stage1_install_payload(
     base_va: int = WARM_RESUME_PAD_VA,
     hi_base_va: int = WARM_HI_LADDER_VA,
-) -> tuple[bytes, bytes]:
-    """Build the v23 2-hop 0x8C-only Stage-1 POST-0x17 hook that publishes & runs the Stage-1
-    installer from inside CMS RAM (0x0017AC00) so ZERO pre-planted 0x030A00 code is fetched!
+    *,
+    s4_data_va: int = WARM_STAGE4_DATA_VA,
+) -> tuple[bytes, bytes, bytes]:
+    """Build the v24 2-hop 0x8C-only Stage-1 POST-0x17 hook that reads P5 + Stage-1 from untouched
+    0x00500000 (PA 0x07600000), publishes P5 into pure-zero CMS cave 0x001A9000, and installs
+    Stage-1 (RDMSR 0x8086C0DE / WRMSR 0x8086C0DF) live into CMS 4.3.0#7 RAM!
 
-    Returns (p1_stub @ 0x057070, hi_blob @ 0x00030200).
+    Returns (p1_stub @ 0x057070, hi_blob @ 0x00030200, s4_data_blob @ 0x00500000).
     """
     p1_body_va = hi_base_va
     p2_va = hi_base_va + 0x200
     hook_src_va = hi_base_va + 0x400  # 0x030600
-    p5_src_va = hi_base_va + 0x800    # 0x030A00 (read as DATA, copied to 0x0017AC00 & flushed!)
-    s1_src_va = hi_base_va + 0xE00    # 0x00031000
+    p5_src_va = s4_data_va            # 0x00500000 (untouched by Stage 4!)
+    s1_src_va = s4_data_va + 0x600    # 0x00500600 (untouched by Stage 4!)
     p5_exec_va = 0x001A9000           # pure-zero cave 0x1A89CB..0x1AA821 inside decompressed CMS RAM!
 
     stage1_code, labels = build_stage1_code(STAGE1_CODE_BASE)
@@ -245,16 +257,20 @@ def build_stage1_install_payload(
     rdmsr_br = (5 << 29) | (CC_NE << 25) | ((labels["rdmsr_hook"] >> 3) & 0x7FFFFF)
     wrmsr_br = (5 << 29) | (CC_NE << 25) | ((labels["wrmsr_hook"] >> 3) & 0x7FFFFF)
 
-    # Payload 5 (executed at published p5_exec_va = 0x0017AC00): clobbers ONLY r41..r43, r45, r46!
+    # Payload 5 (executed at published p5_exec_va = 0x001A9000): clobbers ONLY r41..r43, r45, r46,
+    # with 2-3 bundle producer->LSU spacing everywhere (TM5800 silicon LSU bypass hazard!).
     a = TM5Asm()
     # 1) Copy Stage-1 blob from s1_src_va -> STAGE1_CODE_BASE (0x0017AF00)
     a.movl(41, s1_src_va, commit=True)
     a.movl(42, STAGE1_CODE_BASE, commit=True)
     a.movl(43, STAGE1_CODE_BASE + s1_copy_len, commit=True)
+    a.nop(commit=True)
     a.label("s1_copy")
     a.ld32_cms(45, 41, commit=True)
-    a.st32_cms_nm(42, 45, commit=True)
     a.addi(41, 41, 4, commit=True)
+    a.nop(commit=True)
+    a.nop(commit=True)
+    a.st32_cms_nm(42, 45, commit=True)
     a.addi(42, 42, 4, commit=True)
     a.cmp(42, 43, commit=True)
     a.br_cc(CC_B, "s1_copy", commit=True)
@@ -263,10 +279,13 @@ def build_stage1_install_payload(
     # 2) Flush & invalidate every 64-byte line of Stage-1 code [0x0017AF00, s1_flush_end)
     a.movl(42, STAGE1_CODE_BASE & ~63, commit=True)
     a.movl(43, s1_flush_end, commit=True)
+    a.nop(commit=True)
     a.label("s1_flush")
     a.mtlr(42, commit=True)
     a.flushc(42, commit=True)
     a.addi(42, 42, 32, commit=True)
+    a.nop(commit=True)
+    a.nop(commit=True)
     a.flushc(42, commit=True)
     a.inval(commit=True)
     a.addi(42, 42, 32, commit=True)
@@ -277,26 +296,32 @@ def build_stage1_install_payload(
     # 3) Patch RDMSR_HOOK_PC (0x000A7500) word 0 := BR_NE rdmsr_hook + 64B FLUSHC + INVAL
     a.movl(41, RDMSR_HOOK_PC, commit=True)
     a.movl(42, rdmsr_br, commit=True)
+    a.nop(commit=True)
+    a.nop(commit=True)
     a.st32_cms_nm(41, 42, commit=True)
     a.fence(commit=True)
     a.movl(41, RDMSR_HOOK_PC & ~63, commit=True)
+    a.movl(42, (RDMSR_HOOK_PC & ~63) + 32, commit=True)
     a.mtlr(41, commit=True)
+    a.nop(commit=True)
     a.flushc(41, commit=True)
-    a.addi(41, 41, 32, commit=True)
-    a.flushc(41, commit=True)
+    a.flushc(42, commit=True)
     a.inval(commit=True)
     a.fence(commit=True)
 
     # 4) Patch WRMSR_HOOK_PC (0x000A6C48) word 0 := BR_NE wrmsr_hook + 64B FLUSHC + INVAL
     a.movl(41, WRMSR_HOOK_PC, commit=True)
     a.movl(42, wrmsr_br, commit=True)
+    a.nop(commit=True)
+    a.nop(commit=True)
     a.st32_cms_nm(41, 42, commit=True)
     a.fence(commit=True)
     a.movl(41, WRMSR_HOOK_PC & ~63, commit=True)
+    a.movl(42, (WRMSR_HOOK_PC & ~63) + 32, commit=True)
     a.mtlr(41, commit=True)
+    a.nop(commit=True)
     a.flushc(41, commit=True)
-    a.addi(41, 41, 32, commit=True)
-    a.flushc(41, commit=True)
+    a.flushc(42, commit=True)
     a.inval(commit=True)
     a.fence(commit=True)
 
@@ -307,17 +332,24 @@ def build_stage1_install_payload(
     for off in range(0, 64, 4):
         w = struct.unpack_from("<I", ver, off)[0]
         if w == 0:
+            a.nop(commit=True)
+            a.nop(commit=True)
             a.st32_cms_nm(41, 63, commit=True)
         else:
             a.movl(42, w, commit=True)
+            a.nop(commit=True)
+            a.nop(commit=True)
             a.st32_cms_nm(41, 42, commit=True)
         a.addi(41, 41, 4, commit=True)
 
     # 6) Flush modified 0x001A8674 lines, restore sr58 (saved in r46 by hook), FENCE + RET!
     a.fence(commit=True)
-    for line32 in (0x001A8660, 0x001A8680, 0x001A86A0):
-        a.movl(41, line32, commit=True)
-        a.flushc(41, commit=True)
+    a.movl(41, 0x001A8660, commit=True)
+    a.movl(42, 0x001A8680, commit=True)
+    a.movl(43, 0x001A86A0, commit=True)
+    a.flushc(41, commit=True)
+    a.flushc(42, commit=True)
+    a.flushc(43, commit=True)
     a.mtlr(46, commit=True)
     a.fence(commit=True)
     a.ret(commit=True)
@@ -327,8 +359,7 @@ def build_stage1_install_payload(
     assert len(p5) <= (s1_src_va - p5_src_va), f"Stage-1 installer P5 ({len(p5)} B) overlaps 0x{s1_src_va:x}"
     p5_flush_end = (p5_exec_va + len(p5) + 63) & ~63
 
-    # In-place 0x0500B0 trampoline (184 B <= 200 B): on POST 0x17/0x18, saves sr58 in r46, copies P5
-    # from p5_src_va (DATA) -> p5_exec_va (0x0017AC00), FLUSHC+INVALs it, and branches to p5_exec_va!
+    # In-place 0x0500B0 trampoline (200 B <= 200 B, with clean TM5800 producer->LSU spacing!):
     ah = TM5Asm()
     ah.addi(41, 40, -0x17, commit=True)
     ah.cmpi(41, 2, commit=True)
@@ -341,13 +372,14 @@ def build_stage1_install_payload(
     ah.movl(43, p5_exec_va + len(p5), commit=True)
     ah.label("cp_p5")
     ah.ld32_cms(45, 41, commit=True)
-    ah.st32_cms_nm(42, 45, commit=True)
     ah.addi(41, 41, 4, commit=True)
+    ah.nop(commit=True)
+    ah.st32_cms_nm(42, 45, commit=True)
     ah.addi(42, 42, 4, commit=True)
     ah.cmp(42, 43, commit=True)
     ah.br_cc(CC_B, "cp_p5", commit=True)
-    ah.fence(commit=True)
     ah.movl(42, p5_exec_va, commit=True)
+    ah.fence(commit=True)
     ah.movl(43, p5_flush_end, commit=True)
     ah.label("fl_p5")
     ah.flushc(42, commit=True)
@@ -361,8 +393,7 @@ def build_stage1_install_payload(
 
     p1, p1_body, p2 = _build_stage1_bypass_ladder(hook_code, hi_base_va)
 
-    total_hi_len = (s1_src_va - hi_base_va) + len(stage1_code)
-    hi_buf = bytearray(total_hi_len)
+    hi_buf = bytearray(0x0500)
 
     def place_hi(va: int, code: bytes) -> None:
         off = va - hi_base_va
@@ -372,9 +403,11 @@ def build_stage1_install_payload(
     place_hi(p1_body_va, p1_body)
     place_hi(p2_va, p2)
     place_hi(hook_src_va, hook_code)
-    place_hi(p5_src_va, p5)
-    place_hi(s1_src_va, stage1_code)
-    return p1, bytes(hi_buf)
+
+    s4_buf = bytearray((s1_src_va - s4_data_va) + len(stage1_code))
+    s4_buf[0 : len(p5)] = p5
+    s4_buf[s1_src_va - s4_data_va : (s1_src_va - s4_data_va) + len(stage1_code)] = stage1_code
+    return p1, bytes(hi_buf), bytes(s4_buf)
 
 
 def build_rv32_entry_shim(
@@ -429,8 +462,8 @@ def build_multiboot_elf(
     hop_limit: int = 4,
 ) -> dict[str, object]:
     mode_id = {"probe": 0, "vliw-hello": 1, "rv32": 2, "stage1-install": 5, "rv32-wrmsr": 6}[mode]
-    vliw_hello_p1, vliw_hello_hi = build_vliw_hello_payload(hop_limit=hop_limit)
-    stage1_install_p1, stage1_install_hi = build_stage1_install_payload()
+    vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=hop_limit)
+    stage1_install_p1, stage1_install_hi, stage1_install_s4 = build_stage1_install_payload()
 
     stage2_bin = b""
     stage2_pkg = b""
@@ -495,8 +528,11 @@ def build_multiboot_elf(
         f"#define VLIW_HELLO_P1_LEN {len(vliw_hello_p1)}U",
         f"#define VLIW_HELLO_HI_VA 0x{WARM_HI_LADDER_VA:08X}U",
         f"#define VLIW_HELLO_HI_LEN {len(vliw_hello_hi)}U",
+        f"#define WARM_STAGE4_DATA_VA 0x{WARM_STAGE4_DATA_VA:08X}U",
+        f"#define VLIW_HELLO_S4_LEN {len(vliw_hello_s4)}U",
         f"#define STAGE1_INSTALL_P1_LEN {len(stage1_install_p1)}U",
         f"#define STAGE1_INSTALL_HI_LEN {len(stage1_install_hi)}U",
+        f"#define STAGE1_INSTALL_S4_LEN {len(stage1_install_s4)}U",
         f"#define STAGE2_PKG_LEN {len(stage2_pkg)}U",
         f"#define RV32_ENTRY_SHIM_LEN {len(entry_shim)}U",
         f"#define STAGE2_CMS_LEN {len(stage2_bin)}U",
@@ -510,8 +546,10 @@ def build_multiboot_elf(
         "",
         _c_array("vliw_hello_p1_bin", vliw_hello_p1),
         _c_array("vliw_hello_hi_bin", vliw_hello_hi),
+        _c_array("vliw_hello_s4_bin", vliw_hello_s4),
         _c_array("stage1_install_p1_bin", stage1_install_p1),
         _c_array("stage1_install_hi_bin", stage1_install_hi),
+        _c_array("stage1_install_s4_bin", stage1_install_s4),
         _c_array("stage2_pkg_bin", stage2_pkg),
         _c_array("rv32_entry_shim_bin", entry_shim),
         _c_array("stage2_cms_bin", stage2_bin),

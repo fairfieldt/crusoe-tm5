@@ -226,6 +226,9 @@ class TM5Asm:
     def cmpl(self, x: int, literal: int, *, commit: bool | None = None) -> None:
         self.alu0_lit(_imm(0x1F3, 62, x, 0), literal, commit=commit)
 
+    def nop(self, *, commit: bool | None = None) -> None:
+        self.alu1(TM5_NOP, commit=commit)
+
     # --- ALU1 special registers ---
 
     def mflr(self, d: int, *, commit: bool | None = None) -> None:
