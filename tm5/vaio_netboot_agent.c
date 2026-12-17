@@ -228,6 +228,12 @@ static int do_s4_cycle(uint32_t wake_secs) {
         perror("iopl(3)");
         return -1;
     }
+    /* Verify ACPI mode (PM1a_CNT bit 0 = SCI_EN) is active before entering S4! */
+    if ((inw(PM1_CONTROL) & 1U) == 0U) {
+        fprintf(stderr, "vaio-agent: ABORTING S4 because SCI_EN=0 (PM1_CONTROL=0x%04x)!\n",
+                inw(PM1_CONTROL));
+        return -1;
+    }
     /* Quiesce disks & USB OHCI/EHCI drivers before entering S4 */
     sync();
     unbind_pci_driver_all("/sys/bus/pci/drivers/ohci-pci");
