@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -218,12 +219,21 @@ static void term_push(const char *line, uint32_t col) {
     term_count++;
 }
 
+static void redraw_terminal_body(void);
+
 static void term_exec(const char *cmd) {
     char prompt_line[TERM_LINE_LEN];
     snprintf(prompt_line, sizeof(prompt_line), "root@vaio-rv32:~# %s", cmd);
     term_push(prompt_line, rgb(86, 224, 160));
     if (strcmp(cmd, "clear") == 0) {
         term_count = 0;
+        return;
+    }
+    if (strcmp(cmd, "reboot") == 0) {
+        term_push("Rebooting Sony VAIO via SBI SRST (0x64 <- 0xFE)...", rgb(255, 214, 102));
+        redraw_terminal_body();
+        sync();
+        reboot(RB_AUTOBOOT);
         return;
     }
     char sh_cmd[256];
@@ -247,6 +257,8 @@ static void term_exec(const char *cmd) {
     }
 }
 
+static int term_prompt_y = 0;
+
 static void redraw_terminal_body(void) {
     int bx = TX + 8, by = TERM_TOP_Y, bw = TW - 16, bh = TY + TH - TERM_TOP_Y - 8;
     fill_rect(bx, by, bw, bh, rgb(18, 23, 33));
@@ -257,12 +269,33 @@ static void redraw_terminal_body(void) {
         draw_str(lx, cy, term_lines[i], term_cols[i], 1, 1, rmax);
         cy += 18;
     }
-    draw_str(lx, cy + 2, "root@vaio-rv32:~# ", rgb(86, 224, 160), 1, 1, rmax);
+    term_prompt_y = cy + 2;
+    draw_str(lx, term_prompt_y, "root@vaio-rv32:~# ", rgb(86, 224, 160), 1, 1, rmax);
     int cx = lx + 18 * 8;
-    draw_str(cx, cy + 2, cmd_buf, rgb(255, 255, 255), 1, 1, rmax - 12);
+    draw_str(cx, term_prompt_y, cmd_buf, rgb(255, 255, 255), 1, 1, rmax - 12);
     int curx = cx + cmd_len * 8;
-    if (curx < rmax - 10) fill_rect(curx, cy + 2, 8, 16, rgb(86, 224, 160));
+    if (curx < rmax - 10) fill_rect(curx, term_prompt_y, 8, 16, rgb(86, 224, 160));
     blit_rect(bx, by, bw, bh);
+    if (prev_cur_x >= 0) draw_cursor_overlay(cur_x, cur_y);
+}
+
+/* Fast dirty-rect redraw of ONLY the changed character cell + cursor (~256 px vs 274k px!) */
+static void redraw_cmd_from(int col) {
+    if (term_prompt_y <= 0) { redraw_terminal_body(); return; }
+    int lx = TX + 16;
+    int cx = lx + 18 * 8;
+    int rmax = TX + TW - 14;
+    int x0 = cx + col * 8;
+    int w = 24; /* covers changed char + cursor + trailing erased cell on backspace */
+    if (x0 >= rmax - 4) return;
+    if (x0 + w > rmax - 4) w = rmax - 4 - x0;
+    fill_rect(x0, term_prompt_y, w, 16, rgb(18, 23, 33));
+    for (int i = col; i < cmd_len && cx + (i + 1) * 8 <= rmax - 12; i++) {
+        draw_char(cx + i * 8, term_prompt_y, (unsigned char)cmd_buf[i], rgb(255, 255, 255), 1, 1);
+    }
+    int curx = cx + cmd_len * 8;
+    if (curx < rmax - 10) fill_rect(curx, term_prompt_y, 8, 16, rgb(86, 224, 160));
+    blit_rect(x0, term_prompt_y, w, 16);
     if (prev_cur_x >= 0) draw_cursor_overlay(cur_x, cur_y);
 }
 
@@ -308,12 +341,13 @@ static void parse_meminfo(int *tot_mb, int *free_mb, int *avail_mb) {
 /* Top bar clickable buttons */
 typedef struct { int x, w; const char *label; const char *cmd; } TopBtn;
 static const TopBtn top_btns[] = {
-    { 148,  96, "uname -a",  "uname -a" },
-    { 252,  92, "cpuinfo",   "cat /proc/cpuinfo" },
-    { 352,  84, "free -m",   "free -m" },
-    { 444,  68, "ls /",      "ls -la /" },
-    { 520,  76, "uptime",    "uptime" },
-    { 604,  76, "clear",     "clear" },
+    { 148,  84, "uname -a",  "uname -a" },
+    { 238,  76, "cpuinfo",   "cat /proc/cpuinfo" },
+    { 320,  76, "free -m",   "free -m" },
+    { 402,  54, "ls /",      "ls -la /" },
+    { 462,  68, "uptime",    "uptime" },
+    { 536,  60, "clear",     "clear" },
+    { 602,  68, "reboot",    "reboot" },
 };
 #define NUM_TOP_BTNS ((int)(sizeof(top_btns) / sizeof(top_btns[0])))
 
@@ -424,7 +458,7 @@ static void render_desktop_initial(void) {
 /* === i8042 PS/2 Keyboard + Trackpoint (MMIO @ 0x10001000 via /dev/mem) === */
 static volatile uint8_t *i8042_mmio = NULL;
 static int i8042_init_rc = -99;
-static uint32_t i8042_diag0 = 0, i8042_diag1 = 0;
+static uint32_t i8042_diag0 = 0, i8042_diag1 = 0, i8042_diag2 = 0;
 static uint8_t i8042_st0 = 0, i8042_cfg0 = 0xFF, i8042_ack = 0xFF, i8042_last_st = 0, i8042_last_b = 0;
 static uint32_t i8042_rx_cnt = 0;
 
@@ -458,9 +492,10 @@ static int i8042_init(void) {
     if (p == MAP_FAILED) return -1;
     i8042_mmio = (volatile uint8_t *)p;
 
-    /* Read x86 OHCI handoff + i8042 pre-init telemetry written by vaio_warm_loader */
+    /* Read x86 OHCI handoff + i8042 pre-init + LongRun MHz telemetry written by vaio_warm_loader */
     i8042_diag0 = *(volatile uint32_t *)(i8042_mmio + 0x10);
     i8042_diag1 = *(volatile uint32_t *)(i8042_mmio + 0x14);
+    i8042_diag2 = *(volatile uint32_t *)(i8042_mmio + 0x18);
     i8042_st0 = i8042_status();
     i8042_flush();
     /* Test Stage-2 OUT8(0x64, 0x20) without disabling kbd/aux (preserves x86 pre-init!) */
@@ -516,14 +551,13 @@ static void draw_ps2_status(void) {
     char s[96];
     uint16_t hb = (uint16_t)(i8042_diag0 >> 16);
     uint16_t ha = (uint16_t)(i8042_diag0 & 0xFFFFU);
-    uint8_t xst = (uint8_t)(i8042_diag1 & 0xFFU);
-    uint8_t xcfg = (uint8_t)((i8042_diag1 >> 8) & 0xFFU);
-    uint8_t xack = (uint8_t)((i8042_diag1 >> 16) & 0xFFU);
-    snprintf(s, sizeof(s), "HCE %x>%x x86=%02x/%02x/%02x rv=%02x/%02x st=%02x b=%02x rx=%u",
-             hb, ha, xst, xcfg, xack, i8042_cfg0, i8042_ack, i8042_last_st, i8042_last_b, i8042_rx_cnt);
-    fill_rect(690, 4, fb_w - 696, 24, rgb(14, 18, 26));
-    draw_str(696, 8, s, rgb(155, 232, 190), 1, 1, fb_w - 6);
-    blit_rect(690, 4, fb_w - 696, 24);
+    uint16_t mb = (uint16_t)(i8042_diag2 >> 16);
+    uint16_t ma = (uint16_t)(i8042_diag2 & 0xFFFFU);
+    snprintf(s, sizeof(s), "CPU %u>%uMHz | HCE %x>%x | rv=%02x/%02x | rx=%u",
+             mb, ma, hb, ha, i8042_cfg0, i8042_ack, i8042_rx_cnt);
+    fill_rect(680, 4, fb_w - 686, 24, rgb(14, 18, 26));
+    draw_str(686, 8, s, rgb(155, 232, 190), 1, 1, fb_w - 6);
+    blit_rect(680, 4, fb_w - 686, 24);
     if (prev_cur_x >= 0) draw_cursor_overlay(cur_x, cur_y);
 }
 
@@ -587,7 +621,10 @@ static void run_interactive_loop(void) {
                     cmd_len = 0; cmd_buf[0] = '\0';
                     redraw_terminal_body();
                 } else if (ch == '\b') {
-                    if (cmd_len > 0) { cmd_buf[--cmd_len] = '\0'; redraw_terminal_body(); }
+                    if (cmd_len > 0) {
+                        cmd_buf[--cmd_len] = '\0';
+                        redraw_cmd_from(cmd_len);
+                    }
                 } else if (ch == '\n') {
                     char run[80];
                     memcpy(run, cmd_buf, sizeof(run));
@@ -595,16 +632,17 @@ static void run_interactive_loop(void) {
                     if (run[0]) term_exec(run);
                     redraw_terminal_body();
                 } else if (ch >= 0x20 && ch < 0x7F && cmd_len < (int)sizeof(cmd_buf) - 1) {
+                    int pos = cmd_len;
                     cmd_buf[cmd_len++] = ch;
                     cmd_buf[cmd_len] = '\0';
-                    redraw_terminal_body();
+                    redraw_cmd_from(pos);
                 }
             }
         }
         if (moved) update_cursor_vram(cur_x + dx_acc, cur_y + dy_acc);
         if (clicked) handle_click(cur_x, cur_y);
-        if (got_any || (++ticks % 60) == 0) draw_ps2_status();
-        usleep(8000);
+        if ((++ticks % 120) == 0) draw_ps2_status();
+        if (!got_any) usleep(3000);
     }
 }
 

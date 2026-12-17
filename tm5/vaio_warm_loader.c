@@ -75,6 +75,9 @@ static inline void rdmsr(uint32_t msr, uint32_t *lo, uint32_t *hi) {
 static inline void wrmsr_ret(uint32_t msr, uint32_t *lo, uint32_t *hi) {
     __asm__ volatile("wrmsr" : "+a"(*lo), "+d"(*hi) : "c"(msr) : "memory");
 }
+static inline void wrmsr(uint32_t msr, uint32_t lo, uint32_t hi) {
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
+}
 
 static uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off) {
     uint32_t addr = 0x80000000U | ((uint32_t)bus << 16) | ((uint32_t)dev << 11)
@@ -212,6 +215,30 @@ static void radeon_pll_write(volatile uint8_t *mmio, uint8_t idx, uint32_t val) 
     mmio[0x08] = (uint8_t)((idx & 0x3FU) | 0x80U);
     *(volatile uint32_t *)(mmio + 0x0C) = val;
     io_delay_ms(5);
+}
+
+/* Lock Transmeta Crusoe TM5800 LongRun to 100%-100% performance (867 MHz) BEFORE
+ * Stage-2 permanent takeover so the PLL & Vcore stay at full speed (exact sequence
+ * from dross/kernel/src/platform/pc/longrun.rs: MSR 0x80868011 bit 0 + 0x80868010). */
+static void longrun_boost_max(uint16_t *out_mhz_before, uint16_t *out_mhz_after) {
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    *out_mhz_before = 0;
+    *out_mhz_after = 0;
+    cpuid(0x80860000U, &a, &b, &c, &d);
+    if ((a & 0xFFFF0000U) != 0x80860000U || a < 0x80860007U) return;
+    cpuid(0x80860001U, &a, &b, &c, &d);
+    if (!(d & 2U)) return; /* LongRun feature bit */
+    cpuid(0x80860007U, &a, &b, &c, &d);
+    *out_mhz_before = (uint16_t)(a & 0xFFFFU);
+
+    uint32_t flo = 0, fhi = 0, clo = 0, chi = 0;
+    rdmsr(0x80868011U, &flo, &fhi);
+    wrmsr(0x80868011U, flo | 1U, fhi); /* performance policy */
+    rdmsr(0x80868010U, &clo, &chi);
+    wrmsr(0x80868010U, (clo & ~0x7FU) | 100U, (chi & ~0x7FU) | 100U); /* pin 100%-100% */
+    io_delay_ms(20); /* LongRun ramps to 867 MHz in ~1.5-5 ms */
+    cpuid(0x80860007U, &a, &b, &c, &d);
+    *out_mhz_after = (uint16_t)(a & 0xFFFFU);
 }
 
 /* Take all PCI OHCI USB 1.1 controllers (ALi M5237 @ 00:0f.0 & 00:14.0) from BIOS SMM
@@ -590,14 +617,18 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
                 memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_FDT_GUEST_PA,
                              rv32_fdt_bin, RV32_FDT_LEN);
             }
-            /* Take ALi M5237 OHCI controllers from BIOS SMM so HceControl stops hijacking
-             * ports 0x60/0x64, then pre-init i8042 and stash telemetry at guest PA 0x0001FF00. */
+            /* Lock Crusoe LongRun to 867 MHz max performance, take ALi M5237 OHCI controllers
+             * from BIOS SMM so HceControl stops hijacking ports 0x60/0x64, then pre-init i8042
+             * and stash telemetry at guest PA 0x0001FF00..0x0001FF0B. */
+            uint16_t mhz_before = 0, mhz_after = 0;
+            longrun_boost_max(&mhz_before, &mhz_after);
             uint16_t hce_before = 0, hce_after = 0;
             ohci_bios_handoff(&hce_before, &hce_after);
             uint32_t i8042_x86_diag = x86_i8042_prepare();
             volatile uint32_t *diag = (volatile uint32_t *)(uintptr_t)0x0001FF00U;
             diag[0] = ((uint32_t)hce_before << 16) | (uint32_t)hce_after;
             diag[1] = i8042_x86_diag;
+            diag[2] = ((uint32_t)mhz_before << 16) | (uint32_t)mhz_after;
             /* Copy checksummed Stage-2 descriptor + Stage-2 payload to guest PA 0x00020000 */
             memcpy_bytes((volatile uint8_t *)(uintptr_t)0x00020000U,
                          stage2_pkg_bin, STAGE2_PKG_LEN);

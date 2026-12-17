@@ -159,6 +159,11 @@ OFF_PLIC_THR_M = 0x0DC     # ctx 0 threshold
 OFF_PLIC_CLM_M = 0x0E0     # ctx 0 claimed
 OFF_VGA_POS = 0x0E4        # 80x25 VGA text console cursor (0..1999)
 OFF_F_BASE = 0x100         # f0..f31 (32 * 8 = 256 bytes, +0x100..+0x1FC)
+# CMS-side 256-entry PS/2 ring buffer (drains hardware i8042 port 0x64/0x60 during redraws)
+OFF_PS2_HEAD = 0x200       # read index (0..255)
+OFF_PS2_TAIL = 0x204       # write index (0..255)
+OFF_PS2_POLL = 0x208       # periodic poll divider in check_irqs
+OFF_PS2_BUF = 0x300        # 256 x 4B entries: (hw_status << 8) | data_byte (+0x300..+0x6FF)
 
 # RISC-V architectural constants
 SSTATUS_SIE = 1 << 1
@@ -611,6 +616,7 @@ def _emit_mmio(
     vga_wait_sr8: bool = True,
     vga_text_mirror: bool = True,
     debug_vga: bool = False,
+    i8042_fifo: bool = False,
 ) -> None:
     """Leaf subroutines `mmio_read` and `mmio_write`:
     Inputs:
@@ -719,7 +725,7 @@ def _emit_mmio(
     a.ret()
 
     # Check i8042 PS/2 MMIO [0x10001000, 0x10002000): +0 = port 0x60, +4 = port 0x64,
-    # +0x10/+0x14 = x86 OHCI/i8042 handoff diagnostics written by vaio_warm_loader at PA 0x0001FF00.
+    # +0x10/+0x14/+0x18 = x86 OHCI/i8042/LongRun diagnostics at PA 0x0001FF00..0x0001FF08.
     a.label("mmio_r_plic")
     a.addl(R_M2, R_A0, (-I8042_BASE) & MASK32)
     a.cmpl(R_M2, 0x1000)
@@ -733,7 +739,13 @@ def _emit_mmio(
     a.cmpi(R_M2, 0x10)
     a.br_cc(CC_E, "i8042_r_d0")
     a.cmpi(R_M2, 0x14)
+    a.br_cc(CC_E, "i8042_r_d1")
+    a.cmpi(R_M2, 0x18)
     a.br_cc(CC_NE, "i8042_r_done")
+    a.movl(R_TMP, 0x0001FF08)
+    a.ld32_phys(R_M1, R_TMP)
+    a.ret()
+    a.label("i8042_r_d1")
     a.movl(R_TMP, 0x0001FF04)
     a.ld32_phys(R_M1, R_TMP)
     a.ret()
@@ -741,19 +753,98 @@ def _emit_mmio(
     a.movl(R_TMP, 0x0001FF00)
     a.ld32_phys(R_M1, R_TMP)
     a.ret()
-    a.label("i8042_r_64")
-    a.mov(R_M4, R_T2)                  # preserve R_T2 (r40)
-    a.addi(R_T2, 63, 0x64)
-    a.br("i8042_r_do")
-    a.label("i8042_r_60")
-    a.mov(R_M4, R_T2)                  # preserve R_T2 (r40)
-    a.addi(R_T2, 63, 0x60)
+
+    if i8042_fifo:
+        # Read port 0x64 (status): drain any waiting hardware bytes into 256-entry CMS FIFO first.
+        # If FIFO is non-empty, return head entry's status (preserves AUXB bit 5 + OBF bit 0, IBF=0).
+        a.label("i8042_r_64")
+        a.mflr(R_LR_SAVE)
+        a.push(R_LR_SAVE)
+        a.call("ps2_drain_hw")
+        a.pop(R_LR_SAVE)
+        a.mtlr(R_LR_SAVE)
+        a.ld_state(R_M2, OFF_PS2_HEAD)
+        a.ld_state(R_M3, OFF_PS2_TAIL)
+        a.cmp(R_M2, R_M3)
+        a.br_cc(CC_E, "i8042_r_64_raw")
+        a.shladd(R_TMP, R_M2, R_STATE, 2)
+        a.addl(R_TMP, R_TMP, OFF_PS2_BUF)
+        a.ld32_cms(R_M1, R_TMP)
+        a.shri(R_M1, R_M1, 8)
+        a.ori(R_M1, R_M1, 1)
+        a.andl(R_M1, R_M1, 0xFD)           # clear IBF bit 1 (FIFO head already latched)
+        a.ret()
+        a.label("i8042_r_64_raw")
+        a.mov(R_M4, R_T2)                  # preserve R_T2 (r40)
+        a.addi(R_T2, 63, 0x64)
+        a.br("i8042_r_do")
+
+        # Read port 0x60 (data): pop oldest entry from CMS FIFO if non-empty, else raw in8(0x60).
+        a.label("i8042_r_60")
+        a.ld_state(R_M2, OFF_PS2_HEAD)
+        a.ld_state(R_M3, OFF_PS2_TAIL)
+        a.cmp(R_M2, R_M3)
+        a.br_cc(CC_E, "i8042_r_60_raw")
+        a.shladd(R_TMP, R_M2, R_STATE, 2)
+        a.addl(R_TMP, R_TMP, OFF_PS2_BUF)
+        a.ld32_cms(R_M1, R_TMP)
+        a.andl(R_M1, R_M1, 0xFF)
+        a.addi(R_M2, R_M2, 1)
+        a.andl(R_M2, R_M2, 0xFF)
+        a.st_state(OFF_PS2_HEAD, R_M2)
+        a.ret()
+        a.label("i8042_r_60_raw")
+        a.mov(R_M4, R_T2)                  # preserve R_T2 (r40)
+        a.addi(R_T2, 63, 0x60)
+    else:
+        a.label("i8042_r_64")
+        a.mov(R_M4, R_T2)                  # preserve R_T2 (r40)
+        a.addi(R_T2, 63, 0x64)
+        a.br("i8042_r_do")
+        a.label("i8042_r_60")
+        a.mov(R_M4, R_T2)                  # preserve R_T2 (r40)
+        a.addi(R_T2, 63, 0x60)
     a.label("i8042_r_do")
     a.in8_r0_r40(commit=True)          # r0 = inb(r40)
     a.mov(R_T2, R_M4)                  # restore R_T2 (r40)
     a.andl(R_M1, 0, 0xFF)
     a.label("i8042_r_done")
     a.ret()
+
+    if i8042_fifo:
+        # Leaf helper `ps2_drain_hw`: drain up to 8 waiting hardware i8042 bytes into CMS ring buffer.
+        # Preserves R_T0..R_T8, R_A0..R_A3, R_M0, R_M1; clobbers R_M2..R_M5, R_TMP, R_TMP2, r0.
+        a.label("ps2_drain_hw")
+        a.mov(R_M5, R_T2)                  # preserve R_T2 (r40)
+        a.addi(R_M2, 63, 8)                # max 8 bytes per drain
+        a.label("ps2_dh_loop")
+        a.cmpi(R_M2, 0)
+        a.br_cc(CC_E, "ps2_dh_done")
+        a.addi(R_T2, 63, 0x64)
+        a.in8_r0_r40(commit=True)          # r0 = inb(0x64)
+        a.andl(R_M3, 0, 0xFF)
+        a.testi(R_M3, 1)                   # OBF set?
+        a.br_cc(CC_E, "ps2_dh_done")
+        a.addi(R_T2, 63, 0x60)
+        a.in8_r0_r40(commit=True)          # r0 = inb(0x60)
+        a.andl(R_M4, 0, 0xFF)
+        a.shli(R_TMP, R_M3, 8)
+        a.or_(R_M4, R_M4, R_TMP)           # entry = (st << 8) | byte
+        a.ld_state(R_M3, OFF_PS2_TAIL)     # R_M3 = tail (preserved across ld_state/st_state!)
+        a.addi(R_TMP2, R_M3, 1)
+        a.andl(R_TMP2, R_TMP2, 0xFF)       # R_TMP2 = next_tail
+        a.ld_state(R_TMP, OFF_PS2_HEAD)    # R_TMP = head
+        a.cmp(R_TMP2, R_TMP)               # full? drop newest if 255 already queued
+        a.br_cc(CC_E, "ps2_dh_done")
+        a.shladd(R_TMP, R_M3, R_STATE, 2)
+        a.addl(R_TMP, R_TMP, OFF_PS2_BUF)
+        a.st32_cms(R_TMP, R_M4)            # buf[tail] = (st << 8) | byte
+        a.st_state(OFF_PS2_TAIL, R_TMP2)   # tail = next_tail
+        a.addi(R_M2, R_M2, -1)
+        a.br("ps2_dh_loop")
+        a.label("ps2_dh_done")
+        a.mov(R_T2, R_M5)                  # restore R_T2 (r40)
+        a.ret()
 
     # Check PLIC [0x0C000000, 0x0C600000)
     a.label("mmio_r_plic_real")
@@ -1285,6 +1376,8 @@ def _emit_traps_irqs_sbi(
     vga_sel: int = 25,
     emit_com1: bool = True,
     debug_vga: bool = False,
+    i8042_fifo: bool = False,
+    hw_reboot: bool = False,
 ) -> None:
     """Trap entry, interrupt poll, and OpenSBI shim."""
     # --- take_trap_entry: R_T0 = cause, R_T1 = tval ---
@@ -1337,6 +1430,17 @@ def _emit_traps_irqs_sbi(
     # --- check_irqs: poll timer & PLIC, deliver highest-priority enabled IRQ ---
     a.label("check_irqs")
     a.addi(R_IRQ_CNT, 63, 64)
+    if i8042_fifo:
+        # Drain hardware PS/2 i8042 every 8th check_irqs (every 512 RV32 insns) so
+        # keystrokes & pointing stick packets queue cleanly even during slow redraws!
+        a.ld_state(R_T2, OFF_PS2_POLL)
+        a.addi(R_T2, R_T2, 1)
+        a.andi(R_T2, R_T2, 7)
+        a.st_state(OFF_PS2_POLL, R_T2)
+        a.cmpi(R_T2, 0)
+        a.br_cc(CC_NE, "ci_nops2")
+        a.call("ps2_drain_hw")
+        a.label("ci_nops2")
     a.ld_state(R_T2, OFF_SIP)
     # Check 64-bit unsigned (TIME_HI:TIME_LO) >= (STCMP_HI:STCMP_LO)
     a.cmp(R_TIME_HI, R_STCMP_HI)
@@ -1481,6 +1585,37 @@ def _emit_traps_irqs_sbi(
         # Write 0 to isa-debug-exit port 0xF4 (exits QEMU with rc=1), then spin on real HW
         a.movl(R_TMP, 0x00F4)
         a.out8(R_TMP, 63, commit=True)
+    if hw_reboot:
+        # Real VAIO hardware reset via FADT keyboard-controller pulse (port 0x64 <- 0xFE),
+        # proven never to trigger the BIOS 0211 F1 keyboard error, with 0xCF9 fallback.
+        a.label("sbi_hw_rst_sr8_1")
+        a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+        a.testi(R_TMP2, 8, commit=True)
+        a.br_cc(CC_E, "sbi_hw_rst_sr8_1", commit=True)
+        a.addi(R_M3, 63, 0x64)
+        a.movl(R_M4, 0xFE)
+        a.out8(R_M3, R_M4, commit=True)
+        a.nop(commit=True)
+        a.nop(commit=True)
+        a.alu1(0x72800003, commit=True)    # FLUSHB
+        a.fence(commit=True)
+        # Short spin then 0xCF9 fallback
+        a.movl(R_M2, 200000)
+        a.label("sbi_hw_rst_wait")
+        a.addi(R_M2, R_M2, -1)
+        a.cmpi(R_M2, 0)
+        a.br_cc(CC_NE, "sbi_hw_rst_wait")
+        a.label("sbi_hw_rst_sr8_2")
+        a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+        a.testi(R_TMP2, 8, commit=True)
+        a.br_cc(CC_E, "sbi_hw_rst_sr8_2", commit=True)
+        a.movl(R_M3, 0x0CF9)
+        a.addi(R_M4, 63, 0x06)
+        a.out8(R_M3, R_M4, commit=True)
+        a.nop(commit=True)
+        a.nop(commit=True)
+        a.alu1(0x72800003, commit=True)
+        a.fence(commit=True)
     a.label("sbi_halt_spin")
     a.br("sbi_halt_spin", commit=True)
 
@@ -2808,9 +2943,9 @@ def _emit_main_loop(
     a.movl(R_RAM_OFF, RV_RAM_OFF)
     a.movl(R_RAM_SIZE, RV_RAM_SIZE)
 
-    # Zero RV32 state struct (0x00440000 .. +0x200)
+    # Zero RV32 state struct (0x00440000 .. +0x300, including PS/2 FIFO head/tail/poll)
     a.mov(R_T0, R_STATE)
-    a.addl(R_T1, R_STATE, 0x200)
+    a.addl(R_T1, R_STATE, 0x300)
     a.label("init_zero_state")
     a.st32_cms(R_T0, 63, commit=True)
     a.addi(R_T0, R_T0, 4)
@@ -3628,6 +3763,8 @@ def build_rv32_stage2(
     vga_text_mirror: bool = True,
     debug_vga: bool = False,
     wfi_fast_forward: bool = True,
+    i8042_fifo: bool = False,
+    hw_reboot: bool = False,
 ) -> tuple[bytes, dict[str, int]]:
     """Assemble the complete native TM5 VLIW Stage-2 RV32GC + Sv32 CMS frontend.
 
@@ -3650,9 +3787,17 @@ def build_rv32_stage2(
         vga_wait_sr8=vga_wait_sr8,
         vga_text_mirror=vga_text_mirror,
         debug_vga=debug_vga,
+        i8042_fifo=i8042_fifo,
     )
     _emit_mem_accessors(a)
-    _emit_traps_irqs_sbi(a, vga_sel=vga_sel, emit_com1=emit_com1, debug_vga=debug_vga)
+    _emit_traps_irqs_sbi(
+        a,
+        vga_sel=vga_sel,
+        emit_com1=emit_com1,
+        debug_vga=debug_vga,
+        i8042_fifo=i8042_fifo,
+        hw_reboot=hw_reboot,
+    )
     _emit_muldiv(a)
     _emit_fp(a)
     _emit_csr(a)
