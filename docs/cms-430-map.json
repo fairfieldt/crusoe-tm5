@@ -1,0 +1,2825 @@
+{
+  "image": {
+    "name": "cms-4.3.0#7",
+    "version": "20020207 23:55 official release 4.3.0#7",
+    "load_base": "0x08e000",
+    "code_end": "0x179ab0",
+    "image_end": "0x1aa821",
+    "size_bytes": 1165345,
+    "sha256": "411dd08c3ffa08c20a871f460223112f94e4d0b65d3eace758ccc6741ce63d0f",
+    "bss_start": "0x1aa830",
+    "bss_end": "0x2dc6c0",
+    "bss_bytes": 1253008
+  },
+  "summary": {
+    "total_bundles": 98500,
+    "total_functions": 2033,
+    "direct_call_targets": 1088,
+    "interpreter_handlers": 706,
+    "named_symbols": 91,
+    "resolved_switch_tables": 21,
+    "abi_breakdown": {
+      "guest-preserving+CMIT": 425,
+      "guest-preserving-no-CMIT": 1126,
+      "full-reg+CMIT": 482
+    },
+    "source_breakdown": {
+      "direct_call": 1079,
+      "func_ptr": 182,
+      "prologue": 66,
+      "interp_dispatch": 706
+    },
+    "frame_functions": 495,
+    "frame_16b_aligned": 495
+  },
+  "iram_overlays": [
+    {
+      "index": 0,
+      "name": "iram0_resident_vectors",
+      "start": "0x1757e0",
+      "end": "0x177730",
+      "size_bytes": 8016
+    },
+    {
+      "index": 1,
+      "name": "iram1_dram_copy_a",
+      "start": "0x177730",
+      "end": "0x177a10",
+      "size_bytes": 736
+    },
+    {
+      "index": 2,
+      "name": "iram2_dram_copy_b",
+      "start": "0x177a10",
+      "end": "0x177d10",
+      "size_bytes": 768
+    },
+    {
+      "index": 3,
+      "name": "iram3_overlay",
+      "start": "0x177d10",
+      "end": "0x178040",
+      "size_bytes": 816
+    },
+    {
+      "index": 4,
+      "name": "iram4_longrun_power",
+      "start": "0x178040",
+      "end": "0x178850",
+      "size_bytes": 2064
+    }
+  ],
+  "iram_trampolines": {
+    "no_cmit_slide": {
+      "iram_range": "IRAM+0x3e0..0x400",
+      "cms_va": "0x175bc0..0x175be0",
+      "cycles": "5..1"
+    },
+    "cmit_slide": {
+      "iram_range": "IRAM+0x410..0x430",
+      "cms_va": "0x175bf0..0x175c10",
+      "cycles": "5..1"
+    }
+  },
+  "subsystems": [
+    {
+      "index": 1,
+      "id": "01_x86_runtime",
+      "title": "x86 System / Exception / IRET Runtime Helpers",
+      "start": "0x08e000",
+      "end": "0x0a0000",
+      "size_bytes": 73728,
+      "expected_abi": "guest-preserving-no-CMIT",
+      "description": "Low-level x86 segment, exception, IRET, string-op, port I/O, and DIV/MUL runtime helpers.",
+      "function_count": 177,
+      "bundle_count": 7025,
+      "abi_breakdown": {
+        "guest-preserving+CMIT": 8,
+        "guest-preserving-no-CMIT": 168,
+        "full-reg+CMIT": 1
+      },
+      "source_breakdown": {
+        "direct_call": 145,
+        "func_ptr": 28,
+        "prologue": 4
+      },
+      "named_symbols": []
+    },
+    {
+      "index": 2,
+      "id": "02_hal_cpuid_msr",
+      "title": "Northbridge PCI / CPUID / MSR / HAL",
+      "start": "0x0a0000",
+      "end": "0x0aa000",
+      "size_bytes": 40960,
+      "expected_abi": "guest-preserving-no-CMIT",
+      "description": "Host-bridge PCI configuration transactions, CPUID (0xa6820), RDMSR/WRMSR handlers, shadow/SMRAM HAL.",
+      "function_count": 58,
+      "bundle_count": 3711,
+      "abi_breakdown": {
+        "guest-preserving+CMIT": 13,
+        "guest-preserving-no-CMIT": 43,
+        "full-reg+CMIT": 2
+      },
+      "source_breakdown": {
+        "direct_call": 49,
+        "func_ptr": 6,
+        "prologue": 3
+      },
+      "named_symbols": [
+        {
+          "va": "0x0a0f70",
+          "end": "0x0a58b0",
+          "name": "nb_pci_write",
+          "reason": "string: NB Write",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 836,
+          "callers": 12
+        },
+        {
+          "va": "0x0a1450",
+          "end": "0x0a4558",
+          "name": "nb_pci_read_port",
+          "reason": "string: NB Read port",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 95,
+          "callers": 15
+        },
+        {
+          "va": "0x0a4558",
+          "end": "0x0a46c8",
+          "name": "nb_pci_read_cs_eip",
+          "reason": "string: NB Read cs:eip",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 40,
+          "callers": 1
+        },
+        {
+          "va": "0x0a46c8",
+          "end": "0x0a47b0",
+          "name": "nb_pci_read_val",
+          "reason": "string: NB Read read val",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 26,
+          "callers": 1
+        },
+        {
+          "va": "0x0a6820",
+          "end": "0x0a6950",
+          "name": "cpuid_handler",
+          "reason": "x86 opcode 0F A2 shared target",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 30,
+          "callers": 2
+        },
+        {
+          "va": "0x0a74e0",
+          "end": "0x0a7c10",
+          "name": "rdmsr_realtime_handler",
+          "reason": "string: RDMSR RealTime1..5",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 183,
+          "callers": 1
+        }
+      ]
+    },
+    {
+      "index": 3,
+      "id": "03_updater_crypto",
+      "title": "Flash Updater + SHA-1 + DSA-1024 + Bignum",
+      "start": "0x0aa000",
+      "end": "0x0b2000",
+      "size_bytes": 32768,
+      "expected_abi": "full-reg+CMIT",
+      "description": "Signed capsule parser (0xac860), flash write helpers, SHA-1 (0xae420..0xae700), DSA-1024 (0xae840), arbitrary-precision bignum library.",
+      "function_count": 73,
+      "bundle_count": 3388,
+      "abi_breakdown": {
+        "guest-preserving-no-CMIT": 7,
+        "guest-preserving+CMIT": 15,
+        "full-reg+CMIT": 51
+      },
+      "source_breakdown": {
+        "func_ptr": 1,
+        "direct_call": 68,
+        "prologue": 4
+      },
+      "named_symbols": [
+        {
+          "va": "0x0aa6f8",
+          "end": "0x0aa790",
+          "name": "flash_unprotect_clear_47c",
+          "reason": "OEM+0x424 bit2 -> 0x47c clear 0x4000",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 17,
+          "callers": 1
+        },
+        {
+          "va": "0x0aa790",
+          "end": "0x0aa820",
+          "name": "flash_unprotect_set_47c",
+          "reason": "OEM+0x424 bit2 -> 0x47c set 0x4000",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 17,
+          "callers": 2
+        },
+        {
+          "va": "0x0aaeb0",
+          "end": "0x0aaed8",
+          "name": "bignum_assert",
+          "reason": "DSA/bignum assertion check (calls abort on 0)",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 5,
+          "callers": 35
+        },
+        {
+          "va": "0x0aaed8",
+          "end": "0x0aaf80",
+          "name": "bignum_alloc",
+          "reason": "DSA/bignum bump-arena allocator (0x1bc978)",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 19,
+          "callers": 18
+        },
+        {
+          "va": "0x0aaf80",
+          "end": "0x0ab010",
+          "name": "bignum_free",
+          "reason": "DSA/bignum LIFO arena release (0x1bc978)",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 15,
+          "callers": 16
+        },
+        {
+          "va": "0x0ab010",
+          "end": "0x0ab180",
+          "name": "updater_hash_capsule",
+          "reason": "calls sha1_init/compress/final",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 34,
+          "callers": 1
+        },
+        {
+          "va": "0x0ac860",
+          "end": "0x0ad120",
+          "name": "updater_parse_capsule",
+          "reason": "capsule magic/header parser",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 242,
+          "callers": 3
+        },
+        {
+          "va": "0x0ae420",
+          "end": "0x0ae690",
+          "name": "sha1_compress",
+          "reason": "SHA-1 80-round block compression",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 61,
+          "callers": 2
+        },
+        {
+          "va": "0x0ae690",
+          "end": "0x0ae700",
+          "name": "sha1_init",
+          "reason": "SHA-1 IV initializer (0x67452301..)",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 7,
+          "callers": 1
+        },
+        {
+          "va": "0x0ae700",
+          "end": "0x0ae840",
+          "name": "sha1_final",
+          "reason": "SHA-1 padding & final compression",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 29,
+          "callers": 1
+        },
+        {
+          "va": "0x0ae840",
+          "end": "0x0aec80",
+          "name": "dsa_verify",
+          "reason": "DSA-1024 signature verifier",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 64,
+          "is_leaf": false,
+          "bundles": 96,
+          "callers": 1
+        },
+        {
+          "va": "0x0aec80",
+          "end": "0x0aed68",
+          "name": "bignum_cmp_abs",
+          "reason": "unsigned bignum magnitude compare",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 23,
+          "callers": 4
+        },
+        {
+          "va": "0x0aed68",
+          "end": "0x0aedb0",
+          "name": "bignum_one",
+          "reason": "initialize bignum to constant 1",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 7,
+          "callers": 5
+        },
+        {
+          "va": "0x0aedb0",
+          "end": "0x0aee90",
+          "name": "bignum_copy",
+          "reason": "copy bignum dst <- src",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 22,
+          "callers": 9
+        },
+        {
+          "va": "0x0aee90",
+          "end": "0x0aef40",
+          "name": "bignum_trim",
+          "reason": "strip leading zero limbs / normalize length",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 16,
+          "callers": 4
+        },
+        {
+          "va": "0x0aef40",
+          "end": "0x0af068",
+          "name": "bignum_shift_left",
+          "reason": "in-place left shift bignum by k bits",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 29,
+          "callers": 2
+        },
+        {
+          "va": "0x0af068",
+          "end": "0x0af160",
+          "name": "bignum_shift_right",
+          "reason": "in-place right shift bignum by k bits",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 25,
+          "callers": 1
+        },
+        {
+          "va": "0x0af160",
+          "end": "0x0af3c8",
+          "name": "bignum_times_step",
+          "reason": "limb multiply-accumulate step (MMX IMULUS)",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 70,
+          "callers": 2
+        },
+        {
+          "va": "0x0af4e0",
+          "end": "0x0af770",
+          "name": "bignum_plus_absolute",
+          "reason": "unsigned bignum addition",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 63,
+          "callers": 0
+        },
+        {
+          "va": "0x0af770",
+          "end": "0x0af9b0",
+          "name": "bignum_minus_absolute",
+          "reason": "unsigned bignum subtraction",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 56,
+          "callers": 0
+        },
+        {
+          "va": "0x0af9b0",
+          "end": "0x0afb90",
+          "name": "bignum_plus",
+          "reason": "signed bignum addition dst = a + b",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 48,
+          "callers": 1
+        },
+        {
+          "va": "0x0afb90",
+          "end": "0x0afd30",
+          "name": "bignum_minus",
+          "reason": "signed bignum subtraction dst = a - b",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 43,
+          "callers": 2
+        },
+        {
+          "va": "0x0afd30",
+          "end": "0x0afe90",
+          "name": "bignum_times",
+          "reason": "schoolbook bignum multiplication dst = a * b",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 64,
+          "callers": 9
+        },
+        {
+          "va": "0x0afe90",
+          "end": "0x0aff60",
+          "name": "bignum_less_shifted",
+          "reason": "compare a < (b << shift_limbs)",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 21,
+          "callers": 2
+        },
+        {
+          "va": "0x0aff60",
+          "end": "0x0b0140",
+          "name": "bignum_minus_scaled",
+          "reason": "subtract shifted bignum in-place",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 51,
+          "callers": 2
+        },
+        {
+          "va": "0x0b0140",
+          "end": "0x0b0b30",
+          "name": "bignum_divide",
+          "reason": "Knuth D-style bignum division (q, r) = divmod(a, b)",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 96,
+          "is_leaf": false,
+          "bundles": 278,
+          "callers": 11
+        },
+        {
+          "va": "0x0b0b30",
+          "end": "0x0b0f60",
+          "name": "bignum_exp_rem",
+          "reason": "modular exponentiation dst = base^exp mod m",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 64,
+          "is_leaf": false,
+          "bundles": 116,
+          "callers": 2
+        },
+        {
+          "va": "0x0b0f60",
+          "end": "0x0b1398",
+          "name": "bignum_gcd",
+          "reason": "extended Euclidean bignum GCD",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 128,
+          "is_leaf": false,
+          "bundles": 113,
+          "callers": 1
+        },
+        {
+          "va": "0x0b1398",
+          "end": "0x0b14e8",
+          "name": "bignum_inverse_rem",
+          "reason": "modular multiplicative inverse dst = a^-1 mod m",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 37,
+          "callers": 1
+        }
+      ]
+    },
+    {
+      "index": 4,
+      "id": "04_cms_init",
+      "title": "CMS Init / x86simb_initialize / Assert / Tag Control",
+      "start": "0x0b2000",
+      "end": "0x0b8000",
+      "size_bytes": 24576,
+      "expected_abi": "guest-preserving+CMIT",
+      "description": "CMS startup initialization, x86simb_initialize, assert/restart handler, translation tag & SMI control.",
+      "function_count": 47,
+      "bundle_count": 3759,
+      "abi_breakdown": {
+        "guest-preserving+CMIT": 22,
+        "full-reg+CMIT": 17,
+        "guest-preserving-no-CMIT": 8
+      },
+      "source_breakdown": {
+        "direct_call": 31,
+        "func_ptr": 16
+      },
+      "named_symbols": [
+        {
+          "va": "0x0b33e0",
+          "end": "0x0b33e8",
+          "name": "cms_assert_restart",
+          "reason": "string: Assert fired ... restarting CMS",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 1,
+          "callers": 1
+        }
+      ]
+    },
+    {
+      "index": 5,
+      "id": "05_x86_frontend",
+      "title": "x86 Translation Frontend / Descriptor Decoder",
+      "start": "0x0b8000",
+      "end": "0x0cc000",
+      "size_bytes": 81920,
+      "expected_abi": "full-reg+CMIT",
+      "description": "Descriptor-driven x86 instruction decoder (256-case & 109-case switches) emitting CMS IR.",
+      "function_count": 42,
+      "bundle_count": 7018,
+      "abi_breakdown": {
+        "full-reg+CMIT": 36,
+        "guest-preserving+CMIT": 6
+      },
+      "source_breakdown": {
+        "func_ptr": 6,
+        "direct_call": 35,
+        "prologue": 1
+      },
+      "named_symbols": []
+    },
+    {
+      "index": 6,
+      "id": "06_ir_optimizer",
+      "title": "IR Optimizer / Trace & Profiling",
+      "start": "0x0cc000",
+      "end": "0x0e8000",
+      "size_bytes": 114688,
+      "expected_abi": "full-reg+CMIT",
+      "description": "SSA/alias/loop IR optimizer, trace builder, and /tmp/cms_trace profiler.",
+      "function_count": 226,
+      "bundle_count": 9995,
+      "abi_breakdown": {
+        "full-reg+CMIT": 145,
+        "guest-preserving+CMIT": 78,
+        "guest-preserving-no-CMIT": 3
+      },
+      "source_breakdown": {
+        "func_ptr": 13,
+        "direct_call": 201,
+        "prologue": 12
+      },
+      "named_symbols": [
+        {
+          "va": "0x0e4320",
+          "end": "0x0e4610",
+          "name": "cms_trace_open",
+          "reason": "string: /tmp/cms_trace",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 76,
+          "callers": 1
+        }
+      ]
+    },
+    {
+      "index": 7,
+      "id": "07_tcache_gc",
+      "title": "Translation Cache & Epoch GC / GC_VERIFY",
+      "start": "0x0e8000",
+      "end": "0x0f5000",
+      "size_bytes": 53248,
+      "expected_abi": "guest-preserving+CMIT",
+      "description": "Translation cache allocator, epoch garbage collector, tblock/logue/attack-block management, GC_VERIFY.",
+      "function_count": 100,
+      "bundle_count": 5081,
+      "abi_breakdown": {
+        "guest-preserving+CMIT": 93,
+        "full-reg+CMIT": 2,
+        "guest-preserving-no-CMIT": 5
+      },
+      "source_breakdown": {
+        "func_ptr": 7,
+        "direct_call": 89,
+        "prologue": 4
+      },
+      "named_symbols": [
+        {
+          "va": "0x0ec540",
+          "end": "0x0ecbc0",
+          "name": "gc_verify_attack_block",
+          "reason": "string: GC_VERIFY ERROR: Attack block",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 80,
+          "is_leaf": false,
+          "bundles": 155,
+          "callers": 1
+        },
+        {
+          "va": "0x0ed728",
+          "end": "0x0eda00",
+          "name": "gc_take_epoch",
+          "reason": "string: Took an epoch",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 64,
+          "is_leaf": false,
+          "bundles": 69,
+          "callers": 1
+        },
+        {
+          "va": "0x0eed80",
+          "end": "0x0eee60",
+          "name": "gc_verify_unassigned_block",
+          "reason": "string: GC_VERIFY ERROR: Unassigned block",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 17,
+          "callers": 1
+        },
+        {
+          "va": "0x0f09c8",
+          "end": "0x0f11f0",
+          "name": "gc_verify_logue_block",
+          "reason": "string: GC_VERIFY ERROR: Logue block",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 80,
+          "is_leaf": false,
+          "bundles": 204,
+          "callers": 1
+        },
+        {
+          "va": "0x0f16a0",
+          "end": "0x0f1eb8",
+          "name": "gc_verify_tblock",
+          "reason": "string: GC_VERIFY ERROR: Tblock block",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 112,
+          "is_leaf": false,
+          "bundles": 210,
+          "callers": 1
+        },
+        {
+          "va": "0x0f2e80",
+          "end": "0x0f3628",
+          "name": "gc_verify_tcache_block",
+          "reason": "string: GC_VERIFY ERROR: Tcache block",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 96,
+          "is_leaf": false,
+          "bundles": 184,
+          "callers": 1
+        }
+      ]
+    },
+    {
+      "index": 8,
+      "id": "08_x86_interp",
+      "title": "x86 Interpreter (Hand-Tuned VLIW Assembly)",
+      "start": "0x0f5000",
+      "end": "0x10c000",
+      "size_bytes": 94208,
+      "expected_abi": "guest-preserving-no-CMIT",
+      "description": "2,048-entry tagged-dispatch x86 interpreter keeping EAX..EDI live in r0..r7.",
+      "function_count": 801,
+      "bundle_count": 20737,
+      "abi_breakdown": {
+        "guest-preserving+CMIT": 8,
+        "full-reg+CMIT": 2,
+        "guest-preserving-no-CMIT": 791
+      },
+      "source_breakdown": {
+        "direct_call": 41,
+        "func_ptr": 54,
+        "interp_dispatch": 706
+      },
+      "named_symbols": []
+    },
+    {
+      "index": 9,
+      "id": "09_x87_mmx_emu",
+      "title": "x87 / MMX / Complex x86 Emulation Helpers",
+      "start": "0x10c000",
+      "end": "0x116000",
+      "size_bytes": 40960,
+      "expected_abi": "guest-preserving-no-CMIT",
+      "description": "x87 FPU control/status, MMX instruction emulation, and complex x86 system instruction helpers.",
+      "function_count": 25,
+      "bundle_count": 904,
+      "abi_breakdown": {
+        "guest-preserving-no-CMIT": 19,
+        "guest-preserving+CMIT": 6
+      },
+      "source_breakdown": {
+        "direct_call": 21,
+        "prologue": 4
+      },
+      "named_symbols": []
+    },
+    {
+      "index": 10,
+      "id": "10_nucleus_longrun",
+      "title": "Nucleus / IRAM Loader / LongRun / DRAM / DI / APC",
+      "start": "0x116000",
+      "end": "0x128000",
+      "size_bytes": 73728,
+      "expected_abi": "guest-preserving+CMIT",
+      "description": "Nucleus bootstrap (nuc_initialize), 5-overlay IRAM loader (0x11b700), LongRun APC, DRAM interface (DI).",
+      "function_count": 82,
+      "bundle_count": 9043,
+      "abi_breakdown": {
+        "full-reg+CMIT": 4,
+        "guest-preserving-no-CMIT": 31,
+        "guest-preserving+CMIT": 47
+      },
+      "source_breakdown": {
+        "func_ptr": 13,
+        "direct_call": 62,
+        "prologue": 7
+      },
+      "named_symbols": [
+        {
+          "va": "0x116210",
+          "end": "0x116d30",
+          "name": "nuc_initialize",
+          "reason": "string: Test of demon_printf_0() in nuc_initialize",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 820,
+          "callers": 0
+        },
+        {
+          "va": "0x11b700",
+          "end": "0x11b780",
+          "name": "iram_load_overlay",
+          "reason": "loads 5 IRAM overlays via CSR 0x4e0:51",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 14,
+          "callers": 8
+        },
+        {
+          "va": "0x120640",
+          "end": "0x122ad0",
+          "name": "di_configure_dram",
+          "reason": "string: DI warning: HOLD time / overclocking",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 992,
+          "callers": 4
+        },
+        {
+          "va": "0x1236f0",
+          "end": "0x123b20",
+          "name": "apc_configure_longrun",
+          "reason": "string: APC warning: CD configuration",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 112,
+          "is_leaf": false,
+          "bundles": 99,
+          "callers": 1
+        }
+      ]
+    },
+    {
+      "index": 11,
+      "id": "11_scheduler_regalloc",
+      "title": "VLIW Instruction Scheduler & RegAlloc (sch_*, PDCM)",
+      "start": "0x128000",
+      "end": "0x14c000",
+      "size_bytes": 147456,
+      "expected_abi": "full-reg+CMIT",
+      "description": "List scheduler, value numbering, height reduction, PDCM, register allocator, and P95 VLIW bundler/disassembler.",
+      "function_count": 210,
+      "bundle_count": 15291,
+      "abi_breakdown": {
+        "guest-preserving+CMIT": 7,
+        "full-reg+CMIT": 203
+      },
+      "source_breakdown": {
+        "direct_call": 199,
+        "prologue": 9,
+        "func_ptr": 2
+      },
+      "named_symbols": [
+        {
+          "va": "0x1289b8",
+          "end": "0x128a10",
+          "name": "sch_new_label",
+          "reason": "string: sch_new_label: WARNING",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 18,
+          "callers": 3
+        },
+        {
+          "va": "0x128a10",
+          "end": "0x128ae0",
+          "name": "sch_no_atoms",
+          "reason": "string: sch_no_atoms: WARNING",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 29,
+          "callers": 15
+        },
+        {
+          "va": "0x128ae0",
+          "end": "0x128cb0",
+          "name": "sch_no_atoms_128ae0",
+          "reason": "auto-string: '\\nsch_no_atoms: WARNING: Out of atom space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 87,
+          "callers": 10
+        },
+        {
+          "va": "0x12a3e0",
+          "end": "0x12a528",
+          "name": "sch_vn_init",
+          "reason": "string: sch_vn_init: WARNING",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 39,
+          "callers": 2
+        },
+        {
+          "va": "0x12b938",
+          "end": "0x12bb78",
+          "name": "sch_no_heap",
+          "reason": "string: sch_no_heap: WARNING",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 66,
+          "callers": 1
+        },
+        {
+          "va": "0x12d180",
+          "end": "0x12e740",
+          "name": "sch_no_heap_12d180",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 80,
+          "is_leaf": false,
+          "bundles": 578,
+          "callers": 1
+        },
+        {
+          "va": "0x135400",
+          "end": "0x1354f0",
+          "name": "sch_no_register",
+          "reason": "string: sch_no_register: WARNING",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 31,
+          "callers": 2
+        },
+        {
+          "va": "0x136da0",
+          "end": "0x136e60",
+          "name": "sch_no_heap_136da0",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 31,
+          "callers": 32
+        },
+        {
+          "va": "0x137490",
+          "end": "0x1375e8",
+          "name": "sch_no_heap_137490",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 42,
+          "callers": 3
+        },
+        {
+          "va": "0x138160",
+          "end": "0x138a88",
+          "name": "sch_no_heap_138160",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 245,
+          "callers": 3
+        },
+        {
+          "va": "0x138a88",
+          "end": "0x139428",
+          "name": "sch_no_heap_138a88",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 268,
+          "callers": 1
+        },
+        {
+          "va": "0x139b68",
+          "end": "0x139ea0",
+          "name": "sch_reduce_height_init",
+          "reason": "string: sch_reduce_height_init: WARNING",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 99,
+          "callers": 1
+        },
+        {
+          "va": "0x13dee0",
+          "end": "0x13e3c0",
+          "name": "sch_pdcm_transform",
+          "reason": "string: PDCM transform done",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 128,
+          "callers": 1
+        },
+        {
+          "va": "0x13e760",
+          "end": "0x13f4e0",
+          "name": "sch_no_heap_13e760",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 348,
+          "callers": 1
+        },
+        {
+          "va": "0x13f4e0",
+          "end": "0x13f700",
+          "name": "sch_unaligned_fp_aliasing",
+          "reason": "string: sch_unaligned_fp_aliasing: WARNING",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 67,
+          "callers": 1
+        },
+        {
+          "va": "0x13f760",
+          "end": "0x13f990",
+          "name": "sch_no_heap_13f760",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 63,
+          "callers": 1
+        },
+        {
+          "va": "0x140530",
+          "end": "0x140b40",
+          "name": "sch_no_heap_140530",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 161,
+          "callers": 1
+        },
+        {
+          "va": "0x141f80",
+          "end": "0x142380",
+          "name": "sch_out_of_protection_registers",
+          "reason": "string: sch_out_of_protection_registers: WARNING",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 80,
+          "is_leaf": false,
+          "bundles": 147,
+          "callers": 1
+        },
+        {
+          "va": "0x1454b8",
+          "end": "0x145b80",
+          "name": "sch_no_heap_1454b8",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 478,
+          "callers": 1
+        },
+        {
+          "va": "0x146158",
+          "end": "0x1468e0",
+          "name": "sch_no_aliases",
+          "reason": "string: sch_no_aliases: WARNING",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 48,
+          "is_leaf": false,
+          "bundles": 437,
+          "callers": 1
+        },
+        {
+          "va": "0x147e40",
+          "end": "0x1480c8",
+          "name": "sch_no_heap_147e40",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 64,
+          "is_leaf": false,
+          "bundles": 160,
+          "callers": 1
+        },
+        {
+          "va": "0x1480c8",
+          "end": "0x1482a8",
+          "name": "sch_no_heap_1480c8",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 129,
+          "callers": 1
+        },
+        {
+          "va": "0x1482a8",
+          "end": "0x148a68",
+          "name": "sch_no_heap_1482a8",
+          "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+          "abi_mode": "full-reg+CMIT",
+          "frame_size": 128,
+          "is_leaf": false,
+          "bundles": 211,
+          "callers": 7
+        }
+      ]
+    },
+    {
+      "index": 12,
+      "id": "12_ir_emit_ice",
+      "title": "IR Atom Emitters + ICE / Debug Channel (dchan_*)",
+      "start": "0x14c000",
+      "end": "0x155000",
+      "size_bytes": 36864,
+      "expected_abi": "guest-preserving+CMIT",
+      "description": "IR atom emitters (0x14d870, 0x14d900) and Transmeta ICE debug channel protocol (ice_*, dchan_*).",
+      "function_count": 74,
+      "bundle_count": 3857,
+      "abi_breakdown": {
+        "full-reg+CMIT": 14,
+        "guest-preserving+CMIT": 60
+      },
+      "source_breakdown": {
+        "direct_call": 65,
+        "prologue": 8,
+        "func_ptr": 1
+      },
+      "named_symbols": [
+        {
+          "va": "0x14d870",
+          "end": "0x14d900",
+          "name": "ir_emit_atom_alt",
+          "reason": "IR atom emitter helper",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 13,
+          "callers": 146
+        },
+        {
+          "va": "0x14d900",
+          "end": "0x14d9b0",
+          "name": "ir_emit_atom",
+          "reason": "Primary IR atom emitter",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 18,
+          "callers": 499
+        },
+        {
+          "va": "0x1502d0",
+          "end": "0x150b70",
+          "name": "ice_initialize_nb",
+          "reason": "string: ice_initialize_nb",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 231,
+          "callers": 2
+        },
+        {
+          "va": "0x150e90",
+          "end": "0x150f40",
+          "name": "ice_entry_packetpoll_nb",
+          "reason": "string: ice_entry_packetpoll_nb",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 16,
+          "is_leaf": false,
+          "bundles": 19,
+          "callers": 2
+        },
+        {
+          "va": "0x152d78",
+          "end": "0x153040",
+          "name": "dchan_read",
+          "reason": "string: dchan_read called",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 80,
+          "is_leaf": false,
+          "bundles": 84,
+          "callers": 3
+        },
+        {
+          "va": "0x153040",
+          "end": "0x153288",
+          "name": "dchan_write",
+          "reason": "string: dchan_write called",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 80,
+          "is_leaf": false,
+          "bundles": 66,
+          "callers": 2
+        },
+        {
+          "va": "0x153288",
+          "end": "0x153310",
+          "name": "dchan_reset_connection",
+          "reason": "string: dchan_reset_connection",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 32,
+          "is_leaf": false,
+          "bundles": 16,
+          "callers": 4
+        },
+        {
+          "va": "0x153438",
+          "end": "0x1539a0",
+          "name": "dchan_read_packet",
+          "reason": "string: read pkt size/data/cksm",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 80,
+          "is_leaf": false,
+          "bundles": 154,
+          "callers": 5
+        },
+        {
+          "va": "0x1539a0",
+          "end": "0x153c90",
+          "name": "dchan_write_packet",
+          "reason": "string: write reset / write timeout",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": false,
+          "bundles": 82,
+          "callers": 7
+        }
+      ]
+    },
+    {
+      "index": 13,
+      "id": "13_mode_switch",
+      "title": "x86/System Mode Switch & Callback Dispatch",
+      "start": "0x155000",
+      "end": "0x164000",
+      "size_bytes": 61440,
+      "expected_abi": "guest-preserving+CMIT",
+      "description": "Mode transitions and exception/callback dispatchers (56/55/45/44-case switches).",
+      "function_count": 55,
+      "bundle_count": 5442,
+      "abi_breakdown": {
+        "guest-preserving+CMIT": 47,
+        "full-reg+CMIT": 4,
+        "guest-preserving-no-CMIT": 4
+      },
+      "source_breakdown": {
+        "direct_call": 50,
+        "prologue": 5
+      },
+      "named_symbols": []
+    },
+    {
+      "index": 14,
+      "id": "14_x87_math_lib",
+      "title": "x87 Transcendental Math Library (FPU Assembly)",
+      "start": "0x164000",
+      "end": "0x174000",
+      "size_bytes": 65536,
+      "expected_abi": "guest-preserving-no-CMIT",
+      "description": "Hand-written 80-bit extended-precision FPU transcendental math routines (sin/cos/tan/atan/log/exp/sqrt).",
+      "function_count": 21,
+      "bundle_count": 7461,
+      "abi_breakdown": {
+        "guest-preserving-no-CMIT": 14,
+        "guest-preserving+CMIT": 7
+      },
+      "source_breakdown": {
+        "direct_call": 12,
+        "prologue": 3,
+        "func_ptr": 6
+      },
+      "named_symbols": [
+        {
+          "va": "0x1738c0",
+          "end": "0x1746f0",
+          "name": "__udivdi3",
+          "reason": "64-bit unsigned division (tail-calls __udivmoddi4 at 0x1738d0)",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 128,
+          "is_leaf": false,
+          "bundles": 401,
+          "callers": 1
+        }
+      ]
+    },
+    {
+      "index": 15,
+      "id": "15_libgcc_runtime",
+      "title": "Compiler Runtime Support (libgcc div/mod/64-bit)",
+      "start": "0x174000",
+      "end": "0x1757e0",
+      "size_bytes": 6112,
+      "expected_abi": "guest-preserving-no-CMIT",
+      "description": "GCC P95 runtime support: restoring SHLD|CATNE20 32-bit/64-bit divide, modulo, and shift helpers.",
+      "function_count": 11,
+      "bundle_count": 397,
+      "abi_breakdown": {
+        "guest-preserving-no-CMIT": 7,
+        "guest-preserving+CMIT": 4
+      },
+      "source_breakdown": {
+        "direct_call": 10,
+        "prologue": 1
+      },
+      "named_symbols": [
+        {
+          "va": "0x174928",
+          "end": "0x174b20",
+          "name": "__divsi3",
+          "reason": "32-bit signed division (fast 7-bit + SHLD|CATNE20 restoring)",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 60,
+          "callers": 46
+        },
+        {
+          "va": "0x174b20",
+          "end": "0x174cd0",
+          "name": "__umodsi3",
+          "reason": "32-bit unsigned modulo (fast 7-bit + SHLD|CATNE20 restoring)",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 51,
+          "callers": 12
+        },
+        {
+          "va": "0x174cd0",
+          "end": "0x174e80",
+          "name": "__udivsi3",
+          "reason": "32-bit unsigned division (fast 7-bit + SHLD|CATNE20 restoring)",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 51,
+          "callers": 26
+        },
+        {
+          "va": "0x174e80",
+          "end": "0x174f60",
+          "name": "__muldi3",
+          "reason": "64-bit integer multiplication (shift-and-add loop)",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 16,
+          "is_leaf": true,
+          "bundles": 25,
+          "callers": 0
+        },
+        {
+          "va": "0x174f60",
+          "end": "0x175200",
+          "name": "__divdi3",
+          "reason": "64-bit signed division",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 48,
+          "is_leaf": true,
+          "bundles": 73,
+          "callers": 1
+        },
+        {
+          "va": "0x175200",
+          "end": "0x175480",
+          "name": "__moddi3",
+          "reason": "64-bit signed modulo",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 48,
+          "is_leaf": true,
+          "bundles": 67,
+          "callers": 1
+        },
+        {
+          "va": "0x175480",
+          "end": "0x1754a0",
+          "name": "__get_cms_version_ptr",
+          "reason": "returns pointer from global 0x1a89c8",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 3,
+          "callers": 2
+        },
+        {
+          "va": "0x1754b0",
+          "end": "0x175558",
+          "name": "cms_memcpy",
+          "reason": "32-bit word-aligned fast memcpy with byte fallback",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 16,
+          "callers": 4
+        },
+        {
+          "va": "0x175560",
+          "end": "0x175618",
+          "name": "cms_memset",
+          "reason": "32-bit word-broadcast fast memset with byte fallback",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 17,
+          "callers": 25
+        },
+        {
+          "va": "0x175620",
+          "end": "0x175700",
+          "name": "cms_memmove",
+          "reason": "overlap-safe memmove (backward copy when overlapping)",
+          "abi_mode": "guest-preserving+CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 20,
+          "callers": 4
+        },
+        {
+          "va": "0x175740",
+          "end": "0x1757d8",
+          "name": "cms_strlen",
+          "reason": "2x-unrolled hand-tuned VLIW strlen",
+          "abi_mode": "guest-preserving-no-CMIT",
+          "frame_size": 0,
+          "is_leaf": true,
+          "bundles": 14,
+          "callers": 1
+        }
+      ]
+    },
+    {
+      "index": 16,
+      "id": "16_iram_overlays",
+      "title": "5 IRAM Overlays + Exception/Dispatch Vectors",
+      "start": "0x1757e0",
+      "end": "0x179ab0",
+      "size_bytes": 17104,
+      "expected_abi": "guest-preserving-no-CMIT",
+      "description": "Five swappable IRAM overlays (resident vectors, %link delay slides IRAM+0x3e0..0x430, DRAM copy, LongRun) + string-copy vectors.",
+      "function_count": 31,
+      "bundle_count": 1149,
+      "abi_breakdown": {
+        "guest-preserving-no-CMIT": 26,
+        "guest-preserving+CMIT": 4,
+        "full-reg+CMIT": 1
+      },
+      "source_breakdown": {
+        "func_ptr": 29,
+        "prologue": 1,
+        "direct_call": 1
+      },
+      "named_symbols": []
+    },
+    {
+      "index": 17,
+      "id": "17_rodata_data",
+      "title": ".rodata + .data (Descriptors, ISA Tables, Jump Tables, Strings, DSA Key)",
+      "start": "0x179ab0",
+      "end": "0x1aa821",
+      "size_bytes": 200049,
+      "expected_abi": "data",
+      "description": "2,816x40B x86 descriptors, 8 KiB interpreter dispatch table, 249-mnemonic ISA tables, 18+ switch tables, strings, DSA-1024 public key.",
+      "function_count": 0,
+      "bundle_count": 0,
+      "abi_breakdown": {},
+      "source_breakdown": {},
+      "named_symbols": []
+    }
+  ],
+  "switch_tables": [
+    {
+      "table_va": "0x17a310",
+      "dispatch_pc": "0x0bcaf0",
+      "subsystem": "05_x86_frontend",
+      "cases": 9,
+      "unique_targets": 9,
+      "index_reg": "r3",
+      "target_min": "0x0bcb30",
+      "target_max": "0x0bcda8",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x17a340",
+      "dispatch_pc": "0x0bd080",
+      "subsystem": "05_x86_frontend",
+      "cases": 109,
+      "unique_targets": 104,
+      "index_reg": "r2",
+      "target_min": "0x0bd0c0",
+      "target_max": "0x0c0680",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x17a500",
+      "dispatch_pc": "0x0bd130",
+      "subsystem": "05_x86_frontend",
+      "cases": 19,
+      "unique_targets": 19,
+      "index_reg": "r3",
+      "target_min": "0x0be890",
+      "target_max": "0x0c4390",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x17a5b0",
+      "dispatch_pc": "0x0da4e0",
+      "subsystem": "06_ir_optimizer",
+      "cases": 107,
+      "unique_targets": 21,
+      "index_reg": "r1",
+      "target_min": "0x0da4f0",
+      "target_max": "0x0dae78",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x17a760",
+      "dispatch_pc": "0x0db400",
+      "subsystem": "06_ir_optimizer",
+      "cases": 82,
+      "unique_targets": 17,
+      "index_reg": "r2",
+      "target_min": "0x0db4f0",
+      "target_max": "0x0df358",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x17a880",
+      "dispatch_pc": "0x0df0d0",
+      "subsystem": "06_ir_optimizer",
+      "cases": 10,
+      "unique_targets": 9,
+      "index_reg": null,
+      "target_min": "0x0df120",
+      "target_max": "0x0df358",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x17a900",
+      "dispatch_pc": "0x0e6880",
+      "subsystem": "06_ir_optimizer",
+      "cases": 11,
+      "unique_targets": 11,
+      "index_reg": "r40",
+      "target_min": "0x0e6890",
+      "target_max": "0x0e6b90",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x17a930",
+      "dispatch_pc": "0x0e6c80",
+      "subsystem": "06_ir_optimizer",
+      "cases": 11,
+      "unique_targets": 11,
+      "index_reg": "r40",
+      "target_min": "0x0e6cb8",
+      "target_max": "0x0e6f28",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x17aed0",
+      "dispatch_pc": "0x0eefa0",
+      "subsystem": "07_tcache_gc",
+      "cases": 11,
+      "unique_targets": 7,
+      "index_reg": "r60",
+      "target_min": "0x0ef070",
+      "target_max": "0x0ef198",
+      "default_pc": "0x0ef070"
+    },
+    {
+      "table_va": "0x17f7a0",
+      "dispatch_pc": "0x10bb20",
+      "subsystem": "08_x86_interp",
+      "cases": 10,
+      "unique_targets": 9,
+      "index_reg": "r40",
+      "target_min": "0x10bbc0",
+      "target_max": "0x10be10",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x17fb90",
+      "dispatch_pc": "0x1245e0",
+      "subsystem": "10_nucleus_longrun",
+      "cases": 31,
+      "unique_targets": 14,
+      "index_reg": "r37",
+      "target_min": "0x1245f0",
+      "target_max": "0x124880",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x180fe0",
+      "dispatch_pc": "0x143770",
+      "subsystem": "11_scheduler_regalloc",
+      "cases": 16,
+      "unique_targets": 12,
+      "index_reg": null,
+      "target_min": "0x143b48",
+      "target_max": "0x143ea8",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x1810f0",
+      "dispatch_pc": "0x14c800",
+      "subsystem": "12_ir_emit_ice",
+      "cases": 14,
+      "unique_targets": 9,
+      "index_reg": "r2",
+      "target_min": "0x14c810",
+      "target_max": "0x14c9d0",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x181130",
+      "dispatch_pc": "0x14ce10",
+      "subsystem": "12_ir_emit_ice",
+      "cases": 15,
+      "unique_targets": 13,
+      "index_reg": "r60",
+      "target_min": "0x14cea0",
+      "target_max": "0x14d2b8",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x1831e0",
+      "dispatch_pc": "0x155cb0",
+      "subsystem": "13_mode_switch",
+      "cases": 56,
+      "unique_targets": 24,
+      "index_reg": "r38",
+      "target_min": "0x155df0",
+      "target_max": "0x1569e8",
+      "default_pc": "0x155c30"
+    },
+    {
+      "table_va": "0x1832c0",
+      "dispatch_pc": "0x155dd0",
+      "subsystem": "13_mode_switch",
+      "cases": 55,
+      "unique_targets": 23,
+      "index_reg": "r37",
+      "target_min": "0x1562c0",
+      "target_max": "0x156d20",
+      "default_pc": "0x155c30"
+    },
+    {
+      "table_va": "0x1833a0",
+      "dispatch_pc": "0x159670",
+      "subsystem": "13_mode_switch",
+      "cases": 45,
+      "unique_targets": 31,
+      "index_reg": "r36",
+      "target_min": "0x1596d0",
+      "target_max": "0x15a338",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x183460",
+      "dispatch_pc": "0x15b160",
+      "subsystem": "13_mode_switch",
+      "cases": 44,
+      "unique_targets": 4,
+      "index_reg": "r35",
+      "target_min": "0x15b0c8",
+      "target_max": "0x15b260",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x183d5c",
+      "dispatch_pc": "0x11a920",
+      "subsystem": "10_nucleus_longrun",
+      "cases": 256,
+      "unique_targets": 33,
+      "index_reg": "r48",
+      "target_min": "0x0ba840",
+      "target_max": "0x0bc960",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x1a688c",
+      "dispatch_pc": "0x163590",
+      "subsystem": "13_mode_switch",
+      "cases": 10,
+      "unique_targets": 10,
+      "index_reg": null,
+      "target_min": "0x15f7e8",
+      "target_max": "0x161338",
+      "default_pc": null
+    },
+    {
+      "table_va": "0x1a6890",
+      "dispatch_pc": "0x163460",
+      "subsystem": "13_mode_switch",
+      "cases": 9,
+      "unique_targets": 9,
+      "index_reg": null,
+      "target_min": "0x15f7e8",
+      "target_max": "0x161338",
+      "default_pc": null
+    }
+  ],
+  "named_symbols": [
+    {
+      "va": "0x0a0f70",
+      "name": "nb_pci_write",
+      "reason": "string: NB Write",
+      "subsystem": "02_hal_cpuid_msr",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 836,
+      "callers": 12
+    },
+    {
+      "va": "0x0a1450",
+      "name": "nb_pci_read_port",
+      "reason": "string: NB Read port",
+      "subsystem": "02_hal_cpuid_msr",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 95,
+      "callers": 15
+    },
+    {
+      "va": "0x0a4558",
+      "name": "nb_pci_read_cs_eip",
+      "reason": "string: NB Read cs:eip",
+      "subsystem": "02_hal_cpuid_msr",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 40,
+      "callers": 1
+    },
+    {
+      "va": "0x0a46c8",
+      "name": "nb_pci_read_val",
+      "reason": "string: NB Read read val",
+      "subsystem": "02_hal_cpuid_msr",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 26,
+      "callers": 1
+    },
+    {
+      "va": "0x0a6820",
+      "name": "cpuid_handler",
+      "reason": "x86 opcode 0F A2 shared target",
+      "subsystem": "02_hal_cpuid_msr",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 30,
+      "callers": 2
+    },
+    {
+      "va": "0x0a74e0",
+      "name": "rdmsr_realtime_handler",
+      "reason": "string: RDMSR RealTime1..5",
+      "subsystem": "02_hal_cpuid_msr",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 183,
+      "callers": 1
+    },
+    {
+      "va": "0x0aa6f8",
+      "name": "flash_unprotect_clear_47c",
+      "reason": "OEM+0x424 bit2 -> 0x47c clear 0x4000",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 17,
+      "callers": 1
+    },
+    {
+      "va": "0x0aa790",
+      "name": "flash_unprotect_set_47c",
+      "reason": "OEM+0x424 bit2 -> 0x47c set 0x4000",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 17,
+      "callers": 2
+    },
+    {
+      "va": "0x0aaeb0",
+      "name": "bignum_assert",
+      "reason": "DSA/bignum assertion check (calls abort on 0)",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 5,
+      "callers": 35
+    },
+    {
+      "va": "0x0aaed8",
+      "name": "bignum_alloc",
+      "reason": "DSA/bignum bump-arena allocator (0x1bc978)",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 19,
+      "callers": 18
+    },
+    {
+      "va": "0x0aaf80",
+      "name": "bignum_free",
+      "reason": "DSA/bignum LIFO arena release (0x1bc978)",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 15,
+      "callers": 16
+    },
+    {
+      "va": "0x0ab010",
+      "name": "updater_hash_capsule",
+      "reason": "calls sha1_init/compress/final",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 34,
+      "callers": 1
+    },
+    {
+      "va": "0x0ac860",
+      "name": "updater_parse_capsule",
+      "reason": "capsule magic/header parser",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 242,
+      "callers": 3
+    },
+    {
+      "va": "0x0ae420",
+      "name": "sha1_compress",
+      "reason": "SHA-1 80-round block compression",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 61,
+      "callers": 2
+    },
+    {
+      "va": "0x0ae690",
+      "name": "sha1_init",
+      "reason": "SHA-1 IV initializer (0x67452301..)",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 7,
+      "callers": 1
+    },
+    {
+      "va": "0x0ae700",
+      "name": "sha1_final",
+      "reason": "SHA-1 padding & final compression",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 29,
+      "callers": 1
+    },
+    {
+      "va": "0x0ae840",
+      "name": "dsa_verify",
+      "reason": "DSA-1024 signature verifier",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 64,
+      "is_leaf": false,
+      "bundles": 96,
+      "callers": 1
+    },
+    {
+      "va": "0x0aec80",
+      "name": "bignum_cmp_abs",
+      "reason": "unsigned bignum magnitude compare",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 23,
+      "callers": 4
+    },
+    {
+      "va": "0x0aed68",
+      "name": "bignum_one",
+      "reason": "initialize bignum to constant 1",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 7,
+      "callers": 5
+    },
+    {
+      "va": "0x0aedb0",
+      "name": "bignum_copy",
+      "reason": "copy bignum dst <- src",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 22,
+      "callers": 9
+    },
+    {
+      "va": "0x0aee90",
+      "name": "bignum_trim",
+      "reason": "strip leading zero limbs / normalize length",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 16,
+      "callers": 4
+    },
+    {
+      "va": "0x0aef40",
+      "name": "bignum_shift_left",
+      "reason": "in-place left shift bignum by k bits",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 29,
+      "callers": 2
+    },
+    {
+      "va": "0x0af068",
+      "name": "bignum_shift_right",
+      "reason": "in-place right shift bignum by k bits",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 25,
+      "callers": 1
+    },
+    {
+      "va": "0x0af160",
+      "name": "bignum_times_step",
+      "reason": "limb multiply-accumulate step (MMX IMULUS)",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 70,
+      "callers": 2
+    },
+    {
+      "va": "0x0af4e0",
+      "name": "bignum_plus_absolute",
+      "reason": "unsigned bignum addition",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 63,
+      "callers": 0
+    },
+    {
+      "va": "0x0af770",
+      "name": "bignum_minus_absolute",
+      "reason": "unsigned bignum subtraction",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 56,
+      "callers": 0
+    },
+    {
+      "va": "0x0af9b0",
+      "name": "bignum_plus",
+      "reason": "signed bignum addition dst = a + b",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 48,
+      "callers": 1
+    },
+    {
+      "va": "0x0afb90",
+      "name": "bignum_minus",
+      "reason": "signed bignum subtraction dst = a - b",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 43,
+      "callers": 2
+    },
+    {
+      "va": "0x0afd30",
+      "name": "bignum_times",
+      "reason": "schoolbook bignum multiplication dst = a * b",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 64,
+      "callers": 9
+    },
+    {
+      "va": "0x0afe90",
+      "name": "bignum_less_shifted",
+      "reason": "compare a < (b << shift_limbs)",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 21,
+      "callers": 2
+    },
+    {
+      "va": "0x0aff60",
+      "name": "bignum_minus_scaled",
+      "reason": "subtract shifted bignum in-place",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 51,
+      "callers": 2
+    },
+    {
+      "va": "0x0b0140",
+      "name": "bignum_divide",
+      "reason": "Knuth D-style bignum division (q, r) = divmod(a, b)",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 96,
+      "is_leaf": false,
+      "bundles": 278,
+      "callers": 11
+    },
+    {
+      "va": "0x0b0b30",
+      "name": "bignum_exp_rem",
+      "reason": "modular exponentiation dst = base^exp mod m",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 64,
+      "is_leaf": false,
+      "bundles": 116,
+      "callers": 2
+    },
+    {
+      "va": "0x0b0f60",
+      "name": "bignum_gcd",
+      "reason": "extended Euclidean bignum GCD",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 128,
+      "is_leaf": false,
+      "bundles": 113,
+      "callers": 1
+    },
+    {
+      "va": "0x0b1398",
+      "name": "bignum_inverse_rem",
+      "reason": "modular multiplicative inverse dst = a^-1 mod m",
+      "subsystem": "03_updater_crypto",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 37,
+      "callers": 1
+    },
+    {
+      "va": "0x0b33e0",
+      "name": "cms_assert_restart",
+      "reason": "string: Assert fired ... restarting CMS",
+      "subsystem": "04_cms_init",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 1,
+      "callers": 1
+    },
+    {
+      "va": "0x0e4320",
+      "name": "cms_trace_open",
+      "reason": "string: /tmp/cms_trace",
+      "subsystem": "06_ir_optimizer",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 76,
+      "callers": 1
+    },
+    {
+      "va": "0x0ec540",
+      "name": "gc_verify_attack_block",
+      "reason": "string: GC_VERIFY ERROR: Attack block",
+      "subsystem": "07_tcache_gc",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 80,
+      "is_leaf": false,
+      "bundles": 155,
+      "callers": 1
+    },
+    {
+      "va": "0x0ed728",
+      "name": "gc_take_epoch",
+      "reason": "string: Took an epoch",
+      "subsystem": "07_tcache_gc",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 64,
+      "is_leaf": false,
+      "bundles": 69,
+      "callers": 1
+    },
+    {
+      "va": "0x0eed80",
+      "name": "gc_verify_unassigned_block",
+      "reason": "string: GC_VERIFY ERROR: Unassigned block",
+      "subsystem": "07_tcache_gc",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 17,
+      "callers": 1
+    },
+    {
+      "va": "0x0f09c8",
+      "name": "gc_verify_logue_block",
+      "reason": "string: GC_VERIFY ERROR: Logue block",
+      "subsystem": "07_tcache_gc",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 80,
+      "is_leaf": false,
+      "bundles": 204,
+      "callers": 1
+    },
+    {
+      "va": "0x0f16a0",
+      "name": "gc_verify_tblock",
+      "reason": "string: GC_VERIFY ERROR: Tblock block",
+      "subsystem": "07_tcache_gc",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 112,
+      "is_leaf": false,
+      "bundles": 210,
+      "callers": 1
+    },
+    {
+      "va": "0x0f2e80",
+      "name": "gc_verify_tcache_block",
+      "reason": "string: GC_VERIFY ERROR: Tcache block",
+      "subsystem": "07_tcache_gc",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 96,
+      "is_leaf": false,
+      "bundles": 184,
+      "callers": 1
+    },
+    {
+      "va": "0x116210",
+      "name": "nuc_initialize",
+      "reason": "string: Test of demon_printf_0() in nuc_initialize",
+      "subsystem": "10_nucleus_longrun",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 820,
+      "callers": 0
+    },
+    {
+      "va": "0x11b700",
+      "name": "iram_load_overlay",
+      "reason": "loads 5 IRAM overlays via CSR 0x4e0:51",
+      "subsystem": "10_nucleus_longrun",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 14,
+      "callers": 8
+    },
+    {
+      "va": "0x120640",
+      "name": "di_configure_dram",
+      "reason": "string: DI warning: HOLD time / overclocking",
+      "subsystem": "10_nucleus_longrun",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 992,
+      "callers": 4
+    },
+    {
+      "va": "0x1236f0",
+      "name": "apc_configure_longrun",
+      "reason": "string: APC warning: CD configuration",
+      "subsystem": "10_nucleus_longrun",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 112,
+      "is_leaf": false,
+      "bundles": 99,
+      "callers": 1
+    },
+    {
+      "va": "0x1289b8",
+      "name": "sch_new_label",
+      "reason": "string: sch_new_label: WARNING",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 18,
+      "callers": 3
+    },
+    {
+      "va": "0x128a10",
+      "name": "sch_no_atoms",
+      "reason": "string: sch_no_atoms: WARNING",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 29,
+      "callers": 15
+    },
+    {
+      "va": "0x128ae0",
+      "name": "sch_no_atoms_128ae0",
+      "reason": "auto-string: '\\nsch_no_atoms: WARNING: Out of atom space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 87,
+      "callers": 10
+    },
+    {
+      "va": "0x12a3e0",
+      "name": "sch_vn_init",
+      "reason": "string: sch_vn_init: WARNING",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 39,
+      "callers": 2
+    },
+    {
+      "va": "0x12b938",
+      "name": "sch_no_heap",
+      "reason": "string: sch_no_heap: WARNING",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 66,
+      "callers": 1
+    },
+    {
+      "va": "0x12d180",
+      "name": "sch_no_heap_12d180",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 80,
+      "is_leaf": false,
+      "bundles": 578,
+      "callers": 1
+    },
+    {
+      "va": "0x135400",
+      "name": "sch_no_register",
+      "reason": "string: sch_no_register: WARNING",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 31,
+      "callers": 2
+    },
+    {
+      "va": "0x136da0",
+      "name": "sch_no_heap_136da0",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 31,
+      "callers": 32
+    },
+    {
+      "va": "0x137490",
+      "name": "sch_no_heap_137490",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 42,
+      "callers": 3
+    },
+    {
+      "va": "0x138160",
+      "name": "sch_no_heap_138160",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 245,
+      "callers": 3
+    },
+    {
+      "va": "0x138a88",
+      "name": "sch_no_heap_138a88",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 268,
+      "callers": 1
+    },
+    {
+      "va": "0x139b68",
+      "name": "sch_reduce_height_init",
+      "reason": "string: sch_reduce_height_init: WARNING",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 99,
+      "callers": 1
+    },
+    {
+      "va": "0x13dee0",
+      "name": "sch_pdcm_transform",
+      "reason": "string: PDCM transform done",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 128,
+      "callers": 1
+    },
+    {
+      "va": "0x13e760",
+      "name": "sch_no_heap_13e760",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 348,
+      "callers": 1
+    },
+    {
+      "va": "0x13f4e0",
+      "name": "sch_unaligned_fp_aliasing",
+      "reason": "string: sch_unaligned_fp_aliasing: WARNING",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 67,
+      "callers": 1
+    },
+    {
+      "va": "0x13f760",
+      "name": "sch_no_heap_13f760",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 63,
+      "callers": 1
+    },
+    {
+      "va": "0x140530",
+      "name": "sch_no_heap_140530",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 161,
+      "callers": 1
+    },
+    {
+      "va": "0x141f80",
+      "name": "sch_out_of_protection_registers",
+      "reason": "string: sch_out_of_protection_registers: WARNING",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 80,
+      "is_leaf": false,
+      "bundles": 147,
+      "callers": 1
+    },
+    {
+      "va": "0x1454b8",
+      "name": "sch_no_heap_1454b8",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 478,
+      "callers": 1
+    },
+    {
+      "va": "0x146158",
+      "name": "sch_no_aliases",
+      "reason": "string: sch_no_aliases: WARNING",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 48,
+      "is_leaf": false,
+      "bundles": 437,
+      "callers": 1
+    },
+    {
+      "va": "0x147e40",
+      "name": "sch_no_heap_147e40",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 64,
+      "is_leaf": false,
+      "bundles": 160,
+      "callers": 1
+    },
+    {
+      "va": "0x1480c8",
+      "name": "sch_no_heap_1480c8",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 129,
+      "callers": 1
+    },
+    {
+      "va": "0x1482a8",
+      "name": "sch_no_heap_1482a8",
+      "reason": "auto-string: '\\nsch_no_heap: WARNING: Out of heap space.'",
+      "subsystem": "11_scheduler_regalloc",
+      "abi_mode": "full-reg+CMIT",
+      "frame_size": 128,
+      "is_leaf": false,
+      "bundles": 211,
+      "callers": 7
+    },
+    {
+      "va": "0x14d870",
+      "name": "ir_emit_atom_alt",
+      "reason": "IR atom emitter helper",
+      "subsystem": "12_ir_emit_ice",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 13,
+      "callers": 146
+    },
+    {
+      "va": "0x14d900",
+      "name": "ir_emit_atom",
+      "reason": "Primary IR atom emitter",
+      "subsystem": "12_ir_emit_ice",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 18,
+      "callers": 499
+    },
+    {
+      "va": "0x1502d0",
+      "name": "ice_initialize_nb",
+      "reason": "string: ice_initialize_nb",
+      "subsystem": "12_ir_emit_ice",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 231,
+      "callers": 2
+    },
+    {
+      "va": "0x150e90",
+      "name": "ice_entry_packetpoll_nb",
+      "reason": "string: ice_entry_packetpoll_nb",
+      "subsystem": "12_ir_emit_ice",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 16,
+      "is_leaf": false,
+      "bundles": 19,
+      "callers": 2
+    },
+    {
+      "va": "0x152d78",
+      "name": "dchan_read",
+      "reason": "string: dchan_read called",
+      "subsystem": "12_ir_emit_ice",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 80,
+      "is_leaf": false,
+      "bundles": 84,
+      "callers": 3
+    },
+    {
+      "va": "0x153040",
+      "name": "dchan_write",
+      "reason": "string: dchan_write called",
+      "subsystem": "12_ir_emit_ice",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 80,
+      "is_leaf": false,
+      "bundles": 66,
+      "callers": 2
+    },
+    {
+      "va": "0x153288",
+      "name": "dchan_reset_connection",
+      "reason": "string: dchan_reset_connection",
+      "subsystem": "12_ir_emit_ice",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 32,
+      "is_leaf": false,
+      "bundles": 16,
+      "callers": 4
+    },
+    {
+      "va": "0x153438",
+      "name": "dchan_read_packet",
+      "reason": "string: read pkt size/data/cksm",
+      "subsystem": "12_ir_emit_ice",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 80,
+      "is_leaf": false,
+      "bundles": 154,
+      "callers": 5
+    },
+    {
+      "va": "0x1539a0",
+      "name": "dchan_write_packet",
+      "reason": "string: write reset / write timeout",
+      "subsystem": "12_ir_emit_ice",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": false,
+      "bundles": 82,
+      "callers": 7
+    },
+    {
+      "va": "0x1738c0",
+      "name": "__udivdi3",
+      "reason": "64-bit unsigned division (tail-calls __udivmoddi4 at 0x1738d0)",
+      "subsystem": "14_x87_math_lib",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 128,
+      "is_leaf": false,
+      "bundles": 401,
+      "callers": 1
+    },
+    {
+      "va": "0x174928",
+      "name": "__divsi3",
+      "reason": "32-bit signed division (fast 7-bit + SHLD|CATNE20 restoring)",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 60,
+      "callers": 46
+    },
+    {
+      "va": "0x174b20",
+      "name": "__umodsi3",
+      "reason": "32-bit unsigned modulo (fast 7-bit + SHLD|CATNE20 restoring)",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 51,
+      "callers": 12
+    },
+    {
+      "va": "0x174cd0",
+      "name": "__udivsi3",
+      "reason": "32-bit unsigned division (fast 7-bit + SHLD|CATNE20 restoring)",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 51,
+      "callers": 26
+    },
+    {
+      "va": "0x174e80",
+      "name": "__muldi3",
+      "reason": "64-bit integer multiplication (shift-and-add loop)",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 16,
+      "is_leaf": true,
+      "bundles": 25,
+      "callers": 0
+    },
+    {
+      "va": "0x174f60",
+      "name": "__divdi3",
+      "reason": "64-bit signed division",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 48,
+      "is_leaf": true,
+      "bundles": 73,
+      "callers": 1
+    },
+    {
+      "va": "0x175200",
+      "name": "__moddi3",
+      "reason": "64-bit signed modulo",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 48,
+      "is_leaf": true,
+      "bundles": 67,
+      "callers": 1
+    },
+    {
+      "va": "0x175480",
+      "name": "__get_cms_version_ptr",
+      "reason": "returns pointer from global 0x1a89c8",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 3,
+      "callers": 2
+    },
+    {
+      "va": "0x1754b0",
+      "name": "cms_memcpy",
+      "reason": "32-bit word-aligned fast memcpy with byte fallback",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 16,
+      "callers": 4
+    },
+    {
+      "va": "0x175560",
+      "name": "cms_memset",
+      "reason": "32-bit word-broadcast fast memset with byte fallback",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 17,
+      "callers": 25
+    },
+    {
+      "va": "0x175620",
+      "name": "cms_memmove",
+      "reason": "overlap-safe memmove (backward copy when overlapping)",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving+CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 20,
+      "callers": 4
+    },
+    {
+      "va": "0x175740",
+      "name": "cms_strlen",
+      "reason": "2x-unrolled hand-tuned VLIW strlen",
+      "subsystem": "15_libgcc_runtime",
+      "abi_mode": "guest-preserving-no-CMIT",
+      "frame_size": 0,
+      "is_leaf": true,
+      "bundles": 14,
+      "callers": 1
+    }
+  ],
+  "data_structures": [
+    {
+      "name": "bignum_t",
+      "size_bytes": 16,
+      "example_vas": [
+        "0x179ed0",
+        "0x179ee0",
+        "0x179ef0",
+        "0x179f00"
+      ],
+      "fields": [
+        {
+          "offset": "0x00",
+          "type": "uint32_t",
+          "name": "capacity"
+        },
+        {
+          "offset": "0x04",
+          "type": "uint32_t",
+          "name": "length"
+        },
+        {
+          "offset": "0x08",
+          "type": "int32_t",
+          "name": "sign"
+        },
+        {
+          "offset": "0x0c",
+          "type": "uint32_t *",
+          "name": "limbs"
+        }
+      ]
+    },
+    {
+      "name": "sha1_ctx_t",
+      "size_bytes": 20,
+      "example_vas": [
+        "0x0ae690"
+      ],
+      "fields": [
+        {
+          "offset": "0x00",
+          "type": "uint32_t[5]",
+          "name": "h",
+          "notes": "IV 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0"
+        }
+      ]
+    },
+    {
+      "name": "x86_opcode_desc_t",
+      "size_bytes": 40,
+      "example_vas": [
+        "0x18415c"
+      ],
+      "fields": [
+        {
+          "offset": "0x00",
+          "type": "uint32_t",
+          "name": "kind",
+          "notes": "0=leaf/aux, 1=0F-escape, 2=0x67-addr, 3=ModRM-group, 5=0x66-opsize"
+        },
+        {
+          "offset": "0x04",
+          "type": "uint32_t",
+          "name": "target_or_subtable"
+        },
+        {
+          "offset": "0x08..0x27",
+          "type": "uint32_t[8]",
+          "name": "decode_attrs"
+        }
+      ]
+    },
+    {
+      "name": "updater_selector_state_t",
+      "size_bytes": 16,
+      "example_vas": [
+        "0x1bc924",
+        "0x1bc934",
+        "0x1bc944",
+        "0x1bc954",
+        "0x1bc964"
+      ],
+      "fields": [
+        {
+          "offset": "0x00..0x0f",
+          "type": "uint32_t[4]",
+          "name": "selector_words",
+          "notes": "Normal, Recovery, OEM, Boot, Write-Cycle mailbox slots"
+        }
+      ]
+    },
+    {
+      "name": "gc_attack_block_t / gc_tblock_t / gc_tcache_t",
+      "size_bytes": null,
+      "example_vas": [
+        "0x0ec540",
+        "0x0f09c8",
+        "0x0f16a0",
+        "0x0f2e80"
+      ],
+      "fields": [
+        {
+          "offset": "inferred",
+          "type": "gc_common",
+          "name": "gc.common.tblock / phys_page_map[] / tcp[] / logue / num_active_bytes / num_free_bytes"
+        }
+      ]
+    }
+  ],
+  "boot_rom": {
+    "name": "boot-rom",
+    "load_base": "0x046000",
+    "size_bytes": 29472,
+    "sha256": "b889d64d4e49d908cc7969c5db3f34c80891486fb9c00e303111b3a45821ee1d",
+    "total_bundles": 3320,
+    "total_functions": 62,
+    "direct_call_targets": 39
+  }
+}
