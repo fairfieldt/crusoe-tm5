@@ -423,6 +423,10 @@ static void render_desktop_initial(void) {
 
 /* === i8042 PS/2 Keyboard + Trackpoint (MMIO @ 0x10001000 via /dev/mem) === */
 static volatile uint8_t *i8042_mmio = NULL;
+static int i8042_init_rc = -99;
+static uint32_t i8042_diag0 = 0, i8042_diag1 = 0;
+static uint8_t i8042_st0 = 0, i8042_cfg0 = 0xFF, i8042_ack = 0xFF, i8042_last_st = 0, i8042_last_b = 0;
+static uint32_t i8042_rx_cnt = 0;
 
 static inline uint8_t i8042_status(void) { return i8042_mmio[4]; }
 static inline uint8_t i8042_read(void)   { return i8042_mmio[0]; }
@@ -436,12 +440,13 @@ static void i8042_flush(void) {
     for (int i = 0; i < 64 && (i8042_status() & 1); i++) (void)i8042_read();
 }
 
-static void i8042_aux_send(uint8_t b) {
+static uint8_t i8042_aux_send(uint8_t b) {
     i8042_cmd(0xD4);
     i8042_data(b);
-    for (int i = 0; i < 8000; i++) {
-        if (i8042_status() & 1) { (void)i8042_read(); break; }
+    for (int i = 0; i < 40000; i++) {
+        if (i8042_status() & 1) return i8042_read();
     }
+    return 0xFF;
 }
 
 static int i8042_init(void) {
@@ -453,24 +458,32 @@ static int i8042_init(void) {
     if (p == MAP_FAILED) return -1;
     i8042_mmio = (volatile uint8_t *)p;
 
+    /* Read x86 OHCI handoff + i8042 pre-init telemetry written by vaio_warm_loader */
+    i8042_diag0 = *(volatile uint32_t *)(i8042_mmio + 0x10);
+    i8042_diag1 = *(volatile uint32_t *)(i8042_mmio + 0x14);
+    i8042_st0 = i8042_status();
     i8042_flush();
-    i8042_cmd(0xAD); /* disable kbd */
-    i8042_cmd(0xA7); /* disable aux */
-    i8042_flush();
-    i8042_cmd(0x20); /* read config byte */
-    uint8_t cfg = 0x40;
-    for (int i = 0; i < 4000; i++) {
+    /* Test Stage-2 OUT8(0x64, 0x20) without disabling kbd/aux (preserves x86 pre-init!) */
+    i8042_cmd(0x20);
+    uint8_t cfg = 0xFF;
+    for (int i = 0; i < 40000; i++) {
         if (i8042_status() & 1) { cfg = i8042_read(); break; }
     }
-    cfg |= 0x40;          /* Set 1 scancode translation */
-    cfg &= ~(0x33);       /* enable kbd+aux clocks, disable IRQs (polling) */
-    i8042_cmd(0x60);
-    i8042_data(cfg);
-    i8042_cmd(0xAE);      /* enable kbd */
-    i8042_cmd(0xA8);      /* enable aux (pointing stick) */
-    i8042_aux_send(0xF6); /* set defaults */
-    i8042_aux_send(0xF4); /* enable data reporting */
-    i8042_flush();
+    i8042_cfg0 = cfg;
+    uint8_t x86_ack = (uint8_t)((i8042_diag1 >> 16) & 0xFFU);
+    if (cfg != 0xFF) {
+        /* Stage-2 OUT8 works! Ensure polling + Set 1 + aux reporting active */
+        cfg |= 0x40;
+        cfg &= ~(0x33);
+        i8042_cmd(0x60);
+        i8042_data(cfg);
+        i8042_cmd(0xAE);
+        i8042_cmd(0xA8);
+        i8042_ack = i8042_aux_send(0xF4);
+        i8042_flush();
+    } else {
+        i8042_ack = x86_ack;
+    }
     return 0;
 }
 
@@ -499,24 +512,48 @@ static void handle_click(int x, int y) {
     }
 }
 
+static void draw_ps2_status(void) {
+    char s[96];
+    uint16_t hb = (uint16_t)(i8042_diag0 >> 16);
+    uint16_t ha = (uint16_t)(i8042_diag0 & 0xFFFFU);
+    uint8_t xst = (uint8_t)(i8042_diag1 & 0xFFU);
+    uint8_t xcfg = (uint8_t)((i8042_diag1 >> 8) & 0xFFU);
+    uint8_t xack = (uint8_t)((i8042_diag1 >> 16) & 0xFFU);
+    snprintf(s, sizeof(s), "HCE %x>%x x86=%02x/%02x/%02x rv=%02x/%02x st=%02x b=%02x rx=%u",
+             hb, ha, xst, xcfg, xack, i8042_cfg0, i8042_ack, i8042_last_st, i8042_last_b, i8042_rx_cnt);
+    fill_rect(690, 4, fb_w - 696, 24, rgb(14, 18, 26));
+    draw_str(696, 8, s, rgb(155, 232, 190), 1, 1, fb_w - 6);
+    blit_rect(690, 4, fb_w - 696, 24);
+    if (prev_cur_x >= 0) draw_cursor_overlay(cur_x, cur_y);
+}
+
 static void run_interactive_loop(void) {
-    if (i8042_init() != 0) {
+    i8042_init_rc = i8042_init();
+    i8042_last_st = i8042_mmio ? i8042_status() : 0xEE;
+    draw_ps2_status();
+    if (i8042_init_rc != 0) {
         for (;;) sleep(60);
     }
     int shift = 0, ctrl = 0, e0 = 0;
     uint8_t mpkt[3];
     int mcnt = 0;
     int prev_btn = 0;
+    uint32_t ticks = 0;
 
     for (;;) {
         int moved = 0;
         int dx_acc = 0, dy_acc = 0;
         int clicked = 0;
+        int got_any = 0;
         int budget = 64;
         while (budget-- > 0) {
             uint8_t st = i8042_status();
+            i8042_last_st = st;
             if (!(st & 1)) break;
             uint8_t b = i8042_read();
+            i8042_last_b = b;
+            i8042_rx_cnt++;
+            got_any = 1;
             if (st & 0x20) {
                 /* PS/2 Aux (VAIO pointing stick) 3-byte packet */
                 if (mcnt == 0 && !(b & 0x08)) continue; /* resync */
@@ -566,6 +603,7 @@ static void run_interactive_loop(void) {
         }
         if (moved) update_cursor_vram(cur_x + dx_acc, cur_y + dy_acc);
         if (clicked) handle_click(cur_x, cur_y);
+        if (got_any || (++ticks % 60) == 0) draw_ps2_status();
         usleep(8000);
     }
 }

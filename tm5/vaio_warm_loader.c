@@ -214,6 +214,115 @@ static void radeon_pll_write(volatile uint8_t *mmio, uint8_t idx, uint32_t val) 
     io_delay_ms(5);
 }
 
+/* Take all PCI OHCI USB 1.1 controllers (ALi M5237 @ 00:0f.0 & 00:14.0) from BIOS SMM
+ * and disable BIOS USB legacy PS/2 keyboard emulation (HceControl.EmulationEnable),
+ * matching dross/user/usbd/src/ohci_handoff.rs & Linux quirk_usb_handoff_ohci.
+ * Without this, 00:14.0 leaves HceControl=0x119 and hijacks ports 0x60/0x64! */
+static void ohci_bios_handoff(uint16_t *out_hce_before, uint16_t *out_hce_after) {
+    uint16_t hce_b = 0, hce_a = 0;
+    for (uint8_t d = 0; d < 32; d++) {
+        uint32_t id = pci_read32(0, d, 0, 0x00);
+        if ((id & 0xFFFFU) == 0xFFFFU) continue;
+        uint32_t cls = pci_read32(0, d, 0, 0x08) >> 8;
+        if (cls != 0x0C0310U) continue;
+
+        uint16_t cmd = pci_read16(0, d, 0, 0x04);
+        if (!(cmd & 0x0002U)) {
+            pci_write16(0, d, 0, 0x04, (uint16_t)(cmd | 0x0002U));
+        }
+        uint32_t bar0 = pci_read32(0, d, 0, 0x10) & ~0x0FU;
+        if (bar0 == 0U || bar0 == 0xFFFFFFF0U) continue;
+
+        volatile uint32_t *ohci = (volatile uint32_t *)(uintptr_t)bar0;
+        uint32_t rev = ohci[0x00 >> 2];
+        uint32_t legacy = (rev & 0x100U) != 0U;
+        uint32_t ctrl = ohci[0x04 >> 2];
+        uint32_t hb = legacy ? ohci[0x100 >> 2] : 0U;
+
+        if (ctrl & 0x100U) { /* HcControl.IR: BIOS SMI owns controller */
+            ohci[0x10 >> 2] = 0x40000000U; /* HcInterruptEnable = OC */
+            ohci[0x08 >> 2] = 0x00000008U; /* HcCommandStatus = OCR */
+            for (int ms = 0; ms < 500; ms += 10) {
+                if (!(ohci[0x04 >> 2] & 0x100U)) break;
+                io_delay_ms(10);
+            }
+        }
+        ohci[0x14 >> 2] = 0xFFFFFFFFU; /* HcInterruptDisable = ALL */
+        uint32_t ha = 0U;
+        if (legacy) {
+            uint32_t now = ohci[0x100 >> 2];
+            if (now & 0x09U) {
+                ohci[0x100 >> 2] = 0U; /* clear EmulationEnable + IrqEnable */
+            }
+            ha = ohci[0x100 >> 2];
+        }
+        ohci[0x04 >> 2] = ctrl & 0x200U; /* USBRESET, keep only RWC, clear IR */
+        (void)ohci[0x04 >> 2];
+        /* Software reset HCR; NEVER touch HcFmInterval on ALi M5237 (locks machine!) */
+        ohci[0x08 >> 2] = 0x00000001U;
+        for (int i = 0; i < 20; i++) {
+            if (!(ohci[0x08 >> 2] & 0x00000001U)) break;
+            io_delay_ms(1);
+        }
+        if (hb != 0U || d == 0x14U) {
+            hce_b = (uint16_t)(hb & 0xFFFFU);
+            hce_a = (uint16_t)(ha & 0xFFFFU);
+        }
+    }
+    *out_hce_before = hce_b;
+    *out_hce_after  = hce_a;
+}
+
+static void x86_i8042_wait_in(void) {
+    for (int i = 0; i < 50000; i++) {
+        if (!(inb(0x64) & 0x02U)) return;
+        (void)inb(0x80);
+    }
+}
+
+static uint8_t x86_i8042_wait_out(uint32_t ms) {
+    for (uint32_t i = 0; i < ms * 100U; i++) {
+        if (inb(0x64) & 0x01U) return inb(0x60);
+        for (int j = 0; j < 10; j++) (void)inb(0x80);
+    }
+    return 0xFFU;
+}
+
+static void x86_i8042_flush(void) {
+    for (int i = 0; i < 64 && (inb(0x64) & 0x01U); i++) {
+        (void)inb(0x60);
+        (void)inb(0x80);
+    }
+}
+
+static uint32_t x86_i8042_prepare(void) {
+    uint8_t st0 = inb(0x64);
+    x86_i8042_flush();
+    x86_i8042_wait_in(); outb(0x64, 0xAD);
+    x86_i8042_wait_in(); outb(0x64, 0xA7);
+    x86_i8042_flush();
+    x86_i8042_wait_in(); outb(0x64, 0x20);
+    uint8_t cfg0 = x86_i8042_wait_out(200);
+    uint8_t cfg = (uint8_t)(((cfg0 == 0xFFU ? 0x40U : cfg0) | 0x40U) & ~0x33U);
+    x86_i8042_wait_in(); outb(0x64, 0x60);
+    x86_i8042_wait_in(); outb(0x60, cfg);
+    x86_i8042_wait_in(); outb(0x64, 0xAE);
+    x86_i8042_wait_in(); outb(0x64, 0xA8);
+    /* Enable keyboard scanning */
+    x86_i8042_wait_in(); outb(0x60, 0xF4);
+    (void)x86_i8042_wait_out(100);
+    /* Enable PS/2 pointing stick (aux) */
+    x86_i8042_wait_in(); outb(0x64, 0xD4);
+    x86_i8042_wait_in(); outb(0x60, 0xF6);
+    (void)x86_i8042_wait_out(150);
+    x86_i8042_wait_in(); outb(0x64, 0xD4);
+    x86_i8042_wait_in(); outb(0x60, 0xF4);
+    uint8_t ack = x86_i8042_wait_out(150);
+    x86_i8042_flush();
+    uint8_t st1 = inb(0x64);
+    return (uint32_t)st0 | ((uint32_t)cfg0 << 8) | ((uint32_t)ack << 16) | ((uint32_t)st1 << 24);
+}
+
 /* Switch Sony VAIO PCG-C1MSX ATI Mobility Radeon M6 (1002:4c59 @ 00:0c.0) directly
  * to native full-bleed 1280x600x32 XRGB8888 linear framebuffer at BAR 0 (0xF0000000),
  * using the exact register & PLL sequence proven in dross/user/radeond/src/main.rs. */
@@ -442,6 +551,13 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
         }
 
         if (mode == 6 || (exact_s1 && STAGE2_PKG_LEN > 0)) {
+            if (!exact_s1) {
+                puts_both("=== ABORT: Stage-1 CPUID not active (S4 wiped CMS RAM); refusing RDMSR #GP ===\n");
+                puts_both("  Use --once 2 --args mode=stage1-install to install Stage-1 + launch Stage-2.\n");
+                puts_both("  Arming 15s watchdog -> clean reboot to netboot.\n");
+                arm_ali_m7101_watchdog(0x4FU);
+                halt_spin();
+            }
             uint32_t s1_lo = 0, s1_hi = 0;
             rdmsr(0x8086C0DEU, &s1_lo, &s1_hi);
             puts_both("=== STAGE-1 ZERO-FLASH RV32 LAUNCHER (ZERO 0x4C TOUCH) ===\n");
@@ -474,6 +590,14 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
                 memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_FDT_GUEST_PA,
                              rv32_fdt_bin, RV32_FDT_LEN);
             }
+            /* Take ALi M5237 OHCI controllers from BIOS SMM so HceControl stops hijacking
+             * ports 0x60/0x64, then pre-init i8042 and stash telemetry at guest PA 0x0001FF00. */
+            uint16_t hce_before = 0, hce_after = 0;
+            ohci_bios_handoff(&hce_before, &hce_after);
+            uint32_t i8042_x86_diag = x86_i8042_prepare();
+            volatile uint32_t *diag = (volatile uint32_t *)(uintptr_t)0x0001FF00U;
+            diag[0] = ((uint32_t)hce_before << 16) | (uint32_t)hce_after;
+            diag[1] = i8042_x86_diag;
             /* Copy checksummed Stage-2 descriptor + Stage-2 payload to guest PA 0x00020000 */
             memcpy_bytes((volatile uint8_t *)(uintptr_t)0x00020000U,
                          stage2_pkg_bin, STAGE2_PKG_LEN);

@@ -718,7 +718,8 @@ def _emit_mmio(
     a.label("ur_ret")
     a.ret()
 
-    # Check i8042 PS/2 MMIO [0x10001000, 0x10002000): +0 = port 0x60, +4 = port 0x64
+    # Check i8042 PS/2 MMIO [0x10001000, 0x10002000): +0 = port 0x60, +4 = port 0x64,
+    # +0x10/+0x14 = x86 OHCI/i8042 handoff diagnostics written by vaio_warm_loader at PA 0x0001FF00.
     a.label("mmio_r_plic")
     a.addl(R_M2, R_A0, (-I8042_BASE) & MASK32)
     a.cmpl(R_M2, 0x1000)
@@ -728,7 +729,19 @@ def _emit_mmio(
     a.cmpi(R_M2, 0)
     a.br_cc(CC_E, "i8042_r_60")
     a.cmpi(R_M2, 4)
+    a.br_cc(CC_E, "i8042_r_64")
+    a.cmpi(R_M2, 0x10)
+    a.br_cc(CC_E, "i8042_r_d0")
+    a.cmpi(R_M2, 0x14)
     a.br_cc(CC_NE, "i8042_r_done")
+    a.movl(R_TMP, 0x0001FF04)
+    a.ld32_phys(R_M1, R_TMP)
+    a.ret()
+    a.label("i8042_r_d0")
+    a.movl(R_TMP, 0x0001FF00)
+    a.ld32_phys(R_M1, R_TMP)
+    a.ret()
+    a.label("i8042_r_64")
     a.mov(R_M4, R_T2)                  # preserve R_T2 (r40)
     a.addi(R_T2, 63, 0x64)
     a.br("i8042_r_do")
