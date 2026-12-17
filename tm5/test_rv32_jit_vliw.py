@@ -284,6 +284,9 @@ class RV32Prog:
     def csrrsi(self, rd: int, csr: int, uimm: int) -> None:
         self.w32(_i_type(csr, uimm, 6, rd, 0x73))
 
+    def csrrci(self, rd: int, csr: int, uimm: int) -> None:
+        self.w32(_i_type(csr, uimm, 7, rd, 0x73))
+
     def sbi_shutdown(self) -> None:
         self.li(A7, 8)
         self.ecall()
@@ -836,6 +839,10 @@ class Stage2TestCPU(tm5.CPU):
             "blocks": rd(jit.OFF_JIT_BLOCKS),
             "flushes": rd(jit.OFF_JIT_FLUSHES),
             "chain_patches": rd(jit.OFF_JIT_CHAIN_PATCHES),
+            "superblocks": rd(jit.OFF_JIT_SUPERBLOCKS),
+            "fast_ecalls": rd(jit.OFF_JIT_FAST_ECALLS),
+            "fast_srets": rd(jit.OFF_JIT_FAST_SRETS),
+            "fast_csrs": rd(jit.OFF_JIT_FAST_CSRS),
             "jit_bundles": self.jit_bundles,
             "static_bundles": self.static_bundles,
             "total_bundles": self.steps,
@@ -1424,6 +1431,346 @@ class TestRv32JitVliw(unittest.TestCase):
         self.assertEqual(rx[S6], s2.CAUSE_STORE_PAGE_FAULT)
         self.assertEqual(rx[S7], 0x80010020)
 
+    def test_08c_superblock_loops_diamonds_side_exits_and_page_boundary(self) -> None:
+        """Verify Track D Part 1: direct native self-loops, multi-block diamonds,
+        branch side-exits, forward/backward JAL inlining, Sv32 4 KiB page-boundary
+        safety (non-contiguous physical pages), and IRQ delivery inside tight loops."""
+        root_pa, l0_pa = 0x80030000, 0x80031000
+        l1 = bytearray(4096)
+        l0 = bytearray(4096)
+        struct.pack_into("<I", l1, 0x200 * 4, ((l0_pa >> 12) << 10) | 1)
+        # Map VA 0x80000000 -> PA 0x80000000 (code page 0)
+        # Map VA 0x80001000 -> PA 0x80005000 (code page 1: NON-CONTIGUOUS physical page!)
+        # Map VA 0x80010000 -> PA 0x80010000 (data page)
+        struct.pack_into("<I", l0, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", l0, 0x001 * 4, ((0x80005000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", l0, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0xC7)
+
+        # Page 1 code at VA 0x80001000 (stored at PA 0x80005000!):
+        p1 = RV32Prog(0x80001000)
+        p1.addi(S4, S4, 0x123)            # proves we executed from PA 0x80005000 (not PA 0x80001000!)
+        p1.jalr(ZERO, RA, 0)              # return to page 0!
+
+        # Page 0 code at VA 0x80000000:
+        p = RV32Prog(0x80000000)
+        p.jal(ZERO, "start")
+
+        # Backward helper placed BEFORE caller (tests backward JAL inlining + pc_map cycle guard!)
+        p.label("back_helper")
+        p.addi(S5, S5, 17)
+        p.jalr(ZERO, RA, 0)
+
+        p.label("start")
+        p.la(T0, "irq_handler")
+        p.csrrw(ZERO, 0x105, T0)          # stvec = irq_handler
+        p.li(T0, 0x80000000 | (root_pa >> 12))
+        p.csrrw(ZERO, 0x180, T0)          # enable Sv32
+        p.sfence_vma()
+
+        # 1. Backward JAL inlining test
+        p.li(S5, 0)
+        p.jal(RA, "back_helper")
+        p.jal(RA, "back_helper")          # S5 == 34
+
+        # 2. Multi-block superblock loop with internal diamonds, if-else JAL, side-exits,
+        #    AND timer IRQ firing mid-loop!
+        p.csrrs(A0, 0xC01, ZERO)          # rdtime
+        p.addi(A0, A0, 250)
+        p.li(A1, 0)
+        p.li(A7, 0x54494D45)
+        p.ecall()                         # SBI SET_TIMER (fast path!)
+        p.li(T0, s2.IRQ_STIP)
+        p.csrrs(ZERO, 0x104, T0)          # sie |= STIE
+        p.li(T0, s2.SSTATUS_SIE)
+        p.csrrs(ZERO, 0x100, T0)          # sstatus |= SIE
+
+        p.li(S0, 120)                     # loop count
+        p.li(S1, 0)                       # accumulator
+        p.li(S2, 0)                       # side-exit count
+        p.li(S3, 0)                       # timer IRQ count
+        p.label("sb_loop")
+        p.andi(T0, S0, 1)
+        p.beq(T0, ZERO, "sb_even")        # forward diamond 1
+        p.add(S1, S1, S0)
+        p.label("sb_even")
+        p.andi(T1, S0, 3)
+        p.beq(T1, ZERO, "sb_side_exit")   # unresolved forward branch -> side exit!
+        p.addi(S1, S1, 3)
+        p.jal(ZERO, "sb_merge")           # forward JAL inlined!
+        p.label("sb_side_exit")
+        p.addi(S2, S2, 1)
+        p.addi(S1, S1, 10)
+        p.label("sb_merge")
+        p.addi(S0, S0, -1)
+        p.bne(S0, ZERO, "sb_loop")        # direct native self-loop backedge!
+
+        # Disable interrupts before page-boundary test
+        p.li(T0, s2.SSTATUS_SIE)
+        p.csrrc(ZERO, 0x100, T0)
+
+        # 3. Jump to edge of page 0 (0x80000FF4) and cross into VA 0x80001000 (PA 0x80005000)!
+        p.li(S4, 0)
+        p.jal(RA, "page_edge_entry")
+        p.sbi_shutdown()
+
+        # Trap handler for timer IRQ
+        p.label("irq_handler")
+        p.addi(S3, S3, 1)
+        p.li(A0, -1)
+        p.li(A1, -1)
+        p.li(A7, 0x54494D45)
+        p.ecall()
+        p.sret()
+
+        # Pad page 0 up to 0x80000FF4 so conditional branch fallthrough crosses 0x80001000!
+        while p.pc() < 0x80000FF4:
+            p.addi(ZERO, ZERO, 0)
+        assert p.pc() == 0x80000FF4
+        p.label("page_edge_entry")
+        p.addi(S4, S4, 0x400)             # 0x80000FF4 (fits 12-bit signed addi!)
+        p.beq(ZERO, S4, "page_edge_entry")# 0x80000FF8 (not taken -> falls through to 0x80000FFC!)
+        p.addi(S4, S4, 0x010)             # 0x80000FFC (last 4 bytes of page 0; falls through to 0x80001000!)
+        assert p.pc() == 0x80001000
+
+        c_i, c_j = run_compare(
+            p.finalize(),
+            extra_ram_init=[
+                (root_pa, bytes(l1)),
+                (l0_pa, bytes(l0)),
+                (0x80005000, p1.finalize()),
+            ],
+        )
+        rx = c_j.read_rv_xregs()
+        self.assertEqual(rx[S5], 34)
+        self.assertEqual(rx[S2], 30)      # 120 / 4 side exits
+        self.assertEqual(rx[S3], 1, "Timer IRQ must fire inside tight superblock self-loop!")
+        self.assertEqual(rx[S4], 0x533, "Must cross Sv32 page boundary cleanly into non-contiguous PA 0x80005000!")
+        st = c_j.read_jit_stats()
+        self.assertGreater(st["superblocks"], 0, "Superblock optimizations must trigger!")
+
+    def test_08d_fast_inline_ecall_sret_csr_and_irq_semantics(self) -> None:
+        """Verify Track D Part 2: full U-mode ecall -> S-mode trap handler (all hot CSRs)
+        -> sret -> U-mode return with ALL 31 GPRs preserved, interrupt-enable delivery on
+        SRET (both S-mode SIE 0->1 and return to U-mode), and illegal U-mode CSR/SRET traps."""
+        root_pa, l0_k_pa, l0_u_pa = 0x80030000, 0x80031000, 0x80032000
+        l1, l0_k, l0_u = bytearray(4096), bytearray(4096), bytearray(4096)
+        struct.pack_into("<I", l1, 0x200 * 4, ((l0_k_pa >> 12) << 10) | 1)
+        struct.pack_into("<I", l1, 0x001 * 4, ((l0_u_pa >> 12) << 10) | 1)
+        struct.pack_into("<I", l0_k, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", l0_k, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0xC7)  # S-mode stack
+        struct.pack_into("<I", l0_u, 0x000 * 4, ((0x80004000 >> 12) << 10) | 0xDF)
+
+        # User program @ VA 0x00400000:
+        up = RV32Prog(0x00400000)
+        # Seed EVERY GPR x1..x31 with a distinct recognizable value!
+        for reg in range(1, 32):
+            if reg not in (A0, A7):
+                up.li(reg, 0x10000000 + reg * 0x00110001)
+        # 1. Syscall 1: echo + full GPR preservation round-trip (executed 10 times!)
+        up.li(A0, 100)
+        up.li(A7, 1)                      # syscall 1: returns a0 + 7
+        up.ecall()
+        up.ecall()
+        up.ecall()                        # a0 == 121; ALL other 29 GPRs MUST remain untouched!
+        # 2. U-mode read-only timer CSRs (`time` & `timeh` — legal in U-mode!)
+        up.csrrs(A1, 0xC01, ZERO)         # rdtime
+        up.csrrs(A2, 0xC81, ZERO)         # rdtimeh (0)
+        up.slt(A1, ZERO, A1)              # A1 = (time > 0) -> 1 (deterministic across interp & JIT!)
+        # 3. Illegal U-mode CSR access (`csrrs a3, sscratch, x0`) -> must trap CAUSE_ILLEGAL_INSN (2)!
+        up.csrrs(A3, 0x140, ZERO)
+        # 4. Illegal U-mode `sret` -> must trap CAUSE_ILLEGAL_INSN (2)!
+        up.sret()
+        # 5. Syscall 2: request S-mode to arm an expired timer and `sret` back to U-mode (tests IRQ on U-mode sret!)
+        up.li(A7, 2)
+        up.ecall()
+        # 6. Syscall 93: exit to S-mode
+        up.li(A7, 93)
+        up.ecall()
+
+        # Kernel program @ VA 0x80000000:
+        kp = RV32Prog(0x80000000)
+        kp.la(T0, "s_trap")
+        kp.csrrw(ZERO, 0x105, T0)         # stvec = s_trap
+        kp.li(T0, 0x80010F00)
+        kp.csrrw(ZERO, 0x140, T0)         # sscratch = kernel stack top
+        kp.li(T0, 0x80000000 | (root_pa >> 12))
+        kp.csrrw(ZERO, 0x180, T0)         # enable Sv32
+        kp.sfence_vma()
+
+        # Test all 6 CSR variants (RW/RS/RC/RWI/RSI/RCI) on stval & sscratch & sstatus in S-mode!
+        kp.li(T0, 0xAA00000F)
+        kp.csrrw(ZERO, 0x143, T0)         # stval = 0xAA00000F
+        kp.csrrsi(T1, 0x143, 0x10)        # T1 = 0xAA00000F, stval = 0xAA00001F
+        kp.csrrci(T2, 0x143, 0x05)        # T2 = 0xAA00001F, stval = 0xAA00001A
+        kp.csrrwi(T3, 0x143, 0x0B)        # T3 = 0xAA00001A, stval = 0x0000000B
+        kp.li(T4, 0x000000F0)
+        kp.csrrs(T5, 0x143, T4)           # T5 = 0x0000000B, stval = 0x000000FB
+        kp.li(T4, 0x00000003)
+        kp.csrrc(T6, 0x143, T4)           # T6 = 0x000000FB, stval = 0x000000F8
+        kp.csrrs(S0, 0x143, ZERO)         # S0 = 0x000000F8
+        # Store CSR test checksum into kernel RAM @ 0x80010000
+        kp.li(S1, 0x80010000)
+        kp.sw(T1, 0, S1)
+        kp.sw(T2, 4, S1)
+        kp.sw(T3, 8, S1)
+        kp.sw(T5, 12, S1)
+        kp.sw(T6, 16, S1)
+        kp.sw(S0, 20, S1)
+        kp.sw(ZERO, 24, S1)               # [24]: illegal_insn trap count
+        kp.sw(ZERO, 28, S1)               # [28]: S-mode SRET timer IRQ count
+        kp.sw(ZERO, 32, S1)               # [32]: U-mode SRET timer IRQ count
+
+        # Test S-mode SRET interrupt-enable (SIE 0 -> 1 with pending timer!):
+        # Arm expired timer (0, 0) while SIE=0, enable STIE, set SPP=1 & SPIE=1, sepc=after_s_sret, sret!
+        kp.li(A0, 0)
+        kp.li(A1, 0)
+        kp.li(A7, 0x54494D45)
+        kp.ecall()                        # SBI SET_TIMER(0) -> immediately pending!
+        kp.li(T0, s2.IRQ_STIP)
+        kp.csrrs(ZERO, 0x104, T0)         # sie |= STIE (SIE is still 0 -> masked!)
+        kp.la(T0, "after_s_sret")
+        kp.csrrw(ZERO, 0x141, T0)         # sepc = after_s_sret
+        kp.li(T0, s2.SSTATUS_SPP | s2.SSTATUS_SPIE)
+        kp.csrrs(ZERO, 0x100, T0)         # SPP=1, SPIE=1 (SIE still 0!)
+        kp.sret()                         # MUST immediately fire timer IRQ at sepc == after_s_sret!
+
+        kp.label("after_s_sret")
+        # Clear SIE & SPP, enter U-mode @ 0x00400000 via SRET!
+        kp.li(T0, s2.SSTATUS_SIE | s2.SSTATUS_SPIE | s2.SSTATUS_SPP)
+        kp.csrrc(ZERO, 0x100, T0)         # SPP=0, SPIE=0, SIE=0
+        kp.li(T0, 0x00400000)
+        kp.csrrw(ZERO, 0x141, T0)
+        kp.sret()
+
+        # --- S-mode Trap Handler (saves/restores ALL clobbered regs on kernel stack!) ---
+        kp.label("s_trap")
+        kp.csrrw(SP, 0x140, SP)           # swap user/kernel SP (rd == rs1!)
+        kp.addi(SP, SP, -32)
+        kp.sw(T0, 0, SP)
+        kp.sw(T1, 4, SP)
+        kp.sw(T2, 8, SP)
+        kp.sw(T3, 12, SP)
+        kp.sw(A1, 16, SP)
+        kp.sw(A7, 20, SP)
+
+        kp.csrrs(T0, 0x142, ZERO)         # scause
+        kp.blt(T0, ZERO, "st_irq")        # interrupt?
+        kp.li(T1, s2.CAUSE_ILLEGAL_INSN)
+        kp.beq(T0, T1, "st_illegal")
+
+        # U-mode ECALL (cause == 8): advance sepc += 4
+        kp.csrrs(T1, 0x141, ZERO)
+        kp.addi(T1, T1, 4)
+        kp.csrrw(ZERO, 0x141, T1)
+
+        kp.li(T2, 1)
+        kp.beq(A7, T2, "st_sys1")
+        kp.li(T2, 2)
+        kp.beq(A7, T2, "st_sys2")
+        # Syscall 93 (exit): restore user regs (so run_compare verifies all 31 GPRs!) and shutdown!
+        kp.lw(T0, 0, SP)
+        kp.lw(T1, 4, SP)
+        kp.lw(T2, 8, SP)
+        kp.lw(T3, 12, SP)
+        kp.lw(A1, 16, SP)
+        kp.lw(A7, 20, SP)
+        kp.addi(SP, SP, 32)
+        kp.csrrw(SP, 0x140, SP)
+        kp.sbi_shutdown()
+
+        kp.label("st_sys1")
+        kp.addi(A0, A0, 7)
+        kp.jal(ZERO, "st_ret")
+
+        kp.label("st_sys2")
+        # Arm expired timer (0, 0) while in S-mode with SIE=0, then sret to U-mode (SPP=0, SPIE=0)!
+        # Must fire timer IRQ IMMEDIATELY upon entering U-mode!
+        kp.sw(A0, 24, SP)
+        kp.li(A0, 0)
+        kp.li(A1, 0)
+        kp.li(A7, 0x54494D45)
+        kp.ecall()
+        kp.lw(A0, 24, SP)
+        kp.jal(ZERO, "st_ret")
+
+        kp.label("st_illegal")
+        # Increment illegal trap count @ 0x80010018 and skip faulting 32-bit insn (sepc += 4)
+        kp.li(T1, 0x80010000)
+        kp.lw(T2, 24, T1)
+        kp.addi(T2, T2, 1)
+        kp.sw(T2, 24, T1)
+        kp.csrrs(T1, 0x141, ZERO)
+        kp.addi(T1, T1, 4)
+        kp.csrrw(ZERO, 0x141, T1)
+        kp.jal(ZERO, "st_ret")
+
+        kp.label("st_irq")
+        # Disarm timer via SBI SET_TIMER(-1, -1)
+        kp.sw(A0, 24, SP)
+        kp.li(A0, -1)
+        kp.li(A1, -1)
+        kp.li(A7, 0x54494D45)
+        kp.ecall()
+        kp.lw(A0, 24, SP)
+        # Check sstatus.SPP to distinguish S-mode vs U-mode timer IRQ!
+        kp.csrrs(T1, 0x100, ZERO)
+        kp.li(T2, s2.SSTATUS_SPP)
+        kp.and_(T1, T1, T2)
+        kp.li(T2, 0x80010000)
+        kp.beq(T1, ZERO, "st_irq_u")
+        kp.lw(T3, 28, T2)
+        kp.addi(T3, T3, 1)
+        kp.sw(T3, 28, T2)
+        kp.jal(ZERO, "st_ret")
+        kp.label("st_irq_u")
+        kp.lw(T3, 32, T2)
+        kp.addi(T3, T3, 1)
+        kp.sw(T3, 32, T2)
+
+        kp.label("st_ret")
+        kp.lw(T0, 0, SP)
+        kp.lw(T1, 4, SP)
+        kp.lw(T2, 8, SP)
+        kp.lw(T3, 12, SP)
+        kp.lw(A1, 16, SP)
+        kp.lw(A7, 20, SP)
+        kp.addi(SP, SP, 32)
+        kp.csrrw(SP, 0x140, SP)
+        kp.sret()
+
+        c_i, c_j = run_compare(
+            kp.finalize(),
+            extra_ram_init=[
+                (root_pa, bytes(l1)),
+                (l0_k_pa, bytes(l0_k)),
+                (l0_u_pa, bytes(l0_u)),
+                (0x80004000, up.finalize()),
+            ],
+        )
+        rx = c_j.read_rv_xregs()
+        # Verify syscall return value + U-mode rdtime + ALL 28 untouched U-mode GPRs preserved!
+        self.assertEqual(rx[A0], 121)
+        self.assertEqual(rx[A1], 1)
+        self.assertEqual(rx[A2], 0)
+        for reg in range(1, 32):
+            if reg not in (A0, A1, A2, A3, A7):
+                self.assertEqual(
+                    rx[reg],
+                    0x10000000 + reg * 0x00110001,
+                    f"U-mode GPR x{reg} corrupted across fast ecall/sret!",
+                )
+        # Verify kernel RAM results (CSR variants + illegal traps + S-mode & U-mode SRET IRQs!)
+        koff = (0x80010000 - s2.RV_RAM_OFF) & 0xFFFFFFFF
+        kvals = struct.unpack_from("<9I", c_j.guest_ram, koff)
+        self.assertEqual(kvals[:6], (0xAA00000F, 0xAA00001F, 0xAA00001A, 0x0000000B, 0x000000FB, 0x000000F8))
+        self.assertEqual(kvals[6], 2, "Both U-mode CSR and U-mode SRET must trap CAUSE_ILLEGAL_INSN!")
+        self.assertEqual(kvals[7], 1, "S-mode SRET (SIE 0->1) must immediately deliver pending timer IRQ!")
+        self.assertEqual(kvals[8], 1, "U-mode SRET (SPP=0, SPIE=0) must immediately deliver pending timer IRQ!")
+        st = c_j.read_jit_stats()
+        self.assertGreater(st["fast_ecalls"], 0)
+        self.assertGreater(st["fast_srets"], 0)
+        self.assertGreater(st["fast_csrs"], 0)
+
     def test_09_benchmarks_interpreter_vs_jit(self) -> None:
         """Measure BOTH end-to-end (including boot/compile) and steady-state
         (delta(N) - delta(1)) TM5800 bundle counts on representative RV32IMAC workloads."""
@@ -1577,6 +1924,181 @@ class TestRv32JitVliw(unittest.TestCase):
             p.jalr(ZERO, RA, 0)
             return p.finalize()
 
+        def make_sieve_memxor(passes: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            p = RV32Prog(0x80000000)
+            p.li(S0, 0x80010000)
+            p.li(T0, 1)
+            p.li(T1, 256)
+            p.label("fill")
+            p.sb(T0, 0, S0)
+            p.addi(S0, S0, 1)
+            p.addi(T1, T1, -1)
+            p.bne(T1, ZERO, "fill")
+            p.li(S2, passes)
+            p.li(A4, 0)
+            p.label("outer")
+            p.li(S0, 0x80010000)
+            p.li(A0, 2)
+            p.li(A1, 16)
+            p.label("sieve_outer")
+            p.add(T0, S0, A0)
+            p.lbu(T1, 0, T0)
+            p.beq(T1, ZERO, "sieve_skip")
+            p.add(T2, A0, A0)
+            p.li(T3, 256)
+            p.label("sieve_inner")
+            p.add(T4, S0, T2)
+            p.sb(ZERO, 0, T4)
+            p.add(T2, T2, A0)
+            p.blt(T2, T3, "sieve_inner")
+            p.label("sieve_skip")
+            p.addi(A0, A0, 1)
+            p.blt(A0, A1, "sieve_outer")
+            p.li(S0, 0x80010002)
+            p.li(T1, 254)
+            p.label("scan")
+            p.lbu(T0, 0, S0)
+            p.beq(T0, ZERO, "scan_next")
+            p.addi(A4, A4, 1)
+            p.label("scan_next")
+            p.addi(S0, S0, 1)
+            p.addi(T1, T1, -1)
+            p.bne(T1, ZERO, "scan")
+            p.addi(S2, S2, -1)
+            p.bne(S2, ZERO, "outer")
+            p.sbi_shutdown()
+            return p.finalize(), []
+
+        def make_branchy_qsort_part(passes: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            p = RV32Prog(0x80000000)
+            p.li(S0, 0x80010000)
+            p.li(T0, 0x13579BDF)
+            p.li(T1, 64)
+            p.label("init_arr")
+            p.slli(T2, T0, 13)
+            p.xor(T0, T0, T2)
+            p.srli(T2, T0, 17)
+            p.xor(T0, T0, T2)
+            p.sw(T0, 0, S0)
+            p.addi(S0, S0, 4)
+            p.addi(T1, T1, -1)
+            p.bne(T1, ZERO, "init_arr")
+            p.li(S3, passes)
+            p.li(A2, 0)
+            p.li(A3, 0)
+            p.li(A4, 0)
+            p.label("q_outer")
+            p.li(S0, 0x80010000)
+            p.li(A1, 64)
+            p.label("q_loop")
+            p.lw(T0, 0, S0)
+            p.blt(T0, ZERO, "q_neg")
+            p.add(A2, A2, T0)
+            p.addi(A3, A3, 1)
+            p.jal(ZERO, "q_after_sign")
+            p.label("q_neg")
+            p.sub(A2, A2, T0)
+            p.label("q_after_sign")
+            p.andi(T1, T0, 1)
+            p.beq(T1, ZERO, "q_even")
+            p.xor(A4, A4, T0)
+            p.label("q_even")
+            p.andi(T1, T0, 2)
+            p.beq(T1, ZERO, "q_bit1_clr")
+            p.addi(A4, A4, 7)
+            p.label("q_bit1_clr")
+            p.addi(S0, S0, 4)
+            p.addi(A1, A1, -1)
+            p.bne(A1, ZERO, "q_loop")
+            p.addi(S3, S3, -1)
+            p.bne(S3, ZERO, "q_outer")
+            p.sbi_shutdown()
+            return p.finalize(), []
+
+        def make_branchy_diamond_alu(iters: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            # Multi-diamond branchy trace (4 conditional skips inside 1 superblock!)
+            p = RV32Prog(0x80000000)
+            p.li(A0, 0x12345678)
+            p.li(A1, 0)
+            p.li(A2, iters)
+            p.label("bd_loop")
+            p.andi(T0, A0, 1)
+            p.beq(T0, ZERO, "bd_s1")
+            p.addi(A1, A1, 3)
+            p.label("bd_s1")
+            p.andi(T0, A0, 2)
+            p.beq(T0, ZERO, "bd_s2")
+            p.xor(A1, A1, A0)
+            p.label("bd_s2")
+            p.andi(T0, A0, 4)
+            p.beq(T0, ZERO, "bd_s3")
+            p.add(A1, A1, A2)
+            p.label("bd_s3")
+            p.andi(T0, A0, 8)
+            p.beq(T0, ZERO, "bd_s4")
+            p.sub(A1, A1, T0)
+            p.label("bd_s4")
+            p.slli(T1, A0, 7)
+            p.xor(A0, A0, T1)
+            p.srli(T1, A0, 9)
+            p.xor(A0, A0, T1)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "bd_loop")
+            p.sbi_shutdown()
+            return p.finalize(), []
+
+        def make_umode_syscall_loop(iters: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            root_pa, l0_k_pa, l0_u_pa = 0x80030000, 0x80031000, 0x80032000
+            l1, l0_k, l0_u = bytearray(4096), bytearray(4096), bytearray(4096)
+            struct.pack_into("<I", l1, 0x200 * 4, ((l0_k_pa >> 12) << 10) | 1)
+            struct.pack_into("<I", l1, 0x001 * 4, ((l0_u_pa >> 12) << 10) | 1)
+            struct.pack_into("<I", l0_k, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+            struct.pack_into("<I", l0_u, 0x000 * 4, ((0x80004000 >> 12) << 10) | 0xDF)
+            up = RV32Prog(0x00400000)
+            up.li(S0, iters)
+            up.li(S1, 0)
+            up.li(SP, 0x00400F00)
+            up.label("u_sys_loop")
+            up.li(A7, 172)
+            up.ecall()
+            up.add(S1, S1, A0)
+            up.addi(S0, S0, -1)
+            up.bne(S0, ZERO, "u_sys_loop")
+            up.li(A7, 93)
+            up.ecall()
+            kp = RV32Prog(0x80000000)
+            kp.la(T0, "s_trap")
+            kp.csrrw(ZERO, 0x105, T0)
+            kp.li(T0, 0x8002F000)
+            kp.csrrw(ZERO, 0x140, T0)
+            kp.li(T0, 0x80000000 | (root_pa >> 12))
+            kp.csrrw(ZERO, 0x180, T0)
+            kp.sfence_vma()
+            kp.li(T0, 0x00400000)
+            kp.csrrw(ZERO, 0x141, T0)
+            kp.li(T0, s2.SSTATUS_SPP)
+            kp.csrrc(ZERO, 0x100, T0)
+            kp.sret()
+            kp.label("s_trap")
+            kp.csrrw(SP, 0x140, SP)
+            kp.csrrs(T0, 0x142, ZERO)
+            kp.csrrs(T1, 0x141, ZERO)
+            kp.addi(T1, T1, 4)
+            kp.csrrw(ZERO, 0x141, T1)
+            kp.li(T2, 93)
+            kp.beq(A7, T2, "s_exit")
+            kp.addi(A0, ZERO, 42)
+            kp.csrrw(SP, 0x140, SP)
+            kp.sret()
+            kp.label("s_exit")
+            kp.sbi_shutdown()
+            return kp.finalize(), [
+                (root_pa, bytes(l1)),
+                (l0_k_pa, bytes(l0_k)),
+                (l0_u_pa, bytes(l0_u)),
+                (0x80004000, up.finalize()),
+            ]
+
         workloads = [
             ("RV32I compute (1000 iters)", lambda n: (make_compute(n), []), 1000, 15.0),
             ("RV32I memcpy (512 words)", lambda n: (make_memcpy(n), []), 512, 12.0),
@@ -1584,8 +2106,12 @@ class TestRv32JitVliw(unittest.TestCase):
             ("Sv32 paged memcpy (512 words)", make_sv32_memcpy, 512, 10.0),
             ("RV32I high-reg ALU (500 iters)", lambda n: (make_highreg_alu(n), []), 500, 15.0),
             ("RV32I call/ret (400 iters)", lambda n: (make_call_ret(n), []), 400, 15.0),
-            ("RV32I poly call/ret (200 iters)", lambda n: (make_poly_call_ret(n), []), 200, 8.0),
+            ("RV32I poly call/ret (200 iters)", lambda n: (make_poly_call_ret(n), []), 200, 15.0),
             ("Sv32 high-reg blit (400 words)", make_sv32_highreg_blit, 400, 10.0),
+            ("Sieve+MemXOR (5 passes)", make_sieve_memxor, 5, 18.0),
+            ("Branchy Quicksort (10 passes)", make_branchy_qsort_part, 10, 18.0),
+            ("Branchy diamonds (500 iters)", make_branchy_diamond_alu, 500, 28.0),
+            ("U-mode ecall/sret (200 iters)", make_umode_syscall_loop, 200, 8.0),
         ]
 
         print("\n=== Phase 2 TM5800 VLIW JIT Benchmark (Exact tm5.py Bundle Counts) ===")
