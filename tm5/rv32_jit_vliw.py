@@ -279,6 +279,10 @@ class _JitTargetTable:
         "jit_chain_dispatch",
         "jit_ic_dispatch",
         "jit_enter_interp",
+        "hw_div",
+        "hw_divu",
+        "hw_rem",
+        "hw_remu",
     )
 
     def __init__(self) -> None:
@@ -987,6 +991,21 @@ def _emit_jit_molecule_helpers(a: RV32Asm) -> None:
     a.movl(J_W0, TM5_NOP)
     a.br("jit_emit_pair")
 
+    # --- jit_emit_lsu_imm(J_E3=op, J_E0=d, J_E1=x, J_E2=imm8) ---
+    # Local5 scratchpad / FILD / FIST LSU immediate form:
+    # w0 = NOP, w1 = 0xA0000000 | (op<<20) | (d<<14) | (x<<8) | (imm8 & 0xFF)
+    a.label("jit_emit_lsu_imm")
+    a.shli(J_W1, J_E3, 20)
+    a.shli(R_TMP, J_E0, 14)
+    a.or_(J_W1, J_W1, R_TMP)
+    a.shli(R_TMP, J_E1, 8)
+    a.or_(J_W1, J_W1, R_TMP)
+    a.andl(R_TMP, J_E2, 0xFF)
+    a.or_(J_W1, J_W1, R_TMP)
+    a.orl(J_W1, J_W1, W1_LSU_COMMIT)
+    a.movl(J_W0, TM5_NOP)
+    a.br("jit_emit_pair")
+
     # --- jit_emit_br(J_E3=prefix, J_E2=target_addr) ---
     # w0 = prefix | ((target_addr >> 3) & 0x7FFFFF), w1 = W1_BRU_NOP
     a.label("jit_emit_br")
@@ -1333,6 +1352,157 @@ def _emit_jit_codegen_helpers(
     a.call("jit_emit_alu0_imm")
 
     a.label("jarr_store")
+    a.pop(J_LR)
+    a.mtlr(J_LR)
+    a.ret()
+
+    # =========================================================================
+    # jcg_muldiv: Native inline RV32M (MUL/MULH/MULHSU/MULHU + DIV/DIVU/REM/REMU)
+    # Inputs: J_OP = funct3 (0..7), J_RD, J_RS1, J_RS2
+    #   - MUL/MULH/MULHU: 14 inline bundles using MMX IMULS (0x860) / IMULUS (0x868)
+    #     via on-chip local5[8..9] + w16..w18 with exact stock CMS 4.3.0#7 latencies
+    #     (lsu_delay=2, FILD->IMUL=2, IMUL->FIST=5).
+    #   - MULHSU: 15 inline bundles (computes (rs1>>s 31)&rs2 inside IMULUS latency slots).
+    #   - DIV/DIVU/REM/REMU: 4 inline bundles calling leaf `hw_div*` (SHLD|CATNE20),
+    #     preserving ALL 31 pinned RV32 GPRs with zero JIT exit and zero reg sync!
+    # =========================================================================
+    a.label("jcg_muldiv")
+    a.cmpi(J_RD, 0)
+    a.br_cc(CC_E, "jcg_ret_immediate")
+    a.push_lr(J_LR)
+    # Map rs1 -> J_E4, rs2 -> J_E5, rd -> J_S0 (ALL 31 GPRs hardware-pinned!)
+    a.mov(J_E0, J_RS1)
+    a.call("jit_rv_to_host")
+    a.mov(J_E4, J_E0)
+    a.mov(J_E0, J_RS2)
+    a.call("jit_rv_to_host")
+    a.mov(J_E5, J_E0)
+    a.mov(J_E0, J_RD)
+    a.call("jit_rv_to_host")
+    a.mov(J_S0, J_E0)
+
+    a.cmpi(J_OP, 4)
+    a.br_cc(CC_AE, "jmd_divrem")
+
+    # --- Inline Hardware MMX Multiply (MUL=0, MULH=1, MULHSU=2, MULHU=3) ---
+    # 1. Rule 3 (lsu_delay=2): 2 NOPs before ST.local [local5+8/9]
+    a.call("jit_emit_2nops")
+    # 2. ST.local [local5+8], host_rs1
+    a.addi(J_E0, 63, 29)
+    a.mov(J_E1, J_E4)
+    a.addi(J_E2, 63, 8)
+    a.movl(J_E3, 0x047)
+    a.call("jit_emit_lsu_imm")
+    # 3. ST.local [local5+9], host_rs2
+    a.addi(J_E0, 63, 29)
+    a.mov(J_E1, J_E5)
+    a.addi(J_E2, 63, 9)
+    a.movl(J_E3, 0x047)
+    a.call("jit_emit_lsu_imm")
+    # 4. FILD.local.64 w17, [local5+8] (dist=2 from ST 8)
+    a.movl(J_W0, TM5_NOP)
+    a.movl(J_W1, 0xA8A45508)
+    a.call("jit_emit_pair")
+    # 5. FILD.local.64 w18, [local5+9] (dist=2 from ST 9)
+    a.movl(J_W0, TM5_NOP)
+    a.movl(J_W1, 0xA8A49509)
+    a.call("jit_emit_pair")
+    # 6. 1 NOP (FILD w18 -> IMUL dist=2, matching 116/117 stock CMS 4.3.0#7)
+    a.call("jit_emit_nop")
+    # 7. IMULS w16, w17, w18 (MUL/MULH) or IMULUS w16, w17, w18 (MULHSU/MULHU)
+    a.movl(J_W0, 0x8604114B)          # IMULS w16, w17, w18
+    a.cmpi(J_OP, 2)
+    a.br_cc(CC_B, "jmd_emit_imul")
+    a.movl(J_W0, 0x8684114B)          # IMULUS w16, w17, w18
+    a.label("jmd_emit_imul")
+    a.movl(J_W1, W1_ALU0_NOP)
+    a.call("jit_emit_pair")
+    # 8. Exact 4-bundle latency window before FIST (117/117 stock CMS dist=5!)
+    a.cmpi(J_OP, 2)
+    a.br_cc(CC_NE, "jmd_mul_4nops")
+    # MULHSU: hide sign adjustment `R_TMP = (host_rs1 >>s 31) & host_rs2` in slots 1..2!
+    a.addi(J_E0, 63, R_TMP)
+    a.mov(J_E1, J_E4)
+    a.addi(J_E2, 63, 31)
+    a.movl(J_E3, 0x08B)               # srai (ALU1!)
+    a.call("jit_emit_alu1_imm")
+    a.addi(J_E0, 63, R_TMP)
+    a.addi(J_E1, 63, R_TMP)
+    a.mov(J_E2, J_E5)
+    a.movl(J_E3, 0x120)               # and_ (ALU0)
+    a.call("jit_emit_alu0_rr")
+    a.call("jit_emit_2nops")
+    a.br("jmd_emit_fist")
+    a.label("jmd_mul_4nops")
+    a.call("jit_emit_2nops")
+    a.call("jit_emit_2nops")
+    # 9. FIST.local.64 [local5+8], w16 (writes lo32->local5[8], hi32->local5[9])
+    a.label("jmd_emit_fist")
+    a.movl(J_W0, TM5_NOP)
+    a.movl(J_W1, 0xA8F75008)
+    a.call("jit_emit_pair")
+    # 10. LDR.local host_rd, [local5 + (8 if MUL else 9)]
+    a.mov(J_E0, J_S0)
+    a.addi(J_E1, 63, 21)
+    a.addi(J_E2, 63, 8)
+    a.cmpi(J_OP, 0)
+    a.br_cc(CC_E, "jmd_ldr_slot")
+    a.addi(J_E2, 63, 9)
+    a.label("jmd_ldr_slot")
+    a.movl(J_E3, 0x053)
+    a.call("jit_emit_lsu_imm")
+    # 11. MULHSU final subtract: host_rd = host_rd - R_TMP (safe for rd==rs1/rs2!)
+    a.cmpi(J_OP, 2)
+    a.br_cc(CC_NE, "jmd_done")
+    a.mov(J_E0, J_S0)
+    a.mov(J_E1, J_S0)
+    a.addi(J_E2, 63, R_TMP)
+    a.movl(J_E3, 0x130)               # sub (ALU0)
+    a.call("jit_emit_alu0_rr")
+    a.br("jmd_done")
+
+    # --- Inline Fast Leaf Call to Hardware SHLD|CATNE20 Divider (4 bundles!) ---
+    a.label("jmd_divrem")
+    # mov R_T0, host_rs1
+    a.addi(J_E0, 63, R_T0)
+    a.mov(J_E1, J_E4)
+    a.addi(J_E2, 63, 63)
+    a.movl(J_E3, 0x138)
+    a.call("jit_emit_alu0_rr")
+    # mov R_T1, host_rs2
+    a.addi(J_E0, 63, R_T1)
+    a.mov(J_E1, J_E5)
+    a.addi(J_E2, 63, 63)
+    a.movl(J_E3, 0x138)
+    a.call("jit_emit_alu0_rr")
+    # call hw_div / hw_divu / hw_rem / hw_remu
+    a.cmpi(J_OP, 4)
+    a.br_cc(CC_NE, "jmd_not_div")
+    syms.emit_movl_sym(a, J_E2, "hw_div")
+    a.br("jmd_emit_div_call")
+    a.label("jmd_not_div")
+    a.cmpi(J_OP, 5)
+    a.br_cc(CC_NE, "jmd_not_divu")
+    syms.emit_movl_sym(a, J_E2, "hw_divu")
+    a.br("jmd_emit_div_call")
+    a.label("jmd_not_divu")
+    a.cmpi(J_OP, 6)
+    a.br_cc(CC_NE, "jmd_is_remu")
+    syms.emit_movl_sym(a, J_E2, "hw_rem")
+    a.br("jmd_emit_div_call")
+    a.label("jmd_is_remu")
+    syms.emit_movl_sym(a, J_E2, "hw_remu")
+    a.label("jmd_emit_div_call")
+    a.movl(J_E3, 0x82000000)          # direct CALL (leaf return, zero MTLR!)
+    a.call("jit_emit_br")
+    # mov host_rd, R_T0
+    a.mov(J_E0, J_S0)
+    a.addi(J_E1, 63, R_T0)
+    a.addi(J_E2, 63, 63)
+    a.movl(J_E3, 0x138)
+    a.call("jit_emit_alu0_rr")
+
+    a.label("jmd_done")
     a.pop(J_LR)
     a.mtlr(J_LR)
     a.ret()
@@ -2554,13 +2724,15 @@ def _emit_jit_compiler(
     a.call("jcg_alu_imm")
     a.br("jcb_next")
 
-    # --- OP (0x33): RV32I only (RV32M f7==1 falls back to interpreter!) ---
+    # --- OP (0x33): RV32I + RV32M (inline hardware IMULS/IMULUS + SHLD|CATNE20!) ---
     a.label("j32_op_reg")
     a.shri(R_TMP, J_INSN, 25)         # funct7
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, "j32_or_do")
+    a.cmpi(R_TMP, 1)
+    a.br_cc(CC_E, "j32_muldiv")
     a.cmpi(R_TMP, 32)
-    a.br_cc(CC_NE, "jcb_end_interp")  # RV32M (f7==1) or illegal -> interpreter!
+    a.br_cc(CC_NE, "jcb_end_interp")
     a.cmpi(J_OP, 0)                   # SUB -> code 8
     a.br_cc(CC_NE, "j32_or_sra")
     a.addi(J_OP, 63, 8)
@@ -2571,6 +2743,9 @@ def _emit_jit_compiler(
     a.addi(J_OP, 63, 9)
     a.label("j32_or_do")
     a.call("jcg_alu_rr")
+    a.br("jcb_next")
+    a.label("j32_muldiv")
+    a.call("jcg_muldiv")
     a.br("jcb_next")
 
     # --- LOAD (0x03) ---

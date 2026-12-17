@@ -185,8 +185,23 @@ class RV32Prog:
     def mul(self, rd: int, rs1: int, rs2: int) -> None:
         self.w32(_r_type(0x01, rs2, rs1, 0, rd, 0x33))
 
+    def mulh(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 1, rd, 0x33))
+
+    def mulhsu(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 2, rd, 0x33))
+
+    def mulhu(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 3, rd, 0x33))
+
+    def div(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 4, rd, 0x33))
+
     def divu(self, rd: int, rs1: int, rs2: int) -> None:
         self.w32(_r_type(0x01, rs2, rs1, 5, rd, 0x33))
+
+    def rem(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 6, rd, 0x33))
 
     def remu(self, rd: int, rs1: int, rs2: int) -> None:
         self.w32(_r_type(0x01, rs2, rs1, 7, rd, 0x33))
@@ -514,7 +529,7 @@ class Stage2TestCPU(tm5.CPU):
             mem,
             s2.STAGE2_CODE_BASE,
             regs={40: entry_rv_pc & 0xFFFFFFFF, 41: fdt_pa & 0xFFFFFFFF},
-            csrs={(0x460, 8): 8},  # sr8 bit 3 = PCI FIFO ready
+            csrs={(0x460, 0): 0x2, (0x460, 8): 8},  # x86 EFLAGS + sr8 bit 3 = PCI FIFO ready
             trace=tm5.EventSink(lambda _: None),
             sony=True,
         )
@@ -535,6 +550,9 @@ class Stage2TestCPU(tm5.CPU):
         self._fence_since_mtlr: bool = True
         self._just_called: bool = False            # Rule 8: CALL -> MFLR hazard
         self._steps_since_st_cms: int = 100        # Rule 9: st32_cms -> ld32_cms turnaround >= 3
+        # Stock CMS 4.3.0#7 MMX IMULS/IMULUS pipeline latency trackers (FILD->IMUL >= 2, IMUL->FIST >= 5)
+        self._wreg_fild_step: dict[int, int] = {}
+        self._wreg_imul_step: dict[int, int] = {}
 
         # Rule 7: strict FLUSHC + INVAL + FENCE tracking for [JIT_CODE_BASE, JIT_CODE_END)
         self._flushed32: set[int] = set()
@@ -601,13 +619,20 @@ class Stage2TestCPU(tm5.CPU):
 
             if slot == "alu0":
                 # Rule 1: NO barrel shifter or shladd in ALU0!
-                if op in ALU1_ONLY_OPS:
+                if op in ALU1_ONLY_OPS or op == 0x097:
                     raise SiliconViolation(f"Rule 1: ALU1-only op 0x{op:03x} in ALU0 at PC=0x{self.pc:08x}")
-                chk_load(x, f"ALU0 op=0x{op:03x} x")
-                if (op & 3) == 0:
-                    chk_load(y, f"ALU0 op=0x{op:03x} y")
-                if d not in (62, 63):
-                    written.add(d)
+                if op == 0x0D7:  # Coupled SHLD | CATNE20 divide-step
+                    if (b.words[0] >> 20) != 0x068 or (b.words[0] & 3) != 3 or (atom & 0xFF) != 1:
+                        raise SiliconViolation(f"Malformed SHLD|CATNE20 at PC=0x{self.pc:08x}")
+                    chk_load(x, "SHLD q")
+                    if d not in (62, 63):
+                        written.add(d)
+                else:
+                    chk_load(x, f"ALU0 op=0x{op:03x} x")
+                    if (op & 3) == 0:
+                        chk_load(y, f"ALU0 op=0x{op:03x} y")
+                    if d not in (62, 63):
+                        written.add(d)
             else:
                 # ALU1
                 if (atom & 0xFFFFFF03) == 0x46803A03:  # MTLR y
@@ -630,6 +655,23 @@ class Stage2TestCPU(tm5.CPU):
                         )
                     if d not in (62, 63):
                         written.add(d)
+                elif op in (0x860, 0x868):  # MMX IMULS / IMULUS (32x32->64)
+                    if (atom & 3) != 3 or d >= 32 or x >= 32 or y >= 32:
+                        raise SiliconViolation(f"Invalid MMX IMUL 0x{atom:08x} at PC=0x{self.pc:08x}")
+                    for wreg in (x, y):
+                        if wreg in self._wreg_fild_step and (self.steps - self._wreg_fild_step[wreg]) < 2:
+                            raise SiliconViolation(
+                                f"MMX FILD->IMUL hazard: PC=0x{self.pc:08x} reads w{wreg} only "
+                                f"{self.steps - self._wreg_fild_step[wreg]} bundle(s) after FILD (stock CMS requires >=2)"
+                            )
+                    self._wreg_imul_step[d] = self.steps
+                elif op == 0x068:  # Coupled CATNE20 (ALU1 half of SHLD|CATNE20)
+                    chk_load(x, "CATNE20 rem")
+                    chk_load(y, "CATNE20 den")
+                    if d not in (62, 63):
+                        written.add(d)
+                elif atom == 0x30B0000E:  # FBARR (divide-end barrier)
+                    pass
                 elif (atom >> 29) == 0:
                     chk_load(x, f"ALU1 op=0x{op:03x} x")
                     if (op & 3) == 0:
@@ -671,6 +713,27 @@ class Stage2TestCPU(tm5.CPU):
                 if d not in (62, 63):
                     written.add(d)
                     loaded.add(d)
+            elif op == 0x047:  # ST.local [local5+idx], rX
+                if d != 29 or (atom & 0xFF) not in (8, 9):
+                    raise SiliconViolation(f"Invalid ST.local 0x{atom:08x} at PC=0x{self.pc:08x}")
+                chk_lsu(x, "ST.local val")
+            elif op == 0x053:  # LDR.local rD, [local5+idx] (on-chip 1-cycle local5 regfile read)
+                if x != 21 or (atom & 0xFF) not in (8, 9):
+                    raise SiliconViolation(f"Invalid LDR.local 0x{atom:08x} at PC=0x{self.pc:08x}")
+                if d not in (62, 63):
+                    written.add(d)
+            elif op == 0x08A:  # FILD.local.64 wD, [local5+idx]
+                if x != 21 or d >= 32 or (atom & 0xFF) not in (8, 9):
+                    raise SiliconViolation(f"Invalid FILD.local.64 0x{atom:08x} at PC=0x{self.pc:08x}")
+                self._wreg_fild_step[d] = self.steps
+            elif op == 0x08F:  # FIST.local.64 [local5+8], wX
+                if d != 29 or x >= 32 or (atom & 0xFF) != 8:
+                    raise SiliconViolation(f"Invalid FIST.local.64 0x{atom:08x} at PC=0x{self.pc:08x}")
+                if x in self._wreg_imul_step and (self.steps - self._wreg_imul_step[x]) < 5:
+                    raise SiliconViolation(
+                        f"MMX IMUL->FIST hazard: PC=0x{self.pc:08x} stores w{x} only "
+                        f"{self.steps - self._wreg_imul_step[x]} bundle(s) after IMUL (stock CMS 117/117 requires >=5)"
+                    )
             elif op in (0x044, 0x054, 0x05C):  # Store
                 chk_lsu(x, f"ST op=0x{op:03x} val")
                 chk_lsu(y, f"ST op=0x{op:03x} addr")
@@ -1424,6 +1487,169 @@ class TestRv32JitVliw(unittest.TestCase):
         self.assertEqual(rx[S6], s2.CAUSE_STORE_PAGE_FAULT)
         self.assertEqual(rx[S7], 0x80010020)
 
+    def test_08c_rv32m_hardware_mul_div_rem_exhaustive(self) -> None:
+        """Exhaustive differential test of ALL 8 RV32M instructions (MUL, MULH, MULHSU,
+        MULHU, DIV, DIVU, REM, REMU) across sign/unsigned boundaries, 0, -1, INT32_MIN,
+        INT32_MAX, den>=0x80000000, 7-bit fast path (<128), rd==rs1, rd==rs2, rd==rs1==rs2,
+        rd==x0, rs1/rs2==x0, high regs x16..x31, and back-to-back dependent chains under
+        Stage2TestCPU(enforce_silicon=True) + audit_tm5_blob."""
+
+        def s32(v: int) -> int:
+            v &= 0xFFFFFFFF
+            return v - 0x100000000 if v & 0x80000000 else v
+
+        def ref_rv32m(f3: int, a: int, b: int) -> int:
+            au, bu = a & 0xFFFFFFFF, b & 0xFFFFFFFF
+            as_, bs = s32(a), s32(b)
+            if f3 == 0:  # MUL
+                return (au * bu) & 0xFFFFFFFF
+            if f3 == 1:  # MULH
+                return ((as_ * bs) >> 32) & 0xFFFFFFFF
+            if f3 == 2:  # MULHSU
+                return ((as_ * bu) >> 32) & 0xFFFFFFFF
+            if f3 == 3:  # MULHU
+                return ((au * bu) >> 32) & 0xFFFFFFFF
+            if f3 == 4:  # DIV
+                if bu == 0:
+                    return 0xFFFFFFFF
+                if au == 0x80000000 and bu == 0xFFFFFFFF:
+                    return 0x80000000
+                q = abs(as_) // abs(bs)
+                return (-q if (as_ < 0) ^ (bs < 0) else q) & 0xFFFFFFFF
+            if f3 == 5:  # DIVU
+                return 0xFFFFFFFF if bu == 0 else (au // bu) & 0xFFFFFFFF
+            if f3 == 6:  # REM
+                if bu == 0:
+                    return au
+                if au == 0x80000000 and bu == 0xFFFFFFFF:
+                    return 0
+                r = abs(as_) % abs(bs)
+                return (-r if as_ < 0 else r) & 0xFFFFFFFF
+            # REMU (7)
+            return au if bu == 0 else (au % bu) & 0xFFFFFFFF
+
+        # Part 1: Table-driven exhaustive corner-case sweep (all 8 ops x all critical pairs)
+        edge_vals = [
+            0, 1, 2, 7, 10, 63, 127, 128, 129, 255, 256,
+            0x00010000, 0x12345678, 0x7FFFFFFE, 0x7FFFFFFF,
+            0x80000000, 0x80000001, 0x87654321, 0xFFFFFF80, 0xFFFFFFFE, 0xFFFFFFFF,
+        ]
+        pairs = []
+        for a in edge_vals:
+            for b in (0, 1, 2, 7, 127, 128, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, a):
+                pairs.append((a, b))
+        # Add extra asymmetric pairs for sign/unsigned/large-divisor coverage
+        pairs.extend([
+            (0x80000000, 3), (0x80000000, 0xFFFFFFFD), (0x7FFFFFFF, 0x80000000),
+            (0x80000001, 0x80000000), (0xFFFFFFFF, 0x80000000), (0xFFFFFFFF, 0xFFFFFFFE),
+            (0xDEADBEEF, 0xCAFEBABE), (0x12345679, 0x9E3779B1), (113, 13), (99, 10),
+        ])
+
+        # Pack input table in guest RAM @ 0x80020000 (each entry: a, b), write 8 outputs/pair @ 0x80030000
+        in_table = bytearray()
+        for a, b in pairs:
+            in_table.extend(struct.pack("<II", a & 0xFFFFFFFF, b & 0xFFFFFFFF))
+
+        p = RV32Prog(0x80000000)
+        p.li(S0, 0x80020000)       # in ptr
+        p.li(S1, 0x80030000)       # out ptr
+        p.li(S2, len(pairs))       # count (high reg x18!)
+        p.label("sweep_loop")
+        p.lw(S3, 0, S0)            # a in high reg x19
+        p.lw(S4, 4, S0)            # b in high reg x20
+        p.mul(T0, S3, S4)
+        p.mulh(T1, S3, S4)
+        p.mulhsu(T2, S3, S4)
+        p.mulhu(T3, S3, S4)        # high reg x28!
+        p.div(T4, S3, S4)          # high reg x29!
+        p.divu(T5, S3, S4)         # high reg x30!
+        p.rem(T6, S3, S4)          # high reg x31!
+        p.remu(A6, S3, S4)         # high reg x16!
+        p.sw(T0, 0, S1)
+        p.sw(T1, 4, S1)
+        p.sw(T2, 8, S1)
+        p.sw(T3, 12, S1)
+        p.sw(T4, 16, S1)
+        p.sw(T5, 20, S1)
+        p.sw(T6, 24, S1)
+        p.sw(A6, 28, S1)
+        p.addi(S0, S0, 8)
+        p.addi(S1, S1, 32)
+        p.addi(S2, S2, -1)
+        p.bne(S2, ZERO, "sweep_loop")
+
+        # Part 2: Aliasing & special-reg tests (rd==rs1, rd==rs2, rd==rs1==rs2, rd==x0, rs1/rs2==x0,
+        # back-to-back dependent MUL->MUL->MULHSU->DIV->REM->SW)
+        p.li(A0, 0x80000005)
+        p.li(A1, 0xFFFFFFFD)       # -3
+        p.mul(A0, A0, A1)          # rd == rs1
+        p.mulh(A1, A0, A1)         # rd == rs2
+        p.mulhsu(A0, A0, A0)       # rd == rs1 == rs2
+        p.mulhu(ZERO, A0, A1)      # rd == x0 (must be no-op)
+        p.div(ZERO, A0, ZERO)      # rd == x0, rs2 == x0 (must be no-op)
+        p.mul(A2, ZERO, A1)        # rs1 == x0 -> 0
+        p.divu(A3, A0, ZERO)       # rs2 == x0 -> 0xFFFFFFFF
+        p.rem(A4, A0, ZERO)        # rs2 == x0 -> A0
+        p.li(A5, 0x80000000)
+        p.li(S5, 0xFFFFFFFF)
+        p.div(A5, A5, S5)          # rd == rs1, INT32_MIN / -1 -> 0x80000000
+        p.li(S6, 0x80000000)
+        p.rem(S5, S6, S5)          # rd == rs2, INT32_MIN % -1 -> 0
+        # Back-to-back dependent MUL -> MUL -> SW (tests Rule 3 lsu_delay=2!)
+        p.li(S7, 0x80040000)
+        p.li(S8, 12345)
+        p.li(S9, 67891)
+        p.mul(S8, S8, S9)
+        p.mulhsu(S8, S8, S9)
+        p.sw(S8, 0, S7)
+        p.sbi_shutdown()
+
+        c_i, c_j = run_compare(
+            p.finalize(),
+            extra_ram_init=[(0x80020000, bytes(in_table))],
+            budget=3_000_000,
+        )
+
+        # Verify EVERY SINGLE (pair x 8 ops) output against pure-Python RISC-V RV32M oracle!
+        out_off = (0x80030000 - s2.RV_RAM_OFF) & 0xFFFFFFFF
+        out_bytes = bytes(c_j.guest_ram[out_off : out_off + len(pairs) * 32])
+        op_names = ("MUL", "MULH", "MULHSU", "MULHU", "DIV", "DIVU", "REM", "REMU")
+        for idx, (a, b) in enumerate(pairs):
+            got = struct.unpack_from("<8I", out_bytes, idx * 32)
+            for f3 in range(8):
+                exp = ref_rv32m(f3, a, b)
+                self.assertEqual(
+                    got[f3],
+                    exp,
+                    f"{op_names[f3]}(0x{a:08x}, 0x{b:08x}): got 0x{got[f3]:08x}, expected 0x{exp:08x}",
+                )
+
+        # Verify Part 2 aliasing & x0 invariants
+        rx = c_j.read_rv_xregs()
+        a0_0 = ref_rv32m(0, 0x80000005, 0xFFFFFFFD)
+        a1_1 = ref_rv32m(1, a0_0, 0xFFFFFFFD)
+        a0_2 = ref_rv32m(2, a0_0, a0_0)
+        self.assertEqual(rx[ZERO], 0)
+        self.assertEqual(rx[A0], a0_2)
+        self.assertEqual(rx[A1], a1_1)
+        self.assertEqual(rx[A2], 0)
+        self.assertEqual(rx[A3], 0xFFFFFFFF)
+        self.assertEqual(rx[A4], a0_2)
+        self.assertEqual(rx[A5], 0x80000000)
+        self.assertEqual(rx[S5], 0)
+        s8_exp = ref_rv32m(2, ref_rv32m(0, 12345, 67891), 67891)
+        self.assertEqual(rx[S8], s8_exp)
+
+        # Verify JIT actually emitted inline hardware IMULS + IMULUS (and ZERO interpreter exits for RV32M!)
+        st = c_j.read_jit_stats()
+        emitted = c_j.mem.read(tm5.RAM, jit.JIT_CODE_BASE, st["cursor"] - jit.JIT_CODE_BASE)
+        em_stats = audit.audit_tm5_blob("JIT_RV32M_CACHE", emitted)
+        self.assertGreater(em_stats["imuls"], 0, "JIT must emit inline hardware IMULS")
+        self.assertGreater(em_stats["imulus"], 0, "JIT must emit inline hardware IMULUS")
+        self.assertGreater(em_stats["fild"], 0)
+        self.assertGreater(em_stats["fist"], 0)
+        self.assertEqual(st["blocks"], 3, "Sweep loop + epilogue must compile into 3 blocks with ZERO RV32M exits!")
+
     def test_09_benchmarks_interpreter_vs_jit(self) -> None:
         """Measure BOTH end-to-end (including boot/compile) and steady-state
         (delta(N) - delta(1)) TM5800 bundle counts on representative RV32IMAC workloads."""
@@ -1577,6 +1803,84 @@ class TestRv32JitVliw(unittest.TestCase):
             p.jalr(ZERO, RA, 0)
             return p.finalize()
 
+        def make_mul_heavy(iters: int) -> bytes:
+            p = RV32Prog(0x80000000)
+            p.li(A0, 0x12345679)
+            p.li(A1, 0x9E3779B1)
+            p.li(A2, 0x80000001)
+            p.li(A3, 0)
+            p.li(T0, iters)
+            p.label("lm")
+            p.addi(A0, A0, 0x135)
+            p.addi(A1, A1, -0x247)
+            p.mul(T1, A0, A1)
+            p.mulh(T2, A0, A2)
+            p.mulhu(T3, A1, A2)
+            p.mulhsu(A4, A2, A1)
+            p.xor(A3, A3, T1)
+            p.add(A3, A3, T2)
+            p.xor(A3, A3, T3)
+            p.add(A3, A3, A4)
+            p.addi(T0, T0, -1)
+            p.bne(T0, ZERO, "lm")
+            p.sbi_shutdown()
+            return p.finalize()
+
+        def make_div_heavy(iters: int) -> bytes:
+            p = RV32Prog(0x80000000)
+            p.li(A0, 0x76543210)
+            p.li(A1, 137)
+            p.li(A2, 97)
+            p.li(A3, 0)
+            p.li(T0, iters)
+            p.label("ld")
+            p.addi(A0, A0, -0x317)
+            p.addi(A1, A1, 3)
+            p.div(T1, A0, A1)
+            p.rem(T2, A0, A1)
+            p.divu(T3, A2, A1)
+            p.remu(A4, A0, A2)
+            p.li(S0, 113)
+            p.li(S1, 7)
+            p.divu(A5, S0, S1)
+            p.remu(S0, S0, S1)
+            p.xor(A3, A3, T1)
+            p.add(A3, A3, T2)
+            p.xor(A3, A3, T3)
+            p.add(A3, A3, A4)
+            p.add(A3, A3, A5)
+            p.add(A3, A3, S0)
+            p.addi(T0, T0, -1)
+            p.bne(T0, ZERO, "ld")
+            p.sbi_shutdown()
+            return p.finalize()
+
+        def make_coremark_mix(iters: int) -> bytes:
+            p = RV32Prog(0x80000000)
+            p.li(SP, 0x80010000)
+            p.li(A0, 0x13579BDF)
+            p.li(A1, 10)
+            p.li(A2, 0x01000193)
+            p.li(A3, 0)
+            p.li(T0, iters)
+            p.label("lcm")
+            p.addi(A0, A0, 17)
+            p.mul(A0, A0, A2)
+            p.srli(T1, A0, 16)
+            p.xor(A0, A0, T1)
+            p.sw(A0, 0, SP)
+            p.lw(T2, 0, SP)
+            p.andi(T3, T2, 0x7F)
+            p.divu(A4, T3, A1)
+            p.remu(A5, T3, A1)
+            p.mul(T1, A4, A1)
+            p.add(T1, T1, A5)
+            p.add(A3, A3, T1)
+            p.addi(T0, T0, -1)
+            p.bne(T0, ZERO, "lcm")
+            p.sbi_shutdown()
+            return p.finalize()
+
         workloads = [
             ("RV32I compute (1000 iters)", lambda n: (make_compute(n), []), 1000, 15.0),
             ("RV32I memcpy (512 words)", lambda n: (make_memcpy(n), []), 512, 12.0),
@@ -1586,6 +1890,9 @@ class TestRv32JitVliw(unittest.TestCase):
             ("RV32I call/ret (400 iters)", lambda n: (make_call_ret(n), []), 400, 15.0),
             ("RV32I poly call/ret (200 iters)", lambda n: (make_poly_call_ret(n), []), 200, 8.0),
             ("Sv32 high-reg blit (400 words)", make_sv32_highreg_blit, 400, 10.0),
+            ("RV32M MUL-heavy (200 iters)", lambda n: (make_mul_heavy(n), []), 200, 8.0),
+            ("RV32M DIV/REM-heavy (100 iters)", lambda n: (make_div_heavy(n), []), 100, 3.5),
+            ("RV32M CoreMark-mix (200 iters)", lambda n: (make_coremark_mix(n), []), 200, 7.0),
         ]
 
         print("\n=== Phase 2 TM5800 VLIW JIT Benchmark (Exact tm5.py Bundle Counts) ===")
