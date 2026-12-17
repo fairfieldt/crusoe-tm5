@@ -105,6 +105,8 @@ static void pci_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint3
     outl(0xCFC, val);
 }
 
+static void io_delay_ms(uint32_t ms);
+
 /* Snapshot Bus-0 PCI configuration space into low DRAM 0x00040000 (64 KiB) and hardware
  * BAR sizing masks into 0x00050000 (64 KiB) for Stage-2 PCI ECAM (0x30000000), enable
  * Memory+BusMaster+INTx on key VAIO devices, and configure Slave 8259A PIC for level-
