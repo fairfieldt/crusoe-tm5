@@ -98,6 +98,71 @@ static void pci_write16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint1
     outw((uint16_t)(0xCFC + (off & 2U)), val);
 }
 
+static void pci_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint32_t val) {
+    uint32_t addr = 0x80000000U | ((uint32_t)bus << 16) | ((uint32_t)dev << 11)
+                  | ((uint32_t)fn << 8) | (off & 0xFCU);
+    outl(0xCF8, addr);
+    outl(0xCFC, val);
+}
+
+/* Snapshot Bus-0 PCI configuration space into low DRAM 0x00040000 (64 KiB) and hardware
+ * BAR sizing masks into 0x00050000 (64 KiB) for Stage-2 PCI ECAM (0x30000000), enable
+ * Memory+BusMaster+INTx on key VAIO devices, and configure Slave 8259A PIC for level-
+ * triggered IRQ 9 IRR polling via inb(0xA0) & 0x02. */
+static void pci_snapshot_bus0(void) {
+    volatile uint32_t *cfg  = (volatile uint32_t *)0x00040000U;
+    volatile uint32_t *mask = (volatile uint32_t *)0x00050000U;
+    for (uint32_t i = 0; i < 16384U; i++) {
+        cfg[i]  = 0xFFFFFFFFU;
+        mask[i] = 0U;
+    }
+    static const uint8_t bar_offs[7] = {0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x30};
+    for (uint8_t dev = 0; dev < 32; dev++) {
+        for (uint8_t fn = 0; fn < 8; fn++) {
+            uint32_t id = pci_read32(0, dev, fn, 0x00);
+            if ((id & 0xFFFFU) == 0xFFFFU) {
+                if (fn == 0) break;
+                continue;
+            }
+            uint8_t hdr = (uint8_t)((pci_read32(0, dev, fn, 0x0C) >> 16) & 0xFFU);
+            /* Enable Memory + BusMaster + INTx on active VAIO PCI devices */
+            if (dev == 0x06U || dev == 0x0BU || dev == 0x0CU || dev == 0x0FU || dev == 0x14U) {
+                uint16_t cmd = pci_read16(0, dev, fn, 0x04);
+                cmd = (uint16_t)((cmd | 0x0006U) & (uint16_t)~0x0400U);
+                pci_write16(0, dev, fn, 0x04, cmd);
+            }
+            uint32_t base_dw = ((uint32_t)dev << 9) | ((uint32_t)fn << 6);
+            for (uint32_t r = 0; r < 64U; r++) {
+                cfg[base_dw + r] = pci_read32(0, dev, fn, (uint8_t)(r << 2));
+            }
+            /* Probe hardware BAR size masks on non-bridge, non-host, non-PMU devices */
+            if ((hdr & 0x7FU) == 0U && dev != 0x00U && dev != 0x07U && dev != 0x10U && dev != 0x11U) {
+                uint16_t orig_cmd = pci_read16(0, dev, fn, 0x04);
+                pci_write16(0, dev, fn, 0x04, (uint16_t)(orig_cmd & (uint16_t)~0x0003U));
+                for (uint32_t bi = 0; bi < 7U; bi++) {
+                    uint8_t off = bar_offs[bi];
+                    uint32_t orig = pci_read32(0, dev, fn, off);
+                    if (off != 0x30U && orig == 0U) continue;
+                    pci_write32(0, dev, fn, off, (off == 0x30U) ? 0xFFFFF800U : 0xFFFFFFFFU);
+                    uint32_t sz = pci_read32(0, dev, fn, off);
+                    pci_write32(0, dev, fn, off, orig);
+                    mask[base_dw + (off >> 2)] = sz;
+                }
+                pci_write16(0, dev, fn, 0x04, orig_cmd);
+            }
+            if (fn == 0 && !(hdr & 0x80U)) break;
+        }
+    }
+    /* Mask all 8259A IRQs, ensure IRQ 9 is level-triggered in ELCR2 (0x4D1 bit 1),
+     * clear any lingering BIOS/GRUB ISR, and leave Slave 8259A in OCW3 IRR-read mode! */
+    outb(0x21, 0xFF);
+    outb(0xA1, 0xFF);
+    outb(0x4D1, (uint8_t)(inb(0x4D1) | 0x02U));
+    outb(0xA0, 0x20);
+    outb(0x20, 0x20);
+    outb(0xA0, 0x0A);
+}
+
 /* Simple VGA 80x25 + COM1 0x3f8 console */
 static volatile uint16_t *const VGA = (volatile uint16_t *)0x000B8000U;
 static uint32_t vga_pos = 0;
@@ -466,12 +531,14 @@ static void radeon_m6_set_1280x600_xrgb8888(void) {
         WREG(0xB8, (ten << 20) | (ten << 10) | ten);
     }
 
-    /* Clear 1280x600x32 VRAM + DRAM shadow (0x05000000) to dark slate before unblanking */
-    volatile uint32_t *fb   = (volatile uint32_t *)(uintptr_t)fb_pa;
-    volatile uint32_t *shad = (volatile uint32_t *)(uintptr_t)0x05000000U;
+    /* Clear 1280x600x32 VRAM (+ optional DRAM shadow) to dark slate before unblanking */
+    volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)fb_pa;
+    volatile uint32_t *shad = (volatile uint32_t *)(uintptr_t)RV32_FB_SHADOW_BASE;
     for (uint32_t i = 0; i < 1280U * 600U; i++) {
-        fb[i]   = 0x000D1117U;
-        shad[i] = 0x000D1117U;
+        fb[i] = 0x000D1117U;
+        if (RV32_FB_SHADOW_BASE != 0U) {
+            shad[i] = 0x000D1117U;
+        }
     }
 
     /* Turn CRTC back on in 1280x600x32 linear mode! */
@@ -625,6 +692,9 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             uint16_t hce_before = 0, hce_after = 0;
             ohci_bios_handoff(&hce_before, &hce_after);
             uint32_t i8042_x86_diag = x86_i8042_prepare();
+            if (RV32_PCI_PASSTHRU) {
+                pci_snapshot_bus0();
+            }
             volatile uint32_t *diag = (volatile uint32_t *)(uintptr_t)0x0001FF00U;
             diag[0] = ((uint32_t)hce_before << 16) | (uint32_t)hce_after;
             diag[1] = i8042_x86_diag;

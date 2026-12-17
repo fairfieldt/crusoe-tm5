@@ -38,6 +38,9 @@ from cms_mod_loader import (  # noqa: E402
 )
 from rv32_cms import RAM_BASE, build_fdt  # noqa: E402
 from rv32_stage2_cms import (  # noqa: E402
+    FB_SHADOW_BASE,
+    FB_SIZE,
+    RV_GUEST_BASE,
     RV_RAM_OFF,
     RV_RAM_SIZE,
     STAGE2_CODE_BASE,
@@ -56,26 +59,26 @@ WARM_STAGE4_DATA_VA = 0x00500000
 # descriptor 0x000400..0x000444, untouched by Bank-0, Stage 1-4, AND CMS 4.3.0#7!
 WARM_BREADCRUMB_VA = 0x00000500
 
-LINKER_SCRIPT = """\
+LINKER_SCRIPT_TMPL = """\
 ENTRY(_start)
-SECTIONS {
-    . = 0x00100000;
-    .text : ALIGN(4K) {
+SECTIONS {{
+    . = 0x{link_addr:08X};
+    .text : ALIGN(4K) {{
         KEEP(*(.multiboot))
         *(.text.entry)
         *(.text*)
-    }
-    .rodata : ALIGN(4K) {
+    }}
+    .rodata : ALIGN(4K) {{
         *(.rodata*)
-    }
-    .data : ALIGN(4K) {
+    }}
+    .data : ALIGN(4K) {{
         *(.data*)
-    }
-    .bss : ALIGN(4K) {
+    }}
+    .bss : ALIGN(4K) {{
         *(COMMON)
         *(.bss*)
-    }
-}
+    }}
+}}
 """
 
 
@@ -464,6 +467,9 @@ def build_multiboot_elf(
     no_wdt: bool = False,
     enable_jit: bool = False,
     debug_vga: bool = False,
+    enable_pci: bool = False,
+    ram_mb: int = 64,
+    fb_shadow: bool = True,
 ) -> dict[str, object]:
     mode_id = {"probe": 0, "vliw-hello": 1, "rv32": 2, "stage1-install": 5, "rv32-wrmsr": 6}[mode]
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=hop_limit)
@@ -482,6 +488,25 @@ def build_multiboot_elf(
     entry_pc = 0
     fdt_pa = 0
 
+    use_low_ram = ram_mb > 64
+    ram_guest_base = 0x00100000 if use_low_ram else RV_GUEST_BASE
+    ram_size = ram_mb << 20
+    ram_off = (RAM_BASE - ram_guest_base) & MASK32
+    if use_low_ram:
+        if fb_shadow:
+            assert ram_mb <= 106, f"ram_mb={ram_mb} with fb_shadow exceeds 106 MiB below 0x06B00000 shadow"
+            fb_shad_base = 0x06B00000
+            fb_shad_size = 0x00300000  # 3 MiB (covers 1280x600x32, ends 0x06E00000 < 0x06EF0000 ACPI)
+        else:
+            assert ram_mb <= 109, f"ram_mb={ram_mb} exceeds 109 MiB below 0x06EF0000 ACPI tables"
+            fb_shad_base = 0
+            fb_shad_size = 0
+        elf_link_addr = 0x03800000  # 56 MiB: disjoint from [0x00100000..0x037FFFFF] copy dests and < 0x06E00000
+    else:
+        fb_shad_base = FB_SHADOW_BASE if fb_shadow else 0
+        fb_shad_size = FB_SIZE if fb_shadow else 0
+        elf_link_addr = 0x00100000
+
     if mode in ("rv32", "rv32-wrmsr") or (mode == "stage1-install" and kernel_path is not None):
         if kernel_path is None or not kernel_path.exists():
             raise FileNotFoundError(f"RV32 kernel not found: {kernel_path}")
@@ -498,8 +523,8 @@ def build_multiboot_elf(
         k_end = (k_load_pa + len(k_blob) + k_bss + 0xFFF) & ~0xFFF
         initrd_pa = (k_end + 0x10000) & ~0xFFF
         fdt_pa = (initrd_pa + len(initrd_blob) + 0x10000) & ~0xFFF
-        if fdt_pa + 0x10000 > RAM_BASE + RV_RAM_SIZE:
-            raise ValueError("RV32 kernel + initrd + FDT exceed 32 MiB RV32 RAM window")
+        if fdt_pa + 0x10000 > RAM_BASE + ram_size:
+            raise ValueError(f"RV32 kernel + initrd + FDT exceed {ram_mb} MiB RV32 RAM window")
 
         bootargs = (
             ("console=tty0 earlycon=sbi console=ttyS0,115200n8 rdinit=/init"
@@ -511,15 +536,22 @@ def build_multiboot_elf(
         fb_spec = (0xF0000000, 1280, 600, 1280 * 4, "x8r8g8b8") if enable_fb else None
         fdt_blob = build_fdt(
             ram_base=RAM_BASE,
-            ram_size=RV_RAM_SIZE,
+            ram_size=ram_size,
             initrd=(initrd_pa, initrd_pa + len(initrd_blob)),
             bootargs=bootargs,
             fb=fb_spec,
             i8042=enable_fb,
+            pci=enable_pci,
+            ram_guest_base=ram_guest_base,
         )
-        k_guest_pa = (k_load_pa - RV_RAM_OFF) & MASK32
-        initrd_guest_pa = (initrd_pa - RV_RAM_OFF) & MASK32
-        fdt_guest_pa = (fdt_pa - RV_RAM_OFF) & MASK32
+        k_guest_pa = (k_load_pa - ram_off) & MASK32
+        initrd_guest_pa = (initrd_pa - ram_off) & MASK32
+        fdt_guest_pa = (fdt_pa - ram_off) & MASK32
+        if use_low_ram and fdt_guest_pa + len(fdt_blob) + 0x10000 > elf_link_addr:
+            raise ValueError(
+                f"RV32 copy destination end 0x{fdt_guest_pa + len(fdt_blob):x} overlaps "
+                f"loader link address 0x{elf_link_addr:x}"
+            )
 
         stage2_bin, _ = build_rv32_stage2(
             STAGE2_CODE_BASE,
@@ -527,10 +559,16 @@ def build_multiboot_elf(
             vga_wait_sr8=True,
             vga_text_mirror=not enable_fb,
             debug_vga=debug_vga,
-            wfi_fast_forward=not (enable_fb or no_wdt),
+            wfi_fast_forward=not (enable_fb or no_wdt or enable_pci),
             i8042_fifo=enable_fb,
-            hw_reboot=enable_fb,
+            hw_reboot=enable_fb or enable_pci,
             enable_jit=enable_jit,
+            ram_guest_base=ram_guest_base,
+            ram_size=ram_size,
+            fb_shadow=fb_shadow,
+            fb_shadow_base=fb_shad_base,
+            fb_shadow_size=fb_shad_size,
+            pci_passthru=enable_pci,
         )
         stage2_pkg = build_stage2_descriptor(
             stage2_bin,
@@ -564,6 +602,8 @@ def build_multiboot_elf(
         f"#define RV32_FDT_GUEST_PA 0x{fdt_guest_pa:08X}U",
         f"#define RV32_FB_WIDTH {1280 if enable_fb else 0}U",
         f"#define RV32_FB_HEIGHT {600 if enable_fb else 0}U",
+        f"#define RV32_FB_SHADOW_BASE 0x{fb_shad_base:08X}U",
+        f"#define RV32_PCI_PASSTHRU {1 if enable_pci else 0}U",
         f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",
         "",
         _c_array("vliw_hello_p1_bin", vliw_hello_p1),
@@ -590,7 +630,7 @@ def build_multiboot_elf(
         td_path = Path(td)
         (td_path / "vaio_warm_payloads.h").write_text(header_src, encoding="utf-8")
         ld_path = td_path / "linker.ld"
-        ld_path.write_text(LINKER_SCRIPT, encoding="utf-8")
+        ld_path.write_text(LINKER_SCRIPT_TMPL.format(link_addr=elf_link_addr), encoding="utf-8")
         cmd = [
             zig, "cc",
             "-target", "x86-freestanding-none",
@@ -611,10 +651,19 @@ def build_multiboot_elf(
         if res.returncode != 0:
             raise RuntimeError(f"zig cc failed:\n{res.stderr}\n{res.stdout}")
 
+    elf_bytes = out_path.stat().st_size
+    if use_low_ram and elf_link_addr + elf_bytes >= 0x06E00000:
+        raise ValueError(
+            f"ELF end 0x{elf_link_addr + elf_bytes:x} approaches VAIO ACPI tables at 0x06EF0000"
+        )
+
     return {
         "out": str(out_path),
-        "bytes": out_path.stat().st_size,
+        "bytes": elf_bytes,
         "mode": mode,
+        "ram_mb": ram_mb,
+        "pci": enable_pci,
+        "elf_link_addr": hex(elf_link_addr),
         "vliw_hello_p1_bytes": len(vliw_hello_p1),
         "vliw_hello_hi_bytes": len(vliw_hello_hi),
         "stage2_bytes": len(stage2_bin),
@@ -637,6 +686,9 @@ def main() -> int:
     parser.add_argument("--fb", action="store_true", help="Enable 1280x600x32 Radeon M6 simple-framebuffer")
     parser.add_argument("--no-wdt", action="store_true", help="Disable 60s Stage-2 safety watchdog (interactive demo)")
     parser.add_argument("--jit", action="store_true", help="Enable Phase 2 native RV32->TM5800 VLIW JIT")
+    parser.add_argument("--pci", action="store_true", help="Enable Bus-0 PCI ECAM + #86a MMIO + PCI IRQ 9 -> PLIC 11")
+    parser.add_argument("--ram-mb", type=int, default=64, help="RV32 RAM size in MiB (64 default; 106 with FB shadow; 109 direct)")
+    parser.add_argument("--no-fb-shadow", action="store_true", help="Disable DRAM FB shadow (direct Radeon VRAM, unlocks 109 MiB)")
     parser.add_argument("--debug-vga", action="store_true", help="Enable Stage-2 VGA text diagnostic markers & early trap dump")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -651,6 +703,9 @@ def main() -> int:
         no_wdt=args.no_wdt,
         enable_jit=args.jit,
         debug_vga=args.debug_vga,
+        enable_pci=args.pci,
+        ram_mb=args.ram_mb,
+        fb_shadow=not args.no_fb_shadow,
     )
     print(f"[vaio_warm_boot] built {info}")
     return 0

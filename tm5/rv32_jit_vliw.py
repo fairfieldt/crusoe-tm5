@@ -293,6 +293,7 @@ def _emit_jit_runtime(
     i8042_fifo: bool = False,
     debug_vga: bool = False,
     vga_sel: int = 25,
+    pci_passthru: bool = False,
 ) -> None:
     """Emit `jit_init`, `jit_flush`, `jit_sync_to_mem`, `jit_sync_from_mem`,
     `jit_publish_range`, `jit_main_entry`, `jit_enter_interp`, `jit_dispatch`,
@@ -579,6 +580,28 @@ def _emit_jit_runtime(
         a.pop(J_LR)
         a.mtlr(J_LR)
         a.label("jit_irq_nops2")
+    if pci_passthru:
+        # Poll hardware PCI IRQ 9 (Slave 8259A IRR bit 1 @ port 0xA0) every 16th jit_check_irqs
+        # (~50 us at JIT speeds), ONLY when PLIC IRQ 11 is enabled and not already claimed.
+        a.ld_state(R_M0, s2.OFF_PCI_POLL)
+        a.addi(R_M0, R_M0, 1)
+        a.andi(R_M0, R_M0, 15)
+        a.st_state(s2.OFF_PCI_POLL, R_M0)
+        a.cmpi(R_M0, 0)
+        a.br_cc(CC_NE, "jit_irq_nopci")
+        a.ld_state(R_M0, s2.OFF_PLIC_CLM_S)
+        a.cmpi(R_M0, 0)
+        a.br_cc(CC_NE, "jit_irq_nopci")
+        a.ld_state(R_M0, s2.OFF_PLIC_EN_S0)
+        a.testl(R_M0, 1 << s2.PCI_IRQ)
+        a.br_cc(CC_E, "jit_irq_nopci")
+        a.mov(R_M5, R_T2)
+        a.movl(R_T2, 0x00A0)
+        a.in8_r0_r40(commit=True)
+        a.mov(R_T2, R_M5)
+        a.testi(0, 2)
+        a.br_cc(CC_NE, "jit_irq_slow")
+        a.label("jit_irq_nopci")
     a.cmp(R_TIME_HI, R_STCMP_HI)
     a.br_cc(CC_A, "jit_irq_slow")
     a.br_cc(CC_B, "jit_irq_chk_sip")
@@ -2753,6 +2776,7 @@ def emit_rv32_jit(
     i8042_fifo: bool = False,
     debug_vga: bool = False,
     vga_sel: int = 25,
+    pci_passthru: bool = False,
 ) -> _JitTargetTable:
     """Emit the complete native TM5800 VLIW RV32IMAC JIT compiler & runtime into `a`.
 
@@ -2760,7 +2784,14 @@ def emit_rv32_jit(
     after `a.finalize(dest_addr)` to resolve Stage-2 symbol literals.
     """
     syms = _JitTargetTable()
-    _emit_jit_runtime(a, syms, i8042_fifo=i8042_fifo, debug_vga=debug_vga, vga_sel=vga_sel)
+    _emit_jit_runtime(
+        a,
+        syms,
+        i8042_fifo=i8042_fifo,
+        debug_vga=debug_vga,
+        vga_sel=vga_sel,
+        pci_passthru=pci_passthru,
+    )
     _emit_jit_molecule_helpers(a)
     _emit_jit_codegen_helpers(a, syms, debug_vga=debug_vga, vga_sel=vga_sel)
     _emit_jit_compiler(a, syms, debug_vga=debug_vga, vga_sel=vga_sel)

@@ -44,7 +44,7 @@ def audit_tm5_blob(
 ) -> dict[str, int]:
     """Audit every 8-byte TM5800 molecule emitted by TM5Asm against real CMS 4.3.0#7 encodings."""
     assert len(blob) % 8 == 0, f"{name}: length {len(blob)} not 8-byte aligned"
-    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "in8": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0, "calls": 0}
+    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "ld_mmio": 0, "in8": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0, "calls": 0}
     flush_pending = False
     call_targets: set[int] = set()
     st_cms_dist = 999
@@ -92,12 +92,14 @@ def audit_tm5_blob(
                     stats["ld_cms"] += 1
                 elif op == 0x040 and x == 16 and k in (1, 2, 3):
                     stats["ld_phys"] += 1
+                elif op == 0x040 and x == 17 and k in (1, 2, 3):
+                    stats["ld_mmio"] += 1
                 elif op == 0x040 and x == 18 and k == 1:
                     stats["in8"] += 1
                 else:
                     raise AssertionError(
                         f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (w1=0x{w1:08x}); "
-                        "real CMS 4.3.0#7 uses (0x50, x=20) for #p95 and (0x40, x=16) for #x86 phys"
+                        "real CMS 4.3.0#7 uses (0x50, x=20) for #p95, (0x40, x=16) for #x86 phys, and (0x40, x=17) for #86a MMIO"
                     )
             elif op in (0x044, 0x054, 0x05C):
                 if d in (12, 28):
@@ -189,6 +191,23 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         self.assertGreater(st2j["flushc"], 0)
         self.assertGreater(st2j["fence"], 0)
         self.assertEqual(st2j["st_vga"], 5)
+
+        stage2_pci_code, _ = rv32_stage2_cms.build_rv32_stage2(
+            rv32_stage2_cms.STAGE2_CODE_BASE,
+            i8042_fifo=True,
+            hw_reboot=True,
+            enable_jit=True,
+            ram_guest_base=0x00100000,
+            ram_size=106 << 20,
+            fb_shadow=True,
+            fb_shadow_base=0x06B00000,
+            fb_shadow_size=0x00300000,
+            pci_passthru=True,
+        )
+        st2p = audit_tm5_blob("STAGE2_JIT_PCI", stage2_pci_code, allow_vga_sel=(25,), base=rv32_stage2_cms.STAGE2_CODE_BASE)
+        self.assertEqual(st2p["ld_mmio"], 3, "Stage-2 PCI passthru must emit 8/16/32-bit #86a MMIO loads (x=17)")
+        self.assertEqual(st2p["st_vga"], 8, "Stage-2 PCI passthru must emit d=25 (#86a) stores for VGA + FB + direct PCI MMIO")
+        self.assertGreaterEqual(st2p["in8"], 6, "Stage-2 PCI passthru must include Slave 8259A IRR in8 polls")
 
     def test_loader_c_pass2_and_reset_invariants(self) -> None:
         src = (Path(__file__).resolve().parent / "vaio_warm_loader.c").read_text(encoding="utf-8")

@@ -76,9 +76,16 @@ I8042_BASE = 0x10001000
 PLIC_BASE = 0x0C000000
 PLIC_SIZE = 0x00600000
 UART_IRQ = 10
+PCI_IRQ = 11
+# PCI Bus-0 ECAM (1 MiB @ 0x30000000) backed by x86 warm-loader snapshot @ 0x00040000 / BAR masks @ 0x00050000
+PCI_ECAM_BASE = 0x30000000
+PCI_ECAM_SIZE = 0x00100000
+PCI_CFG_GUEST_PA = 0x00040000
+PCI_MASK_GUEST_PA = 0x00050000
 # ATI Mobility Radeon M6 linear framebuffer aperture (4 MiB @ 0xF0000000, mirrored in DRAM @ 0x05000000)
 FB_BASE = 0xF0000000
 FB_SIZE = 0x00400000
+FB_VRAM_SIZE = 0x08000000
 FB_SHADOW_BASE = 0x05000000
 
 # Permanent pinned TM5 native registers (r16..r31, never clobbered)
@@ -158,12 +165,15 @@ OFF_PLIC_EN_M0 = 0x0D8     # ctx 0 enable word 0
 OFF_PLIC_THR_M = 0x0DC     # ctx 0 threshold
 OFF_PLIC_CLM_M = 0x0E0     # ctx 0 claimed
 OFF_VGA_POS = 0x0E4        # 80x25 VGA text console cursor (0..1999)
+OFF_PLIC_PRIO_PCI = 0x0E8  # PCI IRQ 11 priority (bridged to Slave 8259A IRR bit 1 = IRQ 9)
+OFF_PCI_SIZING_ADDR = 0x0EC  # Active PCI BAR sizing snapshot offset (0xFFFFFFFF = inactive)
 OFF_F_BASE = 0x100         # f0..f31 (32 * 8 = 256 bytes, +0x100..+0x1FC)
 # CMS-side 256-entry PS/2 ring buffer (drains hardware i8042 port 0x64/0x60 during redraws).
 # Placed at +0xC00..+0x10FF to leave +0x200..+0xBFF clear for Phase 2 JIT state & stub queue.
 OFF_PS2_HEAD = 0xC00       # read index (0..255)
 OFF_PS2_TAIL = 0xC04       # write index (0..255)
 OFF_PS2_POLL = 0xC08       # periodic poll divider in check_irqs / jit_check_irqs
+OFF_PCI_POLL = 0xC0C       # periodic PCI IRQ 9 poll divider in jit_check_irqs
 OFF_PS2_BUF = 0xD00        # 256 x 4B entries: (hw_status << 8) | data_byte (+0xD00..+0x10FF)
 
 # RISC-V architectural constants
@@ -369,6 +379,24 @@ class RV32Asm(TM5Asm):
 
     def st32_vga(self, addr_reg: int, val_reg: int, *, vga_sel: int = 25, commit: bool | None = None) -> None:
         self.lsu((0x44 << 20) | ((vga_sel & 63) << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    def ld8_mmio(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        # Uncached PCI/VGA MMIO 8-bit load (#86a): exact Sony CMS 4.3.0#7 encoding (0x000AAAB8..0x000AAAC8: FENCE, NOP, op=0x40 x=17 k=1)
+        self.fence(commit=commit)
+        self.nop(commit=commit)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (17 << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+
+    def ld16_mmio(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        # Uncached PCI/VGA MMIO 16-bit load (#86a): exact Sony CMS 4.3.0#7 encoding (0x000AAA18..0x000AAA28: FENCE, NOP, op=0x40 x=17 k=2)
+        self.fence(commit=commit)
+        self.nop(commit=commit)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (17 << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+
+    def ld32_mmio(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        # Uncached PCI/VGA MMIO 32-bit load (#86a): exact Sony CMS 4.3.0#7 encoding (0x000AB478/0x000AB608: FENCE, NOP, op=0x40 x=17 k=3)
+        self.fence(commit=commit)
+        self.nop(commit=commit)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (17 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
     def in8_r0_r40(self, *, commit: bool | None = None) -> None:
         # Exact Sony CMS 4.3.0#7 IN AL, DX encoding (op=0x040, d=0, x=18, y=40, k=1;
@@ -690,6 +718,10 @@ def _emit_mmio(
     vga_text_mirror: bool = True,
     debug_vga: bool = False,
     i8042_fifo: bool = False,
+    fb_shadow: bool = True,
+    fb_shadow_base: int = FB_SHADOW_BASE,
+    fb_shadow_size: int = FB_SIZE,
+    pci_passthru: bool = False,
 ) -> None:
     """Leaf subroutines `mmio_read` and `mmio_write`:
     Inputs:
@@ -702,26 +734,27 @@ def _emit_mmio(
     """
     # --- mmio_read ---
     a.label("mmio_read")
-    # Check Radeon M6 linear framebuffer [0xF0000000, 0xF0400000) -> fast DRAM shadow read!
-    a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
-    a.cmpl(R_M2, FB_SIZE)
-    a.br_cc(CC_AE, "mmio_r_uart")
-    a.addl(R_TMP, R_M2, FB_SHADOW_BASE)
-    a.mov(R_M0, 63)
-    a.cmpi(R_A1, 4)
-    a.br_cc(CC_NE, "fb_r_12")
-    a.ld32_phys(R_M1, R_TMP)
-    a.ret()
-    a.label("fb_r_12")
-    a.cmpi(R_A1, 2)
-    a.br_cc(CC_NE, "fb_r_1")
-    a.ld16_phys(R_M1, R_TMP)
-    a.andl(R_M1, R_M1, 0xFFFF)
-    a.ret()
-    a.label("fb_r_1")
-    a.ld8_phys(R_M1, R_TMP)
-    a.andl(R_M1, R_M1, 0xFF)
-    a.ret()
+    if fb_shadow:
+        # Check Radeon M6 linear framebuffer [0xF0000000, 0xF0000000 + fb_shadow_size) -> fast DRAM shadow read!
+        a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
+        a.cmpl(R_M2, fb_shadow_size)
+        a.br_cc(CC_AE, "mmio_r_uart")
+        a.addl(R_TMP, R_M2, fb_shadow_base)
+        a.mov(R_M0, 63)
+        a.cmpi(R_A1, 4)
+        a.br_cc(CC_NE, "fb_r_12")
+        a.ld32_phys(R_M1, R_TMP)
+        a.ret()
+        a.label("fb_r_12")
+        a.cmpi(R_A1, 2)
+        a.br_cc(CC_NE, "fb_r_1")
+        a.ld16_phys(R_M1, R_TMP)
+        a.andl(R_M1, R_M1, 0xFFFF)
+        a.ret()
+        a.label("fb_r_1")
+        a.ld8_phys(R_M1, R_TMP)
+        a.andl(R_M1, R_M1, 0xFF)
+        a.ret()
 
     # Check UART [0x10000000, 0x10001000)
     a.label("mmio_r_uart")
@@ -922,14 +955,20 @@ def _emit_mmio(
     a.label("mmio_r_plic_real")
     a.addl(R_M2, R_A0, (-PLIC_BASE) & MASK32)
     a.cmpl(R_M2, PLIC_SIZE)
-    a.br_cc(CC_AE, "mmio_r_unmapped")
+    a.br_cc(CC_AE, "mmio_r_pci" if pci_passthru else "mmio_r_unmapped")
     a.mov(R_M0, 63)
     a.mov(R_M1, 63)
     # UART priority at +0x28 (10 * 4)
     a.cmpi(R_M2, UART_IRQ * 4)
-    a.br_cc(CC_NE, "pr_en_s")
+    a.br_cc(CC_NE, "pr_prio_pci" if pci_passthru else "pr_en_s")
     a.ld_state(R_M1, OFF_PLIC_PRIO)
     a.ret()
+    if pci_passthru:
+        a.label("pr_prio_pci")
+        a.cmpi(R_M2, PCI_IRQ * 4)
+        a.br_cc(CC_NE, "pr_en_s")
+        a.ld_state(R_M1, OFF_PLIC_PRIO_PCI)
+        a.ret()
     a.label("pr_en_s")
     # Context 1 (S) enable word 0 at 0x2080
     a.cmpl(R_M2, 0x2080)
@@ -955,20 +994,39 @@ def _emit_mmio(
     a.br_cc(CC_NE, "pr_ret")
     a.ld_state(R_M3, OFF_UART_IER)
     a.testi(R_M3, 2)
-    a.br_cc(CC_E, "pr_ret")
+    a.br_cc(CC_E, "pr_clm_pci" if pci_passthru else "pr_ret")
     a.ld_state(R_M3, OFF_UART_THRE)
     a.cmpi(R_M3, 0)
-    a.br_cc(CC_E, "pr_ret")
+    a.br_cc(CC_E, "pr_clm_pci" if pci_passthru else "pr_ret")
     a.ld_state(R_M3, OFF_PLIC_PRIO)
     a.ld_state(R_M4, OFF_PLIC_THR_S)
     a.cmp(R_M3, R_M4)
-    a.br_cc(CC_BE, "pr_ret")
+    a.br_cc(CC_BE, "pr_clm_pci" if pci_passthru else "pr_ret")
     a.ld_state(R_M3, OFF_PLIC_EN_S0)
     a.testl(R_M3, 1 << UART_IRQ)
-    a.br_cc(CC_E, "pr_ret")
+    a.br_cc(CC_E, "pr_clm_pci" if pci_passthru else "pr_ret")
     a.addi(R_M1, 63, UART_IRQ)
     a.st_state(OFF_PLIC_CLM_S, R_M1)
     a.ret()
+    if pci_passthru:
+        a.label("pr_clm_pci")
+        a.ld_state(R_M3, OFF_PLIC_PRIO_PCI)
+        a.ld_state(R_M4, OFF_PLIC_THR_S)
+        a.cmp(R_M3, R_M4)
+        a.br_cc(CC_BE, "pr_ret")
+        a.ld_state(R_M3, OFF_PLIC_EN_S0)
+        a.testl(R_M3, 1 << PCI_IRQ)
+        a.br_cc(CC_E, "pr_ret")
+        # Read Slave 8259A IRR (port 0xA0, OCW3 0x0A pre-selected): bit 1 = PCI IRQ 9
+        a.mov(R_M5, R_T2)
+        a.movl(R_T2, 0x00A0)
+        a.in8_r0_r40(commit=True)
+        a.mov(R_T2, R_M5)
+        a.testi(0, 2)
+        a.br_cc(CC_E, "pr_ret")
+        a.addi(R_M1, 63, PCI_IRQ)
+        a.st_state(OFF_PLIC_CLM_S, R_M1)
+        a.ret()
     a.label("pr_thr_m")
     a.cmpl(R_M2, 0x200000)
     a.br_cc(CC_NE, "pr_ret")
@@ -976,38 +1034,118 @@ def _emit_mmio(
     a.label("pr_ret")
     a.ret()
 
+    if pci_passthru:
+        # PCI Bus-0 ECAM [0x30000000, 0x30100000) backed by x86 snapshot @ 0x00040000 / BAR masks @ 0x00050000
+        a.label("mmio_r_pci")
+        a.addl(R_M2, R_A0, (-PCI_ECAM_BASE) & MASK32)
+        a.cmpl(R_M2, PCI_ECAM_SIZE)
+        a.br_cc(CC_AE, "mmio_r_pci_mmio")
+        a.mov(R_M0, 63)
+        a.andl(R_M3, R_M2, 0xFFF)
+        a.cmpl(R_M3, 0x100)
+        a.br_cc(CC_AE, "pci_r_ff")
+        a.shri(R_M4, R_M2, 4)
+        a.andl(R_M4, R_M4, 0xFF00)
+        a.or_(R_M4, R_M4, R_M3)
+        a.ld_state(R_TMP, OFF_PCI_SIZING_ADDR)
+        a.cmp(R_M4, R_TMP)
+        a.br_cc(CC_E, "pci_r_mask")
+        a.addl(R_TMP, R_M4, PCI_CFG_GUEST_PA)
+        a.br("pci_r_load")
+        a.label("pci_r_mask")
+        a.addl(R_TMP, R_M4, PCI_MASK_GUEST_PA)
+        a.label("pci_r_load")
+        a.cmpi(R_A1, 4)
+        a.br_cc(CC_NE, "pci_r_12")
+        a.ld32_phys(R_M1, R_TMP)
+        a.ret()
+        a.label("pci_r_12")
+        a.cmpi(R_A1, 2)
+        a.br_cc(CC_NE, "pci_r_1")
+        a.ld16_phys(R_M1, R_TMP)
+        a.andl(R_M1, R_M1, 0xFFFF)
+        a.ret()
+        a.label("pci_r_1")
+        a.ld8_phys(R_M1, R_TMP)
+        a.andl(R_M1, R_M1, 0xFF)
+        a.ret()
+        a.label("pci_r_ff")
+        a.movl(R_M1, MASK32)
+        a.cmpi(R_A1, 4)
+        a.br_cc(CC_E, "pci_r_ff_ret")
+        a.cmpi(R_A1, 2)
+        a.br_cc(CC_NE, "pci_r_ff_1")
+        a.andl(R_M1, R_M1, 0xFFFF)
+        a.ret()
+        a.label("pci_r_ff_1")
+        a.andl(R_M1, R_M1, 0xFF)
+        a.label("pci_r_ff_ret")
+        a.ret()
+
+        # Direct uncached PCI MMIO (#86a, op=0x40 x=17):
+        #   [0xE8000000, 0xE8300000)  Radeon BAR2, OHCI #1, RTL8139, Audio, FireWire
+        #   [0x000C0000, 0x000E1000)  Radeon VBIOS ROM + OHCI #2 (00:14.0 @ 0x000E0000)
+        #   [0xF0000000, 0xF8000000)  Radeon M6 VRAM (above shadow or full aperture)
+        a.label("mmio_r_pci_mmio")
+        a.addl(R_M2, R_A0, (-0xE8000000) & MASK32)
+        a.cmpl(R_M2, 0x00300000)
+        a.br_cc(CC_B, "mmio_r_pci_direct")
+        a.addl(R_M2, R_A0, (-0x000C0000) & MASK32)
+        a.cmpl(R_M2, 0x00021000)
+        a.br_cc(CC_B, "mmio_r_pci_direct")
+        a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
+        a.cmpl(R_M2, FB_VRAM_SIZE)
+        a.br_cc(CC_AE, "mmio_r_unmapped")
+        a.label("mmio_r_pci_direct")
+        a.mov(R_M0, 63)
+        a.cmpi(R_A1, 4)
+        a.br_cc(CC_NE, "pcid_r_12")
+        a.ld32_mmio(R_M1, R_A0, commit=True)
+        a.ret()
+        a.label("pcid_r_12")
+        a.cmpi(R_A1, 2)
+        a.br_cc(CC_NE, "pcid_r_1")
+        a.ld16_mmio(R_M1, R_A0, commit=True)
+        a.andl(R_M1, R_M1, 0xFFFF)
+        a.ret()
+        a.label("pcid_r_1")
+        a.ld8_mmio(R_M1, R_A0, commit=True)
+        a.andl(R_M1, R_M1, 0xFF)
+        a.ret()
+
     a.label("mmio_r_unmapped")
     a.addi(R_M0, 63, 1)
     a.ret()
 
     # --- mmio_write ---
     a.label("mmio_write")
-    # Fast path: Radeon M6 linear framebuffer [0xF0000000, 0xF0400000) -> DRAM shadow + PCI VRAM!
-    a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
-    a.cmpl(R_M2, FB_SIZE)
-    a.br_cc(CC_AE, "mmio_w_uart")
-    a.addl(R_TMP, R_M2, FB_SHADOW_BASE)
-    a.mov(R_M0, 63)
-    if vga_wait_sr8:
-        a.label("fb_w_sr8")
-        a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
-        a.testi(R_TMP2, 8, commit=True)
-        a.br_cc(CC_E, "fb_w_sr8", commit=True)
-    a.cmpi(R_A1, 4)
-    a.br_cc(CC_NE, "fb_w_12")
-    a.st32_guest(R_TMP, R_A2, commit=True)
-    a.st32_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
-    a.ret()
-    a.label("fb_w_12")
-    a.cmpi(R_A1, 2)
-    a.br_cc(CC_NE, "fb_w_1")
-    a.st16_guest(R_TMP, R_A2, commit=True)
-    a.st16_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
-    a.ret()
-    a.label("fb_w_1")
-    a.st8_guest(R_TMP, R_A2, commit=True)
-    a.st8_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
-    a.ret()
+    if fb_shadow:
+        # Fast path: Radeon M6 linear framebuffer [0xF0000000, 0xF0000000 + fb_shadow_size) -> DRAM shadow + PCI VRAM!
+        a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
+        a.cmpl(R_M2, fb_shadow_size)
+        a.br_cc(CC_AE, "mmio_w_uart")
+        a.addl(R_TMP, R_M2, fb_shadow_base)
+        a.mov(R_M0, 63)
+        if vga_wait_sr8:
+            a.label("fb_w_sr8")
+            a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+            a.testi(R_TMP2, 8, commit=True)
+            a.br_cc(CC_E, "fb_w_sr8", commit=True)
+        a.cmpi(R_A1, 4)
+        a.br_cc(CC_NE, "fb_w_12")
+        a.st32_guest(R_TMP, R_A2, commit=True)
+        a.st32_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.ret()
+        a.label("fb_w_12")
+        a.cmpi(R_A1, 2)
+        a.br_cc(CC_NE, "fb_w_1")
+        a.st16_guest(R_TMP, R_A2, commit=True)
+        a.st16_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.ret()
+        a.label("fb_w_1")
+        a.st8_guest(R_TMP, R_A2, commit=True)
+        a.st8_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.ret()
 
     a.label("mmio_w_uart")
     a.addl(R_M2, R_A0, (-UART_BASE) & MASK32)
@@ -1177,13 +1315,20 @@ def _emit_mmio(
     a.label("mmio_w_plic_real")
     a.addl(R_M2, R_A0, (-PLIC_BASE) & MASK32)
     a.cmpl(R_M2, PLIC_SIZE)
-    a.br_cc(CC_AE, "mmio_w_unmapped")
+    a.br_cc(CC_AE, "mmio_w_pci" if pci_passthru else "mmio_w_unmapped")
     a.mov(R_M0, 63)
     a.cmpi(R_M2, UART_IRQ * 4)
-    a.br_cc(CC_NE, "pw_en_s")
+    a.br_cc(CC_NE, "pw_prio_pci" if pci_passthru else "pw_en_s")
     a.andi(R_M3, R_A2, 7)
     a.st_state(OFF_PLIC_PRIO, R_M3)
     a.ret()
+    if pci_passthru:
+        a.label("pw_prio_pci")
+        a.cmpi(R_M2, PCI_IRQ * 4)
+        a.br_cc(CC_NE, "pw_en_s")
+        a.andi(R_M3, R_A2, 7)
+        a.st_state(OFF_PLIC_PRIO_PCI, R_M3)
+        a.ret()
     a.label("pw_en_s")
     a.cmpl(R_M2, 0x2080)
     a.br_cc(CC_NE, "pw_en_m")
@@ -1215,6 +1360,88 @@ def _emit_mmio(
     a.st_state(OFF_PLIC_THR_M, R_M3)
     a.label("pw_ret")
     a.ret()
+
+    if pci_passthru:
+        # PCI Bus-0 ECAM write [0x30000000, 0x30100000)
+        a.label("mmio_w_pci")
+        a.addl(R_M2, R_A0, (-PCI_ECAM_BASE) & MASK32)
+        a.cmpl(R_M2, PCI_ECAM_SIZE)
+        a.br_cc(CC_AE, "mmio_w_pci_mmio")
+        a.mov(R_M0, 63)
+        a.andl(R_M3, R_M2, 0xFFF)
+        a.cmpl(R_M3, 0x100)
+        a.br_cc(CC_AE, "pci_w_ret")
+        a.shri(R_M4, R_M2, 4)
+        a.andl(R_M4, R_M4, 0xFF00)
+        a.or_(R_M4, R_M4, R_M3)
+        # Intercept 32-bit BAR / Expansion-ROM writes (0x10..0x24 or 0x30) for Linux pci_read_bases() sizing
+        a.cmpi(R_A1, 4)
+        a.br_cc(CC_NE, "pci_w_store")
+        a.cmpi(R_M3, 0x30)
+        a.br_cc(CC_E, "pci_w_is_bar")
+        a.cmpi(R_M3, 0x10)
+        a.br_cc(CC_B, "pci_w_store")
+        a.cmpi(R_M3, 0x24)
+        a.br_cc(CC_A, "pci_w_store")
+        a.label("pci_w_is_bar")
+        a.andl(R_TMP, R_A2, 0xFFFFF800)
+        a.cmpl(R_TMP, 0xFFFFF800)
+        a.br_cc(CC_E, "pci_w_set_sz")
+        a.movl(R_TMP, MASK32)
+        a.st_state(OFF_PCI_SIZING_ADDR, R_TMP)
+        a.ret()
+        a.label("pci_w_set_sz")
+        a.st_state(OFF_PCI_SIZING_ADDR, R_M4)
+        a.ret()
+        a.label("pci_w_store")
+        a.addl(R_TMP, R_M4, PCI_CFG_GUEST_PA)
+        a.cmpi(R_A1, 4)
+        a.br_cc(CC_NE, "pci_w_12")
+        a.st32_guest(R_TMP, R_A2, commit=True)
+        a.ret()
+        a.label("pci_w_12")
+        a.cmpi(R_A1, 2)
+        a.br_cc(CC_NE, "pci_w_1")
+        a.st16_guest(R_TMP, R_A2, commit=True)
+        a.ret()
+        a.label("pci_w_1")
+        a.st8_guest(R_TMP, R_A2, commit=True)
+        a.label("pci_w_ret")
+        a.ret()
+
+        # Direct uncached PCI MMIO write (#86a, op=0x44 d=25 + FENCE)
+        a.label("mmio_w_pci_mmio")
+        a.addl(R_M2, R_A0, (-0xE8000000) & MASK32)
+        a.cmpl(R_M2, 0x00300000)
+        a.br_cc(CC_B, "mmio_w_pci_direct")
+        a.addl(R_M2, R_A0, (-0x000E0000) & MASK32)
+        a.cmpl(R_M2, 0x00001000)
+        a.br_cc(CC_B, "mmio_w_pci_direct")
+        a.addl(R_M2, R_A0, (-FB_BASE) & MASK32)
+        a.cmpl(R_M2, FB_VRAM_SIZE)
+        a.br_cc(CC_AE, "mmio_w_unmapped")
+        a.label("mmio_w_pci_direct")
+        a.mov(R_M0, 63)
+        if vga_wait_sr8:
+            a.label("pcid_w_sr8")
+            a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+            a.testi(R_TMP2, 8, commit=True)
+            a.br_cc(CC_E, "pcid_w_sr8", commit=True)
+        a.cmpi(R_A1, 4)
+        a.br_cc(CC_NE, "pcid_w_12")
+        a.st32_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.fence(commit=True)
+        a.ret()
+        a.label("pcid_w_12")
+        a.cmpi(R_A1, 2)
+        a.br_cc(CC_NE, "pcid_w_1")
+        a.st16_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.fence(commit=True)
+        a.ret()
+        a.label("pcid_w_1")
+        a.st8_vga(R_A0, R_A2, vga_sel=vga_sel, commit=True)
+        a.fence(commit=True)
+        a.ret()
 
     a.label("mmio_w_unmapped")
     a.addi(R_M0, 63, 1)
@@ -1446,6 +1673,7 @@ def _emit_traps_irqs_sbi(
     debug_vga: bool = False,
     i8042_fifo: bool = False,
     hw_reboot: bool = False,
+    pci_passthru: bool = False,
 ) -> None:
     """Trap entry, interrupt poll, and OpenSBI shim."""
     # --- take_trap_entry: R_T0 = cause, R_T1 = tval ---
@@ -1520,25 +1748,43 @@ def _emit_traps_irqs_sbi(
     a.ori(R_T2, R_T2, IRQ_STIP)
     a.label("ci_notimer")
 
-    # Check PLIC S-mode external IRQ pending
+    # Check PLIC S-mode external IRQ pending (UART IRQ 10, plus PCI IRQ 11 if pci_passthru)
     a.andl(R_T2, R_T2, (~IRQ_SEIP) & MASK32)
     a.ld_state(R_T3, OFF_PLIC_CLM_S)
     a.cmpi(R_T3, 0)
     a.br_cc(CC_NE, "ci_noext")
     a.ld_state(R_T3, OFF_UART_IER)
     a.testi(R_T3, 2)
-    a.br_cc(CC_E, "ci_noext")
+    a.br_cc(CC_E, "ci_chk_pci" if pci_passthru else "ci_noext")
     a.ld_state(R_T3, OFF_UART_THRE)
     a.cmpi(R_T3, 0)
-    a.br_cc(CC_E, "ci_noext")
+    a.br_cc(CC_E, "ci_chk_pci" if pci_passthru else "ci_noext")
     a.ld_state(R_T3, OFF_PLIC_PRIO)
     a.ld_state(R_T4, OFF_PLIC_THR_S)
     a.cmp(R_T3, R_T4)
-    a.br_cc(CC_BE, "ci_noext")
+    a.br_cc(CC_BE, "ci_chk_pci" if pci_passthru else "ci_noext")
     a.ld_state(R_T3, OFF_PLIC_EN_S0)
     a.testl(R_T3, 1 << UART_IRQ)
-    a.br_cc(CC_E, "ci_noext")
+    a.br_cc(CC_E, "ci_chk_pci" if pci_passthru else "ci_noext")
     a.orl(R_T2, R_T2, IRQ_SEIP)
+    if pci_passthru:
+        a.br("ci_noext")
+        a.label("ci_chk_pci")
+        a.ld_state(R_T3, OFF_PLIC_PRIO_PCI)
+        a.ld_state(R_T4, OFF_PLIC_THR_S)
+        a.cmp(R_T3, R_T4)
+        a.br_cc(CC_BE, "ci_noext")
+        a.ld_state(R_T3, OFF_PLIC_EN_S0)
+        a.testl(R_T3, 1 << PCI_IRQ)
+        a.br_cc(CC_E, "ci_noext")
+        # Poll Slave 8259A IRR (port 0xA0, OCW3 0x0A pre-selected): bit 1 = PCI IRQ 9
+        a.mov(R_M5, R_T2)
+        a.movl(R_T2, 0x00A0)
+        a.in8_r0_r40(commit=True)
+        a.mov(R_T2, R_M5)
+        a.testi(0, 2)
+        a.br_cc(CC_E, "ci_noext")
+        a.orl(R_T2, R_T2, IRQ_SEIP)
     a.label("ci_noext")
     a.st_state(OFF_SIP, R_T2)
 
@@ -2992,8 +3238,11 @@ def _emit_main_loop(
     debug_vga: bool = False,
     wfi_fast_forward: bool = True,
     enable_jit: bool = False,
+    ram_guest_base: int = RV_GUEST_BASE,
+    ram_size: int = RV_RAM_SIZE,
 ) -> None:
     """Entry initialization, instruction fetch, 32-bit decode/execute, and retire loop."""
+    ram_off = (RV_RAM_BASE - ram_guest_base) & MASK32
     # =========================================================================
     # Stage-2 Entry Point (offset 0):
     #   r40 = arg0 = RV32 entry PC
@@ -3009,10 +3258,10 @@ def _emit_main_loop(
     a.movl(R_ITLB, STAGE2_ITLB_BASE)
     a.movl(R_DTLB_R, STAGE2_DTLB_R_BASE)
     a.movl(R_DTLB_W, STAGE2_DTLB_W_BASE)
-    a.movl(R_RAM_OFF, RV_RAM_OFF)
-    a.movl(R_RAM_SIZE, RV_RAM_SIZE)
+    a.movl(R_RAM_OFF, ram_off)
+    a.movl(R_RAM_SIZE, ram_size)
 
-    # Zero RV32 state struct (0x00440000 .. +0x220) plus PS/2 FIFO head/tail/poll at +0xC00
+    # Zero RV32 state struct (0x00440000 .. +0x220) plus PS/2 FIFO & PCI poll counters at +0xC00
     a.mov(R_T0, R_STATE)
     a.addl(R_T1, R_STATE, 0x220)
     a.label("init_zero_state")
@@ -3023,6 +3272,7 @@ def _emit_main_loop(
     a.st_state(OFF_PS2_HEAD, 63, commit=True)
     a.st_state(OFF_PS2_TAIL, 63, commit=True)
     a.st_state(OFF_PS2_POLL, 63, commit=True)
+    a.st_state(OFF_PCI_POLL, 63, commit=True)
     if debug_vga:
         a.vga_mark(1, "1", vga_sel=vga_sel)
 
@@ -3040,6 +3290,7 @@ def _emit_main_loop(
     a.movl(R_STCMP_LO, MASK32)
     a.movl(R_STCMP_HI, MASK32)
     a.movl(R_RESV, MASK32)
+    a.st_state(OFF_PCI_SIZING_ADDR, R_RESV, commit=True)
     a.addi(R_IRQ_CNT, 63, 64)
     a.addi(R_TMP, 63, 1)
     a.st_state(OFF_UART_DLL, R_TMP, commit=True)
@@ -3853,12 +4104,21 @@ def build_rv32_stage2(
     i8042_fifo: bool = False,
     hw_reboot: bool = False,
     enable_jit: bool = False,
+    ram_guest_base: int = RV_GUEST_BASE,
+    ram_size: int = RV_RAM_SIZE,
+    fb_shadow: bool = True,
+    fb_shadow_base: int = FB_SHADOW_BASE,
+    fb_shadow_size: int = FB_SIZE,
+    pci_passthru: bool = False,
 ) -> tuple[bytes, dict[str, int]]:
     """Assemble the complete native TM5 VLIW Stage-2 RV32GC + Sv32 CMS frontend.
 
     vga_sel=25 emits real TM5800 CMS 4.3.0#7 #86a MMIO stores (e.g. 0x000AAB38).
     When `enable_jit=True`, appends the Phase 2 native RV32IMAC -> TM5800 VLIW
     dynamic binary translator (JIT) and translation cache runtime.
+    When `pci_passthru=True`, exposes Bus-0 PCI ECAM (0x30000000), uncached #86a
+    PCI MMIO (0xE8000000..0xE8300000, 0x000C0000..0x000E1000, 0xF0000000..0xF8000000),
+    and bridges hardware PCI IRQ 9 (Slave 8259A IRR bit 1) to PLIC IRQ 11.
     """
     a = RV32Asm()
     _emit_main_loop(
@@ -3867,6 +4127,8 @@ def build_rv32_stage2(
         debug_vga=debug_vga,
         wfi_fast_forward=wfi_fast_forward,
         enable_jit=enable_jit,
+        ram_guest_base=ram_guest_base,
+        ram_size=ram_size,
     )
     _emit_compressed(a)
     _emit_tlb_flush(a, enable_jit=enable_jit)
@@ -3879,6 +4141,10 @@ def build_rv32_stage2(
         vga_text_mirror=vga_text_mirror,
         debug_vga=debug_vga,
         i8042_fifo=i8042_fifo,
+        fb_shadow=fb_shadow,
+        fb_shadow_base=fb_shadow_base,
+        fb_shadow_size=fb_shadow_size,
+        pci_passthru=pci_passthru,
     )
     _emit_mem_accessors(a)
     _emit_traps_irqs_sbi(
@@ -3888,6 +4154,7 @@ def build_rv32_stage2(
         debug_vga=debug_vga,
         i8042_fifo=i8042_fifo,
         hw_reboot=hw_reboot,
+        pci_passthru=pci_passthru,
     )
     _emit_muldiv(a)
     _emit_fp(a)
@@ -3896,7 +4163,13 @@ def build_rv32_stage2(
     if enable_jit:
         from rv32_jit_vliw import emit_rv32_jit
 
-        syms = emit_rv32_jit(a, i8042_fifo=i8042_fifo, debug_vga=debug_vga, vga_sel=vga_sel)
+        syms = emit_rv32_jit(
+            a,
+            i8042_fifo=i8042_fifo,
+            debug_vga=debug_vga,
+            vga_sel=vga_sel,
+            pci_passthru=pci_passthru,
+        )
     code, labels = a.finalize(dest_addr)
     if syms is not None:
         buf = bytearray(code)

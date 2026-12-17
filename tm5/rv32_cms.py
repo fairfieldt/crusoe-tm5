@@ -98,6 +98,8 @@ def build_fdt(
     model: str = "riscv-virtio,qemu",
     fb: tuple[int, int, int, int, str] | None = None,
     i8042: bool = False,
+    pci: bool = False,
+    ram_guest_base: int = 0x01000000,
 ) -> bytes:
     """Build a valid FDT v17 blob matching Dross `platform/riscv32` and RV32 Linux expectations."""
     f = _FdtBuilder()
@@ -115,6 +117,8 @@ def build_fdt(
     if initrd is not None:
         f.prop_u32("linux,initrd-start", initrd[0])
         f.prop_u32("linux,initrd-end", initrd[1])
+    if pci:
+        f.prop_u32("linux,pci-probe-only", 1)
     f.end()
 
     f.begin(f"memory@{ram_base:x}")
@@ -186,6 +190,42 @@ def build_fdt(
         f.begin("i8042@10001000")
         f.prop_str("compatible", "dross,i8042-mmio")
         f.prop_u32("reg", 0, 0x10001000, 0, 0x1000)
+        f.prop_str("status", "okay")
+        f.end()
+
+    if pci:
+        f.begin("pci@30000000")
+        f.prop_str("compatible", "pci-host-ecam-generic")
+        f.prop_str("device_type", "pci")
+        f.prop_u32("reg", 0, 0x30000000, 0, 0x00100000)
+        f.prop_u32("#address-cells", 3)
+        f.prop_u32("#size-cells", 2)
+        f.prop_u32("#interrupt-cells", 1)
+        f.prop_u32("bus-range", 0, 0)
+        f.prop_u32("linux,pci-domain", 0)
+        f.prop("dma-coherent", b"")
+        f.prop_u32(
+            "ranges",
+            # Non-prefetchable 32-bit MMIO: ALi M5237 OHCI #2 (00:14.0 BAR0 @ 0x000E0000)
+            0x02000000, 0, 0x000E0000, 0, 0x000E0000, 0, 0x00001000,
+            # Non-prefetchable 32-bit MMIO: Radeon BAR2, OHCI #1, RTL8139, Audio, FireWire
+            0x02000000, 0, 0xE8000000, 0, 0xE8000000, 0, 0x00300000,
+            # Prefetchable 32-bit MMIO: Radeon M6 BAR0 128 MiB VRAM aperture
+            0x42000000, 0, 0xF0000000, 0, 0xF0000000, 0, 0x08000000,
+        )
+        f.prop_u32(
+            "dma-ranges",
+            # PCI Bus DMA address [ram_guest_base .. +ram_size) <-> RV32 CPU PA [ram_base .. +ram_size)
+            0x02000000, 0, ram_guest_base, 0, ram_base, 0, ram_size,
+        )
+        f.prop_u32("interrupt-map-mask", 0, 0, 0, 7)
+        f.prop_u32(
+            "interrupt-map",
+            0, 0, 0, 1, 5, 11,
+            0, 0, 0, 2, 5, 11,
+            0, 0, 0, 3, 5, 11,
+            0, 0, 0, 4, 5, 11,
+        )
         f.prop_str("status", "okay")
         f.end()
 
