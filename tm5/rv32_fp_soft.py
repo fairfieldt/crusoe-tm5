@@ -42,6 +42,7 @@ from rv32_stage2_cms import (
     R_RD,
     R_RS1,
     R_RS2,
+    R_SSTATUS,
     R_T0,
     R_T1,
     R_T2,
@@ -54,6 +55,7 @@ from rv32_stage2_cms import (
     R_TMP,
     R_TMP2,
     RV32Asm,
+    SSTATUS_FS,
 )
 
 # Canonical quiet NaNs (RISC-V Unprivileged Spec)
@@ -1315,6 +1317,8 @@ def _emit_helpers(a: RV32Asm) -> None:
 def _emit_exec_op_fp(a: RV32Asm) -> None:
     """Emit `exec_op_fp` (opcode 0x53) for all RV32F/D computational & conversion ops."""
     a.label("exec_op_fp")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.shri(R_T0, R_INSN, 25)           # funct7 (bits 31:25)
     a.shri(R_T1, R_INSN, 12)
     a.andi(R_T1, R_T1, 7)              # rm / funct3
@@ -1627,6 +1631,8 @@ def _emit_exec_op_fp(a: RV32Asm) -> None:
 def _emit_exec_op_fmadd(a: RV32Asm) -> None:
     """Emit `exec_op_fmadd` for opcodes 0x43 (FMADD), 0x47 (FMSUB), 0x4B (FNMSUB), 0x4F (FNMADD)."""
     a.label("exec_op_fmadd")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.shri(R_T0, R_INSN, 25)
     a.andi(R_T0, R_T0, 3)
     a.cmpi(R_T0, 2)

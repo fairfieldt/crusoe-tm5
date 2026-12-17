@@ -502,6 +502,8 @@ class RV32Asm(TM5Asm):
         self.st32_cms(tmp, v_lo)
         self.addi(tmp, tmp, 4)
         self.st32_cms(tmp, v_hi)
+        # RISC-V sstatus.FS: any FPR write marks FS = Dirty (3 << 13) for Linux lazy FPU save/restore
+        self.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
 
     def push(self, reg: int) -> None:
         self.addi(R_SP, R_SP, -4)
@@ -2329,6 +2331,8 @@ def _emit_fp(a: RV32Asm) -> None:
     """
     # --- Floating-point loads: R_RS1=base, R_IMM=offset, R_RD=f_rd, R_T0=width (4 or 8) ---
     a.label("exec_fload")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.add(R_T2, R_RS1, R_IMM)          # va
     a.cmpi(R_T0, 8)
     a.br_cc(CC_NE, "flw_exec")
@@ -2359,6 +2363,8 @@ def _emit_fp(a: RV32Asm) -> None:
 
     # --- Floating-point stores: R_RS1=base, R_IMM=offset, R_RS2=f_rs2_idx, R_T0=width (4 or 8) ---
     a.label("exec_fstore")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.add(R_T2, R_RS1, R_IMM)
     a.ld_freg(R_T3, R_T4, R_RS2)       # lo=R_T3, hi=R_T4
     a.cmpi(R_T0, 8)
@@ -2490,21 +2496,27 @@ def _emit_csr(a: RV32Asm) -> None:
         a.br("csr_read_done")
         a.label(nxt)
 
-    # FP CSRs: fflags (0x001), frm (0x002), fcsr (0x003)
+    # FP CSRs: fflags (0x001), frm (0x002), fcsr (0x003) — trap illegal if sstatus.FS == 0 (Off)
     a.cmpi(R_T1, 3)
     a.br_cc(CC_NE, "csrr_fflags")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.ld_state(R_T5, OFF_FCSR)
     a.andl(R_T5, R_T5, 0xFF)
     a.br("csr_read_done")
     a.label("csrr_fflags")
     a.cmpi(R_T1, 1)
     a.br_cc(CC_NE, "csrr_frm")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.ld_state(R_T5, OFF_FCSR)
     a.andi(R_T5, R_T5, 0x1F)
     a.br("csr_read_done")
     a.label("csrr_frm")
     a.cmpi(R_T1, 2)
     a.br_cc(CC_NE, "illegal_insn")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.ld_state(R_T5, OFF_FCSR)
     a.shri(R_T5, R_T5, 5)
     a.andi(R_T5, R_T5, 7)
@@ -2576,11 +2588,12 @@ def _emit_csr(a: RV32Asm) -> None:
             a.br("csr_finish")
         a.label(nxt)
 
-    # FP CSRs write
+    # FP CSRs write (also marks sstatus.FS = Dirty)
     a.cmpi(R_T1, 3)
     a.br_cc(CC_NE, "csrw_fflags")
     a.andl(R_T6, R_T6, 0xFF)
     a.st_state(OFF_FCSR, R_T6)
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
     a.br("csr_finish")
     a.label("csrw_fflags")
     a.cmpi(R_T1, 1)
@@ -2590,6 +2603,7 @@ def _emit_csr(a: RV32Asm) -> None:
     a.andi(R_T6, R_T6, 0x1F)
     a.or_(R_TMP, R_TMP, R_T6)
     a.st_state(OFF_FCSR, R_TMP)
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
     a.br("csr_finish")
     a.label("csrw_frm")
     a.ld_state(R_TMP, OFF_FCSR)
@@ -2598,6 +2612,7 @@ def _emit_csr(a: RV32Asm) -> None:
     a.shli(R_T6, R_T6, 5)
     a.or_(R_TMP, R_TMP, R_T6)
     a.st_state(OFF_FCSR, R_TMP)
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
 
     a.label("csr_finish")
     a.mov(R_T1, R_T5)
