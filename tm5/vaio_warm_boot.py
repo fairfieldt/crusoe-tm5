@@ -76,127 +76,112 @@ SECTIONS {
 """
 
 
+def _build_stage1_bypass_ladder(
+    p5_va: int,
+    hi_base_va: int = WARM_HI_LADDER_VA,
+    *,
+    enable_patch: bool = True,
+) -> tuple[bytes, bytes, bytes]:
+    """Build the v20 2-hop 0x8C-only Stage-1 in-place bypass (verified end-to-end in tm5.py
+    for both selector=0 and selector=1, audited by Daybreak Blue #2727):
+
+      - P1 @ 0x057070 (40 B, <= 80 B, LOCAL+6:0x59=0x8C):
+          patches [0x050090] := BR P2 (0x030400), FLUSHB, BR 0x050040.
+      - P2 @ 0x030400 (312 B, LOCAL+6:0x59=0x8C, right after Stage 1 copied 0x0500A4..0x0519C0):
+          copies 64 B in-place hook (from 0x030580) into 0x0500B0..0x0500EF (replacing the
+          POST-code debug logger), patches 0x0506E0 (16B copy-helper exit molecule) to
+          (BR 0x0500B0, 0xF4B00000), flushes+invalidates 64 B lines 0x050080/0x0500C0/0x0506C0
+          under proven 0x8C, and branches to Stage 2 (0x0506F0).
+      - In-place hook @ 0x0500B0 (64 B, inside [0x050000..0x050700)):
+          tests %link == 0x051FF8 (Stage 3 returning from copying Stage 4, LOCAL+6:0x59=0xEC).
+          On all earlier calls (including every 0x59=0xCC call): ZERO RAM stores, ZERO FLUSHC/INVAL,
+          ZERO fetches outside [0x050000..0x050700) — just FLUSHB + RET.
+          On %link == 0x051FF8 (0x59=0xEC): writes [0x052730] := BR P5, FLUSHB, RET — and Stage 3's
+          own native 0x052008/0x0520C0 FLUSHC+INVAL loops immediately publish [0x052730]!
+
+    Returns (p1_code @ 0x057070, p2_code @ hi_base_va+0x200, hook_code @ hi_base_va+0x380).
+    """
+    p2_va = hi_base_va + 0x200
+    hook_src_va = hi_base_va + 0x380
+
+    # 1) 64-byte in-place Stage-1 hook (installed to 0x0500B0..0x0500EF by P2 under 0x8C)
+    ah = TM5Asm()
+    ah.mflr(24, commit=True)
+    ah.cmpl(24, 0x051FF8, commit=True)
+    ah.br_cc(CC_NE, "ret_now", commit=True)
+    if enable_patch:
+        ah.movl(26, 0x00052730, commit=True)
+        ah.movl(27, 0x80000000 | ((p5_va >> 3) & 0x7FFFFF), commit=True)
+        ah.st32_cms_nm(26, 27, commit=True)
+    ah.label("ret_now")
+    ah.fence(commit=True)
+    ah.ret(commit=True)
+    hook_code, _ = ah.finalize(0x0500B0)
+    assert len(hook_code) <= 0xC0, f"in-place hook ({len(hook_code)} B) exceeds POST logger 0x0500B0..0x050170"
+
+    # 2) P1 @ 0x057070 (40 B <= 80 B): patches [0x050090] -> BR P2 under proven 0x8C
+    ap1 = TM5Asm()
+    ap1.movl(26, 0x00050090, commit=True)
+    ap1.movl(27, 0x80000000 | ((p2_va >> 3) & 0x7FFFFF), commit=True)
+    ap1.st32_cms_nm(26, 27, commit=True)
+    ap1.fence(commit=True)
+    ap1.br_abs(0x050040, commit=True)
+    p1_code, _ = ap1.finalize(WARM_RESUME_PAD_VA)
+
+    # 3) P2 @ 0x030400: runs under proven 0x8C right after Stage 1 copied 0x0500A4..0x0519C0
+    ap2 = TM5Asm()
+    ap2.movl(24, hook_src_va, commit=True)
+    ap2.movl(26, 0x000500B0, commit=True)
+    ap2.movl(25, len(hook_code) // 4, commit=True)
+    ap2.label("cp_hook")
+    ap2.ld32_cms(27, 24, commit=True)
+    ap2.st32_cms_nm(26, 27, commit=True)
+    ap2.addi(24, 24, 4, commit=True)
+    ap2.addi(26, 26, 4, commit=True)
+    ap2.addi(25, 25, -1, commit=True)
+    ap2.cmpi(25, 0, commit=True)
+    ap2.br_cc(CC_NE, "cp_hook", commit=True)
+    ap2.movl(26, 0x000506E0, commit=True)
+    ap2.movl(27, 0x80000000 | ((0x0500B0 >> 3) & 0x7FFFFF), commit=True)
+    ap2.st32_cms_nm(26, 27, commit=True)
+    ap2.movl(26, 0x000506E4, commit=True)
+    ap2.movl(27, 0xF4B00000, commit=True)
+    ap2.st32_cms_nm(26, 27, commit=True)
+    ap2.fence(commit=True)
+    flush_lines = sorted(
+        {(a & ~63) for a in list(range(0x0500B0, 0x0500B0 + len(hook_code), 4)) + [0x0506E0, 0x0506E4]}
+    )
+    for line in flush_lines:
+        ap2.movl(26, line, commit=True)
+        ap2.mtlr(26, commit=True)
+        ap2.flushc(26, commit=True)
+        ap2.addi(26, 26, 32, commit=True)
+        ap2.flushc(26, commit=True)
+        ap2.inval(commit=True)
+        ap2.fence(commit=True)
+    ap2.br_abs(0x0506F0, commit=True)
+    p2_code, _ = ap2.finalize(p2_va)
+    assert len(p2_code) <= (hook_src_va - p2_va), f"P2 ({len(p2_code)} B) overlaps hook_src @ 0x{hook_src_va:x}"
+    return p1_code, p2_code, hook_code
+
+
 def build_vliw_hello_payload(
     base_va: int = WARM_RESUME_PAD_VA,
     hi_base_va: int = WARM_HI_LADDER_VA,
     *,
     hop_limit: int = 4,
 ) -> tuple[bytes, bytes]:
-    """Build the 4-stage zero-flash VAIO Bank-0 ROM hook ladder (v19):
+    """Build the v20 zero-flash VAIO Bank-0 2-hop 0x8C-only Stage-1 bypass + fib(20)=6765 payload.
 
-      Adds a 35-second ALi M7101 hardware watchdog (PCI 00:11.0 reg 0xCC = 0x02000063) +
-      persistent RAM breadcrumbs at #p95 0x00030F00 (PA 0x07130F00) right inside P1 (0x59=0x8C),
-      so any downstream Bank-0 hang auto-reboots back to Pass 2 / XP in 35s and reports the
-      exact last hop reached — zero manual power cycles!
-
-      - Payload 1 stub @ 0x057070 (8 B): BR 0x00030200 (fits cleanly in [0x057070, 0x0570C0))
-      - Payload 1 body @ 0x00030200: BREAD[0]=0x11110001 -> arm 35s ALi M7101 WDT ->
-        BREAD[1]=0x11110002 -> patch [0x050090] -> BR 0x00030400 -> BR 0x050040
-      - Payload 2 @ 0x00030400: BREAD[2]=0x22220001 -> patch [0x050c08] -> BR 0x00030600 -> BR 0x0506f0
-      - Payload 3 @ 0x00030600: compact 32B patch [0x0521a0] -> BR 0x00030800 (if hop_limit >= 3) -> BR 0x051a00
-      - Payload 4 @ 0x00030800: BREAD[4]=0x44440001 -> patch [0x052730] -> BR 0x00030A00 -> BR 0x052240
-      - Payload 5 @ 0x00030A00: BREAD[5]=0x55550001 -> fib(20)=6765 -> patches 64B CMS 0x001A8674 -> RET via sr58!
-
-    Returns (p1_stub @ 0x057070, hi_blob @ 0x00030200).
+    Returns (p1_code @ 0x057070, hi_blob @ 0x00030200).
     """
-    p1_body_va = hi_base_va + 0x000
     p2_va = hi_base_va + 0x200
-    p3_va = hi_base_va + 0x400
-    p4_va = hi_base_va + 0x600
+    hook_src_va = hi_base_va + 0x380
     p5_va = hi_base_va + 0x800
 
-    def emit_bread(a: TM5Asm, slot: int, magic: int) -> None:
-        a.movl(26, WARM_BREADCRUMB_VA + slot * 4, commit=True)
-        a.movl(27, magic, commit=True)
-        a.st32_cms_nm(26, 27, commit=True)
-        a.fence(commit=True)
-
-    def emit_out32_pci(a: TM5Asm, port: int, val: int, tag: str) -> None:
-        # Bounded poll of sr8 (%pci_status) bit 3 (exact Bank-0 0x71d88 protocol), then CMS 4.3.0#7
-        # split OUT32 pair: op=0x054 [port], val + op=0x05c [port+4], val (0x099540/0x099548, 0x15da78/0x15daa8) + FLUSHB!
-        a.movl(29, 4096, commit=True)
-        a.label(f"pci_wait_{tag}")
-        a.rdcsr_sr8(28, commit=True)
-        a.testi(28, 8, commit=True)
-        a.br_cc(CC_NE, f"pci_go_{tag}", commit=True)
-        a.addi(29, 29, -1, commit=True)
-        a.cmpi(29, 0, commit=True)
-        a.br_cc(CC_NE, f"pci_wait_{tag}", commit=True)
-        a.label(f"pci_go_{tag}")
-        a.movl(26, port, commit=True)
-        a.movl(25, port + 4, commit=True)
-        a.movl(27, val, commit=True)
-        a.out32(26, 27, commit=True)
-        a.out32_hi(25, 27, commit=True)
-        a.fence(commit=True)
-
-    def emit_out8_pci(a: TM5Asm, port: int, val: int, tag: str) -> None:
-        # Exact Bank-0 Stage-1 OUT8 protocol (0x70650 / 0x71d88 / 0x74868): poll sr8 bit 3 + op=0x044 d=10 k=1 + FLUSHB
-        a.movl(29, 4096, commit=True)
-        a.label(f"pci8_wait_{tag}")
-        a.rdcsr_sr8(28, commit=True)
-        a.testi(28, 8, commit=True)
-        a.br_cc(CC_NE, f"pci8_go_{tag}", commit=True)
-        a.addi(29, 29, -1, commit=True)
-        a.cmpi(29, 0, commit=True)
-        a.br_cc(CC_NE, f"pci8_wait_{tag}", commit=True)
-        a.label(f"pci8_go_{tag}")
-        a.movl(26, port, commit=True)
-        a.movl(27, val & 0xFF, commit=True)
-        a.out8(26, 27, commit=True)
-        a.fence(commit=True)
-
-    def make_patch_hop(
-        patch_addr: int,
-        hook_target: int,
-        resume_target: int,
-        *,
-        do_cache_sync: bool = True,
-        compact_32b: bool = False,
-        bread_slot: int | None = None,
-        bread_magic: int = 0,
-        arm_wdt: bool = False,
-        wdt_byte: int | None = None,
-        base_addr: int = 0,
-    ) -> bytes:
-        a = TM5Asm()
-        if bread_slot is not None and not compact_32b:
-            emit_bread(a, bread_slot, bread_magic)
-        if arm_wdt:
-            # Arm 35-second ALi M7101 (PCI 00:11.0 reg 0xCC = 0x02000063: reset + seconds + 35s)
-            emit_out32_pci(a, 0x00000CF8, 0x800088CC, "cf8")
-            emit_out32_pci(a, 0x00000CFC, 0x02000063, "cfc")
-            emit_bread(a, 1, 0x11110002)
-        if wdt_byte is not None and not compact_32b:
-            # Update ALi M7101 00:11.0:CC byte 0 via Bank-0-proven OUT8 (assumes 0xCF8=0x800088CC):
-            # simultaneously refreshes hardware WDT (~36-40s) AND stores exact hop breadcrumb!
-            emit_out8_pci(a, 0x00000CFC, wdt_byte, f"wdt_{wdt_byte:02x}")
-        a.movl(26, patch_addr, commit=True)
-        a.movl(27, 0x80000000 | ((hook_target >> 3) & 0x7FFFFF), commit=True)
-        a.st32_cms_nm(26, 27, commit=True)
-        if not compact_32b:
-            a.fence(commit=True)                 # FLUSHB (0x02C00003)
-            if do_cache_sync:
-                a.movl(26, patch_addr & ~63, commit=True)
-                a.mtlr(26, commit=True)          # %link := 64B-aligned line
-                a.flushc(26, commit=True)        # D-cache WB first 32B half
-                a.addi(26, 26, 32, commit=True)
-                a.flushc(26, commit=True)        # D-cache WB second 32B half
-                a.inval(commit=True)             # INVAL (0x44800000): L1 I-cache invalidate line at %link!
-                a.fence(commit=True)             # FLUSHB (0x02C00003) after FLUSHC+INVAL
-        a.br_abs(resume_target, commit=True)
-        code, _ = a.finalize(base_addr)
-        if compact_32b:
-            assert len(code) == 32, f"compact_32b hop must be exactly 32 bytes, got {len(code)}"
-        return code
-
-    def make_passthrough(resume_target: int) -> bytes:
-        a = TM5Asm()
-        a.br_abs(resume_target, commit=True)
-        code, _ = a.finalize(0)
-        return code
-
-    p1 = make_passthrough(p1_body_va)  # 8 bytes @ 0x057070 -> BR 0x00030200
+    p1, p2, hook_code = _build_stage1_bypass_ladder(
+        p5_va, hi_base_va, enable_patch=(hop_limit >= 4)
+    )
 
     hi_buf = bytearray(0x0E00)
 
@@ -205,63 +190,12 @@ def build_vliw_hello_payload(
         assert 0 <= off and off + len(code) <= len(hi_buf), f"payload @ 0x{va:x} out of range"
         hi_buf[off : off + len(code)] = code
 
-    place_hi(
-        p1_body_va,
-        make_patch_hop(
-            0x050090,
-            p2_va,
-            0x050040,
-            do_cache_sync=True,
-            bread_slot=0,
-            bread_magic=0x11110001,
-            arm_wdt=True,
-            base_addr=p1_body_va,
-        ),
-    )
-    place_hi(
-        p2_va,
-        make_patch_hop(
-            0x050C08,
-            p3_va,
-            0x0506F0,
-            do_cache_sync=True,
-            bread_slot=2,
-            bread_magic=0x22220001,
-            wdt_byte=0x64,
-            base_addr=p2_va,
-        )
-        if hop_limit >= 2
-        else make_passthrough(0x0506F0),
-    )
-    if hop_limit == 30:
-        # Diagnostic: 32-byte P3 writes stock 0x8000A448 (BR 0x052240) back to [0x0521A0]
-        place_hi(p3_va, make_patch_hop(0x0521A0, 0x052240, 0x051A00, compact_32b=True, base_addr=p3_va))
-    else:
-        place_hi(
-            p3_va,
-            make_patch_hop(0x0521A0, p4_va, 0x051A00, compact_32b=True, base_addr=p3_va)
-            if hop_limit >= 3
-            else make_passthrough(0x051A00),
-        )
-    place_hi(
-        p4_va,
-        make_patch_hop(
-            0x052730,
-            p5_va,
-            0x052240,
-            do_cache_sync=True,
-            bread_slot=4,
-            bread_magic=0x44440001,
-            base_addr=p4_va,
-        )
-        if (hop_limit >= 4 and hop_limit != 30)
-        else make_passthrough(0x052240),
-    )
+    place_hi(p2_va, p2)
+    place_hi(hook_src_va, hook_code)
 
-    # Payload 5 @ 0x00500A00: runs right after Stage-4 decompresses CMS 4.3.0#7 into 0x08e000!
+    # Payload 5 @ 0x00030A00: runs right after Stage-4 decompresses CMS 4.3.0#7 into 0x08e000!
     # Preserves r40, r41, r42, and sr58 (uses only r10..r14, r26, r27).
     a = TM5Asm()
-    emit_bread(a, 5, 0x55550001)
     # 1) Compute fib(20) = 6765 (0x1A6D) live in native TM5800 VLIW!
     a.mov(10, 63, commit=True)
     a.addi(11, 63, 1, commit=True)
@@ -325,53 +259,37 @@ def build_stage1_install_payload(
     base_va: int = WARM_RESUME_PAD_VA,
     hi_base_va: int = WARM_HI_LADDER_VA,
 ) -> tuple[bytes, bytes]:
-    """Build the 4-stage zero-flash Bank-0 ROM hook ladder that installs Stage-1
+    """Build the v20 2-hop 0x8C-only Stage-1 bypass that installs Stage-1
     (RDMSR 0x8086C0DE / WRMSR 0x8086C0DF) live into decompressed CMS 4.3.0#7 RAM!
 
-    Layout in untouched high #p95 RAM (PA 0x07600400..0x07602000):
-      - 0x00500400: Payload 2 ([0x050c08] -> BR 0x00500600, FLUSHC + FENCE, BR 0x0506f0)
-      - 0x00500600: Payload 3 ([0x0521a0] -> BR 0x00500800, FLUSHC + FENCE, BR 0x051a00)
-      - 0x00500800: Payload 4 ([0x052730] -> BR 0x00500A00, FLUSHC + FENCE, BR 0x052240)
-      - 0x00500A00: Payload 5:
-          1) Copies Stage-1 blob from 0x00501000 -> CMS 0x0017AF00 (4-byte word loop)
-          2) Flushes every 32-byte line of [0x0017AF00, end) via FLUSHC (op=0x024, d=12, x=0, k=3)
-          3) Patches RDMSR_HOOK_PC (0x000A7500) word 0 := BR_NE rdmsr_hook + 64B FLUSHC
-          4) Patches WRMSR_HOOK_PC (0x000A6C48) word 0 := BR_NE wrmsr_hook + 64B FLUSHC
+    Layout in untouched low #p95 RAM (0x00030200..):
+      - 0x057070: P1 (40 B, 0x8C) -> patches [0x050090] := BR P2
+      - 0x030400: P2 (312 B, 0x8C) -> installs 64 B in-place hook @ 0x0500B0, patches 0x0506E0 -> 0x0500B0
+      - 0x030580: 64 B in-place hook source (patches [0x052730] := BR P5 only on %link==0x051FF8 under 0xEC!)
+      - 0x030A00: P5:
+          1) Saves sr58 (%link = 0x11ADD0) in r15
+          2) Copies Stage-1 blob from 0x031000 -> CMS 0x0017AF00 (4-byte word loop)
+          3) Flushes & invalidates every 64-byte line of [0x0017AF00, end) via FLUSHC + INVAL
+          4) Patches RDMSR_HOOK_PC (0x000A7500) + WRMSR_HOOK_PC (0x000A6C48) + 64B FLUSHC + INVAL
           5) Patches all 64 bytes of CMS 0x001A8674 := "20020207 23:55 ZERO-FLASH STAGE1 RV32!\\0..."
-          6) FENCE (0x02C00003) + RET (0x00000000) via sr58 -> RAM-patched Stage-1 CMS 4.3.0#7!
-      - 0x00501000: Stage-1 native TM5800 VLIW code blob (from cms_mod_loader.build_stage1_code)
+          6) Restores sr58 (MTLR r15), FLUSHB, RET -> RAM-patched Stage-1 CMS 4.3.0#7!
+      - 0x031000: Stage-1 native TM5800 VLIW code blob (from cms_mod_loader.build_stage1_code)
 
-    Returns (p1_blob @ 0x057070, hi_blob @ 0x00500400).
+    Returns (p1_blob @ 0x057070, hi_blob @ 0x00030200).
     """
-    p2_va = hi_base_va + 0x000
-    p3_va = hi_base_va + 0x200
-    p4_va = hi_base_va + 0x400
-    p5_va = hi_base_va + 0x600
-    s1_src_va = hi_base_va + 0xC00  # 0x00501000
+    p2_va = hi_base_va + 0x200
+    hook_src_va = hi_base_va + 0x380
+    p5_va = hi_base_va + 0x800
+    s1_src_va = hi_base_va + 0xE00  # 0x00031000
 
     stage1_code, labels = build_stage1_code(STAGE1_CODE_BASE)
     assert len(stage1_code) % 8 == 0
     s1_copy_len = len(stage1_code)
-    s1_flush_end = (STAGE1_CODE_BASE + s1_copy_len + 31) & ~31
+    s1_flush_end = (STAGE1_CODE_BASE + s1_copy_len + 63) & ~63
     rdmsr_br = (5 << 29) | (CC_NE << 25) | ((labels["rdmsr_hook"] >> 3) & 0x7FFFFF)
     wrmsr_br = (5 << 29) | (CC_NE << 25) | ((labels["wrmsr_hook"] >> 3) & 0x7FFFFF)
 
-    def make_patch_hop(patch_addr: int, hook_target: int, resume_target: int, *, do_flushc: bool) -> bytes:
-        a = TM5Asm()
-        a.movl(26, patch_addr, commit=True)
-        a.movl(27, 0x80000000 | ((hook_target >> 3) & 0x7FFFFF), commit=True)
-        a.st32_cms_nm(26, 27, commit=True)
-        if do_flushc:
-            a.movl(26, patch_addr & ~63, commit=True)
-            a.flushc(26, commit=True)
-            a.addi(26, 26, 32, commit=True)
-            a.flushc(26, commit=True)
-        a.fence(commit=True)
-        a.br_abs(resume_target, commit=True)
-        code, _ = a.finalize(0)
-        return code
-
-    p1 = make_patch_hop(0x050090, p2_va, 0x050040, do_flushc=False)
+    p1, p2, hook_code = _build_stage1_bypass_ladder(p5_va, hi_base_va, enable_patch=True)
 
     total_hi_len = (s1_src_va - hi_base_va) + len(stage1_code)
     hi_buf = bytearray(total_hi_len)
@@ -381,13 +299,14 @@ def build_stage1_install_payload(
         assert 0 <= off and off + len(code) <= len(hi_buf), f"payload @ 0x{va:x} out of range"
         hi_buf[off : off + len(code)] = code
 
-    place_hi(p2_va, make_patch_hop(0x050C08, p3_va, 0x0506F0, do_flushc=False))
-    place_hi(p3_va, make_patch_hop(0x0521A0, p4_va, 0x051A00, do_flushc=True))
-    place_hi(p4_va, make_patch_hop(0x052730, p5_va, 0x052240, do_flushc=True))
+    place_hi(p2_va, p2)
+    place_hi(hook_src_va, hook_code)
     place_hi(s1_src_va, stage1_code)
 
-    # Payload 5 @ 0x00500A00: preserves r40..r42 and sr58 (uses only r10..r14, r26, r27)
+    # Payload 5 @ 0x00030A00: preserves r40..r42 and sr58 (saved in r15 around MTLR+INVAL)
     a = TM5Asm()
+    a.mflr(15, commit=True)
+
     # 1) Copy Stage-1 blob from s1_src_va -> STAGE1_CODE_BASE (0x0017AF00)
     a.movl(10, s1_src_va, commit=True)
     a.movl(11, STAGE1_CODE_BASE, commit=True)
@@ -399,33 +318,47 @@ def build_stage1_install_payload(
     a.addi(11, 11, 4, commit=True)
     a.cmp(11, 12, commit=True)
     a.br_cc(CC_B, "s1_copy", commit=True)
+    a.fence(commit=True)
 
-    # 2) Flush every 32-byte I-cache line of Stage-1 code [0x0017AF00, s1_flush_end)
-    a.movl(11, STAGE1_CODE_BASE & ~31, commit=True)
+    # 2) Flush & invalidate every 64-byte line of Stage-1 code [0x0017AF00, s1_flush_end)
+    a.movl(11, STAGE1_CODE_BASE & ~63, commit=True)
     a.movl(12, s1_flush_end, commit=True)
     a.label("s1_flush")
+    a.mtlr(11, commit=True)
     a.flushc(11, commit=True)
+    a.addi(11, 11, 32, commit=True)
+    a.flushc(11, commit=True)
+    a.inval(commit=True)
     a.addi(11, 11, 32, commit=True)
     a.cmp(11, 12, commit=True)
     a.br_cc(CC_B, "s1_flush", commit=True)
+    a.fence(commit=True)
 
-    # 3) Patch RDMSR_HOOK_PC (0x000A7500) word 0 := BR_NE rdmsr_hook + 64B FLUSHC
+    # 3) Patch RDMSR_HOOK_PC (0x000A7500) word 0 := BR_NE rdmsr_hook + 64B FLUSHC + INVAL
     a.movl(26, RDMSR_HOOK_PC, commit=True)
     a.movl(27, rdmsr_br, commit=True)
     a.st32_cms_nm(26, 27, commit=True)
+    a.fence(commit=True)
     a.movl(26, RDMSR_HOOK_PC & ~63, commit=True)
+    a.mtlr(26, commit=True)
     a.flushc(26, commit=True)
     a.addi(26, 26, 32, commit=True)
     a.flushc(26, commit=True)
+    a.inval(commit=True)
+    a.fence(commit=True)
 
-    # 4) Patch WRMSR_HOOK_PC (0x000A6C48) word 0 := BR_NE wrmsr_hook + 64B FLUSHC
+    # 4) Patch WRMSR_HOOK_PC (0x000A6C48) word 0 := BR_NE wrmsr_hook + 64B FLUSHC + INVAL
     a.movl(26, WRMSR_HOOK_PC, commit=True)
     a.movl(27, wrmsr_br, commit=True)
     a.st32_cms_nm(26, 27, commit=True)
+    a.fence(commit=True)
     a.movl(26, WRMSR_HOOK_PC & ~63, commit=True)
+    a.mtlr(26, commit=True)
     a.flushc(26, commit=True)
     a.addi(26, 26, 32, commit=True)
     a.flushc(26, commit=True)
+    a.inval(commit=True)
+    a.fence(commit=True)
 
     # 5) Patch all 64 bytes of CMS 4.3.0#7 version string at 0x001A8674
     ver = b"20020207 23:55 ZERO-FLASH STAGE1 RV32!\x00" + bytes(25)
@@ -440,7 +373,8 @@ def build_stage1_install_payload(
             a.st32_cms_nm(26, 27, commit=True)
         a.addi(26, 26, 4, commit=True)
 
-    # 6) FENCE + RET via sr58 straight into RAM-patched Stage-1 CMS 4.3.0#7!
+    # 6) Restore sr58 (0x11ADD0), FENCE + RET straight into RAM-patched Stage-1 CMS 4.3.0#7!
+    a.mtlr(15, commit=True)
     a.fence(commit=True)
     a.ret(commit=True)
 

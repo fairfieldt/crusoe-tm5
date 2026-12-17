@@ -1,17 +1,22 @@
 /*
- * Tiny static i586 netboot agent for Sony VAIO PCG-C1MSX (Transmeta Crusoe TM5800).
+ * Hardened static i586 netboot agent for Sony VAIO PCG-C1MSX (Transmeta Crusoe TM5800).
  *
- * Runs as PID > 1 from our 6-second Linux 6.12.20 initramfs (OHCI + AX88179 USB Ethernet,
- * static 192.168.77.2/24). Eliminates Windows XP from the VLIW / RV32 CMS iteration loop:
+ * Runs from our 6-second Linux 6.12.20 initramfs (OHCI + AX88179 USB Ethernet,
+ * point-to-point cable 192.168.77.2/24). Eliminates Windows XP from the VLIW / RV32
+ * CMS iteration loop:
  *
- *   - Captures ALi M7101 00:11.0:CC (Pre-WDT regCC), disarms WDT, reads CPUID 0x80860000..06
- *     and RDMSR 0x8086C0DE (Stage-1 magic), and exposes them over HTTP GET /status.
- *   - POST /stage-cycle?once=2&next=netboot&args=mode=vliw-hello receives a Multiboot1 ELF,
- *     writes C:\dross\kit.kernel + C:\dross\grubenv on /dev/sda1 (ntfs3), unmounts cleanly,
- *     and executes the proven ACPI S4 + RTC alarm cold-start cycle (avoiding Phoenix BIOS
- *     0211 Keyboard Error after USB enumeration).
+ *   - Captures ALi M7101 00:11.0:CC (Pre-WDT regCC), disarms WDT with readback verify,
+ *     reads CPUID 0x80860000..06 and RDMSR 0x8086C0DE (Stage-1 magic), and serves them
+ *     at GET /status.
+ *   - POST /stage-cycle?once=2&next=netboot&args=mode=vliw-hello validates the Multiboot1
+ *     ELF32 payload and allowlisted GRUB parameters, mounts /dev/sda1 cleanly with ntfs3
+ *     (never force-mounting a dirty volume), writes kit.kernel.new + fsync + atomic rename,
+ *     updates existing 1024-byte grubenv in place (O_RDWR, never O_CREAT) + fsync, verifies
+ *     umount succeeds before cycling, and executes an ACPI S4 + RTC alarm cold-start cycle
+ *     (aborting cleanly instead of powering off if RTC/wake verification fails).
  *   - POST /boot-xp returns cleanly to Windows XP on demand.
- *   - POST /s4-cycle triggers an immediate ACPI S4 + RTC wake cold start.
+ *   - Binds specifically to the direct-cable IP (192.168.77.2, or VAIO_BIND_IP), enforces
+ *     socket timeouts, ignores SIGPIPE, and checks X-Vaio-Token when VAIO_AGENT_TOKEN is set.
  *
  * Build (on voyage):
  *   zig cc -target x86-linux-musl -mcpu=i586 -static -O2 -Wall -Wextra \
@@ -21,9 +26,11 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +39,7 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -103,7 +111,7 @@ static int read_msr_safe(uint32_t msr, uint64_t *val) {
     return (n == (ssize_t)sizeof(*val)) ? 0 : -1;
 }
 
-/* --- Proven ACPI S4 + RTC alarm cold-start cycle (exact drossrst.c logic) --- */
+/* --- Proven ACPI S4 + RTC alarm cold-start cycle (hardened from drossrst.c) --- */
 
 static int kbc_writable(void) {
     for (int i = 0; i < 2000; i++) {
@@ -183,22 +191,50 @@ static int rtc_set_alarm(uint32_t secs) {
     else hout = rtc_enc((ahr % 12U == 0) ? 12U : (ahr % 12U), bin) | ((ahr >= 12U) ? 0x80 : 0);
 
     uint8_t dout = (at < now) ? 0 : (uint8_t)(day & DAY_ALARM_MASK);
-    cmos_write(0x01, rtc_enc(at % 60U, bin));
-    cmos_write(0x03, rtc_enc((at / 60U) % 60U, bin));
+    uint8_t sout = rtc_enc(at % 60U, bin);
+    uint8_t mout = rtc_enc((at / 60U) % 60U, bin);
+    cmos_write(0x01, sout);
+    cmos_write(0x03, mout);
     cmos_write(0x05, hout);
     cmos_write(DAY_ALARM, (uint8_t)((cmos_read(DAY_ALARM) & ~DAY_ALARM_MASK) | dout));
     (void)cmos_read(0x0C);
     cmos_write(0x0B, (uint8_t)(fmt | 0x20));
-    return (cmos_read(0x0B) & 0x20) && ((cmos_read(DAY_ALARM) & DAY_ALARM_MASK) == dout)
-        && (cmos_read(0x05) == hout);
+    return (cmos_read(0x0B) & 0x20)
+        && ((cmos_read(DAY_ALARM) & DAY_ALARM_MASK) == dout)
+        && (cmos_read(0x05) == hout)
+        && (cmos_read(0x03) == mout)
+        && (cmos_read(0x01) == sout);
 }
 
-static void do_s4_cycle(uint32_t wake_secs) {
+static void unbind_pci_driver_all(const char *driver_dir) {
+    DIR *d = opendir(driver_dir);
+    if (!d) return;
+    char unbind_path[256];
+    snprintf(unbind_path, sizeof(unbind_path), "%s/unbind", driver_dir);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "0000:", 5) != 0) continue;
+        int fd = open(unbind_path, O_WRONLY);
+        if (fd >= 0) {
+            (void)write(fd, de->d_name, strlen(de->d_name));
+            close(fd);
+        }
+    }
+    closedir(d);
+}
+
+static int do_s4_cycle(uint32_t wake_secs) {
     if (iopl(3) != 0) {
         perror("iopl(3)");
-        return;
+        return -1;
     }
+    /* Quiesce disks & USB OHCI/EHCI drivers before entering S4 */
     sync();
+    unbind_pci_driver_all("/sys/bus/pci/drivers/ohci-pci");
+    unbind_pci_driver_all("/sys/bus/pci/drivers/ehci-pci");
+    sync();
+    usleep(200000);
+
     /* Quiet stick & keyboard just like drossrst.c */
     kbc_drain();
     kbc_send(1, 0xF5);
@@ -214,6 +250,13 @@ static void do_s4_cycle(uint32_t wake_secs) {
     fprintf(stderr, "vaio-agent: S4 cycle (wake=%us alarm=%d wake_en=%d)\n",
             wake_secs, ok_alarm, ok_wake);
     fflush(stderr);
+
+    /* CRITICAL safety gate: NEVER power off into S4 unless BOTH RTC alarm & wake_en verified! */
+    if (!ok_alarm || !ok_wake) {
+        fprintf(stderr, "vaio-agent: ABORTING S4 power-off because alarm=%d wake_en=%d!\n",
+                ok_alarm, ok_wake);
+        return -1;
+    }
     usleep(200000);
 
     uint16_t kept = (uint16_t)(inw(PM1_CONTROL) & ~(SLEEP_TYPE_MASK | SLEEP_ENABLE));
@@ -231,18 +274,21 @@ static void do_s4_cycle(uint32_t wake_secs) {
     for (;;) sleep(1);
 }
 
-/* --- Boot status capture (CPUID + RDMSR + Pre-WDT regCC + WDT disarm) --- */
+/* --- Boot status capture (CPUID + RDMSR + Pre-WDT regCC + verified WDT disarm) --- */
 
 static char g_status[4096];
 
 static void capture_boot_status(void) {
     uint32_t pre_wdt = 0xFFFFFFFFU;
+    uint32_t post_wdt = 0xFFFFFFFFU;
+    int wdt_disarm_ok = 0;
     uint8_t pmu_dev = 0xFF, pmu_fn = 0xFF;
     if (iopl(3) == 0 && find_ali_pmu(&pmu_dev, &pmu_fn)) {
         pre_wdt = pci_read32(0, pmu_dev, pmu_fn, WDT_REG);
-        /* Disarm ALi M7101 watchdog immediately so Linux stays up! */
         uint32_t disarmed = pre_wdt & ~(WDT_RESET_EN | 0xFFU);
         pci_write32(0, pmu_dev, pmu_fn, WDT_REG, disarmed);
+        post_wdt = pci_read32(0, pmu_dev, pmu_fn, WDT_REG);
+        wdt_disarm_ok = ((post_wdt & (WDT_RESET_EN | 0xFFU)) == 0U);
     }
 
     uint32_t a, b, c, d;
@@ -291,12 +337,14 @@ static void capture_boot_status(void) {
              "match_fib=%d\n"
              "match_stage1=%d\n"
              "pre_wdt_regcc=0x%08X\n"
+             "post_wdt_regcc=0x%08X\n"
+             "wdt_disarm_ok=%d\n"
              "pmu_dev=0x%02X\n"
              "rdmsr_8086c0de_ok=%d\n"
              "rdmsr_8086c0de_eax=0x%08X\n"
              "rdmsr_8086c0de_edx=0x%08X\n",
              vendor, disp, hex, match_fib, match_s1,
-             pre_wdt, pmu_dev, msr_ok,
+             pre_wdt, post_wdt, wdt_disarm_ok, pmu_dev, msr_ok,
              (uint32_t)(msr_c0de & 0xFFFFFFFFU),
              (uint32_t)(msr_c0de >> 32));
 
@@ -307,137 +355,283 @@ static void capture_boot_status(void) {
     fflush(stdout);
 }
 
-/* --- GRUB2 1024-byte grubenv updater on /dev/sda1 (ntfs3) --- */
+/* --- Strict in-place GRUB2 1024-byte grubenv updater on /dev/sda1 (clean ntfs3 only) --- */
 
 struct kv { char k[64]; char v[256]; };
 
-static int update_grubenv_file(const char *path, const struct kv *updates, int nupd) {
+static int write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int valid_grub_val(const char *s, size_t maxlen, int allow_space) {
+    size_t n = strlen(s);
+    if (n > maxlen) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (isalnum(ch) || ch == '_' || ch == '-' || ch == '.' || ch == '=') continue;
+        if (allow_space && ch == ' ') continue;
+        return 0;
+    }
+    return 1;
+}
+
+static int valid_multiboot_elf32(const uint8_t *elf, size_t len) {
+    if (len < 64 || elf[0] != 0x7F || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F') {
+        return 0;
+    }
+    if (elf[4] != 1 || elf[5] != 1) return 0; /* ELFCLASS32, ELFDATA2LSB */
+    size_t lim = len < 8192 ? len : 8192;
+    for (size_t off = 0; off + 12 <= lim; off += 4) {
+        uint32_t m, f, chk;
+        memcpy(&m, elf + off, 4);
+        memcpy(&f, elf + off + 4, 4);
+        memcpy(&chk, elf + off + 8, 4);
+        if (m == 0x1BADB002U && (uint32_t)(m + f + chk) == 0U) return 1;
+    }
+    return 0;
+}
+
+static int update_grubenv_inplace(const char *path, const struct kv *updates, int nupd) {
+    /* Require an existing, valid, exactly 1024-byte grubenv; NEVER O_CREAT! */
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size != 1024) {
+        close(fd);
+        return -1;
+    }
+
     char buf[1025];
+    size_t got = 0;
+    while (got < 1024) {
+        ssize_t r = read(fd, buf + got, 1024 - got);
+        if (r <= 0) { close(fd); return -1; }
+        got += (size_t)r;
+    }
+    buf[1024] = '\0';
+
+    static const char magic[] = "# GRUB Environment Block\n";
+    if (strncmp(buf, magic, sizeof(magic) - 1) != 0) {
+        close(fd);
+        return -1;
+    }
+
     struct kv items[64];
     int nitems = 0;
-
-    int fd = open(path, O_RDONLY);
-    if (fd >= 0) {
-        ssize_t r = read(fd, buf, 1024);
-        close(fd);
-        if (r > 0) {
-            buf[r] = '\0';
-            char *p = buf;
-            while (*p) {
-                char *nl = strchr(p, '\n');
-                if (nl) *nl = '\0';
-                if (*p && *p != '#') {
-                    char *eq = strchr(p, '=');
-                    if (eq && nitems < 64) {
-                        *eq = '\0';
-                        snprintf(items[nitems].k, sizeof(items[nitems].k), "%s", p);
-                        snprintf(items[nitems].v, sizeof(items[nitems].v), "%s", eq + 1);
-                        nitems++;
-                    }
-                }
-                if (!nl) break;
-                p = nl + 1;
+    char *p = buf + (sizeof(magic) - 1);
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        if (*p && *p != '#') {
+            char *eq = strchr(p, '=');
+            if (!eq || nitems >= 64) { close(fd); return -1; }
+            *eq = '\0';
+            if (strlen(p) >= sizeof(items[0].k) || strlen(eq + 1) >= sizeof(items[0].v)) {
+                close(fd);
+                return -1;
             }
+            strcpy(items[nitems].k, p);
+            strcpy(items[nitems].v, eq + 1);
+            nitems++;
         }
+        if (!nl) break;
+        p = nl + 1;
     }
 
     for (int u = 0; u < nupd; u++) {
         int found = 0;
         for (int i = 0; i < nitems; i++) {
             if (strcmp(items[i].k, updates[u].k) == 0) {
-                snprintf(items[i].v, sizeof(items[i].v), "%s", updates[u].v);
+                if (strlen(updates[u].v) >= sizeof(items[i].v)) { close(fd); return -1; }
+                strcpy(items[i].v, updates[u].v);
                 found = 1;
                 break;
             }
         }
-        if (!found && nitems < 64) {
+        if (!found) {
+            if (nitems >= 64) { close(fd); return -1; }
             items[nitems++] = updates[u];
         }
     }
 
     char out[1024];
-    int pos = snprintf(out, sizeof(out), "# GRUB Environment Block\n");
+    int pos = snprintf(out, sizeof(out), "%s", magic);
+    if (pos < 0 || pos >= 1024) { close(fd); return -1; }
     for (int i = 0; i < nitems; i++) {
-        pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "%s=%s\n", items[i].k, items[i].v);
-        if (pos >= 1024) return -1;
+        int n = snprintf(out + pos, sizeof(out) - (size_t)pos, "%s=%s\n", items[i].k, items[i].v);
+        if (n < 0 || pos + n > 1024) { close(fd); return -1; }
+        pos += n;
     }
-    memset(out + pos, '#', (size_t)(1024 - pos));
+    if (pos < 1024) memset(out + pos, '#', (size_t)(1024 - pos));
 
-    /* Write IN-PLACE (no rename/unlink) so NTFS clusters never move */
-    fd = open(path, O_WRONLY | O_CREAT, 0644);
-    if (fd < 0) return -1;
-    ssize_t w = write(fd, out, 1024);
-    fsync(fd);
-    close(fd);
-    return (w == 1024) ? 0 : -1;
+    if (lseek(fd, 0, SEEK_SET) != 0) { close(fd); return -1; }
+    if (write_all(fd, out, 1024) != 0 || fsync(fd) != 0) { close(fd); return -1; }
+    if (close(fd) != 0) return -1;
+    return 0;
 }
 
-static int mount_c(void) {
+static int mount_c_clean(void) {
     mkdir("/mnt", 0755);
     mkdir("/mnt/c", 0755);
-    if (mount("/dev/sda1", "/mnt/c", "ntfs3", 0, "force") == 0) return 0;
-    if (mount("/dev/sda1", "/mnt/c", "ntfs3", 0, "") == 0) return 0;
+    /* NEVER pass "force" to ntfs3: refuse to mount a dirty NTFS volume! */
+    return mount("/dev/sda1", "/mnt/c", "ntfs3", 0, "");
+}
+
+static int unmount_c_verified(void) {
+    sync();
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (umount("/mnt/c") == 0) {
+            sync();
+            return 0;
+        }
+        usleep(100000);
+    }
     return -1;
 }
 
-static void unmount_c(void) {
-    sync();
-    umount("/mnt/c");
-    sync();
+static int fsync_dir(const char *dir) {
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) return -1;
+    int r = fsync(dfd);
+    close(dfd);
+    return r;
 }
 
-static void url_param(const char *query, const char *key, char *out, size_t outsz) {
+static int url_param_strict(const char *query, const char *key, char *out, size_t outsz, int *present) {
     out[0] = '\0';
-    if (!query) return;
+    *present = 0;
+    if (!query) return 0;
     size_t klen = strlen(key);
     const char *p = query;
     while (*p) {
         if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            *present = 1;
             p += klen + 1;
             size_t j = 0;
-            while (*p && *p != '&' && j + 1 < outsz) {
-                if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+            while (*p && *p != '&') {
+                char ch;
+                if (*p == '%') {
+                    if (!isxdigit((unsigned char)p[1]) || !isxdigit((unsigned char)p[2])) return -1;
                     char h[3] = { p[1], p[2], 0 };
-                    out[j++] = (char)strtol(h, NULL, 16);
+                    ch = (char)strtol(h, NULL, 16);
                     p += 3;
                 } else if (*p == '+') {
-                    out[j++] = ' ';
+                    ch = ' ';
                     p++;
                 } else {
-                    out[j++] = *p++;
+                    ch = *p++;
                 }
+                if (ch == '\0' || ch == '\r' || ch == '\n') return -1;
+                if (j + 1 >= outsz) return -1; /* reject truncation */
+                out[j++] = ch;
             }
             out[j] = '\0';
-            return;
+            return 0;
         }
         const char *amp = strchr(p, '&');
         if (!amp) break;
         p = amp + 1;
     }
+    return 0;
 }
 
 static void send_resp(int fd, const char *code, const char *body) {
     char hdr[512];
-    int blen = (int)strlen(body);
+    size_t blen = strlen(body);
     int hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 %s\r\nContent-Type: text/plain\r\n"
-                        "Content-Length: %d\r\nConnection: close\r\n\r\n",
+                        "Content-Length: %zu\r\nConnection: close\r\n\r\n",
                         code, blen);
-    (void)write(fd, hdr, (size_t)hlen);
-    (void)write(fd, body, (size_t)blen);
+    if (hlen > 0) (void)write_all(fd, hdr, (size_t)hlen);
+    (void)write_all(fd, body, blen);
 }
 
 static int read_exact(int fd, uint8_t *buf, size_t len) {
     size_t got = 0;
     while (got < len) {
         ssize_t n = read(fd, buf + got, len - got);
-        if (n <= 0) return -1;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
         got += (size_t)n;
     }
     return 0;
 }
 
+static int parse_headers(const char *hdr, const char *hend, size_t *out_clen,
+                         const char *expected_tok, int *tok_ok) {
+    *out_clen = 0;
+    *tok_ok = (expected_tok == NULL || expected_tok[0] == '\0');
+    int seen_clen = 0;
+
+    /* Skip request line */
+    const char *line = strstr(hdr, "\r\n");
+    if (!line) return -1;
+    line += 2;
+
+    while (line < hend) {
+        const char *eol = strstr(line, "\r\n");
+        if (!eol || eol > hend) break;
+        size_t llen = (size_t)(eol - line);
+        if (llen == 0) break;
+
+        if (llen >= 18 && strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
+            return -1; /* reject chunked / TE smuggling */
+        }
+        if (llen >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
+            if (seen_clen) return -1; /* reject duplicate Content-Length */
+            const char *v = line + 15;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            if (v == eol) return -1;
+            size_t val = 0;
+            while (v < eol && isdigit((unsigned char)*v)) {
+                size_t d = (size_t)(*v - '0');
+                if (val > (SIZE_MAX - d) / 10U) return -1;
+                val = val * 10U + d;
+                v++;
+            }
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            if (v != eol) return -1;
+            *out_clen = val;
+            seen_clen = 1;
+        }
+        if (expected_tok && expected_tok[0] && llen >= 13 &&
+            strncasecmp(line, "X-Vaio-Token:", 13) == 0) {
+            const char *v = line + 13;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            const char *ve = eol;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t tlen = strlen(expected_tok);
+            if ((size_t)(ve - v) == tlen && memcmp(v, expected_tok, tlen) == 0) {
+                *tok_ok = 1;
+            }
+        }
+        line = eol + 2;
+    }
+    return 0;
+}
+
 static void serve_http(int port) {
+    signal(SIGPIPE, SIG_IGN);
+
+    const char *bind_ip = getenv("VAIO_BIND_IP");
+    if (!bind_ip || !bind_ip[0]) bind_ip = "192.168.77.2";
+    const char *token = getenv("VAIO_AGENT_TOKEN");
+
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { perror("socket"); return; }
     int one = 1;
@@ -447,14 +641,28 @@ static void serve_http(int port) {
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
-    sa.sin_addr.s_addr = INADDR_ANY;
-    if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) < 0) { perror("bind"); return; }
-    if (listen(srv, 4) < 0) { perror("listen"); return; }
-    fprintf(stderr, "vaio-agent: listening on 0.0.0.0:%d\n", port);
+    if (inet_pton(AF_INET, bind_ip, &sa.sin_addr) != 1 ||
+        bind(srv, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        /* Fallback to loopback only (never 0.0.0.0) if cable IP isn't assigned yet */
+        fprintf(stderr, "vaio-agent: bind(%s:%d) failed (%s), falling back to 127.0.0.1\n",
+                bind_ip, port, strerror(errno));
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+            perror("bind fallback");
+            close(srv);
+            return;
+        }
+    }
+    if (listen(srv, 4) < 0) { perror("listen"); close(srv); return; }
+    fprintf(stderr, "vaio-agent: listening on %s:%d\n", bind_ip, port);
 
     for (;;) {
         int c = accept(srv, NULL, NULL);
         if (c < 0) continue;
+
+        struct timeval tv = { .tv_sec = 15, .tv_usec = 0 };
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
         char hdr[4096];
         size_t hgot = 0;
@@ -473,16 +681,20 @@ static void serve_http(int port) {
         size_t body_in_hdr = hgot - hdr_len;
 
         char method[16] = {0}, target[512] = {0};
-        sscanf(hdr, "%15s %511s", method, target);
+        if (sscanf(hdr, "%15s %511s", method, target) != 2) {
+            send_resp(c, "400 Bad Request", "bad request line\n");
+            close(c);
+            continue;
+        }
         char *q = strchr(target, '?');
         if (q) *q++ = '\0';
 
         size_t clen = 0;
-        for (char *p = hdr; p < hend; p++) {
-            if (strncasecmp(p, "Content-Length:", 15) == 0) {
-                clen = (size_t)strtoul(p + 15, NULL, 10);
-                break;
-            }
+        int tok_ok = 0;
+        if (parse_headers(hdr, hend, &clen, token, &tok_ok) != 0) {
+            send_resp(c, "400 Bad Request", "invalid headers\n");
+            close(c);
+            continue;
         }
 
         if (strcmp(method, "GET") == 0 && strcmp(target, "/status") == 0) {
@@ -491,12 +703,59 @@ static void serve_http(int port) {
             continue;
         }
 
+        if (!tok_ok) {
+            send_resp(c, "403 Forbidden", "missing or invalid X-Vaio-Token\n");
+            close(c);
+            continue;
+        }
+
         if (strcmp(method, "POST") == 0 && strcmp(target, "/stage-cycle") == 0) {
-            if (clen == 0 || clen > 32U * 1024U * 1024U) {
+            if (clen < 64 || clen > 24U * 1024U * 1024U) {
                 send_resp(c, "400 Bad Request", "invalid content-length\n");
                 close(c);
                 continue;
             }
+            if (iopl(3) != 0) {
+                send_resp(c, "500 Internal Server Error", "iopl(3) unavailable\n");
+                close(c);
+                continue;
+            }
+
+            char p_once[16], p_next[32], p_args[128], p_wdt[32], p_wake[16];
+            int h_once, h_next, h_args, h_wdt, h_wake;
+            if (url_param_strict(q, "once", p_once, sizeof(p_once), &h_once) != 0 ||
+                url_param_strict(q, "next", p_next, sizeof(p_next), &h_next) != 0 ||
+                url_param_strict(q, "args", p_args, sizeof(p_args), &h_args) != 0 ||
+                url_param_strict(q, "wdt",  p_wdt,  sizeof(p_wdt),  &h_wdt)  != 0 ||
+                url_param_strict(q, "wake", p_wake, sizeof(p_wake), &h_wake) != 0) {
+                send_resp(c, "400 Bad Request", "invalid query encoding\n");
+                close(c);
+                continue;
+            }
+            if (!h_once) strcpy(p_once, "2");
+            if (!h_next) strcpy(p_next, "netboot");
+            if (!h_args) strcpy(p_args, "mode=vliw-hello");
+            if (!h_wdt)  p_wdt[0] = '\0';
+
+            /* Strict allowlists for every GRUB parameter */
+            if (strcmp(p_once, "0") != 0 && strcmp(p_once, "1") != 0 && strcmp(p_once, "2") != 0) {
+                send_resp(c, "400 Bad Request", "once must be 0, 1, or 2\n");
+                close(c);
+                continue;
+            }
+            if (strcmp(p_next, "") != 0 && strcmp(p_next, "xp") != 0 && strcmp(p_next, "netboot") != 0) {
+                send_resp(c, "400 Bad Request", "next must be '', xp, or netboot\n");
+                close(c);
+                continue;
+            }
+            if (!valid_grub_val(p_args, 96, 1) || !valid_grub_val(p_wdt, 16, 0)) {
+                send_resp(c, "400 Bad Request", "args/wdt failed allowlist\n");
+                close(c);
+                continue;
+            }
+            uint32_t wake_s = h_wake ? (uint32_t)atoi(p_wake) : 8U;
+            if (wake_s < 4U || wake_s > 60U) wake_s = 8U;
+
             uint8_t *elf = malloc(clen);
             if (!elf) {
                 send_resp(c, "500 Internal Server Error", "oom\n");
@@ -511,41 +770,35 @@ static void serve_http(int port) {
                 close(c);
                 continue;
             }
+            if (!valid_multiboot_elf32(elf, clen)) {
+                free(elf);
+                send_resp(c, "400 Bad Request", "payload is not a valid Multiboot1 ELF32\n");
+                close(c);
+                continue;
+            }
 
-            char p_once[16], p_next[32], p_args[128], p_wdt[32], p_wake[16];
-            url_param(q, "once", p_once, sizeof(p_once));
-            url_param(q, "next", p_next, sizeof(p_next));
-            url_param(q, "args", p_args, sizeof(p_args));
-            url_param(q, "wdt",  p_wdt,  sizeof(p_wdt));
-            url_param(q, "wake", p_wake, sizeof(p_wake));
-            if (!p_once[0]) strcpy(p_once, "2");
-            if (!p_next[0]) strcpy(p_next, "netboot");
-            if (!p_args[0]) strcpy(p_args, "mode=vliw-hello");
-            uint32_t wake_s = p_wake[0] ? (uint32_t)atoi(p_wake) : 8U;
-            if (wake_s < 4U || wake_s > 60U) wake_s = 8U;
-
-            if (mount_c() != 0) {
-                char msg[128];
-                snprintf(msg, sizeof(msg), "mount /dev/sda1 failed: %s\n", strerror(errno));
+            if (mount_c_clean() != 0) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "clean ntfs3 mount /dev/sda1 failed: %s\n", strerror(errno));
                 free(elf);
                 send_resp(c, "500 Internal Server Error", msg);
                 close(c);
                 continue;
             }
 
-            int kfd = open("/mnt/c/dross/kit.kernel", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            /* Stage kernel atomically via kit.kernel.new -> fsync -> rename -> fsync dir */
             int werr = 0;
+            int kfd = open("/mnt/c/dross/kit.kernel.new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (kfd < 0) {
                 werr = errno;
             } else {
-                size_t off = 0;
-                while (off < clen) {
-                    ssize_t w = write(kfd, elf + off, clen - off);
-                    if (w <= 0) { werr = errno; break; }
-                    off += (size_t)w;
+                if (write_all(kfd, elf, clen) != 0 || fsync(kfd) != 0) werr = errno;
+                if (close(kfd) != 0 && werr == 0) werr = errno;
+                if (werr == 0 && rename("/mnt/c/dross/kit.kernel.new", "/mnt/c/dross/kit.kernel") != 0) {
+                    werr = errno;
                 }
-                fsync(kfd);
-                close(kfd);
+                if (werr == 0) (void)fsync_dir("/mnt/c/dross");
+                if (werr != 0) (void)unlink("/mnt/c/dross/kit.kernel.new");
             }
             free(elf);
 
@@ -556,17 +809,19 @@ static void serve_http(int port) {
                 { "dross_watchdog", "" },
                 { "dross_kernel", "kit.kernel" },
             };
-            snprintf(upd[0].v, sizeof(upd[0].v), "%s", p_once);
-            snprintf(upd[1].v, sizeof(upd[1].v), "%s", p_next);
-            snprintf(upd[2].v, sizeof(upd[2].v), "%s", p_args);
-            snprintf(upd[3].v, sizeof(upd[3].v), "%s", p_wdt);
+            strcpy(upd[0].v, p_once);
+            strcpy(upd[1].v, p_next);
+            strcpy(upd[2].v, p_args);
+            strcpy(upd[3].v, p_wdt);
 
-            int gerr = (werr == 0) ? update_grubenv_file("/mnt/c/dross/grubenv", upd, 5) : -1;
-            unmount_c();
+            int gerr = (werr == 0) ? update_grubenv_inplace("/mnt/c/dross/grubenv", upd, 5) : -1;
+            int uerr = unmount_c_verified();
 
-            if (werr != 0 || gerr != 0) {
-                char msg[128];
-                snprintf(msg, sizeof(msg), "write failed werr=%d gerr=%d\n", werr, gerr);
+            if (werr != 0 || gerr != 0 || uerr != 0) {
+                char msg[160];
+                snprintf(msg, sizeof(msg),
+                         "stage failed (werr=%d gerr=%d uerr=%d); NOT cycling\n",
+                         werr, gerr, uerr);
                 send_resp(c, "500 Internal Server Error", msg);
                 close(c);
                 continue;
@@ -574,17 +829,19 @@ static void serve_http(int port) {
 
             char ok[256];
             snprintf(ok, sizeof(ok),
-                     "staged %zu bytes (once=%s next=%s args=%s wdt=%s); cycling S4 wake=%us\n",
+                     "staged %zu bytes atomically (once=%s next=%s args=%s wdt=%s); cycling S4 wake=%us\n",
                      clen, p_once, p_next, p_args, p_wdt, wake_s);
             send_resp(c, "200 OK", ok);
             close(c);
-            do_s4_cycle(wake_s);
+            if (do_s4_cycle(wake_s) != 0) {
+                fprintf(stderr, "vaio-agent: S4 cycle aborted; remaining online for recovery\n");
+            }
             continue;
         }
 
         if (strcmp(method, "POST") == 0 && strcmp(target, "/boot-xp") == 0) {
-            if (mount_c() != 0) {
-                send_resp(c, "500 Internal Server Error", "mount /dev/sda1 failed\n");
+            if (iopl(3) != 0 || mount_c_clean() != 0) {
+                send_resp(c, "500 Internal Server Error", "iopl or clean mount /dev/sda1 failed\n");
                 close(c);
                 continue;
             }
@@ -592,46 +849,52 @@ static void serve_http(int port) {
                 { "dross_once", "0" },
                 { "dross_next", "xp" },
             };
-            int gerr = update_grubenv_file("/mnt/c/dross/grubenv", upd, 2);
-            unmount_c();
-            if (gerr != 0) {
-                send_resp(c, "500 Internal Server Error", "grubenv update failed\n");
+            int gerr = update_grubenv_inplace("/mnt/c/dross/grubenv", upd, 2);
+            int uerr = unmount_c_verified();
+            if (gerr != 0 || uerr != 0) {
+                send_resp(c, "500 Internal Server Error", "grubenv update or umount failed\n");
                 close(c);
                 continue;
             }
             send_resp(c, "200 OK", "dross_next=xp set; cycling S4 -> Windows XP\n");
             close(c);
-            do_s4_cycle(8U);
+            (void)do_s4_cycle(8U);
             continue;
         }
 
         if (strcmp(method, "POST") == 0 && strcmp(target, "/set-default") == 0) {
             char val[32];
-            url_param(q, "val", val, sizeof(val));
-            if (!val[0]) {
-                send_resp(c, "400 Bad Request", "missing val=\n");
+            int has_val = 0;
+            if (url_param_strict(q, "val", val, sizeof(val), &has_val) != 0 ||
+                !has_val || (strcmp(val, "xp") != 0 && strcmp(val, "netboot") != 0)) {
+                send_resp(c, "400 Bad Request", "val must be xp or netboot\n");
                 close(c);
                 continue;
             }
-            if (mount_c() != 0) {
-                send_resp(c, "500 Internal Server Error", "mount /dev/sda1 failed\n");
+            if (mount_c_clean() != 0) {
+                send_resp(c, "500 Internal Server Error", "clean mount /dev/sda1 failed\n");
                 close(c);
                 continue;
             }
             struct kv upd[1] = { { "dross_default", "" } };
-            snprintf(upd[0].v, sizeof(upd[0].v), "%s", val);
-            int gerr = update_grubenv_file("/mnt/c/dross/grubenv", upd, 1);
-            unmount_c();
-            send_resp(c, gerr == 0 ? "200 OK" : "500 Internal Server Error",
-                      gerr == 0 ? "updated dross_default\n" : "grubenv update failed\n");
+            strcpy(upd[0].v, val);
+            int gerr = update_grubenv_inplace("/mnt/c/dross/grubenv", upd, 1);
+            int uerr = unmount_c_verified();
+            send_resp(c, (gerr == 0 && uerr == 0) ? "200 OK" : "500 Internal Server Error",
+                      (gerr == 0 && uerr == 0) ? "updated dross_default\n" : "update or umount failed\n");
             close(c);
             continue;
         }
 
         if (strcmp(method, "POST") == 0 && strcmp(target, "/s4-cycle") == 0) {
+            if (iopl(3) != 0) {
+                send_resp(c, "500 Internal Server Error", "iopl(3) unavailable\n");
+                close(c);
+                continue;
+            }
             send_resp(c, "200 OK", "cycling S4 wake=8s\n");
             close(c);
-            do_s4_cycle(8U);
+            (void)do_s4_cycle(8U);
             continue;
         }
 
@@ -643,8 +906,7 @@ static void serve_http(int port) {
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "s4-cycle") == 0) {
         uint32_t s = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 8U;
-        do_s4_cycle(s);
-        return 0;
+        return (do_s4_cycle(s) == 0) ? 0 : 1;
     }
     if (argc >= 2 && strcmp(argv[1], "serve") == 0) {
         FILE *fp = fopen("/tmp/boot_status.txt", "r");

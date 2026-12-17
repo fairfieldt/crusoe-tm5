@@ -88,23 +88,22 @@ def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (
 
 
 class VaioRealSiliconAuditTests(unittest.TestCase):
-    def test_v15_ladder_and_rv32_shim_atom_audit(self) -> None:
+    def test_v20_stage1_bypass_and_rv32_shim_atom_audit(self) -> None:
         p1, hi = vaio_warm_boot.build_vliw_hello_payload()
         self.assertLessEqual(len(p1), 0x0570C0 - 0x057070)
         self.assertLessEqual(len(hi), 0x1000)
 
         for name, blob in (
-            ("P1_stub", p1),
-            ("P1_body", hi[0x000:0x200]),
-            ("P2", hi[0x200:0x400]),
-            ("P3", hi[0x400:0x420]),
-            ("P4", hi[0x600:0x800]),
+            ("P1", p1),
+            ("P2", hi[0x200:0x380]),
+            ("S1_HOOK", hi[0x380:0x3C0]),
             ("P5", hi[0x800:]),
         ):
             st = audit_tm5_blob(name, blob)
-            if name in ("P1_body", "P2", "P4"):
-                self.assertEqual(st["flushc"], 2, f"{name} must flush both 32B halves of 64B line")
-                self.assertGreaterEqual(st["fence"], 1, f"{name} must fence after FLUSHC")
+            self.assertEqual(st["out8"], 0, f"{name} must not emit speculative Bank-0 I/O")
+            self.assertGreaterEqual(st["fence"], 1, f"{name} must fence")
+            if name == "P2":
+                self.assertEqual(st["flushc"], 6, "P2 must flush all 3 64B lines (0x50080/0x500c0/0x506c0)")
 
         shim = vaio_warm_boot.build_rv32_entry_shim(entry_pc=0x80200000, fdt_pa=0x80300000)
         st_shim = audit_tm5_blob("RV32_SHIM", shim)
@@ -152,9 +151,50 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
 
         flash = b"".join((EVIDENCE_DIR / f"transmeta-flash-bank{i}-run1-20261213.bin").read_bytes() for i in range(3))
         p1, hi = vaio_warm_boot.build_vliw_hello_payload()
+        p2_va = vaio_warm_boot.WARM_HI_LADDER_VA + 0x200
+        p5_va = vaio_warm_boot.WARM_HI_LADDER_VA + 0x800
+        exp_br_p5 = 0x80000000 | ((p5_va >> 3) & 0x7FFFFF)
 
-        # Run Bank-0 -> P1 -> Stage 2 -> P2 -> Stage 3 -> P3 -> Stage 4 -> P4 with high-RAM write watch
-        # (omit FLUSHC in tm5.py's strict pool-only handler check? Wait: verify P5 directly & trace P1..P4!)
+        # TRUE end-to-end Bank-0 reset -> P1 (0x057070) -> P2 (0x030400) -> 0x0506E0/0x0500B0 -> Stage 4 (0x052240)
+        # for BOTH selector=0 and selector=1! Verifies ZERO stores under 0xCC and exact [0x052730] patch under 0xEC!
+        for sel in (0, 1):
+            ram = bytearray(0xF00000)
+            struct.pack_into("<6I", ram, 0x400, 0xCE4907ED, 0x4F3ECA44, 0x6D446F31, 0x12EB5B6D, 1, 0x057070)
+            ram[0x057070 : 0x057070 + len(p1)] = p1
+            ram[vaio_warm_boot.WARM_HI_LADDER_VA : vaio_warm_boot.WARM_HI_LADDER_VA + len(hi)] = hi
+
+            c = tm5_boot.loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=sel)
+            c.mem.banks[tm5.RAM] = []
+            c.mem.map(tm5.RAM, 0, bytes(ram))
+            c.mem.map(tm5.CODE, 0x057070, p1)
+            c.mem.map(tm5.CODE, p2_va, hi[0x200:0x380])
+            orig_pool = c.pool_base
+
+            p1_seen = p2_seen = False
+            store_052730: list[tuple[int, int]] = []
+            for _ in range(700000):
+                pc = c.pc
+                if pc == 0x057070:
+                    p1_seen = True
+                if pc == p2_va:
+                    p2_seen = True
+                    c.pool_base = 0x050000
+                if pc == 0x0506F0:
+                    c.pool_base = orig_pool
+                if pc == 0x0500D8:
+                    c59 = next((v for k, v in c.csrs.items() if isinstance(k, tuple) and 0x59 in k), -1)
+                    store_052730.append((c.csrs.get(tm5.LINK, 0), c59))
+                if pc == 0x052240:
+                    break
+                c.step()
+
+            self.assertEqual(c.pc, 0x052240, f"sel={sel} failed to reach Stage 4")
+            self.assertTrue(p1_seen and p2_seen, f"sel={sel} missed P1/P2")
+            self.assertEqual(store_052730, [(0x051FF8, 0xEC)], f"sel={sel} store must fire once on 0x51ff8 under 0xEC")
+            ram_w0 = struct.unpack("<I", c.mem.read(tm5.RAM, 0x052730, 4))[0]
+            self.assertEqual(ram_w0, exp_br_p5, f"sel={sel} [0x052730] mismatch")
+
+        # Execute P5 directly and verify live fib(20)=6765 + 64B CMS version string + sr58/r40..42 preservation
         ram = bytearray(0xF00000)
         ram[0x001A8674 : 0x001A8674 + 64] = b"\xAA" * 64
         ram[0x0008E030 : 0x0008E050] = b"\x55" * 32
@@ -164,7 +204,7 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         c.mem.banks[tm5.RAM] = []
         c.mem.map(tm5.RAM, 0, bytes(ram))
         c.mem.map(tm5.CODE, 0x30000, bytes(ram[0x30000:0x32000]))
-        c.pc = vaio_warm_boot.WARM_HI_LADDER_VA + 0x800
+        c.pc = p5_va
         c.regs[40], c.regs[41], c.regs[42] = 1, 0x07100000, 0x00EFF000
         c.csrs[tm5.LINK] = 0x11ADD0
         c.run((0x11ADD0,), budget=5000)
@@ -181,19 +221,15 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         self.assertLessEqual(len(p1), 0x0570C0 - 0x057070)
         for name, blob in (
             ("S1_P1", p1),
-            ("S1_P2", hi[0x000:0x060]),
-            ("S1_P3", hi[0x200:0x260]),
-            ("S1_P4", hi[0x400:0x460]),
-            ("S1_P5", hi[0x600:0xC00]),
-            ("S1_BLOB", hi[0xC00:]),
+            ("S1_P2", hi[0x200:0x380]),
+            ("S1_HOOK", hi[0x380:0x3C0]),
+            ("S1_P5", hi[0x800:0xE00]),
+            ("S1_BLOB", hi[0xE00:]),
         ):
             st = audit_tm5_blob(name, blob)
-            if name in ("S1_P1", "S1_P2"):
-                self.assertEqual(st["flushc"], 0)
-                self.assertGreaterEqual(st["fence"], 1)
-            elif name in ("S1_P3", "S1_P4", "S1_P5", "S1_BLOB"):
+            self.assertGreaterEqual(st["fence"], 1)
+            if name in ("S1_P2", "S1_P5", "S1_BLOB"):
                 self.assertGreaterEqual(st["flushc"], 1)
-                self.assertGreaterEqual(st["fence"], 1)
 
         bank0_path = EVIDENCE_DIR / "transmeta-flash-bank0-run1-20261213.bin"
         if not bank0_path.exists():
@@ -206,8 +242,7 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         )
         ref_patched, _ = cms_mod_loader.patch_cms_payload(stock_payload)
 
-        # Run Stage-1 installer Payload 5 in tm5.py (with non-strict FLUSHC pool bounds so P5's
-        # FLUSHC over 0x17AF00, 0xA7500, 0xA6C48 runs cleanly) and diff the entire 1.16 MiB CMS!
+        # Run Stage-1 installer Payload 5 in tm5.py and diff the entire 1.16 MiB CMS!
         ram = bytearray(0xF00000)
         ram[0x08E000 : 0x08E000 + len(stock_payload)] = stock_payload
         ram[vaio_warm_boot.WARM_HI_LADDER_VA : vaio_warm_boot.WARM_HI_LADDER_VA + len(hi)] = hi
@@ -218,7 +253,7 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         c.mem.map(tm5.CODE, 0x30000, bytes(ram[0x30000:0x33000]))
         c.pool_base = 0x080000
         c.pool_end = 0x200000
-        c.pc = vaio_warm_boot.WARM_HI_LADDER_VA + 0x600
+        c.pc = vaio_warm_boot.WARM_HI_LADDER_VA + 0x800
         c.regs[40], c.regs[41], c.regs[42] = 1, 0x07100000, 0x00EFF000
         c.csrs[tm5.LINK] = 0x11ADD0
         c.run((0x11ADD0,), budget=50000)
