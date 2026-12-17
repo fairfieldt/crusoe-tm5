@@ -82,7 +82,7 @@ def audit_tm5_blob(
                 stats["fence"] += 1
                 flush_pending = False
                 st_cms_dist = 999
-            elif op in (0x040, 0x050):
+            elif op in (0x040, 0x050, 0x058):
                 if op == 0x050 and x == 20:
                     if base is not None and name.startswith("STAGE2"):
                         assert st_cms_dist >= 3, (
@@ -96,6 +96,8 @@ def audit_tm5_blob(
                     stats["ld_mmio"] += 1
                 elif op == 0x040 and x == 18 and k == 1:
                     stats["in8"] += 1
+                elif op in (0x050, 0x058) and x == 18 and k in (2, 3):
+                    stats["in8"] += 1  # stock CMS 4.3.0#7 paired 16/32-bit #io IN (0x097960/68, 0x15db08/10)
                 else:
                     raise AssertionError(
                         f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (w1=0x{w1:08x}); "
@@ -109,7 +111,7 @@ def audit_tm5_blob(
                     stats["st_phys"] += 1
                 elif d in allow_vga_sel:
                     stats["st_vga"] += 1
-                elif d == 10 and k in (1, 3):
+                elif d == 10 and k in (1, 2, 3):
                     stats["out8"] += 1
                 elif d == 40:
                     pass  # guest linear store (Stage-1 mailbox)

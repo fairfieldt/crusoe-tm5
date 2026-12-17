@@ -156,11 +156,15 @@ static void pci_snapshot_bus0(void) {
         }
     }
     /* Take ACPI ownership cleanly in x86 ring-0 BEFORE Stage-2 (FADT: SMI_CMD=0xB1, ACPI_ENABLE=0xF0,
-     * PM1a_CNT=0x8086), then mask all ACPI PM1/GPE0 enables so ACPI SCI never asserts IRQ 9. This
-     * allows RV32 Linux to execute clean zero-0211 ACPI S4 + RTC-alarm cold cycles! */
-    if ((inw(0x8086) & 1U) == 0U) {
+     * PM1a_CNT=0x8086), then mask all ACPI PM1/GPE0 enables so ACPI SCI never asserts IRQ 9.
+     * Note: before ACPI_ENABLE, inw(0x8086) can return 0xFFFF (whose bit 0 is 1!), so explicitly
+     * check pm1_pre == 0xFFFFU || (pm1_pre & 1U) == 0U! */
+    uint16_t pm1_pre = inw(0x8086);
+    if (pm1_pre == 0xFFFFU || (pm1_pre & 1U) == 0U) {
         outb(0xB1, 0xF0);
-        for (int i = 0; i < 100 && (inw(0x8086) & 1U) == 0U; i++) {
+        for (int i = 0; i < 100; i++) {
+            uint16_t v = inw(0x8086);
+            if (v != 0xFFFFU && (v & 1U) != 0U) break;
             io_delay_ms(5);
         }
     }

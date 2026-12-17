@@ -411,6 +411,19 @@ class RV32Asm(TM5Asm):
         self.fence(commit=commit)
         self.lsu(0x040012A1, commit=commit)
 
+    def in16_r0(self, port_reg: int, port4_reg: int, *, commit: bool | None = None) -> None:
+        # Exact Sony CMS 4.3.0#7 IN AX, DX pair (0x097958..0x097968 & 0x15db08..0x15db10):
+        # FENCE; op=0x50 d=r0 x=18 y=port k=2; op=0x58 d=r0 x=18 y=port+4 k=2
+        self.fence(commit=commit)
+        self.lsu((0x50 << 20) | (0 << 14) | (18 << 8) | ((port_reg & 63) << 2) | 2, commit=commit)
+        self.lsu((0x58 << 20) | (0 << 14) | (18 << 8) | ((port4_reg & 63) << 2) | 2, commit=commit)
+
+    def out16(self, port_reg: int, port4_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # Exact Sony CMS 4.3.0#7 OUT DX, AX pair (0x097ef0..0x097ef8 & 0x08fcd0..0x08fcd8):
+        # op=0x54 d=10 x=val y=port k=2; op=0x5c d=10 x=val y=port+4 k=2
+        self.lsu((0x54 << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port_reg & 63) << 2) | 2, commit=commit)
+        self.lsu((0x5C << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port4_reg & 63) << 2) | 2, commit=commit)
+
     # --- Call direct label (writes return PC to link) ---
 
     def call(self, label: str, *, commit: bool | None = None) -> None:
@@ -1097,9 +1110,9 @@ def _emit_mmio(
         a.ret()
 
         # Direct uncached PCI MMIO (#86a, op=0x40 x=17):
-        # First check ACPI/CMOS 8-bit I/O port bridge [0x10002000, 0x10002020) for zero-0211 S4 reboot:
-        #   +0x00=0x70, +0x04=0x71, +0x08=0x8000, +0x0C=0x8001,
-        #   +0x10=0x8002, +0x14=0x8003, +0x18=0x8086, +0x1C=0x8087
+        # First check ACPI/CMOS I/O port bridge [0x10002000, 0x10002020) for zero-0211 S4 reboot:
+        #   8-bit ISA CMOS:  +0x00=0x70, +0x04=0x71
+        #   16-bit ALi ACPI: +0x08=0x8000 (PM1_STS), +0x10=0x8002 (PM1_EN), +0x18=0x8086 (PM1_CNT)
         a.label("mmio_r_pci_mmio")
         a.addl(R_M2, R_A0, (-ACPI_IO_BASE) & MASK32)
         a.cmpl(R_M2, 0x20)
@@ -1107,24 +1120,28 @@ def _emit_mmio(
         a.mov(R_M0, 63)
         a.mov(R_M1, 63)
         a.mov(R_M4, R_T2)
-        for off_b, port_num in (
-            (0x00, 0x0070), (0x04, 0x0071),
-            (0x08, 0x8000), (0x0C, 0x8001),
-            (0x10, 0x8002), (0x14, 0x8003),
-            (0x18, 0x8086), (0x1C, 0x8087),
-        ):
-            nxt = a.uid("acpir")
+        for off_b, port_num in ((0x00, 0x0070), (0x04, 0x0071)):
+            nxt = a.uid("acpir8")
             a.cmpi(R_M2, off_b)
             a.br_cc(CC_NE, nxt)
             a.movl(R_T2, port_num)
-            a.br("acpi_r_do")
+            a.in8_r0_r40(commit=True)
+            a.mov(R_T2, R_M4)
+            a.andl(R_M1, 0, 0xFF)
+            a.ret()
+            a.label(nxt)
+        for off_b, port_num in ((0x08, 0x8000), (0x10, 0x8002), (0x18, 0x8086)):
+            nxt = a.uid("acpir16")
+            a.cmpi(R_M2, off_b)
+            a.br_cc(CC_NE, nxt)
+            a.movl(R_M3, port_num)
+            a.movl(R_M5, port_num + 4)
+            a.in16_r0(R_M3, R_M5, commit=True)
+            a.mov(R_T2, R_M4)
+            a.andl(R_M1, 0, 0xFFFF)
+            a.ret()
             a.label(nxt)
         a.mov(R_T2, R_M4)
-        a.ret()
-        a.label("acpi_r_do")
-        a.in8_r0_r40(commit=True)
-        a.mov(R_T2, R_M4)
-        a.andl(R_M1, 0, 0xFF)
         a.ret()
 
         a.label("mmio_r_pci_mmio_real")
@@ -1472,33 +1489,49 @@ def _emit_mmio(
         a.ret()
 
         # Direct uncached PCI MMIO write (#86a, op=0x44 d=25 + FENCE)
-        # First check ACPI/CMOS 8-bit I/O port bridge [0x10002000, 0x10002020)
+        # First check ACPI/CMOS I/O port bridge [0x10002000, 0x10002020)
         a.label("mmio_w_pci_mmio")
         a.addl(R_M2, R_A0, (-ACPI_IO_BASE) & MASK32)
         a.cmpl(R_M2, 0x20)
         a.br_cc(CC_AE, "mmio_w_pci_mmio_real")
         a.mov(R_M0, 63)
-        a.andl(R_M4, R_A2, 0xFF)
-        for off_b, port_num in (
-            (0x00, 0x0070), (0x04, 0x0071),
-            (0x08, 0x8000), (0x0C, 0x8001),
-            (0x10, 0x8002), (0x14, 0x8003),
-            (0x18, 0x8086), (0x1C, 0x8087),
-        ):
-            nxt = a.uid("acpiw")
+        for off_b, port_num in ((0x00, 0x0070), (0x04, 0x0071)):
+            nxt = a.uid("acpiw8")
             a.cmpi(R_M2, off_b)
             a.br_cc(CC_NE, nxt)
+            a.andl(R_M4, R_A2, 0xFF)
             a.movl(R_M3, port_num)
-            a.br("acpi_w_do")
+            a.br("acpi_w8_do")
+            a.label(nxt)
+        for off_b, port_num in ((0x08, 0x8000), (0x10, 0x8002), (0x18, 0x8086)):
+            nxt = a.uid("acpiw16")
+            a.cmpi(R_M2, off_b)
+            a.br_cc(CC_NE, nxt)
+            a.andl(R_M4, R_A2, 0xFFFF)
+            a.movl(R_M3, port_num)
+            a.movl(R_M5, port_num + 4)
+            a.br("acpi_w16_do")
             a.label(nxt)
         a.ret()
-        a.label("acpi_w_do")
+        a.label("acpi_w8_do")
         if vga_wait_sr8:
-            a.label("acpi_w_sr8")
+            a.label("acpi_w8_sr8")
             a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
             a.testi(R_TMP2, 8, commit=True)
-            a.br_cc(CC_E, "acpi_w_sr8", commit=True)
+            a.br_cc(CC_E, "acpi_w8_sr8", commit=True)
         a.out8(R_M3, R_M4, commit=True)
+        a.nop(commit=True)
+        a.nop(commit=True)
+        a.alu1(0x72800003, commit=True)    # FLUSHB
+        a.fence(commit=True)
+        a.ret()
+        a.label("acpi_w16_do")
+        if vga_wait_sr8:
+            a.label("acpi_w16_sr8")
+            a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+            a.testi(R_TMP2, 8, commit=True)
+            a.br_cc(CC_E, "acpi_w16_sr8", commit=True)
+        a.out16(R_M3, R_M5, R_M4, commit=True)
         a.nop(commit=True)
         a.nop(commit=True)
         a.alu1(0x72800003, commit=True)    # FLUSHB
