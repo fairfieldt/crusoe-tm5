@@ -610,7 +610,7 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
         if (str_contains(cmd, "mode=probe")) mode = 0;
         else if (str_contains(cmd, "mode=vliw-hello")) mode = 1;
         else if (str_contains(cmd, "mode=rv32-wrmsr")) mode = 6;
-        else if (str_contains(cmd, "mode=rv32")) mode = 2;
+        else if (str_contains(cmd, "mode=rv32")) mode = 5; /* ALWAYS use proven Stage-1 + WRMSR path (never obsolete direct reset!) */
         else if (str_contains(cmd, "mode=diag")) mode = 3;
         else if (str_contains(cmd, "mode=readback")) mode = 4;
         else if (str_contains(cmd, "mode=stage1-install")) mode = 5;
@@ -993,63 +993,11 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
         trigger_warm_reset();
     }
 
-    /* Mode 2: Full RV32 boot (Stage-2 Native TM5800 VLIW RV32GC+Sv32 CMS) */
-    if (RV32_KERNEL_LEN == 0 || STAGE2_CMS_LEN == 0) {
-        puts_both("ABORT: rv32 mode requested but no RV32 payload embedded!\n");
-        pci_write16(0, 0, 0, 0x4C, orig_4c);
-        halt_spin();
-    }
-
-    /* Copy RV32 kernel + BSS + initrd/bundle + FDT into low DRAM (survives warm reset) */
-    puts_both("Loading RV32 kernel -> "); put_hex32(RV32_KERNEL_GUEST_PA);
-    puts_both(" ("); put_hex32(RV32_KERNEL_LEN); puts_both(" B)\n");
-    memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_KERNEL_GUEST_PA,
-                 rv32_kernel_bin, RV32_KERNEL_LEN);
-    if (RV32_KERNEL_BSS_LEN) {
-        memset_zero((volatile uint8_t *)(uintptr_t)(RV32_KERNEL_GUEST_PA + RV32_KERNEL_LEN),
-                    RV32_KERNEL_BSS_LEN);
-    }
-    if (RV32_INITRD_LEN) {
-        puts_both("Loading RV32 initrd -> "); put_hex32(RV32_INITRD_GUEST_PA);
-        puts_both(" ("); put_hex32(RV32_INITRD_LEN); puts_both(" B)\n");
-        memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_INITRD_GUEST_PA,
-                     rv32_initrd_bin, RV32_INITRD_LEN);
-    }
-    puts_both("Loading RV32 FDT    -> "); put_hex32(RV32_FDT_GUEST_PA);
-    puts_both(" ("); put_hex32(RV32_FDT_LEN); puts_both(" B)\n");
-    memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_FDT_GUEST_PA,
-                 rv32_fdt_bin, RV32_FDT_LEN);
-
-    /* Ensure CMS_BASE + 0x00400000 + STAGE2_CMS_LEN fits inside exposed band */
-    if (cms_base + 0x00400000U + STAGE2_CMS_LEN > new_tom) {
-        puts_both("ABORT: Stage-2 CMS exceeds exposed band!\n");
-        pci_write16(0, 0, 0, 0x4C, orig_4c);
-        halt_spin();
-    }
-
-    /* Plant Stage-2 RV32 CMS at CMS 0x00400000 and entry shim at CMS 0x057070 */
-    puts_both("Planting Stage-2 RV32 CMS ("); put_hex32(STAGE2_CMS_LEN);
-    puts_both(" B) at CMS 0x00400000...\n");
-    memcpy_bytes((volatile uint8_t *)(uintptr_t)(cms_base + 0x00400000U),
-                 stage2_cms_bin, STAGE2_CMS_LEN);
-    memcpy_bytes((volatile uint8_t *)(uintptr_t)(cms_base + 0x00057070U),
-                 rv32_entry_shim_bin, RV32_ENTRY_SHIM_LEN);
-
-    /* One-shot resume descriptor at CMS 0x000400 -> trampoline jumps to 0x057070 -> 0x00400000 */
-    desc[0] = 0xCE4907EDU;
-    desc[1] = 0x4F3ECA44U;
-    desc[2] = 0x6D446F31U;
-    desc[3] = 0x12EB5B6DU;
-    desc[4] = 0x00000001U; /* bit 0 ONLY = one-shot erase magic; bits 1,2=0 to skip #psr reloads! */
-    desc[5] = 0x00400000U;
-    wbinvd();
-    /* DO NOT restore 0x4C! Restoring 0x4C scrubs [0x07100400] back to 0! */
-
-    puts_both("Ready! Clearing screen and warm-resetting into native TM5800 RV32 CMS...\n");
-    for (uint32_t i = 0; i < 80 * 25; i++) {
-        VGA[i] = 0x1720;
-    }
-    trigger_warm_reset();
+    /* Mode 2 (obsolete direct warm-reset) retired: always arm watchdog and abort safely! */
+    puts_both("ABORT: obsolete mode=2 disabled; use mode=stage1-install + once=2!\n");
+    pci_write16(0, 0, 0, 0x4C, orig_4c);
+    arm_ali_m7101_watchdog(0x4FU);
+    halt_spin();
 }
 
 /* Minimal 32-bit Multiboot1 entry stub (_start) with 16 KiB stack */
