@@ -414,9 +414,13 @@ class RV32Asm(TM5Asm):
     def in16_r0(self, port_reg: int, port4_reg: int, *, commit: bool | None = None) -> None:
         # Exact Sony CMS 4.3.0#7 IN AX, DX pair (0x097958..0x097968 & 0x15db08..0x15db10):
         # FENCE; op=0x50 d=r0 x=18 y=port k=2; op=0x58 d=r0 x=18 y=port+4 k=2
+        # Clear r0 first and add 2 committed NOPs after LDL so r0 is guaranteed settled on silicon.
+        self.mov(0, 63, commit=commit)
         self.fence(commit=commit)
         self.lsu((0x50 << 20) | (0 << 14) | (18 << 8) | ((port_reg & 63) << 2) | 2, commit=commit)
         self.lsu((0x58 << 20) | (0 << 14) | (18 << 8) | ((port4_reg & 63) << 2) | 2, commit=commit)
+        self.nop(commit=commit)
+        self.nop(commit=commit)
 
     def out16(self, port_reg: int, port4_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
         # Exact Sony CMS 4.3.0#7 OUT DX, AX pair (0x097ef0..0x097ef8 & 0x08fcd0..0x08fcd8):
@@ -1141,6 +1145,14 @@ def _emit_mmio(
             a.andl(R_M1, 0, 0xFFFF)
             a.ret()
             a.label(nxt)
+        nxt_diag = a.uid("acpidiag")
+        a.cmpi(R_M2, 0x1C)
+        a.br_cc(CC_NE, nxt_diag)
+        a.movl(R_M3, 0x0001FF0C)
+        a.ld32_phys(R_M1, R_M3)
+        a.mov(R_T2, R_M4)
+        a.ret()
+        a.label(nxt_diag)
         a.mov(R_T2, R_M4)
         a.ret()
 

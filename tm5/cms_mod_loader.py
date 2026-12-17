@@ -310,7 +310,7 @@ class TM5Asm:
             used: list[int] = []
             if op == 0x024:
                 used = [y]
-            elif op in (0x040, 0x050):
+            elif op in (0x040, 0x050, 0x058):
                 used = [y]
             elif op in (0x044, 0x054, 0x05C):
                 used = [x, y]
@@ -325,8 +325,8 @@ class TM5Asm:
         if atom == 0x02C00003:  # FENCE drains store buffer
             self._recent_cms_stores.clear()
         self._record_write(
-            d if op in (0x040, 0x050) else None,
-            is_load=(op in (0x040, 0x050)),
+            d if op in (0x040, 0x050, 0x058) else None,
+            is_load=(op in (0x040, 0x050, 0x058)),
             is_cms_store=(op == 0x044 and d in (12, 28)),
         )
 
