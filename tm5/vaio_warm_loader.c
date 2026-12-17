@@ -153,6 +153,20 @@ static void pci_snapshot_bus0(void) {
             if (fn == 0 && !(hdr & 0x80U)) break;
         }
     }
+    /* Take ACPI ownership cleanly in x86 ring-0 BEFORE Stage-2 (FADT: SMI_CMD=0xB1, ACPI_ENABLE=0xF0,
+     * PM1a_CNT=0x8086), then mask all ACPI PM1/GPE0 enables so ACPI SCI never asserts IRQ 9. This
+     * allows RV32 Linux to execute clean zero-0211 ACPI S4 + RTC-alarm cold cycles! */
+    if ((inw(0x8086) & 1U) == 0U) {
+        outb(0xB1, 0xF0);
+        for (int i = 0; i < 100 && (inw(0x8086) & 1U) == 0U; i++) {
+            io_delay_ms(5);
+        }
+    }
+    outw(0x8002, 0x0000);
+    outw(0x8000, 0xFFFF);
+    for (uint16_t p = 0x8020; p < 0x8028; p++) outb(p, 0x00);
+    for (uint16_t p = 0x8018; p < 0x8020; p++) outb(p, 0xFF);
+
     /* Mask all 8259A IRQs, ensure IRQ 9 is level-triggered in ELCR2 (0x4D1 bit 1),
      * clear any lingering BIOS/GRUB ISR, and leave Slave 8259A in OCW3 IRR-read mode! */
     outb(0x21, 0xFF);

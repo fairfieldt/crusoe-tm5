@@ -73,6 +73,7 @@ RV_GUEST_BASE = 0x01000000    # x86 guest physical base for RV32 RAM
 RV_RAM_OFF = (RV_RAM_BASE - RV_GUEST_BASE) & MASK32  # 0x7F000000
 UART_BASE = 0x10000000
 I8042_BASE = 0x10001000
+ACPI_IO_BASE = 0x10002000
 PLIC_BASE = 0x0C000000
 PLIC_SIZE = 0x00600000
 UART_IRQ = 10
@@ -1096,11 +1097,41 @@ def _emit_mmio(
         a.ret()
 
         # Direct uncached PCI MMIO (#86a, op=0x40 x=17):
+        # First check ACPI/CMOS 8-bit I/O port bridge [0x10002000, 0x10002020) for zero-0211 S4 reboot:
+        #   +0x00=0x70, +0x04=0x71, +0x08=0x8000, +0x0C=0x8001,
+        #   +0x10=0x8002, +0x14=0x8003, +0x18=0x8086, +0x1C=0x8087
+        a.label("mmio_r_pci_mmio")
+        a.addl(R_M2, R_A0, (-ACPI_IO_BASE) & MASK32)
+        a.cmpl(R_M2, 0x20)
+        a.br_cc(CC_AE, "mmio_r_pci_mmio_real")
+        a.mov(R_M0, 63)
+        a.mov(R_M1, 63)
+        a.mov(R_M4, R_T2)
+        for off_b, port_num in (
+            (0x00, 0x0070), (0x04, 0x0071),
+            (0x08, 0x8000), (0x0C, 0x8001),
+            (0x10, 0x8002), (0x14, 0x8003),
+            (0x18, 0x8086), (0x1C, 0x8087),
+        ):
+            nxt = a.uid("acpir")
+            a.cmpi(R_M2, off_b)
+            a.br_cc(CC_NE, nxt)
+            a.movl(R_T2, port_num)
+            a.br("acpi_r_do")
+            a.label(nxt)
+        a.mov(R_T2, R_M4)
+        a.ret()
+        a.label("acpi_r_do")
+        a.in8_r0_r40(commit=True)
+        a.mov(R_T2, R_M4)
+        a.andl(R_M1, 0, 0xFF)
+        a.ret()
+
+        a.label("mmio_r_pci_mmio_real")
         #   CPU [0x40000000, 0x40300000) -> PCI [0xE8000000, 0xE8300000) (+0xA8000000)
         #   CPU [0x48000000, 0x50000000) -> PCI [0xF0000000, 0xF8000000) (+0xA8000000)
         #   CPU [0x000C0000, 0x000E1000) -> PCI [0x000C0000, 0x000E1000) (VBIOS + OHCI #2 00:14.0)
         #   CPU [0xE8000000, 0xE8300000) / [0xF0000000, 0xF8000000) -> identity
-        a.label("mmio_r_pci_mmio")
         a.addl(R_M2, R_A0, (-PCI_MMIO_CPU_BASE) & MASK32)
         a.cmpl(R_M2, 0x00300000)
         a.br_cc(CC_B, "mmio_r_pci_xlate")
@@ -1441,7 +1472,40 @@ def _emit_mmio(
         a.ret()
 
         # Direct uncached PCI MMIO write (#86a, op=0x44 d=25 + FENCE)
+        # First check ACPI/CMOS 8-bit I/O port bridge [0x10002000, 0x10002020)
         a.label("mmio_w_pci_mmio")
+        a.addl(R_M2, R_A0, (-ACPI_IO_BASE) & MASK32)
+        a.cmpl(R_M2, 0x20)
+        a.br_cc(CC_AE, "mmio_w_pci_mmio_real")
+        a.mov(R_M0, 63)
+        a.andl(R_M4, R_A2, 0xFF)
+        for off_b, port_num in (
+            (0x00, 0x0070), (0x04, 0x0071),
+            (0x08, 0x8000), (0x0C, 0x8001),
+            (0x10, 0x8002), (0x14, 0x8003),
+            (0x18, 0x8086), (0x1C, 0x8087),
+        ):
+            nxt = a.uid("acpiw")
+            a.cmpi(R_M2, off_b)
+            a.br_cc(CC_NE, nxt)
+            a.movl(R_M3, port_num)
+            a.br("acpi_w_do")
+            a.label(nxt)
+        a.ret()
+        a.label("acpi_w_do")
+        if vga_wait_sr8:
+            a.label("acpi_w_sr8")
+            a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+            a.testi(R_TMP2, 8, commit=True)
+            a.br_cc(CC_E, "acpi_w_sr8", commit=True)
+        a.out8(R_M3, R_M4, commit=True)
+        a.nop(commit=True)
+        a.nop(commit=True)
+        a.alu1(0x72800003, commit=True)    # FLUSHB
+        a.fence(commit=True)
+        a.ret()
+
+        a.label("mmio_w_pci_mmio_real")
         a.addl(R_M2, R_A0, (-PCI_MMIO_CPU_BASE) & MASK32)
         a.cmpl(R_M2, 0x00300000)
         a.br_cc(CC_B, "mmio_w_pci_xlate")
