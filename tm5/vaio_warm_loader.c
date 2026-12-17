@@ -72,8 +72,8 @@ static inline void cpuid(uint32_t leaf, uint32_t *a, uint32_t *b, uint32_t *c, u
 static inline void rdmsr(uint32_t msr, uint32_t *lo, uint32_t *hi) {
     __asm__ volatile("rdmsr" : "=a"(*lo), "=d"(*hi) : "c"(msr));
 }
-static inline void wrmsr(uint32_t msr, uint32_t lo, uint32_t hi) {
-    __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
+static inline void wrmsr_ret(uint32_t msr, uint32_t *lo, uint32_t *hi) {
+    __asm__ volatile("wrmsr" : "+a"(*lo), "+d"(*hi) : "c"(msr) : "memory");
 }
 
 static uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off) {
@@ -297,18 +297,18 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             puts_both("  CPUID match Stage-1 : "); puts_both(exact_s1 ? "YES\n" : "NO\n");
             puts_both("  RDMSR 0x8086C0DE    : EAX="); put_hex32(s1_lo);
             puts_both(" EDX="); put_hex32(s1_hi); putc_both('\n');
-            if (s1_lo != 0x31304D43U || s1_hi != 0x00010001U) {
-                puts_both("  ABORT: Stage-1 RDMSR magic (CM01 / 0x00010001) not active!\n");
-                puts_both("  Arming 25s watchdog -> clean reboot to Windows XP.\n");
+            if (s1_lo != 0x544D354DU || s1_hi != 0x00010000U) {
+                puts_both("  ABORT: Stage-1 RDMSR magic (TM5M / 0x00010000) not active!\n");
+                puts_both("  Arming 25s watchdog -> clean reboot.\n");
                 arm_ali_m7101_watchdog(0x59U);
                 halt_spin();
             }
             if (RV32_KERNEL_LEN == 0 || STAGE2_PKG_LEN == 0) {
-                puts_both("  Stage-1 LIVE (CM01)! No RV32 payload embedded; holding 25s -> XP.\n");
+                puts_both("  Stage-1 LIVE (TM5M)! No RV32 payload embedded; holding 25s.\n");
                 arm_ali_m7101_watchdog(0x59U);
                 halt_spin();
             }
-            puts_both("  STAGE-1 CM01 LIVE! Loading RV32 kernel/initrd/FDT + Stage-2 pkg...\n");
+            puts_both("  STAGE-1 TM5M LIVE! Loading RV32 kernel/initrd/FDT + Stage-2 pkg...\n");
             memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_KERNEL_GUEST_PA,
                          rv32_kernel_bin, RV32_KERNEL_LEN);
             if (RV32_KERNEL_BSS_LEN) {
@@ -324,17 +324,20 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             /* Copy checksummed Stage-2 descriptor + Stage-2 RV32 CMS to guest PA 0x00020000 */
             memcpy_bytes((volatile uint8_t *)(uintptr_t)0x00020000U,
                          stage2_pkg_bin, STAGE2_PKG_LEN);
-            /* Arm 3-minute ALi M7101 safety watchdog (0x83 = 3 minutes) -> guaranteed return to XP! */
-            arm_ali_m7101_watchdog(0x83U);
+            /* Arm 60-second ALi M7101 safety watchdog (0x7C = 60s) -> guaranteed return to netboot! */
+            arm_ali_m7101_watchdog(0x7CU);
             /* Clear ATI 80x25 VGA text screen to crisp blue for Stage-2 RV32 output */
             for (uint32_t i = 0; i < 80 * 25; i++) VGA[i] = 0x1720;
             __asm__ volatile("cli");
             wbinvd();
             /* Fire WRMSR 0x8086C0DF (takeover into Stage-2 Native TM5800 RV32GC+Sv32 CMS!) */
-            wrmsr(0x8086C0DFU, 0x00020000U, 0U);
-            /* Should never return on takeover; if Stage-1 returned an error, show it cleanly */
+            uint32_t rlo = 0x00020000U, rhi = 0U;
+            wrmsr_ret(0x8086C0DFU, &rlo, &rhi);
+            /* Should never return on takeover; if Stage-1 returned an error, show EAX/EDX cleanly */
             vga_pos = 0;
-            puts_both("  WRMSR 0x8086C0DF returned unexpectedly! Waiting for watchdog -> XP.\n");
+            puts_both("  WRMSR 0x8086C0DF returned! EAX="); put_hex32(rlo);
+            puts_both(" EDX="); put_hex32(rhi);
+            puts_both("\n  Waiting for 60s watchdog -> netboot.\n");
             halt_spin();
         }
 
