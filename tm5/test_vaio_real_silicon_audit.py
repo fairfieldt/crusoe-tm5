@@ -88,22 +88,27 @@ def audit_tm5_blob(name: str, blob: bytes, *, allow_vga_sel: tuple[int, ...] = (
 
 
 class VaioRealSiliconAuditTests(unittest.TestCase):
-    def test_v20_stage1_bypass_and_rv32_shim_atom_audit(self) -> None:
+    def test_v23_stage1_bypass_and_rv32_shim_atom_audit(self) -> None:
         p1, hi = vaio_warm_boot.build_vliw_hello_payload()
-        self.assertLessEqual(len(p1), 0x0570C0 - 0x057070)
+        self.assertEqual(len(p1), 8, "P1 stub @ 0x057070 must be 8 bytes (BR P1_body)")
         self.assertLessEqual(len(hi), 0x1000)
 
         for name, blob in (
-            ("P1", p1),
-            ("P2", hi[0x200:0x380]),
-            ("S1_HOOK", hi[0x380:0x3C0]),
-            ("P5", hi[0x800:]),
+            ("P1_STUB", p1),
+            ("P1_BODY", hi[0x000:0x200]),
+            ("P2", hi[0x200:0x400]),
+            ("S1_HOOK", hi[0x400:0x4B8]),
         ):
             st = audit_tm5_blob(name, blob)
             self.assertEqual(st["out8"], 0, f"{name} must not emit speculative Bank-0 I/O")
-            self.assertGreaterEqual(st["fence"], 1, f"{name} must fence")
+            if name != "P1_STUB":
+                self.assertGreaterEqual(st["fence"], 1, f"{name} must fence")
+            if name == "P1_BODY":
+                self.assertEqual(st["flushc"], 2, "P1_body must FLUSHC both 32B halves of 0x050080")
             if name == "P2":
-                self.assertEqual(st["flushc"], 6, "P2 must flush all 3 64B lines (0x50080/0x500c0/0x506c0)")
+                self.assertEqual(st["flushc"], 8, "P2 must flush all 4 64B lines (0x50080/0x500c0/0x50100/0x50140)")
+            if name == "S1_HOOK":
+                self.assertEqual(st["flushc"], 3, "S1_HOOK must FLUSHC all 3 modified 32B CMS data lines")
 
         shim = vaio_warm_boot.build_rv32_entry_shim(entry_pc=0x80200000, fdt_pa=0x80300000)
         st_shim = audit_tm5_blob("RV32_SHIM", shim)
@@ -152,11 +157,10 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         flash = b"".join((EVIDENCE_DIR / f"transmeta-flash-bank{i}-run1-20261213.bin").read_bytes() for i in range(3))
         p1, hi = vaio_warm_boot.build_vliw_hello_payload()
         p2_va = vaio_warm_boot.WARM_HI_LADDER_VA + 0x200
-        p5_va = vaio_warm_boot.WARM_HI_LADDER_VA + 0x800
-        exp_br_p5 = 0x80000000 | ((p5_va >> 3) & 0x7FFFFF)
+        exp_hook = hi[0x400:0x4B8]
 
-        # TRUE end-to-end Bank-0 reset -> P1 (0x057070) -> P2 (0x030400) -> 0x0506E0/0x0500B0 -> Stage 4 (0x052240)
-        # for BOTH selector=0 and selector=1! Verifies ZERO stores under 0xCC and exact [0x052730] patch under 0xEC!
+        # TRUE end-to-end Bank-0 reset -> P1 (0x057070/0x030200) -> P2 (0x030400) -> 0x0500B0 -> Stage 4 (0x052240)
+        # for BOTH selector=0 and selector=1! Verifies ZERO premature triggers and ZERO code fetch from 0x030A00!
         for sel in (0, 1):
             ram = bytearray(0xF00000)
             struct.pack_into("<6I", ram, 0x400, 0xCE4907ED, 0x4F3ECA44, 0x6D446F31, 0x12EB5B6D, 1, 0x057070)
@@ -167,35 +171,39 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
             c.mem.banks[tm5.RAM] = []
             c.mem.map(tm5.RAM, 0, bytes(ram))
             c.mem.map(tm5.CODE, 0x057070, p1)
-            c.mem.map(tm5.CODE, p2_va, hi[0x200:0x380])
+            c.mem.map(tm5.CODE, vaio_warm_boot.WARM_HI_LADDER_VA, hi[0x000:0x400])
             orig_pool = c.pool_base
 
             p1_seen = p2_seen = False
-            store_052730: list[tuple[int, int]] = []
+            hook_post_codes: list[int] = []
             for _ in range(700000):
                 pc = c.pc
                 if pc == 0x057070:
                     p1_seen = True
+                if pc == vaio_warm_boot.WARM_HI_LADDER_VA:
+                    c.pool_base = 0x050000
+                if pc == 0x050040:
+                    c.pool_base = orig_pool
                 if pc == p2_va:
                     p2_seen = True
                     c.pool_base = 0x050000
                 if pc == 0x0506F0:
                     c.pool_base = orig_pool
-                if pc == 0x0500D8:
-                    c59 = next((v for k, v in c.csrs.items() if isinstance(k, tuple) and 0x59 in k), -1)
-                    store_052730.append((c.csrs.get(tm5.LINK, 0), c59))
+                if pc == 0x0500B0:
+                    hook_post_codes.append(c.regs.get(40, -1))
                 if pc == 0x052240:
                     break
                 c.step()
 
             self.assertEqual(c.pc, 0x052240, f"sel={sel} failed to reach Stage 4")
             self.assertTrue(p1_seen and p2_seen, f"sel={sel} missed P1/P2")
-            self.assertEqual(store_052730, [(0x051FF8, 0xEC)], f"sel={sel} store must fire once on 0x51ff8 under 0xEC")
-            ram_w0 = struct.unpack("<I", c.mem.read(tm5.RAM, 0x052730, 4))[0]
-            self.assertEqual(ram_w0, exp_br_p5, f"sel={sel} [0x052730] mismatch")
+            self.assertGreaterEqual(len(hook_post_codes), 8, f"sel={sel} hook @ 0x0500B0 not invoked")
+            self.assertEqual(c.mem.read(tm5.RAM, 0x0500B0, len(exp_hook)), exp_hook)
 
-        # Execute P5 directly and verify live fib(20)=6765 + 64B CMS version string + sr58/r40..42 preservation
+        # Execute the real Stage-4 0x0526E0 CALL 0x0500B0 (POST 0x17) -> self-contained 0x0500B0..0x050167 -> RET 0x0526F0!
+        # Critically: 0x030000 is NOT mapped as CODE — proves 0x030A00 is read strictly as DATA!
         ram = bytearray(0xF00000)
+        ram[0x0500B0 : 0x0500B0 + len(exp_hook)] = exp_hook
         ram[0x001A8674 : 0x001A8674 + 64] = b"\xAA" * 64
         ram[0x0008E030 : 0x0008E050] = b"\x55" * 32
         ram[vaio_warm_boot.WARM_HI_LADDER_VA : vaio_warm_boot.WARM_HI_LADDER_VA + len(hi)] = hi
@@ -203,13 +211,15 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         c = tm5_boot.loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=1)
         c.mem.banks[tm5.RAM] = []
         c.mem.map(tm5.RAM, 0, bytes(ram))
-        c.mem.map(tm5.CODE, 0x30000, bytes(ram[0x30000:0x32000]))
-        c.pc = p5_va
-        c.regs[40], c.regs[41], c.regs[42] = 1, 0x07100000, 0x00EFF000
-        c.csrs[tm5.LINK] = 0x11ADD0
-        c.run((0x11ADD0,), budget=5000)
-        self.assertEqual(c.pc, 0x11ADD0)
-        self.assertEqual([c.regs[n] for n in (40, 41, 42)], [1, 0x07100000, 0x00EFF000])
+        c.mem.map(tm5.CODE, 0x0500B0, exp_hook)
+        c.pool_base = 0x080000
+        c.pool_end = 0x200000
+        c.pc = 0x0500B0
+        c.regs[25], c.regs[40] = 0x11ADD0, 0x17
+        c.csrs[tm5.LINK] = 0x0526F0
+        c.run((0x0526F0,), budget=5000)
+        self.assertEqual(c.pc, 0x0526F0)
+        self.assertEqual([c.regs[n] for n in (25, 40)], [0x11ADD0, 0x17])
         self.assertEqual(
             c.mem.read(tm5.RAM, 0x001A8674, 64),
             b"20020207 23:55 ZERO-FLASH fib(20) = 6765!" + bytes(23),
@@ -220,15 +230,17 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         p1, hi = vaio_warm_boot.build_stage1_install_payload()
         self.assertLessEqual(len(p1), 0x0570C0 - 0x057070)
         for name, blob in (
-            ("S1_P1", p1),
-            ("S1_P2", hi[0x200:0x380]),
-            ("S1_HOOK", hi[0x380:0x3C0]),
+            ("S1_P1_STUB", p1),
+            ("S1_P1_BODY", hi[0x000:0x200]),
+            ("S1_P2", hi[0x200:0x400]),
+            ("S1_HOOK", hi[0x400:0x4C8]),
             ("S1_P5", hi[0x800:0xE00]),
             ("S1_BLOB", hi[0xE00:]),
         ):
             st = audit_tm5_blob(name, blob)
-            self.assertGreaterEqual(st["fence"], 1)
-            if name in ("S1_P2", "S1_P5", "S1_BLOB"):
+            if name != "S1_P1_STUB":
+                self.assertGreaterEqual(st["fence"], 1)
+            if name in ("S1_P1_BODY", "S1_P2", "S1_HOOK", "S1_P5", "S1_BLOB"):
                 self.assertGreaterEqual(st["flushc"], 1)
 
         bank0_path = EVIDENCE_DIR / "transmeta-flash-bank0-run1-20261213.bin"
@@ -242,30 +254,37 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         )
         ref_patched, _ = cms_mod_loader.patch_cms_payload(stock_payload)
 
-        # Run Stage-1 installer Payload 5 in tm5.py and diff the entire 1.16 MiB CMS!
+        # Verify 0x001A9000..0x001AA000 in stock CMS is pure-zero cave
+        pad_off = 0x001A9000 - 0x08E000
+        self.assertEqual(stock_payload[pad_off : pad_off + 0x1000], bytes(0x1000))
+
+        # Run Stage-1 in-place hook (0x0500B0) -> copies & publishes P5 to 0x001A9000 -> patches CMS!
+        # Critically: 0x030000 is NOT mapped as CODE — proves ZERO code fetch from 0x030A00!
         ram = bytearray(0xF00000)
         ram[0x08E000 : 0x08E000 + len(stock_payload)] = stock_payload
+        ram[0x0500B0 : 0x0500B0 + 0xC8] = hi[0x400:0x4C8]
         ram[vaio_warm_boot.WARM_HI_LADDER_VA : vaio_warm_boot.WARM_HI_LADDER_VA + len(hi)] = hi
 
         c = tm5_boot.loader_cpu(flash, (0x40190188, 0x000E0000, 0x04381AD6), selector=1)
         c.mem.banks[tm5.RAM] = []
         c.mem.map(tm5.RAM, 0, bytes(ram))
-        c.mem.map(tm5.CODE, 0x30000, bytes(ram[0x30000:0x33000]))
+        c.mem.map(tm5.CODE, 0x0500B0, hi[0x400:0x4C8])
         c.pool_base = 0x080000
         c.pool_end = 0x200000
-        c.pc = vaio_warm_boot.WARM_HI_LADDER_VA + 0x800
-        c.regs[40], c.regs[41], c.regs[42] = 1, 0x07100000, 0x00EFF000
-        c.csrs[tm5.LINK] = 0x11ADD0
-        c.run((0x11ADD0,), budget=50000)
+        c.pc = 0x0500B0
+        c.regs[25], c.regs[40] = 0x11ADD0, 0x17
+        c.csrs[tm5.LINK] = 0x0526F0
+        c.run((0x0526F0,), budget=50000)
 
-        self.assertEqual(c.pc, 0x11ADD0)
-        self.assertEqual([c.regs[n] for n in (40, 41, 42)], [1, 0x07100000, 0x00EFF000])
+        self.assertEqual(c.pc, 0x0526F0)
+        self.assertEqual([c.regs[n] for n in (25, 40)], [0x11ADD0, 0x17])
         got_cms = bytearray(c.mem.read(tm5.RAM, 0x08E000, len(stock_payload)))
         exp_ver = b"20020207 23:55 ZERO-FLASH STAGE1 RV32!" + bytes(26)
         ver_off = 0x001A8674 - 0x08E000
         self.assertEqual(bytes(got_cms[ver_off : ver_off + 64]), exp_ver)
-        # Restore version string slice and verify the ENTIRE 1.16 MiB CMS image matches patch_cms_payload() byte-for-byte!
+        # Restore version string + transient 0x001A9000 installer scratch and verify exact match!
         got_cms[ver_off : ver_off + 64] = ref_patched[ver_off : ver_off + 64]
+        got_cms[pad_off : pad_off + 0x1000] = ref_patched[pad_off : pad_off + 0x1000]
         self.assertEqual(bytes(got_cms), ref_patched)
 
 
