@@ -14,13 +14,17 @@ sys.path.insert(0, str(REPO_ROOT / "tm5"))
 
 import tm5  # noqa: E402
 from tools.cms_lift.isa import decode_bundle  # noqa: E402
+from tools.cms_lift.loader import DEFAULT_EVIDENCE_DIR  # noqa: E402
 from tools.p95_cc.p95_as import (  # noqa: E402
     FENCE_ATOM,
     ILLEGAL_PAD_WORDS,
+    P95Object,
     assemble,
+    assemble_object,
     audit_p95_blob,
 )
 from tools.p95_cc.p95_cc import DEFAULT_CC1, compile_c  # noqa: E402
+from tools.p95_cc.p95_ld import link_objects, link_ship_of_theseus  # noqa: E402
 
 
 def _exec_standalone(
@@ -30,14 +34,24 @@ def _exec_standalone(
     entry: int | None = None,
     regs: dict[int, int] | None = None,
     ram_init: dict[int, bytes] | None = None,
+    code_segments: list[tuple[int, bytes]] | None = None,
     read_ranges: list[tuple[int, int]] | None = None,
     max_steps: int = 50000,
 ) -> tuple[int, dict[int, int], dict[tuple[int, int], bytes]]:
     sentinel = 0x002F8000
     mem = tm5.Memory()
     mem.map(tm5.CODE, base, code)
+    if code_segments:
+        for seg_va, seg_bytes in code_segments:
+            mem.map(tm5.CODE, seg_va, seg_bytes)
+            if seg_va >= 0x00300000:
+                mem.map(tm5.RAM, seg_va, seg_bytes)
     ram = bytearray(0x00300000 - base)
     ram[: len(code)] = code
+    if code_segments:
+        for seg_va, seg_bytes in code_segments:
+            if base <= seg_va and seg_va + len(seg_bytes) <= 0x00300000:
+                ram[seg_va - base : seg_va - base + len(seg_bytes)] = seg_bytes
     if ram_init:
         for addr, data in ram_init.items():
             ram[addr - base : addr - base + len(data)] = data
@@ -204,6 +218,95 @@ class P95AssemblerBundlerTests(unittest.TestCase):
         st_idx = next(i for i, b in enumerate(res.bundles) if b.lsu and b.lsu.is_ram_store)
         ret_idx = next(i for i, b in enumerate(res.bundles) if b.bru and b.bru.is_ret)
         self.assertGreaterEqual(ret_idx - st_idx, 2)
+
+    def test_relocatable_p95o_multi_tu_linking_and_execution(self) -> None:
+        asm_a = """
+            .text
+            .globl caller
+        caller:
+            add r47, r47, -16
+            mflr r34
+            add r40, r40, 1
+            call add_ten
+            mtlr r34
+            add r47, r47, 16
+            ret
+        """
+        asm_b = """
+            .text
+            .globl add_ten
+        add_ten:
+            add r40, r40, 10
+            ret
+        """
+        obj_a = assemble_object(asm_a, name="tu_a", commit=True, use_iram_trampoline=False)
+        obj_b = assemble_object(asm_b, name="tu_b", commit=True, use_iram_trampoline=False)
+        obj_a_rt = P95Object.from_dict(obj_a.to_dict())
+        linked = link_objects([obj_a_rt, obj_b], base=0x08E000, pinned=False)
+        audit_p95_blob("multi_tu", linked.image, base=0x08E000)
+        ret, _, _ = _exec_standalone(linked.image, base=0x08E000, entry=linked.symbols["caller"], regs={40: 31})
+        self.assertEqual(ret, 42)
+
+    def test_ship_of_theseus_in_place_and_trampoline_swap(self) -> None:
+        base_asm = """
+            .p95_base 0x08e000
+            .text
+            .globl main_fn
+        main_fn:
+            add r47, r47, -16
+            mflr r34
+            call helper_fn
+            mtlr r34
+            add r47, r47, 16
+            ret
+            .globl helper_fn
+        helper_fn:
+            add r40, r40, 1
+            ret
+        """
+        base_obj = assemble_object(base_asm, name="base", commit=True, use_iram_trampoline=False)
+        ov_small = assemble_object(
+            ".text\n.globl helper_fn\nhelper_fn:\n  add r40, r40, 5\n  ret\n",
+            name="ov_small", commit=True, use_iram_trampoline=False,
+        )
+        linked1 = link_ship_of_theseus([base_obj], [ov_small], base=0x08E000, overflow_base=0x340000)
+        self.assertEqual(linked1.overrides[0].placement, "in-place")
+        ret1, _, _ = _exec_standalone(linked1.image, base=0x08E000, entry=linked1.symbols["main_fn"], regs={40: 10})
+        self.assertEqual(ret1, 15)
+
+        ov_big = assemble_object(
+            ".text\n.globl helper_fn\nhelper_fn:\n  add r0, r40, 3\n  add r1, r0, 4\n  add r2, r1, 5\n  add r40, r2, 6\n  ret\n",
+            name="ov_big", commit=True, use_iram_trampoline=False,
+        )
+        linked2 = link_ship_of_theseus([base_obj], [ov_big], base=0x08E000, overflow_base=0x340000)
+        self.assertEqual(linked2.overrides[0].placement, "trampoline")
+        ret2, _, _ = _exec_standalone(
+            linked2.image, base=0x08E000, entry=linked2.symbols["main_fn"],
+            regs={40: 10}, code_segments=linked2.overflow_segments,
+        )
+        self.assertEqual(ret2, 28)
+
+    @unittest.skipUnless(
+        (DEFAULT_EVIDENCE_DIR / "transmeta-flash-bank0-run1-20261213.bin").exists(),
+        "Read-only VAIO flash dumps not present",
+    )
+    def test_cms_and_boot_rom_baseline_sha256_roundtrip(self) -> None:
+        import tempfile
+        from tools.cms_lift.loader import load_boot_image, load_cms_image
+        from tools.p95_cc.ship_of_theseus import verify_baseline_roundtrip
+
+        with tempfile.TemporaryDirectory(prefix="p95_sot_test_") as td:
+            cms = load_cms_image()
+            info, linked, _ = verify_baseline_roundtrip(cms, Path(td) / "cms", allow_any_path=True)
+            self.assertEqual(len(linked.image), len(cms.data))
+            self.assertEqual(linked.sha256, cms.sha256)
+            self.assertEqual(info.num_bundles, 98500)
+
+            boot = load_boot_image()
+            binfo, blinked, _ = verify_baseline_roundtrip(boot, Path(td) / "boot", allow_any_path=True)
+            self.assertEqual(len(blinked.image), len(boot.data))
+            self.assertEqual(blinked.sha256, boot.sha256)
+            self.assertEqual(binfo.num_bundles, 3320)
 
 
 @unittest.skipUnless(DEFAULT_CC1.exists(), "GCC 3.0.4 p95 cc1 not built in build/gcc-p95/gcc/cc1")

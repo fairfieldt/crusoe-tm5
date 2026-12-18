@@ -19,7 +19,9 @@ Hardware & CMS 4.3.0#7 invariants enforced:
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 import re
 import struct
@@ -242,8 +244,13 @@ class BundleIR:
     force_128: bool = False
     pc: int = 0
     is_pad_illegal: bool = False
+    raw_words: tuple[int, ...] | None = None
+    # List of (word_index, reloc_kind, sym_name, addend) where reloc_kind in ("BR23", "ABS32")
+    raw_relocs: list[tuple[int, str, str, int]] = field(default_factory=list)
 
     def needs_128(self) -> bool:
+        if self.raw_words is not None:
+            return len(self.raw_words) == 4
         if self.is_pad_illegal:
             return False
         if self.force_128:
@@ -268,28 +275,64 @@ class BundleIR:
 
     @property
     def size(self) -> int:
+        if self.raw_words is not None:
+            return len(self.raw_words) * 4
         return 16 if self.needs_128() else 8
 
-    def encode(self, sym_addrs: dict[str, int]) -> bytes:
+    def encode(
+        self,
+        sym_addrs: dict[str, int],
+        *,
+        allow_unresolved: bool = False,
+        reloc_out: list[tuple[int, str, str, int]] | None = None,
+        base_off: int = 0,
+    ) -> bytes:
+        if self.raw_words is not None:
+            ws = list(self.raw_words)
+            for widx, rkind, sym, addend in self.raw_relocs:
+                if reloc_out is not None:
+                    reloc_out.append((base_off + widx * 4, rkind, sym, addend))
+                if sym in sym_addrs:
+                    tgt = (sym_addrs[sym] + addend) & 0xFFFFFFFF
+                    if rkind == "BR23":
+                        if tgt & 7:
+                            raise ValueError(f"Unaligned branch target {sym}=0x{tgt:x}")
+                        ws[widx] = (ws[widx] & 0xFF800000) | ((tgt >> 3) & 0x7FFFFF)
+                    elif rkind == "ABS32":
+                        ws[widx] = tgt
+                    else:
+                        raise ValueError(f"Unknown raw reloc kind: {rkind}")
+                elif not allow_unresolved:
+                    raise ValueError(f"Unresolved symbol in .bundle: {sym}")
+            return struct.pack(f"<{len(ws)}I", *ws)
+
         if self.is_pad_illegal:
             return struct.pack("<2I", *ILLEGAL_PAD_WORDS)
 
-        def resolve_lit(a: Atom) -> int:
+        def resolve_lit(a: Atom, widx: int) -> int:
             if a.literal_sym is not None:
+                if reloc_out is not None:
+                    reloc_out.append((base_off + widx * 4, "ABS32", a.literal_sym, a.literal_addend))
                 if a.literal_sym not in sym_addrs:
+                    if allow_unresolved:
+                        return a.literal_addend & 0xFFFFFFFF
                     raise ValueError(f"Unresolved symbol in literal: {a.literal_sym}")
                 return (sym_addrs[a.literal_sym] + a.literal_addend) & 0xFFFFFFFF
             assert a.literal is not None
             return a.literal & 0xFFFFFFFF
 
-        def resolve_br(a: Atom) -> int:
+        def resolve_br(a: Atom, widx: int) -> int:
             if a.branch_sym is not None:
+                if reloc_out is not None:
+                    reloc_out.append((base_off + widx * 4, "BR23", a.branch_sym, 0))
+                iram_bit = 0x800000 if a.is_iram_branch else 0
                 if a.branch_sym not in sym_addrs:
+                    if allow_unresolved:
+                        return a.branch_prefix | iram_bit
                     raise ValueError(f"Unresolved branch target: {a.branch_sym}")
                 tgt = sym_addrs[a.branch_sym]
                 if tgt & 7:
                     raise ValueError(f"Unaligned branch target {a.branch_sym}=0x{tgt:x}")
-                iram_bit = 0x800000 if a.is_iram_branch else 0
                 return a.branch_prefix | iram_bit | ((tgt >> 3) & 0x7FFFFF)
             return a.word & 0xFFFFFFFF
 
@@ -307,10 +350,10 @@ class BundleIR:
             a1_w = self.alu1.word if has_a1 else NOP_ATOM
             lsu_w = self.lsu.word if has_lsu else LSU_NOP_ATOM
             if has_bru:
-                w0 = resolve_br(self.bru)
+                w0 = resolve_br(self.bru, 0)
                 w1 = 0x80000000 | (a0_w & 0x1FFFFFFF)
             elif has_lit:
-                w0 = resolve_lit(self.alu0)
+                w0 = resolve_lit(self.alu0, 0)
                 w1 = a0_w & 0x1FFFFFFF
             else:
                 w0 = NOP_ATOM
@@ -327,12 +370,12 @@ class BundleIR:
             return struct.pack("<2I", w0, w1)
         if has_bru:
             # Form 3: {br, alu0}
-            w0 = resolve_br(self.bru)
+            w0 = resolve_br(self.bru, 0)
             w1 = cbit | 0x60000000 | ((self.alu0.word if has_a0 else NOP_ATOM) & 0x1FFFFFFF)
             return struct.pack("<2I", w0, w1)
         # Form 2: {alu1 or lit, alu0}
         if has_lit:
-            w0 = resolve_lit(self.alu0)
+            w0 = resolve_lit(self.alu0, 0)
             w1 = cbit | 0x40000000 | (self.alu0.word & 0x1FFFFFFF)
         else:
             w0 = self.alu1.word if has_a1 else NOP_ATOM
@@ -899,6 +942,34 @@ def parse_atom(text: str) -> Atom:
             reads=frozenset({"eflags"}), is_branch=True, src_line=raw_line,
         )
 
+    # Raw exact-word atom escapes (supports all 249 official TM5800 mnemonics: FPU/MMX/SYS/CAT*/SHLD/etc.)
+    if mnem in ("raw_alu0", "raw_alu1", "raw_lsu", "raw_bru"):
+        if len(ops) != 1:
+            raise ValueError(f"{mnem} expects 1 word operand: {raw_line}")
+        w = int(ops[0], 0) & 0xFFFFFFFF
+        if mnem == "raw_alu0":
+            return Atom(kind="alu_any", mnemonic=mnem, word=w, src_line=raw_line)
+        if mnem == "raw_alu1":
+            return Atom(kind="alu1", mnemonic=mnem, word=w, src_line=raw_line)
+        if mnem == "raw_lsu":
+            return Atom(kind="lsu", mnemonic=mnem, word=w, src_line=raw_line)
+        return Atom(kind="bru", mnemonic=mnem, word=w, is_branch=True, src_line=raw_line)
+
+    if mnem == "raw_atom":
+        if len(ops) != 2:
+            raise ValueError(f"raw_atom expects <slot>, <word>: {raw_line}")
+        slot_s = ops[0].strip().lower()
+        w = int(ops[1], 0) & 0xFFFFFFFF
+        if slot_s == "alu0":
+            return Atom(kind="alu_any", mnemonic="raw_alu0", word=w, src_line=raw_line)
+        if slot_s == "alu1":
+            return Atom(kind="alu1", mnemonic="raw_alu1", word=w, src_line=raw_line)
+        if slot_s == "lsu":
+            return Atom(kind="lsu", mnemonic="raw_lsu", word=w, src_line=raw_line)
+        if slot_s == "bru":
+            return Atom(kind="bru", mnemonic="raw_bru", word=w, is_branch=True, src_line=raw_line)
+        raise ValueError(f"Unknown raw_atom slot {slot_s!r}: {raw_line}")
+
     raise ValueError(f"Unknown P95 mnemonic {mnem!r} in line: {raw_line}")
 
 
@@ -1235,6 +1306,92 @@ class SectionItem:
 
 
 @dataclass
+class P95Reloc:
+    """Relocation entry in a relocatable .p95o object."""
+
+    section: str  # "text", "rodata", "data"
+    offset: int
+    kind: str  # "BR23", "ABS32"
+    symbol: str
+    addend: int = 0
+
+    def to_dict(self) -> dict:
+        return {
+            "section": self.section,
+            "offset": self.offset,
+            "kind": self.kind,
+            "symbol": self.symbol,
+            "addend": self.addend,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "P95Reloc":
+        return cls(
+            section=d["section"],
+            offset=int(d["offset"]),
+            kind=d["kind"],
+            symbol=d["symbol"],
+            addend=int(d.get("addend", 0)),
+        )
+
+
+@dataclass
+class P95Object:
+    """Relocatable P95 object unit (.p95o) ready for linking by p95_ld."""
+
+    name: str
+    code: bytes
+    rodata: bytes
+    data: bytes
+    bss_size: int
+    symbols: dict[str, tuple[str, int]]  # exported / non-local symbols -> (section, offset)
+    local_symbols: dict[str, tuple[str, int]]  # TU-local symbols (starting with '.')
+    global_symbols: set[str]
+    func_bounds: dict[str, tuple[int, int]]  # func_name -> (start_off, end_off) in code
+    relocs: list[P95Reloc]
+    pinned_base: int | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "format": "p95o-v1",
+            "name": self.name,
+            "pinned_base": self.pinned_base,
+            "code_b64": base64.b64encode(self.code).decode("ascii"),
+            "rodata_b64": base64.b64encode(self.rodata).decode("ascii"),
+            "data_b64": base64.b64encode(self.data).decode("ascii"),
+            "bss_size": self.bss_size,
+            "symbols": {k: [sec, off] for k, (sec, off) in self.symbols.items()},
+            "local_symbols": {k: [sec, off] for k, (sec, off) in self.local_symbols.items()},
+            "global_symbols": sorted(self.global_symbols),
+            "func_bounds": {k: [s, e] for k, (s, e) in self.func_bounds.items()},
+            "relocs": [r.to_dict() for r in self.relocs],
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "P95Object":
+        return cls(
+            name=d["name"],
+            code=base64.b64decode(d["code_b64"]),
+            rodata=base64.b64decode(d["rodata_b64"]),
+            data=base64.b64decode(d["data_b64"]),
+            bss_size=int(d["bss_size"]),
+            symbols={k: (v[0], int(v[1])) for k, v in d["symbols"].items()},
+            local_symbols={k: (v[0], int(v[1])) for k, v in d["local_symbols"].items()},
+            global_symbols=set(d["global_symbols"]),
+            func_bounds={k: (int(v[0]), int(v[1])) for k, v in d["func_bounds"].items()},
+            relocs=[P95Reloc.from_dict(r) for r in d["relocs"]],
+            pinned_base=d.get("pinned_base"),
+        )
+
+    def save(self, path: Path) -> None:
+        path.write_text(json.dumps(self.to_dict(), separators=(",", ":")), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> "P95Object":
+        return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
+
+
+@dataclass
 class AssembleResult:
     code: bytes
     rodata: bytes
@@ -1242,13 +1399,46 @@ class AssembleResult:
     rodata_base: int
     symbols: dict[str, int]
     bundles: list[BundleIR]
+    data: bytes = b""
+    data_base: int = 0
+    bss_base: int = 0
+    bss_size: int = 0
 
     @property
     def image(self) -> bytes:
-        return self.code + self.rodata
+        return self.code + self.rodata + self.data
 
 
-def assemble(
+def _parse_raw_bundle_directive(arg: str) -> BundleIR:
+    """Fast parser for `.bundle w0, w1[, w2, w3]` with optional br(pfx, sym) / lit(sym[+off])."""
+    parts = _split_operands(arg)
+    if len(parts) not in (2, 4):
+        raise ValueError(f".bundle expects 2 or 4 words, got {len(parts)}: {arg!r}")
+    words: list[int] = []
+    relocs: list[tuple[int, str, str, int]] = []
+    for idx, tok in enumerate(parts):
+        t = tok.strip()
+        if t.startswith("br(") and t.endswith(")"):
+            inner = [x.strip() for x in t[3:-1].split(",", 1)]
+            if len(inner) != 2:
+                raise ValueError(f"Invalid br(prefix, sym) in .bundle: {t!r}")
+            pfx = int(inner[0], 0) & 0xFF800000
+            sym = inner[1]
+            words.append(pfx)
+            relocs.append((idx, "BR23", sym, 0))
+        elif t.startswith("lit(") and t.endswith(")"):
+            sym, addend = _parse_sym_expr(t[4:-1])
+            if sym is None:
+                words.append(addend & 0xFFFFFFFF)
+            else:
+                words.append(0)
+                relocs.append((idx, "ABS32", sym, addend))
+        else:
+            words.append(int(t, 0) & 0xFFFFFFFF)
+    return BundleIR(raw_words=tuple(words), raw_relocs=relocs)
+
+
+def _parse_and_layout(
     asm_text: str,
     *,
     base: int = 0x08E000,
@@ -1258,19 +1448,36 @@ def assemble(
     use_iram_trampoline: bool = True,
     schedule_reorder: bool = True,
     expand_16b_align: bool = True,
-    external_symbols: dict[str, int] | None = None,
-) -> AssembleResult:
-    """Assemble P95 VLIW assembly text into TM5800 machine code + .rodata."""
+) -> tuple[
+    list[SectionItem],
+    list[SectionItem],
+    list[SectionItem],
+    list[SectionItem],
+    set[str],
+    set[str],
+    int | None,
+]:
+    """Parse P95 assembly into section item lists and run scheduling + 16B alignment."""
     text_items: list[SectionItem] = []
     rodata_items: list[SectionItem] = []
+    data_items: list[SectionItem] = []
+    bss_items: list[SectionItem] = []
     cur_section = "text"
     cur_commit = commit
     cur_iram = use_iram_trampoline
     global_syms: set[str] = set()
     func_syms: set[str] = set()
+    pinned_base: int | None = None
 
     pending_atoms: list[Atom] = []
     pending_is_entry = False
+
+    def cur_data_list() -> list[SectionItem]:
+        if cur_section == "data":
+            return data_items
+        if cur_section == "bss":
+            return bss_items
+        return rodata_items
 
     def flush_block() -> None:
         nonlocal pending_atoms, pending_is_entry
@@ -1291,21 +1498,31 @@ def assemble(
         pending_is_entry = False
 
     for raw in asm_text.splitlines():
-        # Strip comments (; or // or #)
+        # Fast path for comment stripping
         line = raw
-        for cmt in (";", "//"):
-            pos = line.find(cmt)
-            if pos >= 0:
-                line = line[:pos]
-        # Strip `#` comments unless inside quotes
+        p1 = line.find(";")
+        if p1 >= 0:
+            line = line[:p1]
+        p2 = line.find("//")
+        if p2 >= 0:
+            line = line[:p2]
         if "#" in line and '"' not in line:
             line = line[: line.index("#")]
         line = line.strip()
         if not line:
             continue
 
+        # Fast path for exact `.bundle` and `.hex` (avoid regex overhead on 100k-line files)
+        if line.startswith(".bundle "):
+            flush_block()
+            text_items.append(SectionItem(kind="bundle", bundle=_parse_raw_bundle_directive(line[8:])))
+            continue
+        if line.startswith(".hex "):
+            cur_data_list().append(SectionItem(kind="data", data=bytes.fromhex(line[5:].strip())))
+            continue
+
         # Handle label prefix (possibly multiple labels or label: insn)
-        while True:
+        while ":" in line and not line.startswith("{"):
             m = re.match(r'^([A-Za-z_.$][A-Za-z0-9_.$]*):(.*)$', line)
             if not m:
                 break
@@ -1318,7 +1535,7 @@ def assemble(
                 if is_fn:
                     pending_is_entry = True
             else:
-                rodata_items.append(SectionItem(kind="label", label=lbl))
+                cur_data_list().append(SectionItem(kind="label", label=lbl))
             line = rest
             if not line:
                 break
@@ -1333,19 +1550,46 @@ def assemble(
             if d in (".text",):
                 flush_block()
                 cur_section = "text"
-            elif d in (".rodata", ".data"):
+            elif d in (".rodata",):
                 flush_block()
                 cur_section = "rodata"
+            elif d in (".data",):
+                flush_block()
+                cur_section = "data"
+            elif d in (".bss",):
+                flush_block()
+                cur_section = "bss"
             elif d == ".section":
                 flush_block()
-                cur_section = "text" if ".text" in arg else "rodata"
+                if ".text" in arg:
+                    cur_section = "text"
+                elif ".bss" in arg:
+                    cur_section = "bss"
+                elif ".rodata" in arg:
+                    cur_section = "rodata"
+                elif ".data" in arg:
+                    cur_section = "data"
+                else:
+                    cur_section = "rodata"
+            elif d == ".p95_base":
+                pinned_base = int(arg, 0)
             elif d in (".globl", ".global"):
                 global_syms.add(arg.strip())
             elif d == ".type":
                 if "@function" in arg or "function" in arg:
                     func_syms.add(arg.split(",")[0].strip())
-            elif d in (".size", ".ident", ".file", ".loc", ".cfi_startproc", ".cfi_endproc"):
+            elif d in (".size", ".ident", ".file", ".loc", ".cfi_startproc", ".cfi_endproc", ".extern"):
                 pass
+            elif d in (".comm", ".lcomm"):
+                parts = _split_operands(arg)
+                sym_name = parts[0].strip()
+                sz = int(parts[1].strip(), 0)
+                al = int(parts[2].strip(), 0) if len(parts) > 2 else 4
+                if d == ".comm":
+                    global_syms.add(sym_name)
+                bss_items.append(SectionItem(kind="align", align=max(1, al)))
+                bss_items.append(SectionItem(kind="label", label=sym_name))
+                bss_items.append(SectionItem(kind="data", data=bytes(sz)))
             elif d in (".align", ".p2align", ".balign"):
                 val = int(arg.split(",")[0].strip(), 0)
                 align = (1 << val) if d == ".p2align" else (val if d == ".balign" else (1 << val if val <= 6 else val))
@@ -1353,34 +1597,42 @@ def assemble(
                     flush_block()
                     text_items.append(SectionItem(kind="align", align=max(8, align)))
                 else:
-                    rodata_items.append(SectionItem(kind="align", align=max(1, align)))
+                    cur_data_list().append(SectionItem(kind="align", align=max(1, align)))
             elif d == ".p95_commit":
                 flush_block()
                 cur_commit = arg.lower() in ("1", "on", "true", "yes")
             elif d == ".p95_iram":
                 flush_block()
                 cur_iram = arg.lower() in ("1", "on", "true", "yes")
+            elif d == ".bundle":
+                flush_block()
+                text_items.append(SectionItem(kind="bundle", bundle=_parse_raw_bundle_directive(arg)))
+            elif d == ".raw32":
+                vals = [int(x.strip(), 0) & 0xFFFFFFFF for x in arg.split(",") if x.strip()]
+                cur_data_list().append(SectionItem(kind="data", data=struct.pack(f"<{len(vals)}I", *vals)))
+            elif d == ".hex":
+                cur_data_list().append(SectionItem(kind="data", data=bytes.fromhex(arg.strip())))
             elif d in (".word", ".long"):
                 for item in _split_operands(arg):
                     sym, iv = _parse_sym_expr(item)
                     if sym is not None:
-                        rodata_items.append(SectionItem(kind="data", word_sym=sym, word_addend=iv))
+                        cur_data_list().append(SectionItem(kind="data", word_sym=sym, word_addend=iv))
                     else:
-                        rodata_items.append(SectionItem(kind="data", data=struct.pack("<I", iv & 0xFFFFFFFF)))
+                        cur_data_list().append(SectionItem(kind="data", data=struct.pack("<I", iv & 0xFFFFFFFF)))
             elif d in (".short", ".half", ".hword"):
                 for item in _split_operands(arg):
-                    rodata_items.append(SectionItem(kind="data", data=struct.pack("<H", int(item, 0) & 0xFFFF)))
+                    cur_data_list().append(SectionItem(kind="data", data=struct.pack("<H", int(item, 0) & 0xFFFF)))
             elif d == ".byte":
                 for item in _split_operands(arg):
-                    rodata_items.append(SectionItem(kind="data", data=bytes([int(item, 0) & 0xFF])))
+                    cur_data_list().append(SectionItem(kind="data", data=bytes([int(item, 0) & 0xFF])))
             elif d in (".asciz", ".string", ".ascii"):
                 s = bytes(arg.strip().strip('"'), "utf-8").decode("unicode_escape").encode("latin1")
                 if d != ".ascii":
                     s += b"\x00"
-                rodata_items.append(SectionItem(kind="data", data=s))
+                cur_data_list().append(SectionItem(kind="data", data=s))
             elif d in (".zero", ".space", ".skip"):
                 cnt = int(arg.split(",")[0].strip(), 0)
-                rodata_items.append(SectionItem(kind="data", data=bytes(cnt)))
+                cur_data_list().append(SectionItem(kind="data", data=bytes(cnt)))
             continue
 
         # Explicit bundle syntax: `{ atom1 | atom2 | ... [| CMIT] }`
@@ -1422,29 +1674,21 @@ def assemble(
             raise ValueError(f"Instruction outside .text section: {line}")
         atom = parse_atom(line)
         pending_atoms.append(atom)
-        # Split basic block after branch/ret/call (call terminates BB for clean scheduling unless we want cross-call)
         if atom.is_branch:
             flush_block()
 
     flush_block()
 
-    # Pass 2: Iterative layout + 16-byte alignment enforcement for 128-bit (form 0) molecules!
-    # Exact CMS 4.3.0#7 rule:
-    #   If a 128-bit bundle would land at pc % 16 == 8:
-    #     - If expand_16b_align and the previous item is an 8B bundle (not separated by a label):
-    #         expand that preceding bundle to 16B (force_128=True, ZERO extra cycles!).
-    #     - Else if the preceding item is a function boundary / label:
-    #         insert an 8B inter-function `14b00000 20000000` (NOP|ILLEGAL) pad before the label
-    #         (or a `NOP|NOP` if inside a fallthrough block)!
+    # Pass 2: Iterative layout + 16-byte alignment enforcement for 128-bit (form 0) molecules
+    eff_base = pinned_base if pinned_base is not None else base
     for _pass in range(64):
-        pc = base
+        pc = eff_base
         changed = False
         i = 0
         while i < len(text_items):
             it = text_items[i]
             if it.kind == "align":
                 if pc % it.align != 0:
-                    # Insert pad bundle(s) before align
                     pad_b = BundleIR(is_pad_illegal=True)
                     text_items.insert(i, SectionItem(kind="bundle", bundle=pad_b))
                     changed = True
@@ -1457,20 +1701,19 @@ def assemble(
             if it.kind == "bundle":
                 assert it.bundle is not None
                 if it.bundle.size == 16 and (pc & 15) != 0:
-                    # Try zero-cycle expansion of immediately preceding 8B bundle!
+                    # Try zero-cycle expansion of immediately preceding non-raw 8B bundle
                     if (
                         expand_16b_align
                         and i > 0
                         and text_items[i - 1].kind == "bundle"
                         and text_items[i - 1].bundle is not None
+                        and text_items[i - 1].bundle.raw_words is None
                         and not text_items[i - 1].bundle.is_pad_illegal
                         and text_items[i - 1].bundle.size == 8
                     ):
                         text_items[i - 1].bundle.force_128 = True
                         changed = True
                         break
-                    # Check if preceded immediately by a function-start label (no fallthrough):
-                    # move pad BEFORE the function label using `NOP | ILLEGAL` (exact CMS 4.3.0#7!)
                     lbl_idx = i - 1
                     while lbl_idx >= 0 and text_items[lbl_idx].kind == "label":
                         lbl_idx -= 1
@@ -1482,8 +1725,6 @@ def assemble(
                         text_items.insert(lbl_idx + 1, SectionItem(kind="bundle", bundle=pad))
                         changed = True
                         break
-                    # Fallthrough label before 16B bundle: try expanding the 8B bundle before the label
-                    # if the label is only a branch target OR insert a NOP|NOP bundle!
                     pad = BundleIR(commit=it.bundle.commit)
                     text_items.insert(i, SectionItem(kind="bundle", bundle=pad))
                     changed = True
@@ -1494,9 +1735,147 @@ def assemble(
         if not changed:
             break
 
+    return text_items, rodata_items, data_items, bss_items, global_syms, func_syms, pinned_base
+
+
+def assemble_object(
+    asm_text: str,
+    *,
+    name: str = "unit",
+    base: int = 0x000000,
+    commit: bool = True,
+    load_delay: int = 1,
+    st_cms_delay: int = 1,
+    use_iram_trampoline: bool = True,
+    schedule_reorder: bool = True,
+    expand_16b_align: bool = True,
+) -> P95Object:
+    """Assemble P95 assembly into a relocatable .p95o object for multi-TU linking."""
+    text_items, rodata_items, data_items, bss_items, global_syms, _func_syms, pinned_base = _parse_and_layout(
+        asm_text,
+        base=base,
+        commit=commit,
+        load_delay=load_delay,
+        st_cms_delay=st_cms_delay,
+        use_iram_trampoline=use_iram_trampoline,
+        schedule_reorder=schedule_reorder,
+        expand_16b_align=expand_16b_align,
+    )
+
+    symbols: dict[str, tuple[str, int]] = {}
+    local_symbols: dict[str, tuple[str, int]] = {}
+    func_starts: list[tuple[str, int]] = []
+    relocs: list[P95Reloc] = []
+
+    # Encode .text
+    code_buf = bytearray()
+    for it in text_items:
+        if it.kind == "label":
+            off = len(code_buf)
+            if it.label.startswith("."):
+                local_symbols[it.label] = ("text", off)
+            else:
+                symbols[it.label] = ("text", off)
+            if it.is_func_start:
+                func_starts.append((it.label, off))
+        elif it.kind == "bundle":
+            assert it.bundle is not None
+            b_off = len(code_buf)
+            b_relocs: list[tuple[int, str, str, int]] = []
+            code_buf.extend(
+                it.bundle.encode({}, allow_unresolved=True, reloc_out=b_relocs, base_off=b_off)
+            )
+            for r_off, r_kind, r_sym, r_add in b_relocs:
+                relocs.append(P95Reloc("text", r_off, r_kind, r_sym, r_add))
+
+    # Compute function bounds in .text
+    func_bounds: dict[str, tuple[int, int]] = {}
+    for idx, (fname, start_off) in enumerate(func_starts):
+        end_off = func_starts[idx + 1][1] if idx + 1 < len(func_starts) else len(code_buf)
+        func_bounds[fname] = (start_off, end_off)
+
+    def _encode_data_section(sec_name: str, items: list[SectionItem]) -> bytes:
+        buf = bytearray()
+        for it in items:
+            if it.kind == "align":
+                rem = len(buf) % it.align
+                if rem:
+                    buf.extend(bytes(it.align - rem))
+            elif it.kind == "label":
+                off = len(buf)
+                if it.label.startswith("."):
+                    local_symbols[it.label] = (sec_name, off)
+                else:
+                    symbols[it.label] = (sec_name, off)
+            elif it.kind == "data":
+                if it.word_sym is not None:
+                    relocs.append(P95Reloc(sec_name, len(buf), "ABS32", it.word_sym, it.word_addend))
+                    buf.extend(struct.pack("<I", it.word_addend & 0xFFFFFFFF))
+                else:
+                    buf.extend(it.data)
+        return bytes(buf)
+
+    rodata_bytes = _encode_data_section("rodata", rodata_items)
+    data_bytes = _encode_data_section("data", data_items)
+
+    # Compute .bss layout
+    bss_off = 0
+    for it in bss_items:
+        if it.kind == "align":
+            rem = bss_off % it.align
+            if rem:
+                bss_off += it.align - rem
+        elif it.kind == "label":
+            if it.label.startswith("."):
+                local_symbols[it.label] = ("bss", bss_off)
+            else:
+                symbols[it.label] = ("bss", bss_off)
+        elif it.kind == "data":
+            bss_off += len(it.data)
+
+    return P95Object(
+        name=name,
+        code=bytes(code_buf),
+        rodata=rodata_bytes,
+        data=data_bytes,
+        bss_size=bss_off,
+        symbols=symbols,
+        local_symbols=local_symbols,
+        global_symbols=global_syms,
+        func_bounds=func_bounds,
+        relocs=relocs,
+        pinned_base=pinned_base,
+    )
+
+
+def assemble(
+    asm_text: str,
+    *,
+    base: int = 0x08E000,
+    commit: bool = True,
+    load_delay: int = 1,
+    st_cms_delay: int = 1,
+    use_iram_trampoline: bool = True,
+    schedule_reorder: bool = True,
+    expand_16b_align: bool = True,
+    external_symbols: dict[str, int] | None = None,
+) -> AssembleResult:
+    """Assemble P95 VLIW assembly text into TM5800 machine code + .rodata + .data."""
+    text_items, rodata_items, data_items, bss_items, _global_syms, _func_syms, pinned_base = _parse_and_layout(
+        asm_text,
+        base=base,
+        commit=commit,
+        load_delay=load_delay,
+        st_cms_delay=st_cms_delay,
+        use_iram_trampoline=use_iram_trampoline,
+        schedule_reorder=schedule_reorder,
+        expand_16b_align=expand_16b_align,
+    )
+    eff_base = pinned_base if pinned_base is not None else base
+
     # Final symbol address computation
     sym_addrs: dict[str, int] = dict(external_symbols or {})
-    pc = base
+    pc = eff_base
     final_bundles: list[BundleIR] = []
     for it in text_items:
         if it.kind == "label":
@@ -1507,19 +1886,29 @@ def assemble(
             final_bundles.append(it.bundle)
             pc += it.bundle.size
 
-    # Align rodata to 16 bytes after code (only pad if rodata exists, using ILLEGAL_PAD_WORDS)
+    # Align rodata to 16 bytes after code (only pad if rodata/data exists, using ILLEGAL_PAD_WORDS)
+    has_tail = bool(rodata_items or data_items)
     rodata_base = (pc + 15) & ~15
-    code_pad = struct.pack("<2I", *ILLEGAL_PAD_WORDS) if (rodata_items and (pc & 15) != 0) else b""
-    rpc = rodata_base
-    for it in rodata_items:
-        if it.kind == "align":
-            rem = rpc % it.align
-            if rem:
-                rpc += it.align - rem
-        elif it.kind == "label":
-            sym_addrs[it.label] = rpc
-        elif it.kind == "data":
-            rpc += 4 if it.word_sym is not None else len(it.data)
+    code_pad = struct.pack("<2I", *ILLEGAL_PAD_WORDS) if (has_tail and (pc & 15) != 0) else b""
+
+    def _measure_sec(items: list[SectionItem], start_va: int) -> int:
+        cur = start_va
+        for it in items:
+            if it.kind == "align":
+                rem = cur % it.align
+                if rem:
+                    cur += it.align - rem
+            elif it.kind == "label":
+                sym_addrs[it.label] = cur
+            elif it.kind == "data":
+                cur += 4 if it.word_sym is not None else len(it.data)
+        return cur
+
+    rpc_end = _measure_sec(rodata_items, rodata_base)
+    data_base = rpc_end
+    dpc_end = _measure_sec(data_items, data_base)
+    bss_base = (dpc_end + 15) & ~15
+    bpc_end = _measure_sec(bss_items, bss_base)
 
     # Encode code bytes
     code_buf = bytearray()
@@ -1527,32 +1916,40 @@ def assemble(
         code_buf.extend(b.encode(sym_addrs))
     code_buf.extend(code_pad)
 
-    # Encode rodata bytes
-    rodata_buf = bytearray()
-    rpc = rodata_base
-    for it in rodata_items:
-        if it.kind == "align":
-            rem = rpc % it.align
-            if rem:
-                pad_n = it.align - rem
-                rodata_buf.extend(bytes(pad_n))
-                rpc += pad_n
-        elif it.kind == "data":
-            if it.word_sym is not None:
-                if it.word_sym not in sym_addrs:
-                    raise ValueError(f"Unresolved rodata symbol: {it.word_sym}")
-                val = (sym_addrs[it.word_sym] + it.word_addend) & 0xFFFFFFFF
-                rodata_buf.extend(struct.pack("<I", val))
-                rpc += 4
-            else:
-                rodata_buf.extend(it.data)
-                rpc += len(it.data)
+    def _encode_sec(items: list[SectionItem], start_va: int) -> bytes:
+        buf = bytearray()
+        cur = start_va
+        for it in items:
+            if it.kind == "align":
+                rem = cur % it.align
+                if rem:
+                    pad_n = it.align - rem
+                    buf.extend(bytes(pad_n))
+                    cur += pad_n
+            elif it.kind == "data":
+                if it.word_sym is not None:
+                    if it.word_sym not in sym_addrs:
+                        raise ValueError(f"Unresolved symbol in data section: {it.word_sym}")
+                    val = (sym_addrs[it.word_sym] + it.word_addend) & 0xFFFFFFFF
+                    buf.extend(struct.pack("<I", val))
+                    cur += 4
+                else:
+                    buf.extend(it.data)
+                    cur += len(it.data)
+        return bytes(buf)
+
+    rodata_bytes = _encode_sec(rodata_items, rodata_base)
+    data_bytes = _encode_sec(data_items, data_base)
 
     return AssembleResult(
         code=bytes(code_buf),
-        rodata=bytes(rodata_buf),
-        base=base,
+        rodata=rodata_bytes,
+        data=data_bytes,
+        base=eff_base,
         rodata_base=rodata_base,
+        data_base=data_base,
+        bss_base=bss_base,
+        bss_size=bpc_end - bss_base,
         symbols=sym_addrs,
         bundles=final_bundles,
     )
