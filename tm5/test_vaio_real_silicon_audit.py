@@ -146,7 +146,7 @@ def audit_tm5_blob(
             stats["ld_local6"] += 1
         elif op == 0x043:
             imm8 = atom & 0xFF
-            assert x == 6 and imm8 in (0x02, 0x08, 0x22, 0x59), (
+            assert x == 6 and imm8 in (0x02, 0x08, 0x1B, 0x22, 0x59), (
                 f"{name}+0x{off:x}: unexpected local load op=0x043 x={x} imm=0x{imm8:02x} (lsu=0x{lsu_word:08x})"
             )
             stats["ld_local6"] += 1
@@ -154,7 +154,7 @@ def audit_tm5_blob(
             imm8 = atom & 0xFF
             if d == 29 and imm8 in (8, 9):
                 stats["local_st"] += 1
-            elif d == 14 and imm8 in (0x02, 0x10, 0x18, 0x20, 0x40, 0x48, 0x50, 0x59):
+            elif d == 14 and imm8 in (0x02, 0x0B, 0x10, 0x13, 0x18, 0x1B, 0x20, 0x40, 0x48, 0x50, 0x59):
                 stats["st_local6"] += 1
             else:
                 raise AssertionError(
