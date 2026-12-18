@@ -66,6 +66,7 @@ p95_asm_file_start (file)
   fprintf (file, "\t; Transmeta Crusoe P95 (TM5800 VLIW) — GNU GCC 3.0.4\n");
   fprintf (file, "\t.p95_commit %s\n", TARGET_COMMIT ? "on" : "off");
   fprintf (file, "\t.p95_iram %s\n", TARGET_IRAM_TRAMPOLINE ? "on" : "off");
+  fprintf (file, "\t.p95_preserve_guest %s\n", TARGET_PRESERVE_GUEST ? "on" : "off");
 }
 
 static int
@@ -488,6 +489,21 @@ p95_expand_movcc (operands)
                                                 gen_rtx_fmt_ee (code, VOIDmode, cc_reg, const0_rtx),
                                                 op2, op3)));
   return 1;
+}
+
+const char *
+p95_output_bit_test (op0, op1)
+     rtx op0 ATTRIBUTE_UNUSED;
+     rtx op1;
+{
+  if (GET_CODE (op1) == CONST_INT)
+    {
+      HOST_WIDE_INT v = INTVAL (op1);
+      if (v >= -128 && v <= 127)
+        return TARGET_X86_FLAGS ? "and.g r62, %0, %1" : "aand r62, %0, %1";
+      return TARGET_X86_FLAGS ? "andi.g r62, %0, %1" : "aandi r62, %0, %1";
+    }
+  return TARGET_X86_FLAGS ? "and.g r62, %0, %1" : "aand r62, %0, %1";
 }
 
 const char *

@@ -229,6 +229,10 @@ class Atom:
     is_barrier: bool = False
     is_ext_width_merge: bool = False
     alu_only_nop: bool = False
+    # Optional exact GPR bitfield tags for safe post-pass local temp renaming
+    gpr_dst: str | None = None  # "d" or None
+    gpr_srcs: tuple[str, ...] = ()  # subset of ("x", "y")
+    is_raw_escape: bool = False
     src_line: str = ""
 
 
@@ -447,7 +451,7 @@ def _parse_mem_bracket(tok: str) -> tuple[str, int | None, int]:
     raise ValueError(f"Unsupported memory addressing form: {tok!r} (TM5800 LSU is [rY] only)")
 
 
-def parse_atom(text: str) -> Atom:
+def parse_atom(text: str, *, commit: bool = True) -> Atom:
     """Parse one P95 instruction atom into an Atom IR object."""
     raw_line = text.strip()
     if not raw_line:
@@ -781,18 +785,22 @@ def parse_atom(text: str) -> Atom:
                 reads=frozenset({f"local{r_or_bank}_{off}"}), writes=_wset(rd),
                 is_load=True, is_local_mem=True, src_line=raw_line,
             )
-        # RAM load: real-silicon op=0x050, x=20
+        # RAM load: real-silicon op=0x050, x=20 (CMIT=1) or x=4 (CMIT=0 / Boot ROM)
         width_code = 1 if ".8" in mnem else (2 if ".16" in mnem else 3)
         ry = r_or_bank
         assert ry is not None
-        w = (0x050 << 20) | ((rd & 63) << 14) | (20 << 8) | ((ry & 63) << 2) | width_code
+        ram_x = 20 if commit else 4
+        w = (0x050 << 20) | ((rd & 63) << 14) | (ram_x << 8) | ((ry & 63) << 2) | width_code
         reads = _rset(ry) | frozenset({"mem_ram"})
         if width_code < 3 and rd < 8:
             reads = reads | _rset(rd)
         return Atom(
             kind="lsu", mnemonic=mnem, word=w,
             reads=reads, writes=_wset(rd),
-            is_load=True, is_ram_load=True, src_line=raw_line,
+            is_load=True, is_ram_load=True,
+            gpr_dst="d" if not (width_code < 3 and rd < 8) else None,
+            gpr_srcs=("y",),
+            src_line=raw_line,
         )
 
     # LSU Stores: st / st.ram / st.8 / st.16 / st.local / fist.local.64
@@ -822,15 +830,18 @@ def parse_atom(text: str) -> Atom:
                 reads=_rset(rx), writes=frozenset({f"local{r_or_bank}_{off}"}),
                 is_store=True, is_local_mem=True, src_line=raw_line,
             )
-        # RAM store: CMS 4.3.0#7 op=0x044, d=28 (silicon-verified in audit_tm5_blob!)
+        # RAM store: CMS 4.3.0#7 op=0x044, d=28 (CMIT=1) or d=12 (CMIT=0 / Boot ROM)
         width_code = 1 if ".8" in mnem else (2 if ".16" in mnem else 3)
         ry = r_or_bank
         assert ry is not None
-        w = (0x044 << 20) | (28 << 14) | ((rx & 63) << 8) | ((ry & 63) << 2) | width_code
+        ram_d = 28 if commit else 12
+        w = (0x044 << 20) | (ram_d << 14) | ((rx & 63) << 8) | ((ry & 63) << 2) | width_code
         return Atom(
             kind="lsu", mnemonic=mnem, word=w,
             reads=_rset(ry) | _rset(rx), writes=frozenset({"mem_ram"}),
-            is_store=True, is_ram_store=True, src_line=raw_line,
+            is_store=True, is_ram_store=True,
+            gpr_srcs=("x", "y"),
+            src_line=raw_line,
         )
 
     # BRU: br, call, calll, ret, ret_<cc>, ret_x86_<cc>, abrcc_<cc>, brcc_<cc>, br_iram
@@ -1052,6 +1063,229 @@ def _raw_latency(prod: Atom, cons: Atom, *, load_delay: int, st_cms_delay: int, 
     return 1
 
 
+_CMS_TEMP_POOL_FULL: tuple[int, ...] = (
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 24, 34, 35, 36, 37, 38, 39, 60, 59, 58,
+)
+_CMS_TEMP_POOL_GUEST: tuple[int, ...] = (34, 35, 36, 37, 38, 39, 60, 59, 58)
+_FIELD_SHIFT: dict[str, int] = {"d": 14, "x": 8, "y": 2}
+
+
+def _infer_atom_gpr_fields(a: Atom) -> tuple[str | None, tuple[str, ...]] | None:
+    """Return (dst_field, src_fields) for a renameable GPR atom, or None if unsafe."""
+    if (
+        a.kind in ("bru", "nop")
+        or a.is_imuls
+        or a.is_fence
+        or a.is_barrier
+        or a.is_raw_escape
+        or a.mnemonic.startswith("raw_")
+        or a.mnemonic in ("fild.local.64", "fist.local.64", "nopm", "flushc")
+    ):
+        return None
+    w = a.word
+    d_reg = (w >> 14) & 63
+    x_reg = (w >> 8) & 63
+    y_reg = (w >> 2) & 63
+
+    if a.is_ram_load:
+        dst = a.gpr_dst
+        srcs: tuple[str, ...] = ("y",)
+    elif a.is_ram_store:
+        dst = None
+        srcs = ("x", "y")
+    elif a.mnemonic == "ldr.local" or a.is_mflr or a.mnemonic == "rdcsr":
+        dst = "d"
+        srcs = ()
+    elif a.mnemonic == "st.local" or a.is_mtlr or a.mnemonic == "wrcsr":
+        dst = None
+        srcs = ("x",)
+    elif a.kind == "alu0_lit":
+        dst = "d"
+        srcs = ("x",)
+    elif a.kind in ("alu_any", "alu1"):
+        op = (w >> 20) & 0xFFF
+        dst = "d"
+        if a.mnemonic in ("not", "zext8", "sext8", "sext16") or (op & 3) == 3:
+            srcs = ("x",)
+        elif a.mnemonic == "triadd1" or a.mnemonic == "ext8" or (op & 3) == 0:
+            srcs = ("x", "y")
+        else:
+            return None
+    else:
+        return None
+
+    # Cross-check against Atom.reads / Atom.writes so no non-GPR selector can ever be touched
+    if dst == "d":
+        if d_reg not in (REG_SINK, REG_ZERO) and f"r{d_reg}" not in a.writes:
+            return None
+    for sf in srcs:
+        r = x_reg if sf == "x" else y_reg
+        if r != REG_ZERO and f"r{r}" not in a.reads:
+            # Special case: xor rD, rX, rX has empty reads
+            if not (a.mnemonic == "xor" and x_reg == y_reg):
+                return None
+    return (dst, srcs)
+
+
+def _patch_atom_field(a: Atom, field_name: str, old_reg: int, new_reg: int) -> None:
+    sh = _FIELD_SHIFT[field_name]
+    a.word = (a.word & ~(63 << sh)) | ((new_reg & 63) << sh)
+
+
+def _rebuild_atom_rw(a: Atom, dst: str | None, srcs: tuple[str, ...]) -> None:
+    non_gpr_r = frozenset(x for x in a.reads if not (x.startswith("r") and x[1:].isdigit()))
+    non_gpr_w = frozenset(x for x in a.writes if not (x.startswith("r") and x[1:].isdigit()))
+    rset = set(non_gpr_r)
+    for sf in srcs:
+        r = (a.word >> _FIELD_SHIFT[sf]) & 63
+        if r != REG_ZERO:
+            rset.add(f"r{r}")
+    wset = set(non_gpr_w)
+    if dst is not None:
+        r = (a.word >> _FIELD_SHIFT[dst]) & 63
+        if r not in (REG_SINK, REG_ZERO):
+            wset.add(f"r{r}")
+    a.reads = frozenset(rset)
+    a.writes = frozenset(wset)
+
+
+def _cms_analyze_block_temps(
+    atoms: list[Atom],
+    *,
+    preserve_guest: bool = False,
+) -> tuple[list[list], list[int], list[tuple[str | None, tuple[str, ...]] | None]] | None:
+    """Identify safe, dead-at-exit intra-block live ranges and free caller-saved regs."""
+    n = len(atoms)
+    if n < 2:
+        return None
+    pool = _CMS_TEMP_POOL_GUEST if preserve_guest else _CMS_TEMP_POOL_FULL
+    pool_set = set(pool)
+
+    ends_in_uncond_ret = bool(atoms[-1].is_ret and not atoms[-1].is_cond_ret)
+    fields: list[tuple[str | None, tuple[str, ...]] | None] = []
+    for a in atoms:
+        if a.is_call or a.is_barrier:
+            return None
+        fields.append(_infer_atom_gpr_fields(a))
+
+    active_def: dict[int, int] = {}
+    ranges: list[list] = []  # [def_idx, orig_reg, [(idx, field), ...], dead_before_exit, safe]
+    pinned_regs: set[int] = set()
+
+    for i, a in enumerate(atoms):
+        fi = fields[i]
+        if fi is None:
+            for r_s in a.reads:
+                if r_s.startswith("r") and r_s[1:].isdigit():
+                    r = int(r_s[1:])
+                    if r in active_def:
+                        ranges[active_def[r]][4] = False
+                    pinned_regs.add(r)
+        else:
+            _, srcs = fi
+            for sf in srcs:
+                r = (a.word >> _FIELD_SHIFT[sf]) & 63
+                if r == REG_ZERO:
+                    continue
+                if r in active_def:
+                    ranges[active_def[r]][2].append((i, sf))
+                else:
+                    pinned_regs.add(r)
+
+        if fi is None:
+            for w_s in a.writes:
+                if w_s.startswith("r") and w_s[1:].isdigit():
+                    r = int(w_s[1:])
+                    if r in active_def:
+                        ranges[active_def[r]][3] = True
+                        del active_def[r]
+                    pinned_regs.add(r)
+        else:
+            dst, _ = fi
+            if dst is not None:
+                r = (a.word >> _FIELD_SHIFT[dst]) & 63
+                if r not in (REG_SINK, REG_ZERO):
+                    if r in active_def:
+                        ranges[active_def[r]][3] = True
+                        del active_def[r]
+                    if r in pool_set:
+                        ridx = len(ranges)
+                        ranges.append([i, r, [], False, True])
+                        active_def[r] = ridx
+                    else:
+                        pinned_regs.add(r)
+
+    for r, ridx in active_def.items():
+        if ends_in_uncond_ret and r in pool_set:
+            ranges[ridx][3] = True
+        else:
+            ranges[ridx][3] = False
+            pinned_regs.add(r)
+
+    renameable = [rg for rg in ranges if rg[3] and rg[4] and rg[2]]
+    if len(renameable) < 2:
+        return None
+    free_regs = [r for r in pool if r not in pinned_regs]
+    if len(renameable) > len(free_regs):
+        return None
+    return renameable, free_regs, fields
+
+
+def _cms_apply_temp_assignment(
+    atoms: list[Atom],
+    ranges: list[list],
+    new_regs: list[int],
+    fields: list[tuple[str | None, tuple[str, ...]] | None],
+) -> None:
+    touched: set[int] = set()
+    for rg, new_reg in zip(ranges, new_regs):
+        def_idx, orig_reg, uses, _, _ = rg
+        _patch_atom_field(atoms[def_idx], "d", orig_reg, new_reg)
+        rg[1] = new_reg
+        touched.add(def_idx)
+        for u_idx, sf in uses:
+            _patch_atom_field(atoms[u_idx], sf, orig_reg, new_reg)
+            touched.add(u_idx)
+    for idx in touched:
+        fi = fields[idx]
+        assert fi is not None
+        _rebuild_atom_rw(atoms[idx], fi[0], fi[1])
+
+
+def _cms_assign_temps_post_schedule(
+    atoms: list[Atom],
+    scheduled_cycle: list[int],
+    renameable: list[list],
+    free_regs: list[int],
+    fields: list[tuple[str | None, tuple[str, ...]] | None],
+) -> None:
+    """Bottom-up (last-use first) local temp assignment matching Transmeta P95 `sch_*`.
+
+    Walks scheduled cycles in reverse (last cycle -> cycle 0) and operand order
+    `(x, y)` on LSU/ALU consumers so the last-used value gets `r0`, next `r1`, etc.
+    """
+    # Compute last-use sort key for each live range: (last_use_cycle, atom_slot_prio, operand_order)
+    # Higher key = visited EARLIER in bottom-up walk -> gets lower register number (r0, r1, ...)
+    slot_prio = {"lsu": 2, "alu1": 1, "alu_any": 1, "alu0_lit": 0}
+    field_prio = {"x": 1, "y": 0}  # x (store value / lhs) visited before y (store addr / rhs)
+
+    def last_use_key(rg: list) -> tuple[int, int, int, int]:
+        best = (-1, -1, -1, -1)
+        for u_idx, sf in rg[2]:
+            k = (
+                scheduled_cycle[u_idx],
+                slot_prio.get(atoms[u_idx].kind, 0),
+                field_prio.get(sf, 0),
+                u_idx,
+            )
+            if k > best:
+                best = k
+        return best
+
+    ordered = sorted(renameable, key=last_use_key, reverse=True)
+    _cms_apply_temp_assignment(atoms, ordered, free_regs[: len(ordered)], fields)
+
+
 def schedule_basic_block(
     atoms: list[Atom],
     *,
@@ -1061,6 +1295,9 @@ def schedule_basic_block(
     st_cms_delay: int = 1,
     use_iram_trampoline: bool = True,
     schedule_reorder: bool = True,
+    alap_lsu: bool = True,
+    cms_regalloc: bool = True,
+    preserve_guest: bool = False,
 ) -> list[BundleIR]:
     """List-schedule and bundle a single basic block of sequential P95 atoms.
 
@@ -1075,6 +1312,14 @@ def schedule_basic_block(
     n = len(atoms)
     if n == 0:
         return []
+
+    # Phase 1: Split intra-block dead-temp redefinitions before scheduling to break false WAR/WAW deps
+    temp_info = None
+    if cms_regalloc and schedule_reorder:
+        temp_info = _cms_analyze_block_temps(atoms, preserve_guest=preserve_guest)
+        if temp_info is not None:
+            renameable, free_regs, fields = temp_info
+            _cms_apply_temp_assignment(atoms, renameable, free_regs[: len(renameable)], fields)
 
     # Build DAG of (u -> v, latency) dependencies
     # Note: within the same bundle (cycle t), TM5800 samples ALL inputs before ANY writes take effect!
@@ -1176,13 +1421,52 @@ def schedule_basic_block(
         edges[mtlr_idx] = [(v, 0 if v == ret_idx else l) for v, l in edges[mtlr_idx]]
         preds[ret_idx] = [(u, 0 if u == mtlr_idx else l) for u, l in preds[ret_idx]]
 
-    # Compute critical-path height (for list-scheduling priority)
+    # Compute critical-path height (for list-scheduling priority) and ASAP lower bounds
     height = [0] * n
     for i in range(n - 1, -1, -1):
         h = 1
         for v, lat in edges[i]:
             h = max(h, height[v] + max(lat, 1))
         height[i] = h
+
+    # Compute ALAP-balanced release cycles for ALU producers that feed ONLY LSU consumers:
+    # issuing them at `earliest_lsu_cycle - 2` instead of cycle 0 minimizes register pressure
+    # and matches Transmeta P95's pipelined store-chain schedule (`sha1_init`, `boot_zero_state`).
+    release_cycle = [0] * n
+    if alap_lsu and schedule_reorder:
+        asap = [0] * n
+        for i in range(n):
+            c_min = 1 if (is_func_entry and atoms[i].is_mflr) else 0
+            for u, lat in preds[i]:
+                c_min = max(c_min, asap[u] + lat)
+            asap[i] = c_min
+        # Reserve one alu0_lit slot per cycle to avoid creating ALU0 contention
+        lit_reserved: dict[int, int] = {}
+        alu_reserved: dict[int, int] = {}
+        for i in range(n - 1, -1, -1):
+            ai = atoms[i]
+            if ai.kind not in ("alu_any", "alu0_lit", "alu1") or ai.is_branch or ai.is_imuls:
+                continue
+            if ai.writes & {"flags", "eflags", "link"}:
+                continue
+            non_br_succs = [(v, lat) for v, lat in edges[i] if not atoms[v].is_branch]
+            if not non_br_succs or not all(atoms[v].kind == "lsu" for v, _ in non_br_succs):
+                continue
+            target = min(asap[v] - lat for v, lat in non_br_succs)
+            if target <= asap[i]:
+                continue
+            # Pull back if slot capacity at `target` is already taken
+            while target > asap[i]:
+                if ai.kind == "alu0_lit" and lit_reserved.get(target, 0) >= 1:
+                    target -= 1
+                elif alu_reserved.get(target, 0) >= 2:
+                    target -= 1
+                else:
+                    break
+            release_cycle[i] = target
+            if ai.kind == "alu0_lit":
+                lit_reserved[target] = lit_reserved.get(target, 0) + 1
+            alu_reserved[target] = alu_reserved.get(target, 0) + 1
 
     # List scheduling cycle-by-cycle
     scheduled_cycle = [-1] * n
@@ -1200,6 +1484,8 @@ def schedule_basic_block(
             best_slot = None
             for i in range(n):
                 if scheduled_cycle[i] != -1:
+                    continue
+                if cycle < release_cycle[i]:
                     continue
                 # Check all predecessors scheduled and latencies satisfied
                 ready = True
@@ -1262,6 +1548,11 @@ def schedule_basic_block(
         cycle += 1
         if cycle > n * 12 + 32:
             raise RuntimeError("P95 scheduler deadlock — cycle limit exceeded")
+
+    # Post-pass 0: Bottom-up last-use local temp register assignment on the final schedule
+    if temp_info is not None:
+        renameable, free_regs, fields = temp_info
+        _cms_assign_temps_post_schedule(atoms, scheduled_cycle, renameable, free_regs, fields)
 
     # Post-pass 1: IRAM %link delay-slide relaxation (when relaxed_mtlr_ret)
     if relaxed_mtlr_ret and mtlr_idx is not None and ret_idx is not None:
@@ -1448,6 +1739,8 @@ def _parse_and_layout(
     use_iram_trampoline: bool = True,
     schedule_reorder: bool = True,
     expand_16b_align: bool = True,
+    alap_lsu: bool = True,
+    cms_regalloc: bool = True,
 ) -> tuple[
     list[SectionItem],
     list[SectionItem],
@@ -1465,6 +1758,7 @@ def _parse_and_layout(
     cur_section = "text"
     cur_commit = commit
     cur_iram = use_iram_trampoline
+    cur_preserve_guest = False
     global_syms: set[str] = set()
     func_syms: set[str] = set()
     pinned_base: int | None = None
@@ -1491,6 +1785,9 @@ def _parse_and_layout(
             st_cms_delay=st_cms_delay,
             use_iram_trampoline=cur_iram,
             schedule_reorder=schedule_reorder,
+            alap_lsu=alap_lsu,
+            cms_regalloc=cms_regalloc,
+            preserve_guest=cur_preserve_guest,
         )
         for b in bnds:
             text_items.append(SectionItem(kind="bundle", bundle=b))
@@ -1604,6 +1901,9 @@ def _parse_and_layout(
             elif d == ".p95_iram":
                 flush_block()
                 cur_iram = arg.lower() in ("1", "on", "true", "yes")
+            elif d == ".p95_preserve_guest":
+                flush_block()
+                cur_preserve_guest = arg.lower() in ("1", "on", "true", "yes")
             elif d == ".bundle":
                 flush_block()
                 text_items.append(SectionItem(kind="bundle", bundle=_parse_raw_bundle_directive(arg)))
@@ -1653,7 +1953,7 @@ def _parse_and_layout(
                 if ss.upper() == "128B":
                     force_128 = True
                     continue
-                parsed.append(parse_atom(ss))
+                parsed.append(parse_atom(ss, commit=b_commit))
             bnd = BundleIR(commit=b_commit, force_128=force_128)
             for a in parsed:
                 if a.mnemonic == "nopm":
@@ -1672,7 +1972,7 @@ def _parse_and_layout(
         # Sequential instruction in text section
         if cur_section != "text":
             raise ValueError(f"Instruction outside .text section: {line}")
-        atom = parse_atom(line)
+        atom = parse_atom(line, commit=cur_commit)
         pending_atoms.append(atom)
         if atom.is_branch:
             flush_block()
@@ -1749,6 +2049,8 @@ def assemble_object(
     use_iram_trampoline: bool = True,
     schedule_reorder: bool = True,
     expand_16b_align: bool = True,
+    alap_lsu: bool = True,
+    cms_regalloc: bool = True,
 ) -> P95Object:
     """Assemble P95 assembly into a relocatable .p95o object for multi-TU linking."""
     text_items, rodata_items, data_items, bss_items, global_syms, _func_syms, pinned_base = _parse_and_layout(
@@ -1760,6 +2062,8 @@ def assemble_object(
         use_iram_trampoline=use_iram_trampoline,
         schedule_reorder=schedule_reorder,
         expand_16b_align=expand_16b_align,
+        alap_lsu=alap_lsu,
+        cms_regalloc=cms_regalloc,
     )
 
     symbols: dict[str, tuple[str, int]] = {}
@@ -1858,6 +2162,8 @@ def assemble(
     use_iram_trampoline: bool = True,
     schedule_reorder: bool = True,
     expand_16b_align: bool = True,
+    alap_lsu: bool = True,
+    cms_regalloc: bool = True,
     external_symbols: dict[str, int] | None = None,
 ) -> AssembleResult:
     """Assemble P95 VLIW assembly text into TM5800 machine code + .rodata + .data."""
@@ -1870,6 +2176,8 @@ def assemble(
         use_iram_trampoline=use_iram_trampoline,
         schedule_reorder=schedule_reorder,
         expand_16b_align=expand_16b_align,
+        alap_lsu=alap_lsu,
+        cms_regalloc=cms_regalloc,
     )
     eff_base = pinned_base if pinned_base is not None else base
 
@@ -2043,7 +2351,7 @@ def audit_p95_blob(
                 flush_pending = False
                 st_cms_dist = 999
             elif op in (0x050, 0x040, 0x058):
-                assert op == 0x050 and x == 20, f"{name} @ 0x{pc:x}: non-silicon RAM load op=0x{op:x} x={x}"
+                assert op == 0x050 and x in (4, 20), f"{name} @ 0x{pc:x}: non-silicon RAM load op=0x{op:x} x={x}"
                 if strict_st_ld:
                     assert st_cms_dist >= 3, f"{name} @ 0x{pc:x}: ld_cms {st_cms_dist} cycles after st_cms"
                 stats["ld_cms"] += 1

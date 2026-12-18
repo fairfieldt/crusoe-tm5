@@ -32,6 +32,7 @@ extern rtx p95_legitimize_address PARAMS ((rtx, rtx, enum machine_mode));
 extern void p95_print_operand PARAMS ((FILE *, rtx, int));
 extern void p95_print_operand_address PARAMS ((FILE *, rtx));
 extern const char *p95_output_cmp PARAMS ((rtx, rtx));
+extern const char *p95_output_bit_test PARAMS ((rtx, rtx));
 extern const char *p95_output_branch PARAMS ((enum rtx_code, rtx));
 extern const char *p95_output_cond_return PARAMS ((enum rtx_code));
 extern const char *p95_output_movcc PARAMS ((enum rtx_code, rtx *));

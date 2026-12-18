@@ -359,10 +359,37 @@ class P95GccIntegrationTests(unittest.TestCase):
         by_name = {r["name"]: r for r in results}
         for r in results:
             self.assertEqual(r["vectors_passed"], r["vectors_total"])
-        # Verify 100.0% byte-equality on __get_cms_version_ptr & >=75% on sha1_init
+        # Verify 100.0% byte-equality on __get_cms_version_ptr AND sha1_init from pure C!
         self.assertEqual(by_name["__get_cms_version_ptr"]["byte_pct"], 100.0)
-        self.assertGreaterEqual(by_name["sha1_init"]["byte_pct"], 75.0)
-        self.assertGreaterEqual(by_name["boot_zero_state"]["byte_pct"], 60.0)
+        self.assertEqual(by_name["sha1_init"]["byte_pct"], 100.0)
+        self.assertGreaterEqual(by_name["boot_zero_state"]["byte_pct"], 85.0)
+
+    def test_umulsidi3_imulus_and_bit_test_combine(self) -> None:
+        src = """
+        unsigned long long mul_u64(unsigned int a, unsigned int b) {
+            return (unsigned long long)a * (unsigned long long)b;
+        }
+        int test_mask(unsigned int x, unsigned int m) {
+            if (x & m) return 10;
+            return 20;
+        }
+        """
+        res = compile_c(src, base=0x08E000, commit=True, iram_trampoline=False)
+        audit_p95_blob("imulus_bittest", res.assembled.code, base=0x08E000)
+        self.assertIn("imulus", res.asm)
+        self.assertIn("aand r62", res.asm)
+        self.assertIn("asele", res.asm)
+        lo, regs, _ = _exec_standalone(
+            res.assembled.code,
+            entry=res.assembled.symbols["mul_u64"],
+            regs={40: 0x12345678, 41: 0x9ABCDEF0},
+        )
+        prod = ((regs[41] & 0xFFFFFFFF) << 32) | (lo & 0xFFFFFFFF)
+        self.assertEqual(prod, 0x12345678 * 0x9ABCDEF0)
+        r1, _, _ = _exec_standalone(res.assembled.code, entry=res.assembled.symbols["test_mask"], regs={40: 0x102, 41: 0x3})
+        self.assertEqual(r1, 10)
+        r2, _, _ = _exec_standalone(res.assembled.code, entry=res.assembled.symbols["test_mask"], regs={40: 0x104, 41: 0x3})
+        self.assertEqual(r2, 20)
 
 
 if __name__ == "__main__":

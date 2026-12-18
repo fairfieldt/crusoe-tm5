@@ -48,6 +48,7 @@ def compile_c_to_asm(
     preserve_guest: bool = False,
     x86_flags: bool = False,
     iram_trampoline: bool = True,
+    include_dirs: list[Path] | None = None,
     extra_flags: list[str] | None = None,
     cc1_path: Path | None = None,
 ) -> tuple[str, list[str]]:
@@ -63,6 +64,8 @@ def compile_c_to_asm(
         "-mx86-flags" if x86_flags else "-mno-x86-flags",
         "-miram-trampoline" if iram_trampoline else "-mno-iram-trampoline",
     ]
+    for inc in include_dirs or []:
+        cmd.extend(["-I", str(inc)])
     if extra_flags:
         cmd.extend(extra_flags)
 
@@ -91,6 +94,9 @@ def compile_c(
     load_delay: int = 1,
     st_cms_delay: int = 1,
     schedule_reorder: bool = True,
+    alap_lsu: bool = True,
+    cms_regalloc: bool = True,
+    include_dirs: list[Path] | None = None,
     extra_flags: list[str] | None = None,
     external_symbols: dict[str, int] | None = None,
     cc1_path: Path | None = None,
@@ -103,6 +109,7 @@ def compile_c(
         preserve_guest=preserve_guest,
         x86_flags=x86_flags,
         iram_trampoline=iram_trampoline,
+        include_dirs=include_dirs,
         extra_flags=extra_flags,
         cc1_path=cc1_path,
     )
@@ -114,6 +121,8 @@ def compile_c(
         st_cms_delay=st_cms_delay,
         use_iram_trampoline=iram_trampoline,
         schedule_reorder=schedule_reorder,
+        alap_lsu=alap_lsu,
+        cms_regalloc=cms_regalloc,
         external_symbols=external_symbols,
     )
     return CompileResult(asm=asm, assembled=assembled, cc1_cmd=cmd)
