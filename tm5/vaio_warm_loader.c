@@ -737,6 +737,22 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
                 memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_FDT_GUEST_PA,
                              rv32_fdt_bin, RV32_FDT_LEN);
             }
+#ifdef M68K_SPARSE_DISK_BLOCKS
+            {
+                const uint8_t *bm = m68k_sparse_disk_bin;
+                const uint32_t *src = (const uint32_t *)(m68k_sparse_disk_bin + M68K_SPARSE_DISK_BM_LEN);
+                volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)M68K_SPARSE_DISK_GUEST_PA;
+                for (uint32_t blk = 0; blk < M68K_SPARSE_DISK_BLOCKS; blk++) {
+                    volatile uint32_t *d = dst + blk * 128U;
+                    if (bm[blk >> 3] & (uint8_t)(1U << (blk & 7U))) {
+                        for (uint32_t w = 0; w < 128U; w++) d[w] = src[w];
+                        src += 128U;
+                    } else {
+                        for (uint32_t w = 0; w < 128U; w++) d[w] = 0U;
+                    }
+                }
+            }
+#endif
             /* Lock Crusoe LongRun to 867 MHz max performance, take ALi M5237 OHCI controllers
              * from BIOS SMM so HceControl stops hijacking ports 0x60/0x64, then pre-init i8042
              * and stash telemetry at guest PA 0x0001FF00..0x0001FF0B. */

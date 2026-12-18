@@ -29,6 +29,11 @@ from cms_mod_loader import (
     MASK32,
 )
 from m68k_stage2_bus import (
+    CFG_FLAG_ENABLE_JIT,
+    CFG_FLAG_NO_QEMU_EXIT,
+    CFG_FLAG_QUIET_COM1,
+    CFG_FLAG_VGA_TEXT_LOG,
+    CFG_FLAG_WARMSTART,
     FB_SHADOW_BASE,
     JIT_CODE_BASE,
     JIT_DIRTY_BITMAP,
@@ -39,6 +44,7 @@ from m68k_stage2_bus import (
     MAC_GUEST_ROM_BASE,
     OFF_A0,
     OFF_ALT_SP,
+    OFF_CFG_FLAGS,
     OFF_D0,
     OFF_DISK_BASE,
     OFF_DISK_BLOCKS,
@@ -155,10 +161,6 @@ from m68k_stage2_bus import (
     emit_mac_bus_and_via,
 )
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE, CC_NS, CC_S
-
-# Boot config flags (MAC_CONFIG_GUEST_ADDR + 0x08)
-CFG_FLAG_WARMSTART = 1 << 0   # Pre-set Mac RAM 0x02AE = 0x00400000 to skip 13M-insn mod-3 RAM test
-CFG_FLAG_ENABLE_JIT = 1 << 1  # Enable Milestone 5 Stage-2 VLIW JIT
 
 
 def build_mac_config(
@@ -2852,13 +2854,13 @@ def emit_stage2_entry_and_loop(
     a.cmpi(R_T1, 0)
     a.br_cc(CC_NE, "init_zero_st")
 
-    a.emit_com1_lit_str("M68K:S2\r\n")
-
-    # Read 64-byte boot config struct from MAC_CONFIG_GUEST_ADDR (0x00030000)
+    # Read 64-byte boot config struct from MAC_CONFIG_GUEST_ADDR BEFORE any COM1/VGA output!
     a.movl(R_T0, MAC_CONFIG_GUEST_ADDR)
     a.ld32_phys(R_T1, R_T0)            # +0x00 magic
     a.cmpl(R_T1, MAC_CONFIG_MAGIC)
     a.br_cc(CC_E, "cfg_ok")
+    a.addi(R_V0, 63, CFG_FLAG_VGA_TEXT_LOG)
+    a.st_st(OFF_CFG_FLAGS, R_V0)
     a.emit_com1_lit_str("M68K:BADCFG\r\n")
     a.addi(R_A0, 63, 2)
     a.call("qemu_exit")
@@ -2868,6 +2870,8 @@ def emit_stage2_entry_and_loop(
     a.ld32_phys(R_MODE, R_TMP)         # mode (0=flat, 1=Mac Plus)
     a.addi(R_TMP, R_T0, 0x08)
     a.ld32_phys(R_T2, R_TMP)           # flags
+    a.st_st(OFF_CFG_FLAGS, R_T2)
+    a.emit_com1_lit_str("M68K:S2\r\n")
     a.addi(R_TMP, R_T0, 0x0C)
     a.ld32_phys(R_V0, R_TMP)
     a.st_st(OFF_MAX_INSNS, R_V0)

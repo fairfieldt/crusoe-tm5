@@ -170,6 +170,16 @@ OFF_VBL_SUB = 0x160       # 0..59 counter for 1 Hz RTC tick
 OFF_LOG_NEXT = 0x164      # next VBL count for periodic COM1 heartbeat
 OFF_FAULT_PC = 0x168      # start PC of current instruction (for precise exceptions)
 OFF_EXC_COUNT = 0x16C
+OFF_VGA_POS = 0x170       # 80x25 VGA text cursor index (0..1999) when CFG_FLAG_VGA_TEXT_LOG set
+OFF_CFG_FLAGS = 0x174     # Copy of boot config flags (MAC_CONFIG_GUEST_ADDR + 0x08)
+OFF_FB_INIT = 0x178       # 0 until first Radeon M6 linear FB frame has been blitted
+
+# Boot config flags (MAC_CONFIG_GUEST_ADDR + 0x08)
+CFG_FLAG_WARMSTART = 1 << 0     # Pre-set Mac RAM 0x02AE = 0x00400000 to skip 13M-insn mod-3 RAM test
+CFG_FLAG_ENABLE_JIT = 1 << 1    # Enable Milestone 5 Stage-2 VLIW JIT
+CFG_FLAG_QUIET_COM1 = 1 << 2    # Skip out8(0x3F8) (real VAIO has no COM1 UART)
+CFG_FLAG_VGA_TEXT_LOG = 1 << 3  # Mirror ASCII log to 80x25 VGA text @ 0x000B8000
+CFG_FLAG_NO_QEMU_EXIT = 1 << 4  # Skip out8(0x00F4) on halt (real VAIO spins cleanly for WDT reset)
 
 # JIT runtime state (+0x200..+0x23F)
 OFF_JIT_CURSOR = 0x200
@@ -198,6 +208,16 @@ class M68kStage2Asm(RV32Asm):
     def roli(self, d: int, x: int, sh: int, *, commit: bool | None = None) -> None:
         assert 0 <= sh <= 31
         self.alu1(_imm(0x0A3, d, x, sh), commit=commit)
+
+    def ld8_phys(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        # Real TM5800 silicon LD.B (op=0x40, k=1) leaves upper 24 bits unzeroed!
+        super().ld8_phys(d, addr_reg, commit=commit)
+        self.andl(d, d, 0xFF, commit=commit)
+
+    def ld16_phys(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        # Real TM5800 silicon LD.H (op=0x40, k=2) leaves upper 16 bits unzeroed!
+        super().ld16_phys(d, addr_reg, commit=commit)
+        self.andl(d, d, 0xFFFF, commit=commit)
 
     def xori(self, d: int, x: int, imm8: int, *, commit: bool | None = None) -> None:
         assert x != R_TMP and -128 <= imm8 <= 127
@@ -292,14 +312,72 @@ class M68kStage2Asm(RV32Asm):
 def emit_io_helpers(a: M68kStage2Asm) -> None:
     """Emit COM1 serial, QEMU exit, IDE PIO LBA28, PS/2 i8042, and Mac FB blitter routines."""
 
-    # --- com1_putc(R_A0 = byte) — leaf, clobbers R_TMP, R_TMP2 ---
+    # --- com1_putc(R_A0 = byte) — leaf, preserves R_M0..R_M5 & R_T0..R_T5 ---
+    # Clobbers R_V0..R_V3, R_TMP, R_TMP2. Honors CFG_FLAG_QUIET_COM1 and CFG_FLAG_VGA_TEXT_LOG.
     a.label("com1_putc")
+    a.ld_st(R_V0, OFF_CFG_FLAGS)
+    a.testi(R_V0, CFG_FLAG_QUIET_COM1)
+    a.br_cc(CC_NE, "com1_chk_vga")
     a.label("com1_wait")
     a.rdcsr_sr8(R_TMP2)
     a.testi(R_TMP2, 8)
     a.br_cc(CC_E, "com1_wait")
     a.movl(R_TMP, 0x03F8)
     a.out8(R_TMP, R_A0)
+    a.label("com1_chk_vga")
+    a.testi(R_V0, CFG_FLAG_VGA_TEXT_LOG)
+    a.br_cc(CC_E, "com1_ret")
+    # Real-silicon 80x25 VGA text console @ 0x000B8000 (yellow-on-blue 0x1E00 | ch)
+    a.andl(R_V1, R_A0, 0xFF)
+    a.cmpi(R_V1, 0x0D)
+    a.br_cc(CC_E, "com1_ret")
+    a.ld_st(R_V2, OFF_VGA_POS)
+    a.cmpi(R_V1, 0x0A)
+    a.br_cc(CC_E, "com1_vga_nl")
+    a.movl(R_TMP2, 0x000B8000)
+    a.shladd(R_TMP, R_V2, R_TMP2, 1)
+    a.orl(R_V1, R_V1, 0x1E00)
+    a.label("com1_vga_sr8")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "com1_vga_sr8")
+    a.st16_vga(R_TMP, R_V1, vga_sel=25)
+    a.fence()
+    a.addi(R_V2, R_V2, 1)
+    a.cmpl(R_V2, 2000)
+    a.br_cc(CC_B, "com1_vga_save")
+    a.addi(R_V2, 63, 0)
+    a.label("com1_vga_save")
+    a.st_st(OFF_VGA_POS, R_V2)
+    a.label("com1_ret")
+    a.ret()
+
+    a.label("com1_vga_nl")
+    a.addi(R_V3, 63, 0)
+    a.label("com1_vga_nl_row")
+    a.addi(R_V3, R_V3, 80)
+    a.cmp(R_V3, R_V2)
+    a.br_cc(CC_BE, "com1_vga_nl_row")
+    a.cmpl(R_V3, 2000)
+    a.br_cc(CC_B, "com1_vga_nl_clr")
+    a.addi(R_V3, 63, 0)
+    a.label("com1_vga_nl_clr")
+    a.st_st(OFF_VGA_POS, R_V3)
+    a.movl(R_TMP2, 0x000B8000)
+    a.shladd(R_TMP, R_V3, R_TMP2, 1)
+    a.movl(R_V2, 0x1720)
+    a.addi(R_V1, 63, 80)
+    a.label("com1_vga_clr_loop")
+    a.label("com1_vga_clr_sr8")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "com1_vga_clr_sr8")
+    a.st16_vga(R_TMP, R_V2, vga_sel=25)
+    a.fence()
+    a.addi(R_TMP, R_TMP, 2)
+    a.addi(R_V1, R_V1, -1)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "com1_vga_clr_loop")
     a.ret()
 
     # --- com1_hex32(R_A0 = u32) — prints 8 hex chars to COM1 ---
@@ -327,6 +405,9 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
 
     # --- qemu_exit(R_A0 = exit code) ---
     a.label("qemu_exit")
+    a.ld_st(R_V0, OFF_CFG_FLAGS)
+    a.testi(R_V0, CFG_FLAG_NO_QEMU_EXIT)
+    a.br_cc(CC_NE, "qemu_halt_spin")
     a.movl(R_TMP, 0x00F4)
     a.out8(R_TMP, R_A0)
     a.fence()
@@ -463,6 +544,11 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.ld_st(R_M2, OFF_FB_ROWBYTES)
     a.ld_st(R_M3, OFF_FB_HEIGHT)
 
+    # Mode 3 (VAIO Radeon M6 linear 32bpp): handles FB_SHADOW_BASE diff-blit directly!
+    a.ld_st(R_V1, OFF_VGA_MODE)
+    a.cmpi(R_V1, 3)
+    a.br_cc(CC_E, "fb_vaio_radeon_32bpp")
+
     # Always copy raw 1-bit Mac framebuffer to FB_SHADOW_BASE (fast 32-bit word copy!)
     a.movl(R_M1, FB_SHADOW_BASE)
     a.mov(R_M4, R_M3)                  # rows
@@ -481,7 +567,7 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.cmpi(R_M4, 0)
     a.br_cc(CC_NE, "fb_sh_row")
 
-    # Check OFF_VGA_MODE: 0=shadow only, 1=VGA Mode 11h (640x480x1bpp @ 0xA0000), 2=VBE 32bpp
+    # Check OFF_VGA_MODE: 0=shadow only, 1=VGA Mode 11h, 2=QEMU VBE 32bpp banked
     a.ld_st(R_V1, OFF_VGA_MODE)
     a.cmpi(R_V1, 1)
     a.br_cc(CC_E, "fb_vga_mode11")
@@ -566,6 +652,65 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.addi(R_M4, R_M4, -1)
     a.cmpi(R_M4, 0)
     a.br_cc(CC_NE, "fb32_row")
+    a.fence()
+    a.br("fb_blit_done")
+
+    # Mode 3: Real Sony VAIO ATI Mobility Radeon M6 32bpp Linear Framebuffer @ OFF_FB_PHYS (0xF0000000)
+    # 32-pixel word-level dirty diff-blit against FB_SHADOW_BASE: static regions emit ZERO PCI writes!
+    a.label("fb_vaio_radeon_32bpp")
+    a.ld_st(R_M1, OFF_FB_PHYS)         # dst PCI VRAM linear ptr (e.g. 0xF0000000)
+    a.ld_st(R_F0, OFF_FB_STRIDE)
+    a.shli(R_V0, R_M2, 5)              # active row bytes in 32bpp = rowBytes * 32
+    a.sub(R_F0, R_F0, R_V0)            # R_F0 = per-row stride pad
+    a.movl(R_F1, FB_SHADOW_BASE)       # R_F1 = 1-bit shadow ptr
+    a.ld_st(R_F2, OFF_FB_INIT)         # R_F2 = 0 on first frame (force full blit), 1 thereafter (diff-blit)
+    a.movl(R_V5, 0x00FFFFFF)           # white pixel XRGB8888 (Mac 0=white, 1=black)
+    a.mov(R_V4, R_M0)                  # src 1-bit Mac FB ptr (4-byte aligned)
+    a.mov(R_M4, R_M3)                  # row counter
+    a.label("fbr_row")
+    a.shri(R_M5, R_M2, 2)              # 32-bit words per row (16 for 512px, 40 for 1280px)
+    a.label("fbr_word")
+    a.ld32_phys(R_V0, R_V4)            # new 32 pixels (4 Mac FB bytes)
+    a.cmpi(R_F2, 0)
+    a.br_cc(CC_E, "fbr_dirty")         # first frame -> always blit
+    a.ld32_phys(R_V3, R_F1)            # previous 32 pixels from shadow
+    a.cmp(R_V0, R_V3)
+    a.br_cc(CC_NE, "fbr_dirty")
+    # Clean 32-pixel word: advance pointers without a single PCI write!
+    a.addl(R_M1, R_M1, 128)
+    a.br("fbr_next_word")
+    a.label("fbr_dirty")
+    a.st32_guest(R_F1, R_V0)           # update 1-bit shadow
+    a.bswap32(R_V0, R_V0)              # MSB (bit 31) = leftmost Mac pixel!
+    a.addi(R_V2, 63, 32)               # 32 pixels per word
+    a.label("fbr_bit")
+    a.mov(R_V1, R_V5)                  # white (0x00FFFFFF)
+    a.cmpi(R_V0, 0)                    # bit 31 set => signed < 0 => black pixel!
+    a.br_cc(CC_GE, "fbr_white")
+    a.addi(R_V1, 63, 0)                # black (0x00000000)
+    a.label("fbr_white")
+    a.label("fbr_sr8")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "fbr_sr8")
+    a.st32_vga(R_M1, R_V1, vga_sel=25)
+    a.shli(R_V0, R_V0, 1)
+    a.addi(R_M1, R_M1, 4)
+    a.addi(R_V2, R_V2, -1)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "fbr_bit")
+    a.label("fbr_next_word")
+    a.addi(R_V4, R_V4, 4)
+    a.addi(R_F1, R_F1, 4)
+    a.addi(R_M5, R_M5, -1)
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_NE, "fbr_word")
+    a.add(R_M1, R_M1, R_F0)
+    a.addi(R_M4, R_M4, -1)
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_NE, "fbr_row")
+    a.addi(R_V0, 63, 1)
+    a.st_st(OFF_FB_INIT, R_V0)
     a.fence()
 
     a.label("fb_blit_done")
@@ -2190,6 +2335,9 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.ld_st(R_A0, OFF_FB_MAC_ADDR)
     a.call("mem_r32")
     a.mov(R_A0, R_V0)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str(" D7=")
+    a.ld_st(R_A0, OFF_D0 + 28)
     a.call("com1_hex32")
     a.cmpi(R_JIT_EN, 0)
     a.br_cc(CC_E, "vt_nl")
