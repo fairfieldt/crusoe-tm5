@@ -31,6 +31,7 @@
 
 #define ACPI_MMIO_PA     0x10002000U
 #define I8042_MMIO_PA    0x10001000U
+#define ALI_PMU_ECAM_PA  0x30088000U /* Bus 0 Dev 0x11 Fn 0 (ALi M7101 10b9:7101) */
 
 #define OFF_CMOS_IDX     0x00U
 #define OFF_CMOS_DAT     0x04U
@@ -145,6 +146,58 @@ static void ohci_power_off_bar(int mem_fd, uint32_t bar0_pa) {
     ohci[0x08 >> 2] = 0x00000001U;
     usleep(20000);
     munmap(m, 4096);
+}
+
+/* Exact Sony VAIO PCG-C1MSX SMM M0+0x20a6 ALi M7101 (00:11.0) S4 prep:
+ *   - reg 0x8A (GP14) &= 0xFC: physically cuts external USB1 (00:14.0) VBUS power (DSDT USB1.PWRF)
+ *   - reg 0xBF |= 0x80, reg 0x83 |= 0x0B: ALi M7101 S4 PMU control bits
+ */
+static void ali_pmu_s4_prep(int mem_fd) {
+    void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, ALI_PMU_ECAM_PA);
+    if (m == MAP_FAILED) return;
+    volatile uint32_t *pmu = (volatile uint32_t *)m;
+    uint32_t id = pmu[0x00 >> 2];
+    if (id != 0x710110B9U) {
+        fprintf(stderr, "vaio-s4: unexpected PMU PCI ID 0x%08x (skipping ECAM prep)\n", id);
+        munmap(m, 4096);
+        return;
+    }
+    /* reg 0x8A (byte 2 of dword 0x88): GP14 &= 0xFC (cut USB1 VBUS) */
+    uint32_t d88 = pmu[0x88 >> 2];
+    pmu[0x88 >> 2] = d88 & ~(0x03U << 16);
+    /* reg 0xBF (byte 3 of dword 0xBC): |= 0x80 */
+    uint32_t dbc = pmu[0xBC >> 2];
+    pmu[0xBC >> 2] = dbc | (0x80U << 24);
+    /* reg 0x83 (byte 3 of dword 0x80): |= 0x0B */
+    uint32_t d80 = pmu[0x80 >> 2];
+    pmu[0x80 >> 2] = d80 | (0x0BU << 24);
+    munmap(m, 4096);
+}
+
+static int kbc_read_ms(uint8_t *byte, uint32_t ms);
+static void kbc_drain(void);
+static int kbc_wait_ibf(void);
+
+/* Exact Sony H8S/2149 EC/KBC S4 handshake (SMM M0+0x20dc -> M0:0x293c / F000:4640):
+ *   1. Pause KBC scanning: outb(0x64, 0xB1), drain OBF
+ *   2. Sony vendor EC S4 command: outb(0x64, 0xBE), outb(0x60, 0x90), outb(0x60, 0x04)
+ *   3. Wait for H8S EC completion byte on 0x60 (do NOT resume KBC scanning afterwards)
+ */
+static void sony_h8s_ec_s4_notify(void) {
+    uint8_t b = 0;
+    kbc_drain();
+    if (kbc_wait_ibf()) wr32(kbc, 4, 0xB1U);
+    usleep(1000);
+    (void)kbc_wait_ibf();
+    if (rd32(kbc, 4) & 1U) (void)rd32(kbc, 0);
+    usleep(1000);
+
+    if (kbc_wait_ibf()) wr32(kbc, 4, 0xBEU);
+    usleep(1000);
+    if (kbc_wait_ibf()) wr32(kbc, 0, 0x90U);
+    usleep(1000);
+    if (kbc_wait_ibf()) wr32(kbc, 0, 0x04U);
+    (void)kbc_read_ms(&b, 500U);
 }
 
 static void unbind_device(const char *unbind_path, const char *dev_name) {
@@ -274,15 +327,11 @@ int main(int argc, char **argv) {
     ohci_power_off_bar(fd, 0x40103000U);
     usleep(200000);
 
-    /* Quiet pointing stick & keyboard (matches proven zero-0211 drossrst.c sequence:
-     * disable AUX streaming, reset keyboard and wait up to 1000 ms for 0xAA BAT pass) */
+    /* Quiet pointing stick (0xF5), then run exact Sony SMM M0+0x20a6 S4 prep:
+     * cut USB1 VBUS (00:11.0:0x8A &= 0xFC), set ALi PMU S4 bits (0xBF/0x83),
+     * and notify the Hitachi H8S/2149 EC/KBC (0xB1, then 0xBE 0x90 0x04 + ACK). */
     kbc_drain();
     (void)kbc_send(1, 0xF5U);
-    kbc_drain();
-    uint8_t bat = 0;
-    if (kbc_send(0, 0xFFU)) {
-        (void)kbc_read_ms(&bat, 1000U);
-    }
     kbc_drain();
 
     /* Program CMOS RTC alarm + day-of-month alarm and enable ALi PM1 RTC wake */
@@ -303,7 +352,13 @@ int main(int argc, char **argv) {
                 ok_alarm, ok_wake, ok_sci);
         return 3;
     }
-    usleep(200000);
+    usleep(100000);
+
+    /* Replicate Sony SMM M0+0x20a6 right before writing PM1_CNT (0x8004) */
+    ali_pmu_s4_prep(fd);
+    usleep(50000);
+    sony_h8s_ec_s4_notify();
+    usleep(50000);
 
     uint16_t kept = (uint16_t)(cur_cnt & ~(SLEEP_TYPE_MASK | SLEEP_ENABLE));
     wr32(acpi, cnt_off, (uint32_t)(kept | (S4_TYPE << SLEEP_TYPE_SH)));
