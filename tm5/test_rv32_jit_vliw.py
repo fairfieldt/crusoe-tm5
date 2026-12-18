@@ -185,8 +185,23 @@ class RV32Prog:
     def mul(self, rd: int, rs1: int, rs2: int) -> None:
         self.w32(_r_type(0x01, rs2, rs1, 0, rd, 0x33))
 
+    def mulh(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 1, rd, 0x33))
+
+    def mulhsu(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 2, rd, 0x33))
+
+    def mulhu(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 3, rd, 0x33))
+
+    def div(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 4, rd, 0x33))
+
     def divu(self, rd: int, rs1: int, rs2: int) -> None:
         self.w32(_r_type(0x01, rs2, rs1, 5, rd, 0x33))
+
+    def rem(self, rd: int, rs1: int, rs2: int) -> None:
+        self.w32(_r_type(0x01, rs2, rs1, 6, rd, 0x33))
 
     def remu(self, rd: int, rs1: int, rs2: int) -> None:
         self.w32(_r_type(0x01, rs2, rs1, 7, rd, 0x33))
@@ -283,6 +298,9 @@ class RV32Prog:
 
     def csrrsi(self, rd: int, csr: int, uimm: int) -> None:
         self.w32(_i_type(csr, uimm, 6, rd, 0x73))
+
+    def csrrci(self, rd: int, csr: int, uimm: int) -> None:
+        self.w32(_i_type(csr, uimm, 7, rd, 0x73))
 
     def sbi_shutdown(self) -> None:
         self.li(A7, 8)
@@ -514,7 +532,15 @@ class Stage2TestCPU(tm5.CPU):
             mem,
             s2.STAGE2_CODE_BASE,
             regs={40: entry_rv_pc & 0xFFFFFFFF, 41: fdt_pa & 0xFFFFFFFF},
-            csrs={(0x460, 8): 8},  # sr8 bit 3 = PCI FIFO ready
+            csrs={
+                (0x460, 0): 0x2,  # x86 EFLAGS (needed for SHLD|CATNE20 divide-step)
+                (0x460, 8): 8,    # sr8 bit 3 = PCI FIFO ready
+                (0x460, 1): 0,    # saved flags (CMS 4.3.0#7 IRAM+0x080/+0x090)
+                (0x4E0, 56): 0,   # exception PC: (top8 << 24) | (pc >> 3)
+                (0x4E0, 60): 0,   # IRAM patch w0
+                (0x4E0, 61): 0,   # IRAM patch w1
+                (0x4E0, 51): 0,   # IRAM slot commit
+            },
             trace=tm5.EventSink(lambda _: None),
             sony=True,
         )
@@ -533,8 +559,12 @@ class Stage2TestCPU(tm5.CPU):
         self._shift_ctrl_mode: dict[int, int] = {} # reg -> 0x07B imm mode (0x0B/0x0F/0x07)
         self._steps_since_mtlr: int = 100
         self._fence_since_mtlr: bool = True
+        self._steps_since_wrcsr_epc: int = 100     # CMS 0x11a858..0x11a880: >=3 NOPs before RFE
         self._just_called: bool = False            # Rule 8: CALL -> MFLR hazard
         self._steps_since_st_cms: int = 100        # Rule 9: st32_cms -> ld32_cms turnaround >= 3
+        # Stock CMS 4.3.0#7 MMX IMULS/IMULUS pipeline latency trackers (FILD->IMUL >= 2, IMUL->FIST >= 5)
+        self._wreg_fild_step: dict[int, int] = {}
+        self._wreg_imul_step: dict[int, int] = {}
 
         # Rule 7: strict FLUSHC + INVAL + FENCE tracking for [JIT_CODE_BASE, JIT_CODE_END)
         self._flushed32: set[int] = set()
@@ -546,11 +576,25 @@ class Stage2TestCPU(tm5.CPU):
         self.jit_atoms = 0
         self.static_bundles = 0
 
+        # Faithful TM5800 Hardware TLB (4-way x 64-set main TLB + 32-entry micro-TLB) + IRAM0
+        self.hw_iram: dict[int, tuple[int, int]] = {}
+        self.hw_iram_unlocked: bool = False
+        self.hw_tlb: list[list[tuple[int, int] | None]] = [[None] * 64 for _ in range(4)]
+        self.hw_tlb_rr: list[int] = [0] * 64
+        self.hw_utlb: dict[int, tuple[int, int]] = {}
+        self.hw_local6: dict[int, int] = {0x08: 0, 0x10: 0, 0x20: 0, 0x48: 0, 0x59: 0xFC}
+        self._hw_tlb_miss_way: int = 0
+        self.hw_tlb_hits = 0
+        self.hw_tlb_misses = 0
+        self.hw_tlb_prots = 0
+        self.hw_tlb_refills = 0
+        self.hw_tlb_evictions = 0
+
     def _check_silicon_before_exec(
         self, b: tm5.Bundle
-    ) -> tuple[set[int], set[int], dict[int, int], bool, bool, bool, bool]:
-        """Verify all 9 real-silicon rules for bundle `b` before execution.
-        Returns (written_regs, loaded_regs, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms)."""
+    ) -> tuple[set[int], set[int], dict[int, int], bool, bool, bool, bool, bool]:
+        """Verify all 9 real-silicon rules (+ EPC->RFE spacing) for bundle `b` before execution.
+        Returns (written_regs, loaded_regs, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms, is_wrcsr_epc)."""
         written: set[int] = set()
         loaded: set[int] = set()
         new_shift_modes: dict[int, int] = {}
@@ -558,6 +602,7 @@ class Stage2TestCPU(tm5.CPU):
         is_fence = False
         is_call = False
         is_st_cms = False
+        is_wrcsr_epc = False
         in_jit_cache = self.pool_base <= self.pc < self.pool_end
 
         if in_jit_cache:
@@ -587,7 +632,7 @@ class Stage2TestCPU(tm5.CPU):
             self.static_bundles += 1
 
         if not self.enforce_silicon:
-            return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms
+            return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms, is_wrcsr_epc
 
         if len(b.words) == 4:
             if self.pc & 15:
@@ -623,13 +668,20 @@ class Stage2TestCPU(tm5.CPU):
 
             if slot == "alu0":
                 # Rule 1: NO barrel shifter or shladd in ALU0!
-                if op in ALU1_ONLY_OPS:
+                if op in ALU1_ONLY_OPS or op == 0x097:
                     raise SiliconViolation(f"Rule 1: ALU1-only op 0x{op:03x} in ALU0 at PC=0x{self.pc:08x}")
-                chk_load(x, f"ALU0 op=0x{op:03x} x")
-                if (op & 3) == 0:
-                    chk_load(y, f"ALU0 op=0x{op:03x} y")
-                if d not in (62, 63):
-                    written.add(d)
+                if op == 0x0D7:  # Coupled SHLD | CATNE20 divide-step
+                    if (b.words[0] >> 20) != 0x068 or (b.words[0] & 3) != 3 or (atom & 0xFF) != 1:
+                        raise SiliconViolation(f"Malformed SHLD|CATNE20 at PC=0x{self.pc:08x}")
+                    chk_load(x, "SHLD q")
+                    if d not in (62, 63):
+                        written.add(d)
+                else:
+                    chk_load(x, f"ALU0 op=0x{op:03x} x")
+                    if (op & 3) == 0:
+                        chk_load(y, f"ALU0 op=0x{op:03x} y")
+                    if d not in (62, 63):
+                        written.add(d)
             else:
                 # ALU1
                 if (atom & 0xFFFFFF03) == 0x46803A03:  # MTLR y
@@ -645,13 +697,35 @@ class Stage2TestCPU(tm5.CPU):
                     if line64 & 63:
                         raise SiliconViolation(f"Rule 7: INVAL %link=0x{line64:08x} not 64B aligned")
                     self._inval64.add(line64)
+                elif (atom & 0xFFFFFF03) == 0x4E803803:  # WRCSR1 4e0:56, y (EPC divert)
+                    chk_load(y, "WRCSR1 4e0:56 y")
+                    is_wrcsr_epc = True
+                elif (atom & 0xFFF00000) in (0x46800000, 0x4E800000):  # WRCSR / WRCSR1
+                    chk_load(y, f"WRCSR 0x{atom:08x} y")
                 elif (atom & 0xFFF00000) in (0x46000000, 0x4E000000):  # MFLR / RDCSR
-                    if (atom & 0xFFF00000) == 0x46000000 and self._just_called:
+                    if (atom & 0xFFF03FFF) == 0x46003A03 and self._just_called:
                         raise SiliconViolation(
                             f"Rule 8 (CALL->MFLR): PC=0x{self.pc:08x} executes MFLR at molecule 0 of callee"
                         )
                     if d not in (62, 63):
                         written.add(d)
+                elif op in (0x860, 0x868):  # MMX IMULS / IMULUS (32x32->64)
+                    if (atom & 3) != 3 or d >= 32 or x >= 32 or y >= 32:
+                        raise SiliconViolation(f"Invalid MMX IMUL 0x{atom:08x} at PC=0x{self.pc:08x}")
+                    for wreg in (x, y):
+                        if wreg in self._wreg_fild_step and (self.steps - self._wreg_fild_step[wreg]) < 2:
+                            raise SiliconViolation(
+                                f"MMX FILD->IMUL hazard: PC=0x{self.pc:08x} reads w{wreg} only "
+                                f"{self.steps - self._wreg_fild_step[wreg]} bundle(s) after FILD (stock CMS requires >=2)"
+                            )
+                    self._wreg_imul_step[d] = self.steps
+                elif op == 0x068:  # Coupled CATNE20 (ALU1 half of SHLD|CATNE20)
+                    chk_load(x, "CATNE20 rem")
+                    chk_load(y, "CATNE20 den")
+                    if d not in (62, 63):
+                        written.add(d)
+                elif atom == 0x30B0000E:  # FBARR (divide-end barrier)
+                    pass
                 elif (atom >> 29) == 0:
                     chk_load(x, f"ALU1 op=0x{op:03x} x")
                     if (op & 3) == 0:
@@ -693,6 +767,35 @@ class Stage2TestCPU(tm5.CPU):
                 if d not in (62, 63):
                     written.add(d)
                     loaded.add(d)
+            elif op == 0x043:  # LD local6[imm8]
+                if d not in (62, 63):
+                    written.add(d)
+                    loaded.add(d)
+            elif op == 0x047:  # ST local5[8..9] (d=29) or local6[imm8] (d=14)
+                imm8 = atom & 0xFF
+                if d == 29 and imm8 in (8, 9):
+                    chk_lsu(x, "ST.local val")
+                elif d == 14:
+                    chk_lsu(x, f"ST local6[0x{imm8:02x}] val")
+                else:
+                    raise SiliconViolation(f"Invalid ST.local 0x{atom:08x} at PC=0x{self.pc:08x}")
+            elif op == 0x053:  # LDR.local rD, [local5+idx] (on-chip 1-cycle local5 regfile read)
+                if x != 21 or (atom & 0xFF) not in (8, 9):
+                    raise SiliconViolation(f"Invalid LDR.local 0x{atom:08x} at PC=0x{self.pc:08x}")
+                if d not in (62, 63):
+                    written.add(d)
+            elif op == 0x08A:  # FILD.local.64 wD, [local5+idx]
+                if x != 21 or d >= 32 or (atom & 0xFF) not in (8, 9):
+                    raise SiliconViolation(f"Invalid FILD.local.64 0x{atom:08x} at PC=0x{self.pc:08x}")
+                self._wreg_fild_step[d] = self.steps
+            elif op == 0x08F:  # FIST.local.64 [local5+8], wX
+                if d != 29 or x >= 32 or (atom & 0xFF) != 8:
+                    raise SiliconViolation(f"Invalid FIST.local.64 0x{atom:08x} at PC=0x{self.pc:08x}")
+                if x in self._wreg_imul_step and (self.steps - self._wreg_imul_step[x]) < 5:
+                    raise SiliconViolation(
+                        f"MMX IMUL->FIST hazard: PC=0x{self.pc:08x} stores w{x} only "
+                        f"{self.steps - self._wreg_imul_step[x]} bundle(s) after IMUL (stock CMS 117/117 requires >=5)"
+                    )
             elif op in (0x044, 0x054, 0x05C):  # Store
                 chk_lsu(x, f"ST op=0x{op:03x} val")
                 chk_lsu(y, f"ST op=0x{op:03x} addr")
@@ -716,7 +819,14 @@ class Stage2TestCPU(tm5.CPU):
                         f"(steps={self._steps_since_mtlr}, fence={self._fence_since_mtlr})"
                     )
 
-        return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms
+            if w == 0x04800000:  # BRU_IND_04 (RFE)
+                if self._steps_since_wrcsr_epc < 4:
+                    raise SiliconViolation(
+                        f"WRCSR1 4e0:56 -> RFE hazard at PC=0x{self.pc:08x} "
+                        f"(steps={self._steps_since_wrcsr_epc}, need >= 4)"
+                    )
+
+        return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms, is_wrcsr_epc
 
     def _update_silicon_after_exec(
         self,
@@ -727,6 +837,7 @@ class Stage2TestCPU(tm5.CPU):
         is_fence: bool,
         is_call: bool,
         is_st_cms: bool,
+        is_wrcsr_epc: bool,
     ) -> None:
         for r in written:
             self._shift_ctrl_mode.pop(r, None)
@@ -741,6 +852,10 @@ class Stage2TestCPU(tm5.CPU):
             self._fence_since_mtlr = False
         else:
             self._steps_since_mtlr += 1
+        if is_wrcsr_epc:
+            self._steps_since_wrcsr_epc = 0
+        else:
+            self._steps_since_wrcsr_epc += 1
         self._just_called = is_call
         if is_st_cms:
             self._steps_since_st_cms = 1
@@ -754,8 +869,80 @@ class Stage2TestCPU(tm5.CPU):
                 if line64 in self._flushed32 and (line64 + 32) in self._flushed32:
                     self._published64.add(line64)
 
-    def _exec_stage2_lsu(self, b: tm5.Bundle) -> bool:
-        """Handle Stage-2 x86 physical DRAM/VGA/port LSU ops (including parallel ALU/BRU slots!)."""
+    def _pack_flags(self) -> int:
+        f = self.flags
+        return (int(f.z) << 0) | (int(f.s) << 1) | (int(f.c) << 2) | (int(f.o) << 3)
+
+    def _unpack_flags(self, val: int) -> None:
+        self.flags = tm5.Flags(bool(val & 1), bool(val & 2), bool(val & 4), bool(val & 8))
+
+    def _hw_tlb_lookup(self, va_page: int) -> int | None:
+        u = self.hw_utlb.get((va_page >> 12) & 31)
+        if u is not None and u[0] == va_page:
+            return u[1]
+        set_idx = (va_page >> 12) & 63
+        for way in range(4):
+            ent = self.hw_tlb[way][set_idx]
+            if ent is not None and ent[0] == va_page:
+                self.hw_utlb[(va_page >> 12) & 31] = ent
+                return ent[1]
+        return None
+
+    def _enter_hw_tlb_trap(self, iram_pc: int, va: int, *, is_miss: bool) -> None:
+        if iram_pc not in self.hw_iram:
+            raise tm5.Stop("unpatched-iram-vector", iram_pc)
+        self.hw_local6[0x08] = va & 0xFFFFFFFF
+        if is_miss:
+            va_page = va & 0xFFFFF000
+            self.hw_local6[0x10] = va_page
+            set_idx = (va_page >> 12) & 63
+            way = None
+            for w in range(4):
+                if self.hw_tlb[w][set_idx] is None:
+                    way = w
+                    break
+            if way is None:
+                way = self.hw_tlb_rr[set_idx]
+                self.hw_tlb_rr[set_idx] = (way + 1) & 3
+            self._hw_tlb_miss_way = way
+        self.csrs[(0x460, 1)] = self._pack_flags()
+        self.csrs[(0x4E0, 56)] = (0x80 << 24) | ((self.pc >> 3) & 0x7FFFFF)
+        self.pc = iram_pc
+        self.steps += 1
+
+    def _exec_stage2_special(self, b: tm5.Bundle) -> bool:
+        """Handle Stage-2 HW-TLB / IRAM / CSR / RFE / DRAM / VGA / port ops (with parallel ALU/BRU!)."""
+        # A. BRU_IND_04 (0x04800000): RFE from HW TLB handler
+        if b.branch == 0x04800000:
+            epc = self.csrs[(0x4E0, 56)]
+            self.pc = (epc & 0x7FFFFF) << 3
+            self.steps += 1
+            return True
+
+        # B. Special ALU1 CSR writes that have hardware side-effects (IRAM commit / flags restore)
+        if b.memory is None and b.branch is None:
+            for slot, raw in b.alu:
+                if slot != "alu1":
+                    continue
+                if (raw & 0xFFFFFF03) == 0x46800103:  # WRCSR 460:1, y (restore flags)
+                    val = self.read_reg((raw >> 2) & 63)
+                    self.csrs[(0x460, 1)] = val
+                    self._unpack_flags(val)
+                    self.pc += len(b.words) * 4
+                    self.steps += 1
+                    return True
+                if (raw & 0xFFFFFF03) == 0x4E803303:  # WRCSR1 4e0:51, y (IRAM slot commit)
+                    slot_id = self.read_reg((raw >> 2) & 63)
+                    if not self.hw_iram_unlocked:
+                        raise SiliconViolation(f"IRAM commit 0x{slot_id:x} while local6[0x59] locked!")
+                    if not (0x11000 <= slot_id < 0x11400):
+                        raise SiliconViolation(f"Unexpected IRAM slot 0x{slot_id:x}")
+                    iram_pc = 0x04000000 + ((slot_id - 0x11000) << 3)
+                    self.hw_iram[iram_pc] = (self.csrs[(0x4E0, 60)], self.csrs[(0x4E0, 61)])
+                    self.csrs[(0x4E0, 51)] = slot_id
+                    self.pc += len(b.words) * 4
+                    self.steps += 1
+                    return True
         if b.memory is None:
             return False
         atom = b.memory & 0x1FFFFFFF
@@ -763,12 +950,98 @@ class Stage2TestCPU(tm5.CPU):
             return False
         op, d, x, y, k = atom >> 20, (atom >> 14) & 63, (atom >> 8) & 63, (atom >> 2) & 63, atom & 3
 
+        # 0a. LD local6[imm8] (op=0x43, x=6; may dual-issue with ALU1 RDCSR 460:1 in IRAM+0x080/+0x090!)
+        if op == 0x043 and x == 6:
+            imm8 = atom & 0xFF
+            for slot, raw in b.alu:
+                if slot == "alu1" and (raw & 0xFFF03FFF) == 0x46000103:
+                    ad = (raw >> 14) & 63
+                    if ad not in (62, 63):
+                        self.regs[ad] = self.csrs[(0x460, 1)]
+            if d not in (62, 63):
+                self.regs[d] = self.hw_local6.get(imm8, 0) & 0xFFFFFFFF
+            self.pc += len(b.words) * 4
+            self.steps += 1
+            return True
+
+        # 0b. ST local6[imm8], x (op=0x47, d=14)
+        if op == 0x047 and d == 14:
+            imm8 = atom & 0xFF
+            val = self.read_reg(x)
+            if imm8 == 0x59:
+                self.hw_local6[0x59] = val & 0xFF
+                self.hw_iram_unlocked = (val & 0xFF) == 0xBC
+            elif imm8 == 0x20:
+                self.hw_local6[0x20] = val & 3
+            elif imm8 == 0x10:
+                self.hw_local6[0x10] = val & 0xFFFFF000
+            elif imm8 == 0x18:
+                va_page = self.hw_local6[0x10] & 0xFFFFF000
+                set_idx = (va_page >> 12) & 63
+                if val == 0:
+                    self.hw_tlb[self.hw_local6[0x20] & 3][set_idx] = None
+                else:
+                    if self.hw_tlb[self._hw_tlb_miss_way][set_idx] is not None:
+                        self.hw_tlb_evictions += 1
+                    self.hw_tlb[self._hw_tlb_miss_way][set_idx] = (va_page, val)
+                    self.hw_utlb[(va_page >> 12) & 31] = (va_page, val)
+                    self.hw_tlb_refills += 1
+            elif imm8 == 0x48:
+                self.hw_local6[0x48] = val
+            elif imm8 == 0x40:
+                if val == 0:
+                    self.hw_utlb.pop((self.hw_local6[0x48] >> 12) & 31, None)
+            else:
+                raise SiliconViolation(f"Unsupported local6[0x{imm8:02x}] write at PC=0x{self.pc:08x}")
+            self.pc += len(b.words) * 4
+            self.steps += 1
+            return True
+
         # Detect Stage-2-specific LSU op and sample ALL its inputs BEFORE running ALU/BRU slots
         # (true VLIW parallel-read semantics!).
         kind: str | None = None
         addr = val = width = 0
 
-        if op == 0x040 and x == 16 and k in (1, 2, 3):
+        # 0c. HW-TLB translated guest VA loads (op=0x40, x=32, k=1,2,3)
+        if op == 0x040 and x == 32 and k in (1, 2, 3):
+            va = self.read_reg(y)
+            width = 1 << (k - 1)
+            if va & (width - 1):
+                raise SiliconViolation(f"Rule 6: unaligned ld{width*8}_guest_va at 0x{va:08x} (PC=0x{self.pc:08x})")
+            pte = self._hw_tlb_lookup(va & 0xFFFFF000)
+            if pte is None:
+                self.hw_tlb_misses += 1
+                self._enter_hw_tlb_trap(0x04000090, va, is_miss=True)
+                return True
+            self.hw_tlb_hits += 1
+            addr = (pte & 0xFFFFF000) | (va & 0xFFF)
+            if addr + width > len(self.guest_ram):
+                raise tm5.Stop("guest-phys-oob", addr, width)
+            val = int.from_bytes(self.guest_ram[addr : addr + width], "little")
+            kind = "ld_phys"
+        # 0d. HW-TLB translated guest VA stores (op=0x44, d=40, k=1,2,3)
+        elif op == 0x044 and d == 40 and k in (1, 2, 3):
+            va = self.read_reg(y)
+            width = 1 << (k - 1)
+            if va & (width - 1):
+                raise SiliconViolation(f"Rule 6: unaligned st{width*8}_guest_va at 0x{va:08x} (PC=0x{self.pc:08x})")
+            pte = self._hw_tlb_lookup(va & 0xFFFFF000)
+            if pte is None:
+                self.hw_tlb_misses += 1
+                self._enter_hw_tlb_trap(0x04000090, va, is_miss=True)
+                return True
+            if (pte & 2) == 0:  # W=0 -> HW TLB Protection Fault (IRAM+0x080)!
+                self.hw_tlb_prots += 1
+                self._enter_hw_tlb_trap(0x04000080, va, is_miss=False)
+                return True
+            self.hw_tlb_hits += 1
+            addr = (pte & 0xFFFFF000) | (va & 0xFFF)
+            val = self.read_reg(x) & ((1 << (width * 8)) - 1)
+            if addr + width > len(self.guest_ram):
+                raise tm5.Stop("guest-phys-oob", addr, width)
+            kind = "st_guest"
+        # 1. ld{8,16,32}_phys (op=0x40, x=16, k=1,2,3)
+        elif op == 0x040 and x == 16 and k in (1, 2, 3):
             addr = self.read_reg(y)
             width = 1 << (k - 1)
             if addr & (width - 1):
@@ -839,7 +1112,11 @@ class Stage2TestCPU(tm5.CPU):
         return True
 
     def step(self) -> None:
-        if self.pool_base <= self.pc < self.pool_end:
+        if 0x04000000 <= self.pc < 0x04002000:
+            if self.pc not in self.hw_iram:
+                raise tm5.Stop("unpatched-iram", self.pc)
+            b = tm5.decode(self.hw_iram[self.pc])
+        elif self.pool_base <= self.pc < self.pool_end:
             if self.pc & 7:
                 raise tm5.Stop("pc-alignment", self.pc)
             key0 = (tm5.PUBLISHED, self.pc)
@@ -862,10 +1139,10 @@ class Stage2TestCPU(tm5.CPU):
                 b = tm5.decode((w0, w1))
         else:
             b = self.mem.fetch(self.pc)
-        w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms = self._check_silicon_before_exec(b)
-        if not self._exec_stage2_lsu(b):
+        w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms, is_wrcsr_epc = self._check_silicon_before_exec(b)
+        if not self._exec_stage2_special(b):
             self.execute(b)
-        self._update_silicon_after_exec(w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms)
+        self._update_silicon_after_exec(w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms, is_wrcsr_epc)
 
     def run_until_halt(self, budget: int = 2_000_000) -> int:
         for _ in range(budget):
@@ -894,6 +1171,18 @@ class Stage2TestCPU(tm5.CPU):
             "blocks": rd(jit.OFF_JIT_BLOCKS),
             "flushes": rd(jit.OFF_JIT_FLUSHES),
             "chain_patches": rd(jit.OFF_JIT_CHAIN_PATCHES),
+            "superblocks": rd(jit.OFF_JIT_SUPERBLOCKS),
+            "fast_ecalls": rd(jit.OFF_JIT_FAST_ECALLS),
+            "fast_srets": rd(jit.OFF_JIT_FAST_SRETS),
+            "fast_csrs": rd(jit.OFF_JIT_FAST_CSRS),
+            "fault_cnt": rd(jit.OFF_JIT_FAULT_CNT),
+            "hw_tlb_misses_sw": rd(jit.OFF_JIT_HW_TLB_MISSES),
+            "hw_tlb_diverts_sw": rd(jit.OFF_JIT_HW_TLB_DIVERTS),
+            "hw_tlb_flushes_sw": rd(jit.OFF_JIT_HW_TLB_FLUSHES),
+            "hw_tlb_hits": self.hw_tlb_hits,
+            "hw_tlb_misses": self.hw_tlb_misses,
+            "hw_tlb_prots": self.hw_tlb_prots,
+            "hw_tlb_evictions": self.hw_tlb_evictions,
             "jit_bundles": self.jit_bundles,
             "jit_128_bundles": self.jit_128_bundles,
             "jit_atoms": self.jit_atoms,
@@ -908,12 +1197,17 @@ class Stage2TestCPU(tm5.CPU):
 
 _CACHED_INTERP: bytes | None = None
 _CACHED_JIT: bytes | None = None
+_CACHED_JIT_HWTLB: bytes | None = None
 
 
-def _get_stage2_binaries() -> tuple[bytes, bytes]:
-    global _CACHED_INTERP, _CACHED_JIT
+def _get_stage2_binaries(*, enable_hw_tlb: bool = False) -> tuple[bytes, bytes]:
+    global _CACHED_INTERP, _CACHED_JIT, _CACHED_JIT_HWTLB
     if _CACHED_INTERP is None:
         _CACHED_INTERP, _ = s2.build_rv32_stage2(vga_text_mirror=False)
+    if enable_hw_tlb:
+        if _CACHED_JIT_HWTLB is None:
+            _CACHED_JIT_HWTLB, _ = jit.build_rv32_stage2_with_jit(vga_text_mirror=False, enable_hw_tlb=True)
+        return _CACHED_INTERP, _CACHED_JIT_HWTLB
     if _CACHED_JIT is None:
         _CACHED_JIT, _ = jit.build_rv32_stage2_with_jit(vga_text_mirror=False)
     return _CACHED_INTERP, _CACHED_JIT
@@ -926,10 +1220,11 @@ def run_compare(
     extra_ram_init: list[tuple[int, bytes]] = (),
     budget: int = 2_000_000,
     audit_emitted_jit: bool = True,
+    enable_hw_tlb: bool = False,
 ) -> tuple[Stage2TestCPU, Stage2TestCPU]:
     """Run `prog_bytes` on BOTH unmodified Stage-2 interpreter and Stage-2 JIT,
     verifying bit-for-bit identical RV32 registers, serial output, and guest RAM!"""
-    interp_bin, jit_bin = _get_stage2_binaries()
+    interp_bin, jit_bin = _get_stage2_binaries(enable_hw_tlb=enable_hw_tlb)
 
     def make_ram() -> bytearray:
         ram = bytearray(0x05400000)  # covers RV32 RAM [0x01000000..0x05000000) + FB shadow [0x05000000..0x05400000)
@@ -1484,6 +1779,507 @@ class TestRv32JitVliw(unittest.TestCase):
         self.assertEqual(rx[S6], s2.CAUSE_STORE_PAGE_FAULT)
         self.assertEqual(rx[S7], 0x80010020)
 
+    def test_08c_rv32m_hardware_mul_div_rem_exhaustive(self) -> None:
+        """Exhaustive differential test of ALL 8 RV32M instructions (MUL, MULH, MULHSU,
+        MULHU, DIV, DIVU, REM, REMU) across sign/unsigned boundaries, 0, -1, INT32_MIN,
+        INT32_MAX, den>=0x80000000, 7-bit fast path (<128), rd==rs1, rd==rs2, rd==rs1==rs2,
+        rd==x0, rs1/rs2==x0, high regs x16..x31, and back-to-back dependent chains under
+        Stage2TestCPU(enforce_silicon=True) + audit_tm5_blob."""
+
+        def s32(v: int) -> int:
+            v &= 0xFFFFFFFF
+            return v - 0x100000000 if v & 0x80000000 else v
+
+        def ref_rv32m(f3: int, a: int, b: int) -> int:
+            au, bu = a & 0xFFFFFFFF, b & 0xFFFFFFFF
+            as_, bs = s32(a), s32(b)
+            if f3 == 0:  # MUL
+                return (au * bu) & 0xFFFFFFFF
+            if f3 == 1:  # MULH
+                return ((as_ * bs) >> 32) & 0xFFFFFFFF
+            if f3 == 2:  # MULHSU
+                return ((as_ * bu) >> 32) & 0xFFFFFFFF
+            if f3 == 3:  # MULHU
+                return ((au * bu) >> 32) & 0xFFFFFFFF
+            if f3 == 4:  # DIV
+                if bu == 0:
+                    return 0xFFFFFFFF
+                if au == 0x80000000 and bu == 0xFFFFFFFF:
+                    return 0x80000000
+                q = abs(as_) // abs(bs)
+                return (-q if (as_ < 0) ^ (bs < 0) else q) & 0xFFFFFFFF
+            if f3 == 5:  # DIVU
+                return 0xFFFFFFFF if bu == 0 else (au // bu) & 0xFFFFFFFF
+            if f3 == 6:  # REM
+                if bu == 0:
+                    return au
+                if au == 0x80000000 and bu == 0xFFFFFFFF:
+                    return 0
+                r = abs(as_) % abs(bs)
+                return (-r if as_ < 0 else r) & 0xFFFFFFFF
+            # REMU (7)
+            return au if bu == 0 else (au % bu) & 0xFFFFFFFF
+
+        # Part 1: Table-driven exhaustive corner-case sweep (all 8 ops x all critical pairs)
+        edge_vals = [
+            0, 1, 2, 7, 10, 63, 127, 128, 129, 255, 256,
+            0x00010000, 0x12345678, 0x7FFFFFFE, 0x7FFFFFFF,
+            0x80000000, 0x80000001, 0x87654321, 0xFFFFFF80, 0xFFFFFFFE, 0xFFFFFFFF,
+        ]
+        pairs = []
+        for a in edge_vals:
+            for b in (0, 1, 2, 7, 127, 128, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, a):
+                pairs.append((a, b))
+        # Add extra asymmetric pairs for sign/unsigned/large-divisor coverage
+        pairs.extend([
+            (0x80000000, 3), (0x80000000, 0xFFFFFFFD), (0x7FFFFFFF, 0x80000000),
+            (0x80000001, 0x80000000), (0xFFFFFFFF, 0x80000000), (0xFFFFFFFF, 0xFFFFFFFE),
+            (0xDEADBEEF, 0xCAFEBABE), (0x12345679, 0x9E3779B1), (113, 13), (99, 10),
+        ])
+
+        # Pack input table in guest RAM @ 0x80020000 (each entry: a, b), write 8 outputs/pair @ 0x80030000
+        in_table = bytearray()
+        for a, b in pairs:
+            in_table.extend(struct.pack("<II", a & 0xFFFFFFFF, b & 0xFFFFFFFF))
+
+        p = RV32Prog(0x80000000)
+        p.li(S0, 0x80020000)       # in ptr
+        p.li(S1, 0x80030000)       # out ptr
+        p.li(S2, len(pairs))       # count (high reg x18!)
+        p.label("sweep_loop")
+        p.lw(S3, 0, S0)            # a in high reg x19
+        p.lw(S4, 4, S0)            # b in high reg x20
+        p.mul(T0, S3, S4)
+        p.mulh(T1, S3, S4)
+        p.mulhsu(T2, S3, S4)
+        p.mulhu(T3, S3, S4)        # high reg x28!
+        p.div(T4, S3, S4)          # high reg x29!
+        p.divu(T5, S3, S4)         # high reg x30!
+        p.rem(T6, S3, S4)          # high reg x31!
+        p.remu(A6, S3, S4)         # high reg x16!
+        p.sw(T0, 0, S1)
+        p.sw(T1, 4, S1)
+        p.sw(T2, 8, S1)
+        p.sw(T3, 12, S1)
+        p.sw(T4, 16, S1)
+        p.sw(T5, 20, S1)
+        p.sw(T6, 24, S1)
+        p.sw(A6, 28, S1)
+        p.addi(S0, S0, 8)
+        p.addi(S1, S1, 32)
+        p.addi(S2, S2, -1)
+        p.bne(S2, ZERO, "sweep_loop")
+
+        # Part 2: Aliasing & special-reg tests (rd==rs1, rd==rs2, rd==rs1==rs2, rd==x0, rs1/rs2==x0,
+        # back-to-back dependent MUL->MUL->MULHSU->DIV->REM->SW)
+        p.li(A0, 0x80000005)
+        p.li(A1, 0xFFFFFFFD)       # -3
+        p.mul(A0, A0, A1)          # rd == rs1
+        p.mulh(A1, A0, A1)         # rd == rs2
+        p.mulhsu(A0, A0, A0)       # rd == rs1 == rs2
+        p.mulhu(ZERO, A0, A1)      # rd == x0 (must be no-op)
+        p.div(ZERO, A0, ZERO)      # rd == x0, rs2 == x0 (must be no-op)
+        p.mul(A2, ZERO, A1)        # rs1 == x0 -> 0
+        p.divu(A3, A0, ZERO)       # rs2 == x0 -> 0xFFFFFFFF
+        p.rem(A4, A0, ZERO)        # rs2 == x0 -> A0
+        p.li(A5, 0x80000000)
+        p.li(S5, 0xFFFFFFFF)
+        p.div(A5, A5, S5)          # rd == rs1, INT32_MIN / -1 -> 0x80000000
+        p.li(S6, 0x80000000)
+        p.rem(S5, S6, S5)          # rd == rs2, INT32_MIN % -1 -> 0
+        # Back-to-back dependent MUL -> MUL -> SW (tests Rule 3 lsu_delay=2!)
+        p.li(S7, 0x80040000)
+        p.li(S8, 12345)
+        p.li(S9, 67891)
+        p.mul(S8, S8, S9)
+        p.mulhsu(S8, S8, S9)
+        p.sw(S8, 0, S7)
+        p.sbi_shutdown()
+
+        c_i, c_j = run_compare(
+            p.finalize(),
+            extra_ram_init=[(0x80020000, bytes(in_table))],
+            budget=3_000_000,
+        )
+
+        # Verify EVERY SINGLE (pair x 8 ops) output against pure-Python RISC-V RV32M oracle!
+        out_off = (0x80030000 - s2.RV_RAM_OFF) & 0xFFFFFFFF
+        out_bytes = bytes(c_j.guest_ram[out_off : out_off + len(pairs) * 32])
+        op_names = ("MUL", "MULH", "MULHSU", "MULHU", "DIV", "DIVU", "REM", "REMU")
+        for idx, (a, b) in enumerate(pairs):
+            got = struct.unpack_from("<8I", out_bytes, idx * 32)
+            for f3 in range(8):
+                exp = ref_rv32m(f3, a, b)
+                self.assertEqual(
+                    got[f3],
+                    exp,
+                    f"{op_names[f3]}(0x{a:08x}, 0x{b:08x}): got 0x{got[f3]:08x}, expected 0x{exp:08x}",
+                )
+
+        # Verify Part 2 aliasing & x0 invariants
+        rx = c_j.read_rv_xregs()
+        a0_0 = ref_rv32m(0, 0x80000005, 0xFFFFFFFD)
+        a1_1 = ref_rv32m(1, a0_0, 0xFFFFFFFD)
+        a0_2 = ref_rv32m(2, a0_0, a0_0)
+        self.assertEqual(rx[ZERO], 0)
+        self.assertEqual(rx[A0], a0_2)
+        self.assertEqual(rx[A1], a1_1)
+        self.assertEqual(rx[A2], 0)
+        self.assertEqual(rx[A3], 0xFFFFFFFF)
+        self.assertEqual(rx[A4], a0_2)
+        self.assertEqual(rx[A5], 0x80000000)
+        self.assertEqual(rx[S5], 0)
+        s8_exp = ref_rv32m(2, ref_rv32m(0, 12345, 67891), 67891)
+        self.assertEqual(rx[S8], s8_exp)
+
+        # Verify JIT actually emitted inline hardware IMULS + IMULUS (and ZERO interpreter exits for RV32M!)
+        st = c_j.read_jit_stats()
+        emitted = c_j.mem.read(tm5.RAM, jit.JIT_CODE_BASE, st["cursor"] - jit.JIT_CODE_BASE)
+        em_stats = audit.audit_tm5_blob("JIT_RV32M_CACHE", emitted)
+        self.assertGreater(em_stats["imuls"], 0, "JIT must emit inline hardware IMULS")
+        self.assertGreater(em_stats["imulus"], 0, "JIT must emit inline hardware IMULUS")
+        self.assertGreater(em_stats["fild"], 0)
+        self.assertGreater(em_stats["fist"], 0)
+        self.assertLessEqual(st["blocks"], 3, "Sweep loop + epilogue must compile into <=3 blocks with ZERO RV32M exits!")
+    def test_08d_superblock_loops_diamonds_side_exits_and_page_boundary(self) -> None:
+        """Verify Track D Part 1: direct native self-loops, multi-block diamonds,
+        branch side-exits, forward/backward JAL inlining, Sv32 4 KiB page-boundary
+        safety (non-contiguous physical pages), and IRQ delivery inside tight loops."""
+        root_pa, l0_pa = 0x80030000, 0x80031000
+        l1 = bytearray(4096)
+        l0 = bytearray(4096)
+        struct.pack_into("<I", l1, 0x200 * 4, ((l0_pa >> 12) << 10) | 1)
+        # Map VA 0x80000000 -> PA 0x80000000 (code page 0)
+        # Map VA 0x80001000 -> PA 0x80005000 (code page 1: NON-CONTIGUOUS physical page!)
+        # Map VA 0x80010000 -> PA 0x80010000 (data page)
+        struct.pack_into("<I", l0, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", l0, 0x001 * 4, ((0x80005000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", l0, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0xC7)
+
+        # Page 1 code at VA 0x80001000 (stored at PA 0x80005000!):
+        p1 = RV32Prog(0x80001000)
+        p1.addi(S4, S4, 0x123)            # proves we executed from PA 0x80005000 (not PA 0x80001000!)
+        p1.jalr(ZERO, RA, 0)              # return to page 0!
+
+        # Page 0 code at VA 0x80000000:
+        p = RV32Prog(0x80000000)
+        p.jal(ZERO, "start")
+
+        # Backward helper placed BEFORE caller (tests backward JAL inlining + pc_map cycle guard!)
+        p.label("back_helper")
+        p.addi(S5, S5, 17)
+        p.jalr(ZERO, RA, 0)
+
+        p.label("start")
+        p.la(T0, "irq_handler")
+        p.csrrw(ZERO, 0x105, T0)          # stvec = irq_handler
+        p.li(T0, 0x80000000 | (root_pa >> 12))
+        p.csrrw(ZERO, 0x180, T0)          # enable Sv32
+        p.sfence_vma()
+
+        # 1. Backward JAL inlining test
+        p.li(S5, 0)
+        p.jal(RA, "back_helper")
+        p.jal(RA, "back_helper")          # S5 == 34
+
+        # 2. Multi-block superblock loop with internal diamonds, if-else JAL, side-exits,
+        #    AND timer IRQ firing mid-loop!
+        p.csrrs(A0, 0xC01, ZERO)          # rdtime
+        p.addi(A0, A0, 250)
+        p.li(A1, 0)
+        p.li(A7, 0x54494D45)
+        p.ecall()                         # SBI SET_TIMER (fast path!)
+        p.li(T0, s2.IRQ_STIP)
+        p.csrrs(ZERO, 0x104, T0)          # sie |= STIE
+        p.li(T0, s2.SSTATUS_SIE)
+        p.csrrs(ZERO, 0x100, T0)          # sstatus |= SIE
+
+        p.li(S0, 120)                     # loop count
+        p.li(S1, 0)                       # accumulator
+        p.li(S2, 0)                       # side-exit count
+        p.li(S3, 0)                       # timer IRQ count
+        p.label("sb_loop")
+        p.andi(T0, S0, 1)
+        p.beq(T0, ZERO, "sb_even")        # forward diamond 1
+        p.add(S1, S1, S0)
+        p.label("sb_even")
+        p.andi(T1, S0, 3)
+        p.beq(T1, ZERO, "sb_side_exit")   # unresolved forward branch -> side exit!
+        p.addi(S1, S1, 3)
+        p.jal(ZERO, "sb_merge")           # forward JAL inlined!
+        p.label("sb_side_exit")
+        p.addi(S2, S2, 1)
+        p.addi(S1, S1, 10)
+        p.label("sb_merge")
+        p.addi(S0, S0, -1)
+        p.bne(S0, ZERO, "sb_loop")        # direct native self-loop backedge!
+
+        # Disable interrupts before page-boundary test
+        p.li(T0, s2.SSTATUS_SIE)
+        p.csrrc(ZERO, 0x100, T0)
+
+        # 3. Jump to edge of page 0 (0x80000FF4) and cross into VA 0x80001000 (PA 0x80005000)!
+        p.li(S4, 0)
+        p.jal(RA, "page_edge_entry")
+        p.sbi_shutdown()
+
+        # Trap handler for timer IRQ
+        p.label("irq_handler")
+        p.addi(S3, S3, 1)
+        p.li(A0, -1)
+        p.li(A1, -1)
+        p.li(A7, 0x54494D45)
+        p.ecall()
+        p.sret()
+
+        # Pad page 0 up to 0x80000FF4 so conditional branch fallthrough crosses 0x80001000!
+        while p.pc() < 0x80000FF4:
+            p.addi(ZERO, ZERO, 0)
+        assert p.pc() == 0x80000FF4
+        p.label("page_edge_entry")
+        p.addi(S4, S4, 0x400)             # 0x80000FF4 (fits 12-bit signed addi!)
+        p.beq(ZERO, S4, "page_edge_entry")# 0x80000FF8 (not taken -> falls through to 0x80000FFC!)
+        p.addi(S4, S4, 0x010)             # 0x80000FFC (last 4 bytes of page 0; falls through to 0x80001000!)
+        assert p.pc() == 0x80001000
+
+        c_i, c_j = run_compare(
+            p.finalize(),
+            extra_ram_init=[
+                (root_pa, bytes(l1)),
+                (l0_pa, bytes(l0)),
+                (0x80005000, p1.finalize()),
+            ],
+        )
+        rx = c_j.read_rv_xregs()
+        self.assertEqual(rx[S5], 34)
+        self.assertEqual(rx[S2], 30)      # 120 / 4 side exits
+        self.assertEqual(rx[S3], 1, "Timer IRQ must fire inside tight superblock self-loop!")
+        self.assertEqual(rx[S4], 0x533, "Must cross Sv32 page boundary cleanly into non-contiguous PA 0x80005000!")
+        st = c_j.read_jit_stats()
+        self.assertGreater(st["superblocks"], 0, "Superblock optimizations must trigger!")
+
+    def test_08e_fast_inline_ecall_sret_csr_and_irq_semantics(self) -> None:
+        """Verify Track D Part 2: full U-mode ecall -> S-mode trap handler (all hot CSRs)
+        -> sret -> U-mode return with ALL 31 GPRs preserved, interrupt-enable delivery on
+        SRET (both S-mode SIE 0->1 and return to U-mode), and illegal U-mode CSR/SRET traps."""
+        root_pa, l0_k_pa, l0_u_pa = 0x80030000, 0x80031000, 0x80032000
+        l1, l0_k, l0_u = bytearray(4096), bytearray(4096), bytearray(4096)
+        struct.pack_into("<I", l1, 0x200 * 4, ((l0_k_pa >> 12) << 10) | 1)
+        struct.pack_into("<I", l1, 0x001 * 4, ((l0_u_pa >> 12) << 10) | 1)
+        struct.pack_into("<I", l0_k, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", l0_k, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0xC7)  # S-mode stack
+        struct.pack_into("<I", l0_u, 0x000 * 4, ((0x80004000 >> 12) << 10) | 0xDF)
+
+        # User program @ VA 0x00400000:
+        up = RV32Prog(0x00400000)
+        # Seed EVERY GPR x1..x31 with a distinct recognizable value!
+        for reg in range(1, 32):
+            if reg not in (A0, A7):
+                up.li(reg, 0x10000000 + reg * 0x00110001)
+        # 1. Syscall 1: echo + full GPR preservation round-trip (executed 10 times!)
+        up.li(A0, 100)
+        up.li(A7, 1)                      # syscall 1: returns a0 + 7
+        up.ecall()
+        up.ecall()
+        up.ecall()                        # a0 == 121; ALL other 29 GPRs MUST remain untouched!
+        # 2. U-mode read-only timer CSRs (`time` & `timeh` — legal in U-mode!)
+        up.csrrs(A1, 0xC01, ZERO)         # rdtime
+        up.csrrs(A2, 0xC81, ZERO)         # rdtimeh (0)
+        up.slt(A1, ZERO, A1)              # A1 = (time > 0) -> 1 (deterministic across interp & JIT!)
+        # 3. Illegal U-mode CSR access (`csrrs a3, sscratch, x0`) -> must trap CAUSE_ILLEGAL_INSN (2)!
+        up.csrrs(A3, 0x140, ZERO)
+        # 4. Illegal U-mode `sret` -> must trap CAUSE_ILLEGAL_INSN (2)!
+        up.sret()
+        # 5. Syscall 2: request S-mode to arm an expired timer and `sret` back to U-mode (tests IRQ on U-mode sret!)
+        up.li(A7, 2)
+        up.ecall()
+        # 6. Syscall 93: exit to S-mode
+        up.li(A7, 93)
+        up.ecall()
+
+        # Kernel program @ VA 0x80000000:
+        kp = RV32Prog(0x80000000)
+        kp.la(T0, "s_trap")
+        kp.csrrw(ZERO, 0x105, T0)         # stvec = s_trap
+        kp.li(T0, 0x80010F00)
+        kp.csrrw(ZERO, 0x140, T0)         # sscratch = kernel stack top
+        kp.li(T0, 0x80000000 | (root_pa >> 12))
+        kp.csrrw(ZERO, 0x180, T0)         # enable Sv32
+        kp.sfence_vma()
+
+        # Test all 6 CSR variants (RW/RS/RC/RWI/RSI/RCI) on stval & sscratch & sstatus in S-mode!
+        kp.li(T0, 0xAA00000F)
+        kp.csrrw(ZERO, 0x143, T0)         # stval = 0xAA00000F
+        kp.csrrsi(T1, 0x143, 0x10)        # T1 = 0xAA00000F, stval = 0xAA00001F
+        kp.csrrci(T2, 0x143, 0x05)        # T2 = 0xAA00001F, stval = 0xAA00001A
+        kp.csrrwi(T3, 0x143, 0x0B)        # T3 = 0xAA00001A, stval = 0x0000000B
+        kp.li(T4, 0x000000F0)
+        kp.csrrs(T5, 0x143, T4)           # T5 = 0x0000000B, stval = 0x000000FB
+        kp.li(T4, 0x00000003)
+        kp.csrrc(T6, 0x143, T4)           # T6 = 0x000000FB, stval = 0x000000F8
+        kp.csrrs(S0, 0x143, ZERO)         # S0 = 0x000000F8
+        # Store CSR test checksum into kernel RAM @ 0x80010000
+        kp.li(S1, 0x80010000)
+        kp.sw(T1, 0, S1)
+        kp.sw(T2, 4, S1)
+        kp.sw(T3, 8, S1)
+        kp.sw(T5, 12, S1)
+        kp.sw(T6, 16, S1)
+        kp.sw(S0, 20, S1)
+        kp.sw(ZERO, 24, S1)               # [24]: illegal_insn trap count
+        kp.sw(ZERO, 28, S1)               # [28]: S-mode SRET timer IRQ count
+        kp.sw(ZERO, 32, S1)               # [32]: U-mode SRET timer IRQ count
+
+        # Test S-mode SRET interrupt-enable (SIE 0 -> 1 with pending timer!):
+        # Arm expired timer (0, 0) while SIE=0, enable STIE, set SPP=1 & SPIE=1, sepc=after_s_sret, sret!
+        kp.li(A0, 0)
+        kp.li(A1, 0)
+        kp.li(A7, 0x54494D45)
+        kp.ecall()                        # SBI SET_TIMER(0) -> immediately pending!
+        kp.li(T0, s2.IRQ_STIP)
+        kp.csrrs(ZERO, 0x104, T0)         # sie |= STIE (SIE is still 0 -> masked!)
+        kp.la(T0, "after_s_sret")
+        kp.csrrw(ZERO, 0x141, T0)         # sepc = after_s_sret
+        kp.li(T0, s2.SSTATUS_SPP | s2.SSTATUS_SPIE)
+        kp.csrrs(ZERO, 0x100, T0)         # SPP=1, SPIE=1 (SIE still 0!)
+        kp.sret()                         # MUST immediately fire timer IRQ at sepc == after_s_sret!
+
+        kp.label("after_s_sret")
+        # Clear SIE & SPP, enter U-mode @ 0x00400000 via SRET!
+        kp.li(T0, s2.SSTATUS_SIE | s2.SSTATUS_SPIE | s2.SSTATUS_SPP)
+        kp.csrrc(ZERO, 0x100, T0)         # SPP=0, SPIE=0, SIE=0
+        kp.li(T0, 0x00400000)
+        kp.csrrw(ZERO, 0x141, T0)
+        kp.sret()
+
+        # --- S-mode Trap Handler (saves/restores ALL clobbered regs on kernel stack!) ---
+        kp.label("s_trap")
+        kp.csrrw(SP, 0x140, SP)           # swap user/kernel SP (rd == rs1!)
+        kp.addi(SP, SP, -32)
+        kp.sw(T0, 0, SP)
+        kp.sw(T1, 4, SP)
+        kp.sw(T2, 8, SP)
+        kp.sw(T3, 12, SP)
+        kp.sw(A1, 16, SP)
+        kp.sw(A7, 20, SP)
+
+        kp.csrrs(T0, 0x142, ZERO)         # scause
+        kp.blt(T0, ZERO, "st_irq")        # interrupt?
+        kp.li(T1, s2.CAUSE_ILLEGAL_INSN)
+        kp.beq(T0, T1, "st_illegal")
+
+        # U-mode ECALL (cause == 8): advance sepc += 4
+        kp.csrrs(T1, 0x141, ZERO)
+        kp.addi(T1, T1, 4)
+        kp.csrrw(ZERO, 0x141, T1)
+
+        kp.li(T2, 1)
+        kp.beq(A7, T2, "st_sys1")
+        kp.li(T2, 2)
+        kp.beq(A7, T2, "st_sys2")
+        # Syscall 93 (exit): restore user regs (so run_compare verifies all 31 GPRs!) and shutdown!
+        kp.lw(T0, 0, SP)
+        kp.lw(T1, 4, SP)
+        kp.lw(T2, 8, SP)
+        kp.lw(T3, 12, SP)
+        kp.lw(A1, 16, SP)
+        kp.lw(A7, 20, SP)
+        kp.addi(SP, SP, 32)
+        kp.csrrw(SP, 0x140, SP)
+        kp.sbi_shutdown()
+
+        kp.label("st_sys1")
+        kp.addi(A0, A0, 7)
+        kp.jal(ZERO, "st_ret")
+
+        kp.label("st_sys2")
+        # Arm expired timer (0, 0) while in S-mode with SIE=0, then sret to U-mode (SPP=0, SPIE=0)!
+        # Must fire timer IRQ IMMEDIATELY upon entering U-mode!
+        kp.sw(A0, 24, SP)
+        kp.li(A0, 0)
+        kp.li(A1, 0)
+        kp.li(A7, 0x54494D45)
+        kp.ecall()
+        kp.lw(A0, 24, SP)
+        kp.jal(ZERO, "st_ret")
+
+        kp.label("st_illegal")
+        # Increment illegal trap count @ 0x80010018 and skip faulting 32-bit insn (sepc += 4)
+        kp.li(T1, 0x80010000)
+        kp.lw(T2, 24, T1)
+        kp.addi(T2, T2, 1)
+        kp.sw(T2, 24, T1)
+        kp.csrrs(T1, 0x141, ZERO)
+        kp.addi(T1, T1, 4)
+        kp.csrrw(ZERO, 0x141, T1)
+        kp.jal(ZERO, "st_ret")
+
+        kp.label("st_irq")
+        # Disarm timer via SBI SET_TIMER(-1, -1)
+        kp.sw(A0, 24, SP)
+        kp.li(A0, -1)
+        kp.li(A1, -1)
+        kp.li(A7, 0x54494D45)
+        kp.ecall()
+        kp.lw(A0, 24, SP)
+        # Check sstatus.SPP to distinguish S-mode vs U-mode timer IRQ!
+        kp.csrrs(T1, 0x100, ZERO)
+        kp.li(T2, s2.SSTATUS_SPP)
+        kp.and_(T1, T1, T2)
+        kp.li(T2, 0x80010000)
+        kp.beq(T1, ZERO, "st_irq_u")
+        kp.lw(T3, 28, T2)
+        kp.addi(T3, T3, 1)
+        kp.sw(T3, 28, T2)
+        kp.jal(ZERO, "st_ret")
+        kp.label("st_irq_u")
+        kp.lw(T3, 32, T2)
+        kp.addi(T3, T3, 1)
+        kp.sw(T3, 32, T2)
+
+        kp.label("st_ret")
+        kp.lw(T0, 0, SP)
+        kp.lw(T1, 4, SP)
+        kp.lw(T2, 8, SP)
+        kp.lw(T3, 12, SP)
+        kp.lw(A1, 16, SP)
+        kp.lw(A7, 20, SP)
+        kp.addi(SP, SP, 32)
+        kp.csrrw(SP, 0x140, SP)
+        kp.sret()
+
+        c_i, c_j = run_compare(
+            kp.finalize(),
+            extra_ram_init=[
+                (root_pa, bytes(l1)),
+                (l0_k_pa, bytes(l0_k)),
+                (l0_u_pa, bytes(l0_u)),
+                (0x80004000, up.finalize()),
+            ],
+        )
+        rx = c_j.read_rv_xregs()
+        # Verify syscall return value + U-mode rdtime + ALL 28 untouched U-mode GPRs preserved!
+        self.assertEqual(rx[A0], 121)
+        self.assertEqual(rx[A1], 1)
+        self.assertEqual(rx[A2], 0)
+        for reg in range(1, 32):
+            if reg not in (A0, A1, A2, A3, A7):
+                self.assertEqual(
+                    rx[reg],
+                    0x10000000 + reg * 0x00110001,
+                    f"U-mode GPR x{reg} corrupted across fast ecall/sret!",
+                )
+        # Verify kernel RAM results (CSR variants + illegal traps + S-mode & U-mode SRET IRQs!)
+        koff = (0x80010000 - s2.RV_RAM_OFF) & 0xFFFFFFFF
+        kvals = struct.unpack_from("<9I", c_j.guest_ram, koff)
+        self.assertEqual(kvals[:6], (0xAA00000F, 0xAA00001F, 0xAA00001A, 0x0000000B, 0x000000FB, 0x000000F8))
+        self.assertEqual(kvals[6], 2, "Both U-mode CSR and U-mode SRET must trap CAUSE_ILLEGAL_INSN!")
+        self.assertEqual(kvals[7], 1, "S-mode SRET (SIE 0->1) must immediately deliver pending timer IRQ!")
+        self.assertEqual(kvals[8], 1, "U-mode SRET (SPP=0, SPIE=0) must immediately deliver pending timer IRQ!")
+        st = c_j.read_jit_stats()
+        self.assertGreater(st["fast_ecalls"], 0)
+        self.assertGreater(st["fast_srets"], 0)
+        self.assertGreater(st["fast_csrs"], 0)
     def test_09_benchmarks_interpreter_vs_jit(self) -> None:
         """Measure BOTH end-to-end (including boot/compile) and steady-state
         (delta(N) - delta(1)) TM5800 bundle counts on representative RV32IMAC workloads."""
@@ -1717,7 +2513,7 @@ class TestRv32JitVliw(unittest.TestCase):
                 struct.pack_into("<I", wdata, i * 4, (0x61626380 ^ (i * 0x01020304)) & 0xFFFFFFFF)
             return p.finalize(), [(0x80010000, bytes(kdata)), (0x80010400, bytes(wdata))]
 
-        def make_coremark_mix(iters: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+        def make_crc_coremark_mix(iters: int) -> tuple[bytes, list[tuple[int, bytes]]]:
             # CoreMark-style integer mix: CRC-16 bit-shift, array loads/stores, ALU shifts & internal branch
             p = RV32Prog(0x80000000)
             p.li(A0, 0x80010000)
@@ -1752,6 +2548,258 @@ class TestRv32JitVliw(unittest.TestCase):
                 struct.pack_into("<I", arr, i * 4, (i * 2654435761) & 0xFFFFFFFF)
             return p.finalize(), [(0x80010000, bytes(arr))]
 
+        def make_mul_heavy(iters: int) -> bytes:
+            p = RV32Prog(0x80000000)
+            p.li(A0, 0x12345679)
+            p.li(A1, 0x9E3779B1)
+            p.li(A2, 0x80000001)
+            p.li(A3, 0)
+            p.li(T0, iters)
+            p.label("lm")
+            p.addi(A0, A0, 0x135)
+            p.addi(A1, A1, -0x247)
+            p.mul(T1, A0, A1)
+            p.mulh(T2, A0, A2)
+            p.mulhu(T3, A1, A2)
+            p.mulhsu(A4, A2, A1)
+            p.xor(A3, A3, T1)
+            p.add(A3, A3, T2)
+            p.xor(A3, A3, T3)
+            p.add(A3, A3, A4)
+            p.addi(T0, T0, -1)
+            p.bne(T0, ZERO, "lm")
+            p.sbi_shutdown()
+            return p.finalize()
+
+        def make_div_heavy(iters: int) -> bytes:
+            p = RV32Prog(0x80000000)
+            p.li(A0, 0x76543210)
+            p.li(A1, 137)
+            p.li(A2, 97)
+            p.li(A3, 0)
+            p.li(T0, iters)
+            p.label("ld")
+            p.addi(A0, A0, -0x317)
+            p.addi(A1, A1, 3)
+            p.div(T1, A0, A1)
+            p.rem(T2, A0, A1)
+            p.divu(T3, A2, A1)
+            p.remu(A4, A0, A2)
+            p.li(S0, 113)
+            p.li(S1, 7)
+            p.divu(A5, S0, S1)
+            p.remu(S0, S0, S1)
+            p.xor(A3, A3, T1)
+            p.add(A3, A3, T2)
+            p.xor(A3, A3, T3)
+            p.add(A3, A3, A4)
+            p.add(A3, A3, A5)
+            p.add(A3, A3, S0)
+            p.addi(T0, T0, -1)
+            p.bne(T0, ZERO, "ld")
+            p.sbi_shutdown()
+            return p.finalize()
+
+        def make_coremark_mix(iters: int) -> bytes:
+            p = RV32Prog(0x80000000)
+            p.li(SP, 0x80010000)
+            p.li(A0, 0x13579BDF)
+            p.li(A1, 10)
+            p.li(A2, 0x01000193)
+            p.li(A3, 0)
+            p.li(T0, iters)
+            p.label("lcm")
+            p.addi(A0, A0, 17)
+            p.mul(A0, A0, A2)
+            p.srli(T1, A0, 16)
+            p.xor(A0, A0, T1)
+            p.sw(A0, 0, SP)
+            p.lw(T2, 0, SP)
+            p.andi(T3, T2, 0x7F)
+            p.divu(A4, T3, A1)
+            p.remu(A5, T3, A1)
+            p.mul(T1, A4, A1)
+            p.add(T1, T1, A5)
+            p.add(A3, A3, T1)
+            p.addi(T0, T0, -1)
+            p.bne(T0, ZERO, "lcm")
+            p.sbi_shutdown()
+            return p.finalize()
+
+        def make_sieve_memxor(passes: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            p = RV32Prog(0x80000000)
+            p.li(S0, 0x80010000)
+            p.li(T0, 1)
+            p.li(T1, 256)
+            p.label("fill")
+            p.sb(T0, 0, S0)
+            p.addi(S0, S0, 1)
+            p.addi(T1, T1, -1)
+            p.bne(T1, ZERO, "fill")
+            p.li(S2, passes)
+            p.li(A4, 0)
+            p.label("outer")
+            p.li(S0, 0x80010000)
+            p.li(A0, 2)
+            p.li(A1, 16)
+            p.label("sieve_outer")
+            p.add(T0, S0, A0)
+            p.lbu(T1, 0, T0)
+            p.beq(T1, ZERO, "sieve_skip")
+            p.add(T2, A0, A0)
+            p.li(T3, 256)
+            p.label("sieve_inner")
+            p.add(T4, S0, T2)
+            p.sb(ZERO, 0, T4)
+            p.add(T2, T2, A0)
+            p.blt(T2, T3, "sieve_inner")
+            p.label("sieve_skip")
+            p.addi(A0, A0, 1)
+            p.blt(A0, A1, "sieve_outer")
+            p.li(S0, 0x80010002)
+            p.li(T1, 254)
+            p.label("scan")
+            p.lbu(T0, 0, S0)
+            p.beq(T0, ZERO, "scan_next")
+            p.addi(A4, A4, 1)
+            p.label("scan_next")
+            p.addi(S0, S0, 1)
+            p.addi(T1, T1, -1)
+            p.bne(T1, ZERO, "scan")
+            p.addi(S2, S2, -1)
+            p.bne(S2, ZERO, "outer")
+            p.sbi_shutdown()
+            return p.finalize(), []
+
+        def make_branchy_qsort_part(passes: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            p = RV32Prog(0x80000000)
+            p.li(S0, 0x80010000)
+            p.li(T0, 0x13579BDF)
+            p.li(T1, 64)
+            p.label("init_arr")
+            p.slli(T2, T0, 13)
+            p.xor(T0, T0, T2)
+            p.srli(T2, T0, 17)
+            p.xor(T0, T0, T2)
+            p.sw(T0, 0, S0)
+            p.addi(S0, S0, 4)
+            p.addi(T1, T1, -1)
+            p.bne(T1, ZERO, "init_arr")
+            p.li(S3, passes)
+            p.li(A2, 0)
+            p.li(A3, 0)
+            p.li(A4, 0)
+            p.label("q_outer")
+            p.li(S0, 0x80010000)
+            p.li(A1, 64)
+            p.label("q_loop")
+            p.lw(T0, 0, S0)
+            p.blt(T0, ZERO, "q_neg")
+            p.add(A2, A2, T0)
+            p.addi(A3, A3, 1)
+            p.jal(ZERO, "q_after_sign")
+            p.label("q_neg")
+            p.sub(A2, A2, T0)
+            p.label("q_after_sign")
+            p.andi(T1, T0, 1)
+            p.beq(T1, ZERO, "q_even")
+            p.xor(A4, A4, T0)
+            p.label("q_even")
+            p.andi(T1, T0, 2)
+            p.beq(T1, ZERO, "q_bit1_clr")
+            p.addi(A4, A4, 7)
+            p.label("q_bit1_clr")
+            p.addi(S0, S0, 4)
+            p.addi(A1, A1, -1)
+            p.bne(A1, ZERO, "q_loop")
+            p.addi(S3, S3, -1)
+            p.bne(S3, ZERO, "q_outer")
+            p.sbi_shutdown()
+            return p.finalize(), []
+
+        def make_branchy_diamond_alu(iters: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            # Multi-diamond branchy trace (4 conditional skips inside 1 superblock!)
+            p = RV32Prog(0x80000000)
+            p.li(A0, 0x12345678)
+            p.li(A1, 0)
+            p.li(A2, iters)
+            p.label("bd_loop")
+            p.andi(T0, A0, 1)
+            p.beq(T0, ZERO, "bd_s1")
+            p.addi(A1, A1, 3)
+            p.label("bd_s1")
+            p.andi(T0, A0, 2)
+            p.beq(T0, ZERO, "bd_s2")
+            p.xor(A1, A1, A0)
+            p.label("bd_s2")
+            p.andi(T0, A0, 4)
+            p.beq(T0, ZERO, "bd_s3")
+            p.add(A1, A1, A2)
+            p.label("bd_s3")
+            p.andi(T0, A0, 8)
+            p.beq(T0, ZERO, "bd_s4")
+            p.sub(A1, A1, T0)
+            p.label("bd_s4")
+            p.slli(T1, A0, 7)
+            p.xor(A0, A0, T1)
+            p.srli(T1, A0, 9)
+            p.xor(A0, A0, T1)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "bd_loop")
+            p.sbi_shutdown()
+            return p.finalize(), []
+
+        def make_umode_syscall_loop(iters: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            root_pa, l0_k_pa, l0_u_pa = 0x80030000, 0x80031000, 0x80032000
+            l1, l0_k, l0_u = bytearray(4096), bytearray(4096), bytearray(4096)
+            struct.pack_into("<I", l1, 0x200 * 4, ((l0_k_pa >> 12) << 10) | 1)
+            struct.pack_into("<I", l1, 0x001 * 4, ((l0_u_pa >> 12) << 10) | 1)
+            struct.pack_into("<I", l0_k, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+            struct.pack_into("<I", l0_u, 0x000 * 4, ((0x80004000 >> 12) << 10) | 0xDF)
+            up = RV32Prog(0x00400000)
+            up.li(S0, iters)
+            up.li(S1, 0)
+            up.li(SP, 0x00400F00)
+            up.label("u_sys_loop")
+            up.li(A7, 172)
+            up.ecall()
+            up.add(S1, S1, A0)
+            up.addi(S0, S0, -1)
+            up.bne(S0, ZERO, "u_sys_loop")
+            up.li(A7, 93)
+            up.ecall()
+            kp = RV32Prog(0x80000000)
+            kp.la(T0, "s_trap")
+            kp.csrrw(ZERO, 0x105, T0)
+            kp.li(T0, 0x8002F000)
+            kp.csrrw(ZERO, 0x140, T0)
+            kp.li(T0, 0x80000000 | (root_pa >> 12))
+            kp.csrrw(ZERO, 0x180, T0)
+            kp.sfence_vma()
+            kp.li(T0, 0x00400000)
+            kp.csrrw(ZERO, 0x141, T0)
+            kp.li(T0, s2.SSTATUS_SPP)
+            kp.csrrc(ZERO, 0x100, T0)
+            kp.sret()
+            kp.label("s_trap")
+            kp.csrrw(SP, 0x140, SP)
+            kp.csrrs(T0, 0x142, ZERO)
+            kp.csrrs(T1, 0x141, ZERO)
+            kp.addi(T1, T1, 4)
+            kp.csrrw(ZERO, 0x141, T1)
+            kp.li(T2, 93)
+            kp.beq(A7, T2, "s_exit")
+            kp.addi(A0, ZERO, 42)
+            kp.csrrw(SP, 0x140, SP)
+            kp.sret()
+            kp.label("s_exit")
+            kp.sbi_shutdown()
+            return kp.finalize(), [
+                (root_pa, bytes(l1)),
+                (l0_k_pa, bytes(l0_k)),
+                (l0_u_pa, bytes(l0_u)),
+                (0x80004000, up.finalize()),
+            ]
         workloads = [
             ("RV32I compute (1000 iters)", lambda n: (make_compute(n), []), 1000, 15.0),
             ("RV32I memcpy (512 words)", lambda n: (make_memcpy(n), []), 512, 12.0),
@@ -1759,10 +2807,17 @@ class TestRv32JitVliw(unittest.TestCase):
             ("Sv32 paged memcpy (512 words)", make_sv32_memcpy, 512, 10.0),
             ("RV32I high-reg ALU (500 iters)", lambda n: (make_highreg_alu(n), []), 500, 15.0),
             ("RV32I call/ret (400 iters)", lambda n: (make_call_ret(n), []), 400, 15.0),
-            ("RV32I poly call/ret (200 iters)", lambda n: (make_poly_call_ret(n), []), 200, 8.0),
+            ("RV32I poly call/ret (200 iters)", lambda n: (make_poly_call_ret(n), []), 200, 15.0),
             ("Sv32 high-reg blit (400 words)", make_sv32_highreg_blit, 400, 10.0),
             ("SHA-256 rounds (128 rounds)", make_sha256_rounds, 128, 12.0),
-            ("CoreMark-mix (256 iters)", make_coremark_mix, 256, 12.0),
+            ("CRC CoreMark-mix (256 iters)", make_crc_coremark_mix, 256, 12.0),
+            ("RV32M MUL-heavy (200 iters)", lambda n: (make_mul_heavy(n), []), 200, 8.0),
+            ("RV32M DIV/REM-heavy (100 iters)", lambda n: (make_div_heavy(n), []), 100, 3.5),
+            ("RV32M CoreMark-mix (200 iters)", lambda n: (make_coremark_mix(n), []), 200, 7.0),
+            ("Sieve+MemXOR (5 passes)", make_sieve_memxor, 5, 18.0),
+            ("Branchy Quicksort (10 passes)", make_branchy_qsort_part, 10, 18.0),
+            ("Branchy diamonds (500 iters)", make_branchy_diamond_alu, 500, 28.0),
+            ("U-mode ecall/sret (200 iters)", make_umode_syscall_loop, 200, 8.0),
         ]
 
         print("\n=== Phase 2 TM5800 4-Wide VLIW JIT Benchmark (Exact tm5.py Molecule Counts) ===")
@@ -1793,16 +2848,474 @@ class TestRv32JitVliw(unittest.TestCase):
                 f"{name}: steady-state speedup {steady_spd:.2f}x < {min_steady:.1f}x",
             )
 
-    def test_10_vliw_128bit_packer_and_overflow_stress(self) -> None:
+    def test_10_hw_tlb_sv32_pages_superpages_widths_and_remap(self) -> None:
+        """Verify TM5800 HW-TLB JIT on 4 KiB pages, 4 MiB superpages, all 8 load/store widths
+        (imm==0, imm!=0, rd==rs1), and SFENCE.VMA virtual remap."""
+        _, hw_bin = _get_stage2_binaries(enable_hw_tlb=True)
+        st_bin = audit.audit_tm5_blob("STAGE2_WITH_JIT_HWTLB", hw_bin, allow_vga_sel=(25,))
+        self.assertGreater(st_bin["st_local6"], 0)
+        self.assertLess(len(hw_bin), 0x00030000, "Stage-2 + JIT + HW-TLB must stay below stack @ 0x00430000")
+
+        root_pa, l0_pa = 0x80030000, 0x80031000
+        l1 = bytearray(4096)
+        l0 = bytearray(4096)
+        # VPN1=0x200 -> L0 table (4 KiB pages)
+        struct.pack_into("<I", l1, 0x200 * 4, ((l0_pa >> 12) << 10) | 1)
+        # VPN1=0x201 (VA 0x80400000..0x807FFFFF) -> 4 MiB superpage mapped to PA 0x80400000 (RWAD)
+        struct.pack_into("<I", l1, 0x201 * 4, ((0x80400000 >> 12) << 10) | 0xC7)
+        # 4 KiB pages: 0x80000000 (code RWXAD), 0x80010000 (data RWAD), 0x80020000 (data2 RWAD),
+        # 0x80031000 (L0 page table itself mapped RWAD so guest can remap 0x80010000!)
+        struct.pack_into("<I", l0, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", l0, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0xC7)
+        struct.pack_into("<I", l0, 0x020 * 4, ((0x80020000 >> 12) << 10) | 0xC7)
+        struct.pack_into("<I", l0, 0x031 * 4, ((l0_pa >> 12) << 10) | 0xC7)
+
+        p = RV32Prog(0x80000000)
+        p.li(T0, 0x80000000 | (root_pa >> 12))
+        p.csrrw(ZERO, 0x180, T0)
+        p.sfence_vma()
+
+        # Test all 8 load/store widths on 4 KiB page (imm==0 and imm!=0)
+        p.li(S0, 0x80010000)
+        p.li(T0, 0xDEADBEEF)
+        p.sw(T0, 0, S0)                   # imm==0
+        p.li(T1, 0x807F)
+        p.sh(T1, 4, S0)                   # imm!=0
+        p.li(T2, 0xFE)
+        p.sb(T2, 6, S0)                   # imm!=0
+        p.addi(S1, S0, 7)
+        p.li(T3, 0x79)
+        p.sb(T3, 0, S1)                   # sb imm==0 right after write to S1 & T3 (lsu_delay=2 test!)
+        p.lw(A0, 0, S0)
+        p.lh(A1, 4, S0)                   # sign-extended -32641
+        p.lhu(A2, 4, S0)                  # zero-extended 0x807F
+        p.lb(A3, 6, S0)                   # sign-extended -2
+        p.lbu(A4, 6, S0)                  # zero-extended 0xFE
+        p.lb(A5, 0, S1)                   # lb imm==0 -> 0x79
+
+        # Test rd == rs1 load on 4 MiB superpage (different offsets across two 4 KiB subpages!)
+        p.li(S2, 0x80400000)
+        p.li(S3, 0x80405000)
+        p.li(T0, 0xCAFE1234)
+        p.sw(T0, 0, S2)
+        p.sw(S2, 0, S3)
+        p.lw(S3, 0, S3)                   # rd == rs1: S3 becomes 0x80400000
+        p.lw(S4, 0, S3)                   # S4 becomes 0xCAFE1234
+
+        # Test SFENCE.VMA remap: write 0x11112222 to PA 0x80020000, remap VA 0x80010000 -> PA 0x80020000
+        p.li(T0, 0x80020000)
+        p.li(T1, 0x11112222)
+        p.sw(T1, 0, T0)
+        p.li(T2, 0x80031000 + 0x010 * 4)  # PTE for VA 0x80010000
+        p.li(T3, ((0x80020000 >> 12) << 10) | 0xC7)
+        p.sw(T3, 0, T2)
+        p.sfence_vma()                    # MUST flush TM5800 HW TLB!
+        p.lw(S5, 0, S0)                   # MUST read 0x11112222, NOT stale 0xDEADBEEF!
+        p.sbi_shutdown()
+
+        c_i, c_hw = run_compare(
+            p.finalize(),
+            extra_ram_init=[(root_pa, bytes(l1)), (l0_pa, bytes(l0))],
+            enable_hw_tlb=True,
+        )
+        rx = c_hw.read_rv_xregs()
+        self.assertEqual(rx[A0], 0xDEADBEEF)
+        self.assertEqual(rx[A1], 0xFFFF807F)
+        self.assertEqual(rx[A2], 0x0000807F)
+        self.assertEqual(rx[A3], 0xFFFFFFFE)
+        self.assertEqual(rx[A4], 0x000000FE)
+        self.assertEqual(rx[A5], 0x00000079)
+        self.assertEqual(rx[S4], 0xCAFE1234)
+        self.assertEqual(rx[S5], 0x11112222)
+        st = c_hw.read_jit_stats()
+        self.assertGreater(st["hw_tlb_hits"], 10)
+        self.assertGreater(st["hw_tlb_misses"], 0)
+
+    def test_11_hw_tlb_sv32_prot_faults_mmio_and_priv_transitions(self) -> None:
+        """Verify HW-TLB IRAM+0x080 warm RO protection faults, D=0 store faults, unmapped rd==rs1
+        load faults, misaligned traps, Sv32-mapped MMIO (UART + Radeon FB), and SUM/MXR/U<->S flushes."""
+        root_pa, l0_pa, l0_uart_pa, l0_fb_pa = 0x80030000, 0x80031000, 0x80032000, 0x80033000
+        l1 = bytearray(4096)
+        l0 = bytearray(4096)
+        l0_uart = bytearray(4096)
+        l0_fb = bytearray(4096)
+
+        struct.pack_into("<I", l1, 0x200 * 4, ((l0_pa >> 12) << 10) | 1)
+        struct.pack_into("<I", l1, (0x10000000 >> 22) * 4, ((l0_uart_pa >> 12) << 10) | 1)
+        struct.pack_into("<I", l1, (0xF0000000 >> 22) * 4, ((l0_fb_pa >> 12) << 10) | 1)
+
+        # 0x80000000: S-mode code RWXAD (0xCF)
+        struct.pack_into("<I", l0, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        # 0x80001000: U-mode code RWXUAD (0xDF)
+        struct.pack_into("<I", l0, 0x001 * 4, ((0x80001000 >> 12) << 10) | 0xDF)
+        # 0x80010000: RO page (V|R|A = 0x43, W=0 -> warm load hits, then store triggers IRAM+0x080!)
+        struct.pack_into("<I", l0, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0x43)
+        # 0x80011000: Clean writable page (V|R|W|A = 0x47, D=0 -> load installs W=0, store traps IRAM+0x080!)
+        struct.pack_into("<I", l0, 0x011 * 4, ((0x80011000 >> 12) << 10) | 0x47)
+        # 0x80012000: Execute-only page (V|X|A = 0x49 -> readable ONLY when MXR=1!)
+        struct.pack_into("<I", l0, 0x012 * 4, ((0x80012000 >> 12) << 10) | 0x49)
+        # 0x80013000: User RWAD page (V|R|W|U|A|D = 0xD7 -> S-mode readable ONLY when SUM=1!)
+        struct.pack_into("<I", l0, 0x013 * 4, ((0x80013000 >> 12) << 10) | 0xD7)
+        # 0x80014000: S-only RWAD page (V|R|W|A|D = 0xC7 -> U-mode must fault after SRET!)
+        struct.pack_into("<I", l0, 0x014 * 4, ((0x80014000 >> 12) << 10) | 0xC7)
+        # 0x80020000: intentionally UNMAPPED!
+        # MMIO mappings: UART 0x10000000 -> PA 0x10000000, Radeon FB 0xF0000000 -> PA 0xF0000000
+        struct.pack_into("<I", l0_uart, 0x000 * 4, ((0x10000000 >> 12) << 10) | 0xC7)
+        struct.pack_into("<I", l0_fb, 0x000 * 4, ((0xF0000000 >> 12) << 10) | 0xC7)
+
+        p = RV32Prog(0x80000000)
+        p.la(T0, "trap_h")
+        p.csrrw(ZERO, 0x105, T0)          # stvec
+        p.li(T0, 0x80000000 | (root_pa >> 12))
+        p.csrrw(ZERO, 0x180, T0)          # satp
+        p.sfence_vma()
+
+        p.li(S11, 0)                      # fault counter (incremented in trap_h!)
+        p.li(S10, 0)                      # packed cause signature
+
+        # 1. Warm RO protection fault: load first (populates HW TLB with W=0), then store (IRAM+0x080!)
+        p.li(S0, 0x80010000)
+        p.lw(A0, 0, S0)                   # hits RAM (0x12345678), installs W=0 in HW TLB!
+        p.sw(A0, 0, S0)                   # WARM HIT W=0 -> IRAM+0x080 -> CAUSE_STORE_PAGE_FAULT (15)!
+
+        # 2. Clean writable (W=1, D=0) page: load installs W=0, then store triggers IRAM+0x080!
+        p.li(S1, 0x80011000)
+        p.lw(A1, 0, S1)                   # hits RAM (0xAABBCCDD), installs W=0 in HW TLB!
+        p.sw(A1, 0, S1)                   # WARM HIT W=0 -> IRAM+0x080 -> CAUSE_STORE_PAGE_FAULT (15)!
+
+        # 3. Unmapped load with rd == rs1 (must preserve rs1 for exact stval!)
+        p.li(S2, 0x80020040)
+        p.lw(S2, 0, S2)                   # IRAM+0x090 divert -> CAUSE_LOAD_PAGE_FAULT (13), stval=0x80020040!
+
+        # 4. Misaligned load in Sv32 (caught by inline alignment branch before HW TLB!)
+        p.li(S3, 0x80010002)
+        p.lw(A2, 0, S3)                   # CAUSE_LOAD_MISALIGNED (4)!
+
+        # 5. Sv32-mapped MMIO via HW-TLB divert: UART TX ('H', 'W') + UART LSR rd==rs1 + Radeon FB store/load!
+        p.li(T0, 0x10000000)
+        p.li(T1, ord("H"))
+        p.sb(T1, 0, T0)
+        p.li(T1, ord("W"))
+        p.sb(T1, 0, T0)
+        p.li(A3, 0x10000005)
+        p.lbu(A3, 0, A3)                  # rd == rs1 MMIO load of UART LSR (0x60)!
+        p.li(T0, 0xF0000000)
+        p.li(T1, 0x00112233)
+        p.sw(T1, 0, T0)                   # FB shadow + VRAM MMIO write
+        p.lw(A4, 0, T0)                   # FB shadow MMIO read back -> 0x00112233!
+
+        # 6. MXR transition: enable MXR, load X-only page (0x80012000), clear MXR (flushes HW TLB!), load faults!
+        p.li(T0, s2.SSTATUS_MXR)
+        p.csrrs(ZERO, 0x100, T0)
+        p.li(S4, 0x80012000)
+        p.lw(A5, 0, S4)                   # succeeds (0x55667788) & fills HW TLB!
+        p.csrrc(ZERO, 0x100, T0)          # clears MXR -> MUST flush HW TLB!
+        p.lw(T1, 0, S4)                   # MUST fault (CAUSE_LOAD_PAGE_FAULT = 13)!
+
+        # 7. SUM transition: enable SUM, write/read U-page (0x80013000), clear SUM (flushes HW TLB!), load faults!
+        p.li(T0, s2.SSTATUS_SUM)
+        p.csrrs(ZERO, 0x100, T0)
+        p.li(S5, 0x80013000)
+        p.li(T1, 0x99887766)
+        p.sw(T1, 0, S5)
+        p.lw(A6, 0, S5)                   # succeeds (0x99887766) & fills HW TLB!
+        p.csrrc(ZERO, 0x100, T0)          # clears SUM -> MUST flush HW TLB!
+        p.lw(T1, 0, S5)                   # MUST fault (CAUSE_LOAD_PAGE_FAULT = 13)!
+
+        # 8. S->U transition via SRET: populate S-only page (0x80014000) in HW TLB first, then SRET to U-mode!
+        p.li(S6, 0x80014000)
+        p.li(T0, 0x77777777)
+        p.sw(T0, 0, S6)                   # populates 0x80014000 in HW TLB in S-mode!
+        p.li(T0, 0x80001000)              # U-mode entry PC
+        p.csrrw(ZERO, 0x141, T0)          # sepc = 0x80001000
+        p.li(T0, s2.SSTATUS_SPP)
+        p.csrrc(ZERO, 0x100, T0)          # SPP = 0 (U-mode)
+        p.sret()                          # S -> U MUST flush HW TLB!
+
+        p.label("after_umode")
+        p.sbi_shutdown()
+
+        # Trap handler: records cause into S10 = (S10 << 4) | (scause & 0xF), S11 += 1
+        # If ECALL_U (8), jumps to `after_umode`; else advances sepc += 4 and sret!
+        p.label("trap_h")
+        p.csrrs(T4, 0x142, ZERO)          # scause
+        p.addi(S11, S11, 1)
+        p.slli(S10, S10, 4)
+        p.andi(T5, T4, 0xF)
+        p.or_(S10, S10, T5)
+        p.li(T5, s2.CAUSE_ECALL_U)
+        p.beq(T4, T5, "trap_from_u_done")
+        p.csrrs(T5, 0x141, ZERO)          # sepc
+        p.addi(T5, T5, 4)
+        p.csrrw(ZERO, 0x141, T5)
+        p.sret()
+        p.label("trap_from_u_done")
+        p.la(T5, "after_umode")
+        p.csrrw(ZERO, 0x141, T5)
+        p.li(T5, s2.SSTATUS_SPP)
+        p.csrrs(ZERO, 0x100, T5)          # return to S-mode!
+        p.sret()
+
+        # U-mode code placed at 0x80001000:
+        pu = RV32Prog(0x80001000)
+        pu.lw(S8, 0, S5)                  # U-page 0x80013000 -> succeeds (0x99887766)! (avoid A7: sbi_shutdown clobbers A7)
+        pu.lw(T1, 0, S6)                  # S-only page 0x80014000 -> MUST fault (13) despite prior S-mode hit!
+        pu.ecall()                        # CAUSE_ECALL_U (8) -> returns to S-mode `after_umode`!
+
+        c_i, c_hw = run_compare(
+            p.finalize(),
+            extra_ram_init=[
+                (root_pa, bytes(l1)),
+                (l0_pa, bytes(l0)),
+                (l0_uart_pa, bytes(l0_uart)),
+                (l0_fb_pa, bytes(l0_fb)),
+                (0x80001000, pu.finalize()),
+                (0x80010000, struct.pack("<I", 0x12345678)),
+                (0x80011000, struct.pack("<I", 0xAABBCCDD)),
+                (0x80012000, struct.pack("<I", 0x55667788)),
+            ],
+            enable_hw_tlb=True,
+        )
+        rx = c_hw.read_rv_xregs()
+        self.assertEqual(rx[A0], 0x12345678)
+        self.assertEqual(rx[A1], 0xAABBCCDD)
+        self.assertEqual(rx[A3], 0x60)
+        self.assertEqual(rx[A4], 0x00112233)
+        self.assertEqual(rx[A5], 0x55667788)
+        self.assertEqual(rx[A6], 0x99887766)
+        self.assertEqual(rx[S8], 0x99887766)
+        self.assertEqual(rx[S2], 0x80020040)
+        # 8 traps in exact order: 15 (RO), 15 (D=0), 13 (unmapped), 4 (misaligned), 13 (MXR=0), 13 (SUM=0), 13 (U->S), 8 (ECALL_U)
+        self.assertEqual(rx[S11], 8)
+        self.assertEqual(rx[S10], 0xFFD4DDD8)
+        self.assertEqual(bytes(c_hw.serial_out), b"HW")
+        st = c_hw.read_jit_stats()
+        self.assertGreaterEqual(st["hw_tlb_prots"], 2, "Both warm RO and D=0 stores must hit IRAM+0x080 prot fault!")
+        self.assertGreater(st["hw_tlb_diverts_sw"], 0)
+        self.assertGreaterEqual(st["hw_tlb_flushes_sw"], 5)
+
+    def test_12_hw_tlb_eviction_stress_300_pages(self) -> None:
+        """Touch 300 distinct 4 KiB Sv32 pages (> 256-entry 4-way x 64-set HW TLB capacity)
+        to verify hardware TLB replacement, eviction, and re-refill under stress."""
+        root_pa, l0_pa = 0x80030000, 0x80031000
+        l1 = bytearray(4096)
+        l0 = bytearray(4096)
+        struct.pack_into("<I", l1, 0x200 * 4, ((l0_pa >> 12) << 10) | 1)
+        struct.pack_into("<I", l0, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        # Map 300 data pages: VPN0 = 0x100 .. 0x100 + 299 -> VA 0x80100000 .. 0x8022BFFF
+        for i in range(300):
+            pa = 0x80100000 + i * 4096
+            struct.pack_into("<I", l0, (0x100 + i) * 4, ((pa >> 12) << 10) | 0xC7)
+
+        p = RV32Prog(0x80000000)
+        p.li(T0, 0x80000000 | (root_pa >> 12))
+        p.csrrw(ZERO, 0x180, T0)
+        p.sfence_vma()
+
+        # Pass 1: write unique value to all 300 pages
+        p.li(S0, 0x80100000)
+        p.li(S1, 300)
+        p.li(T0, 0x12340000)
+        p.li(T2, 4096)
+        p.label("ev_wr")
+        p.sw(T0, 0, S0)
+        p.addi(T0, T0, 17)
+        p.add(S0, S0, T2)
+        p.addi(S1, S1, -1)
+        p.bne(S1, ZERO, "ev_wr")
+
+        # Pass 2: read all 300 pages back (triggers evictions + re-refills!) and accumulate checksum
+        p.li(S0, 0x80100000)
+        p.li(S1, 300)
+        p.li(A0, 0)
+        p.label("ev_rd")
+        p.lw(T1, 0, S0)
+        p.xor(A0, A0, T1)
+        p.add(A0, A0, T1)
+        p.add(S0, S0, T2)
+        p.addi(S1, S1, -1)
+        p.bne(S1, ZERO, "ev_rd")
+        p.sbi_shutdown()
+
+        c_i, c_hw = run_compare(
+            p.finalize(),
+            extra_ram_init=[(root_pa, bytes(l1)), (l0_pa, bytes(l0))],
+            enable_hw_tlb=True,
+        )
+        st = c_hw.read_jit_stats()
+        self.assertGreater(st["hw_tlb_evictions"], 40, f"Expected >40 HW TLB evictions, got {st['hw_tlb_evictions']}")
+        self.assertGreater(st["hw_tlb_hits"], 500)
+
+    def test_13_benchmarks_hw_tlb_vs_sw_tlb_vs_interp(self) -> None:
+        """Measure exact TM5800 bundle counts across Interpreter, SW-TLB JIT, and HW-TLB JIT
+        on Sv32 memory-intensive workloads (memcpy, high-reg blit, Quicksort partition/sort, Mem XOR blit)."""
+
+        def _sv32_tables(pages: list[int]) -> list[tuple[int, bytes]]:
+            root_pa, l0_pa = 0x80030000, 0x80031000
+            l1 = bytearray(4096)
+            l0 = bytearray(4096)
+            struct.pack_into("<I", l1, 0x200 * 4, ((l0_pa >> 12) << 10) | 1)
+            struct.pack_into("<I", l0, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+            for pg in pages:
+                struct.pack_into("<I", l0, ((pg >> 12) & 0x3FF) * 4, ((pg >> 12) << 10) | 0xC7)
+            return [(root_pa, bytes(l1)), (l0_pa, bytes(l0))]
+
+        def make_sv32_memcpy(words: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            p = RV32Prog(0x80000000)
+            p.li(T0, 0x80000000 | (0x80030000 >> 12))
+            p.csrrw(ZERO, 0x180, T0)
+            p.sfence_vma()
+            p.li(A0, 0x80010000)
+            p.li(A1, 0x80020000)
+            p.li(A2, words)
+            p.label("mc")
+            p.lw(T0, 0, A0)
+            p.sw(T0, 0, A1)
+            p.addi(A0, A0, 4)
+            p.addi(A1, A1, 4)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "mc")
+            p.sbi_shutdown()
+            return p.finalize(), _sv32_tables([0x80010000, 0x80020000])
+
+        def make_sv32_highreg_blit(words: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            p = RV32Prog(0x80000000)
+            p.li(T0, 0x80000000 | (0x80030000 >> 12))
+            p.csrrw(ZERO, 0x180, T0)
+            p.sfence_vma()
+            p.li(S2, 0x80010000)
+            p.li(S3, 0x80020000)
+            p.li(S4, 0x00102030)
+            p.li(T3, words)
+            p.label("hb")
+            p.lw(S5, 0, S2)
+            p.xor(S5, S5, S4)
+            p.sw(S5, 0, S3)
+            p.addi(S2, S2, 4)
+            p.addi(S3, S3, 4)
+            p.addi(T3, T3, -1)
+            p.bne(T3, ZERO, "hb")
+            p.sbi_shutdown()
+            return p.finalize(), _sv32_tables([0x80010000, 0x80020000])
+
+        def make_sv32_mem_xor_blit(words: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            # 3-stream framebuffer/blitter kernel: dst[i] = srcA[i] ^ srcB[i] ^ 0x5A5A5A5A
+            p = RV32Prog(0x80000000)
+            p.li(T0, 0x80000000 | (0x80030000 >> 12))
+            p.csrrw(ZERO, 0x180, T0)
+            p.sfence_vma()
+            p.li(S0, 0x80010000)
+            p.li(S1, 0x80011000)
+            p.li(S2, 0x80020000)
+            p.li(S3, 0x5A5A5A5A)
+            p.li(A0, words)
+            p.label("xb")
+            p.lw(T0, 0, S0)
+            p.lw(T1, 0, S1)
+            p.xor(T0, T0, T1)
+            p.xor(T0, T0, S3)
+            p.sw(T0, 0, S2)
+            p.addi(S0, S0, 4)
+            p.addi(S1, S1, 4)
+            p.addi(S2, S2, 4)
+            p.addi(A0, A0, -1)
+            p.bne(A0, ZERO, "xb")
+            p.sbi_shutdown()
+            return p.finalize(), _sv32_tables([0x80010000, 0x80011000, 0x80020000])
+
+        def make_sv32_qsort_partition(iters: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            # Quicksort-style in-place Lomuto partition + swap kernel over a 64-int array, repeated `iters` times
+            arr_init = bytearray(256)
+            v = 0x13579BDF
+            for i in range(64):
+                v = ((v * 1103515245) + 12345) & 0x7FFFFFFF
+                struct.pack_into("<I", arr_init, i * 4, v & 0xFFFF)
+            p = RV32Prog(0x80000000)
+            p.li(T0, 0x80000000 | (0x80030000 >> 12))
+            p.csrrw(ZERO, 0x180, T0)
+            p.sfence_vma()
+            p.li(S7, iters)
+            p.label("qs_outer")
+            p.li(S0, 0x80010000)          # base
+            p.li(S1, 0x800100FC)          # hi = &arr[63]
+            p.lw(S2, 0, S1)               # pivot = arr[63]
+            p.add(S3, ZERO, S0)           # i_ptr = base
+            p.add(S4, ZERO, S0)           # j_ptr = base
+            p.label("qs_loop")
+            p.lw(T0, 0, S4)               # aj = *j_ptr
+            p.blt(S2, T0, "qs_noswap")    # if pivot < aj: skip
+            p.lw(T1, 0, S3)               # ai = *i_ptr
+            p.sw(T0, 0, S3)               # *i_ptr = aj
+            p.sw(T1, 0, S4)               # *j_ptr = ai
+            p.addi(S3, S3, 4)
+            p.label("qs_noswap")
+            p.addi(S4, S4, 4)
+            p.blt(S4, S1, "qs_loop")
+            # Rotate pivot (swap arr[0] and arr[63]) so every outer iteration does fresh swaps
+            p.lw(T0, 0, S0)
+            p.lw(T1, 0, S1)
+            p.sw(T1, 0, S0)
+            p.sw(T0, 0, S1)
+            p.addi(S7, S7, -1)
+            p.bne(S7, ZERO, "qs_outer")
+            p.sbi_shutdown()
+            extra = _sv32_tables([0x80010000]) + [(0x80010000, bytes(arr_init))]
+            return p.finalize(), extra
+
+        workloads = [
+            ("Sv32 paged memcpy (512 words)", make_sv32_memcpy, 2, 512, 2.2),
+            ("Sv32 high-reg blit (400 words)", make_sv32_highreg_blit, 2, 400, 2.1),
+            ("Sv32 Mem XOR blit (512 words)", make_sv32_mem_xor_blit, 2, 512, 2.2),
+            ("Sv32 Quicksort part (20x64)", make_sv32_qsort_partition, 2, 20, 1.8),
+        ]
+
+        print("\n=== Track A: TM5800 Hardware Shadow-TLB Benchmark (Exact tm5.py Bundle Counts) ===")
+        for name, builder, n0, n, min_hw_over_sw in workloads:
+            b0, x0 = builder(n0)
+            bn, xn = builder(n)
+            ci0, csw0 = run_compare(b0, extra_ram_init=x0, enable_hw_tlb=False)
+            _, chw0 = run_compare(b0, extra_ram_init=x0, enable_hw_tlb=True)
+            cin, cswn = run_compare(bn, extra_ram_init=xn, enable_hw_tlb=False)
+            _, chwn = run_compare(bn, extra_ram_init=xn, enable_hw_tlb=True)
+
+            steady_i = cin.steps - ci0.steps
+            steady_sw = cswn.steps - csw0.steps
+            steady_hw = chwn.steps - chw0.steps
+            jit_sw = cswn.jit_bundles - csw0.jit_bundles
+            jit_hw = chwn.jit_bundles - chw0.jit_bundles
+            spd_hw_vs_i = steady_i / steady_hw
+            spd_hw_vs_sw = steady_sw / steady_hw
+            spd_jit_only = jit_sw / jit_hw
+            st_sw = cswn.read_jit_stats()
+            st_hw = chwn.read_jit_stats()
+            print(
+                f"  {name:30s}: "
+                f"steady interp={steady_i:7d} sw_jit={steady_sw:6d} hw_jit={steady_hw:6d} "
+                f"({spd_hw_vs_i:5.2f}x vs interp, {spd_hw_vs_sw:4.2f}x vs sw_jit) | "
+                f"hot_jit sw={jit_sw:6d} hw={jit_hw:5d} ({spd_jit_only:4.2f}x) | "
+                f"code sw={st_sw['cursor']-jit.JIT_CODE_BASE}B hw={st_hw['cursor']-jit.JIT_CODE_BASE}B | "
+                f"tlb hits={st_hw['hw_tlb_hits']} misses={st_hw['hw_tlb_misses']}"
+            )
+            self.assertGreater(
+                spd_hw_vs_sw,
+                min_hw_over_sw,
+                f"{name}: HW-TLB speedup over SW-TLB {spd_hw_vs_sw:.2f}x < {min_hw_over_sw:.1f}x",
+            )
+
+    def test_14_vliw_128bit_packer_and_overflow_stress(self) -> None:
         """Verify 128-bit 4-wide molecules in BOTH static runtime and dynamic JIT cache,
         dual-decoder parity (`tm5.py` + `tools/cms_lift/isa.py`), high ops/molecule on ILP code,
         and mid-block scheduler window auto-flush (`MAX_CYC >= 120`) correctness."""
         # 1. Static binary must emit verified 128-bit form=0 molecules
         jit_bin, labels = jit.build_rv32_stage2_with_jit(vga_text_mirror=False)
-        static_res = audit.audit_tm5_blob("jit-static-128", jit_bin, allow_vga_sel=(25,))
+        static_res = audit.audit_tm5_blob(
+            "jit-static-128", jit_bin, allow_vga_sel=(25,), base=s2.STAGE2_CODE_BASE
+        )
         self.assertGreater(static_res["molecules_128"], 400, f"expected >400 128-bit molecules in static JIT: {static_res}")
         jit_off = labels["jit_sync_lo_to_mem"] - s2.STAGE2_CODE_BASE
-        jit_only_res = audit.audit_tm5_blob("jit-only-128", jit_bin[jit_off:], allow_vga_sel=(25,))
+        jit_only_res = audit.audit_tm5_blob(
+            "jit-only-128", jit_bin[jit_off:], allow_vga_sel=(25,), base=s2.STAGE2_CODE_BASE + jit_off
+        )
         self.assertGreater(jit_only_res["atoms"] / jit_only_res["molecules"], 0.85)
 
         # 2. Mid-block scheduler overflow stress (>104 cycles in ONE basic block via 22 sequential loads/stores/ALU)
@@ -1811,7 +3324,6 @@ class TestRv32JitVliw(unittest.TestCase):
         p.li(A1, 0x80020000)
         p.li(T0, 0x13579BDF)
         p.li(S0, 0)
-        # 22 back-to-back loads/stores/ALU in a single basic block (>120 scheduled cycles -> triggers jsp_overflow_flush!)
         for i in range(22):
             p.lw(T1, i * 4, A0)
             p.add(T0, T0, T1)

@@ -219,6 +219,27 @@ class RV32Asm(TM5Asm):
         super().__init__(commit_default=True, lsu_delay=2, load_delay=2, st_cms_delay=2)
         self._uid = 0
 
+    def alu1(self, slot1_word: int, *, commit: bool | None = None) -> None:
+        w = slot1_word & MASK32
+        if self.load_delay > 0 and (w & 0xFFF00000) in (0x46800000, 0x4E800000):
+            # WRCSR (468) / WRCSR1 (4e8) reads source register y = (w >> 2) & 63
+            self._wait_loads([(w >> 2) & 63], commit=commit)
+        super().alu1(slot1_word, commit=commit)
+
+    def lsu(self, atom: int, *, commit: bool | None = None) -> None:
+        op = (atom >> 20) & 0x1FF
+        d = (atom >> 14) & 63
+        x = (atom >> 8) & 63
+        if op == 0x047 and self.lsu_delay > 0:
+            # ST local6[imm8], x_reg (op=0x047, d=14): wait for x_reg lsu_delay
+            while x != 63 and x in self._recent_writes[-self.lsu_delay:]:
+                self.nop(commit=commit)
+        super().lsu(atom, commit=commit)
+        if op == 0x043:
+            # LD local6[imm8], d (op=0x043, x=6): patch _record_write to mark d as an in-flight load
+            self._recent_writes[-1] = None if d in (62, 63) else d
+            self._recent_loads[-1] = None if d in (62, 63) else d
+
     def mtlr(self, y: int, *, commit: bool | None = None) -> None:
         # Real TM5800 silicon requires Bank-0 Stage-4 0x052658..0x052680 spacing
         # (3 NOPs + FENCE) between MTLR and RET/CALL_LINK.
@@ -241,6 +262,28 @@ class RV32Asm(TM5Asm):
             while any(self._recent_cms_stores[-self.st_cms_delay:]):
                 self.nop(commit=commit)
         return super()._br_raw(word, commit=commit)
+
+    def _br_alu0_raw(self, word: int, alu0_atom: int, *, commit: bool | None = None) -> int:
+        """Emit 64-bit form=3 `{BRU | ALU0}` molecule (drains load_delay=2; caller ensures target has no immediate LSU hazard)."""
+        while self.load_delay > 0 and any(r is not None for r in self._recent_loads[-self.load_delay:]):
+            self.nop(commit=commit)
+        off = len(self.code)
+        self.code.extend(struct.pack("<II", word & MASK32, self._cbit(commit) | 0x60000000 | (alu0_atom & 0x1FFFFFFF)))
+        d = (alu0_atom >> 14) & 63
+        self._record_write(None if d in (62, 63) else d)
+        return off
+
+    def br_alu0(self, label: str, alu0_atom: int, *, commit: bool | None = None) -> None:
+        off = self._br_alu0_raw(0x80000000, alu0_atom, commit=commit)
+        self._patches.append((off, 0x80000000, label))
+
+    def br_cc_alu0(self, cc: int, label: str, alu0_atom: int, *, commit: bool | None = None) -> None:
+        prefix = (5 << 29) | ((cc & 15) << 25)
+        off = self._br_alu0_raw(prefix, alu0_atom, commit=commit)
+        self._patches.append((off, prefix, label))
+
+    def ret_alu0(self, alu0_atom: int, *, commit: bool | None = None) -> None:
+        self._br_alu0_raw(0x00000000, alu0_atom, commit=commit)
 
     def vga_mark(self, col: int, ch: str, *, vga_sel: int = 25, attr: int = 0x2F) -> None:
         """Write a single `sr8`-paced diagnostic marker char at row 24, `col` (clobbers R_TMP, R_TMP2)."""
@@ -381,6 +424,74 @@ class RV32Asm(TM5Asm):
     def st32_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
         self.lsu((0x44 << 20) | (24 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
+    # --- TM5800 Hardware-TLB Translated Guest Virtual Loads/Stores & Control Registers ---
+    # All encodings verified directly against Sony VAIO CMS 4.3.0#7 (IRAM+0x080/+0x090,
+    # 0x127cd0..0x127dc8, 0x1775a0..0x177690, 0x11a800..0x11a880).
+
+    def ld8_guest_va(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        # Guest virtual 8-bit load through TM5800 HW TLB (user space x=32, enforces W=0 protection)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (32 << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+
+    def ld16_guest_va(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (32 << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+
+    def ld32_guest_va(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (32 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    def st8_guest_va(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # Guest virtual 8-bit store through TM5800 HW TLB (user space d=40, traps IRAM+0x080 if W=0)
+        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+
+    def st16_guest_va(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+
+    def st32_guest_va(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    def ld_local6(self, d: int, imm8: int, *, commit: bool | None = None) -> None:
+        # Read TM5800 Local Bank 6 MMU/TLB control reg (op=0x43, x=6, imm8; e.g. 0x08=fault VA)
+        self.lsu((0x43 << 20) | ((d & 63) << 14) | (6 << 8) | (imm8 & 0xFF), commit=commit)
+
+    def st_local6(self, imm8: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # Write TM5800 Local Bank 6 MMU/TLB control reg (op=0x47, d=14, x=val_reg, imm8;
+        # e.g. 0x10=TLB VA, 0x18=TLB PTE commit, 0x20=TLB way, 0x40/0x48=uTLB, 0x59=IRAM unlock)
+        self.lsu((0x47 << 20) | (14 << 14) | ((val_reg & 63) << 8) | (imm8 & 0xFF), commit=commit)
+
+    def rdcsr_flags(self, d: int, *, commit: bool | None = None) -> None:
+        # RDCSR d, 460:1 (exact CMS 4.3.0#7 0x175860/0x175870 saved flags)
+        self.alu1(0x46000103 | ((d & 63) << 14), commit=commit)
+
+    def wrcsr_flags(self, y: int, *, commit: bool | None = None) -> None:
+        # WRCSR 460:1, y (exact CMS 4.3.0#7 0x177688/0x11a878 restore flags before RFE)
+        self.alu1(0x46800103 | ((y & 63) << 2), commit=commit)
+
+    def rdcsr_epc(self, d: int, *, commit: bool | None = None) -> None:
+        # RDCSR1 d, 4e0:56 (exact CMS 4.3.0#7 0x112d58 exception PC: (top8 << 24) | (pc >> 3))
+        self.alu1(0x4E003803 | ((d & 63) << 14), commit=commit)
+
+    def wrcsr_epc(self, y: int, *, commit: bool | None = None) -> None:
+        # WRCSR1 4e0:56, y + 3 NOPs (exact CMS 4.3.0#7 0x11a858..0x11a878 spacing before RFE)
+        self.alu1(0x4E803803 | ((y & 63) << 2), commit=commit)
+        self.nop(commit=commit)
+        self.nop(commit=commit)
+        self.nop(commit=commit)
+
+    def wrcsr_iram_lo(self, y: int, *, commit: bool | None = None) -> None:
+        # WRCSR1 4e0:60, y (IRAM patch w0; CMS 4.3.0#7 0x127cd0)
+        self.alu1(0x4E803C03 | ((y & 63) << 2), commit=commit)
+
+    def wrcsr_iram_hi(self, y: int, *, commit: bool | None = None) -> None:
+        # WRCSR1 4e0:61, y (IRAM patch w1; CMS 4.3.0#7 0x127ce0)
+        self.alu1(0x4E803D03 | ((y & 63) << 2), commit=commit)
+
+    def wrcsr_iram_commit(self, y: int, *, commit: bool | None = None) -> None:
+        # WRCSR1 4e0:51, y (commit w0/w1 into IRAM slot = 0x11000 + offset//8; CMS 4.3.0#7 0x127cf0)
+        self.alu1(0x4E803303 | ((y & 63) << 2), commit=commit)
+
+    def rfe(self, *, commit: bool | None = None) -> None:
+        # BRU_IND_04 (0x04800000): return from TLB/exception handler to (CSR 4e0:56 & 0x7FFFFF) << 3
+        self._br_raw(0x04800000, commit=commit)
+
     def st8_vga(self, addr_reg: int, val_reg: int, *, vga_sel: int = 25, commit: bool | None = None) -> None:
         self.lsu((0x44 << 20) | ((vga_sel & 63) << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
 
@@ -414,15 +525,71 @@ class RV32Asm(TM5Asm):
     def in16_r0(self, port_reg: int, port4_reg: int, *, commit: bool | None = None) -> None:
         # Exact Sony CMS 4.3.0#7 IN AX, DX pair (0x097958..0x097968 & 0x15db08..0x15db10):
         # FENCE; op=0x50 d=r0 x=18 y=port k=2; op=0x58 d=r0 x=18 y=port+4 k=2
+        # Clear r0 first and add 2 committed NOPs after LDL so r0 is guaranteed settled on silicon.
+        self.mov(0, 63, commit=commit)
         self.fence(commit=commit)
         self.lsu((0x50 << 20) | (0 << 14) | (18 << 8) | ((port_reg & 63) << 2) | 2, commit=commit)
         self.lsu((0x58 << 20) | (0 << 14) | (18 << 8) | ((port4_reg & 63) << 2) | 2, commit=commit)
+        self.nop(commit=commit)
+        self.nop(commit=commit)
 
     def out16(self, port_reg: int, port4_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
         # Exact Sony CMS 4.3.0#7 OUT DX, AX pair (0x097ef0..0x097ef8 & 0x08fcd0..0x08fcd8):
         # op=0x54 d=10 x=val y=port k=2; op=0x5c d=10 x=val y=port+4 k=2
         self.lsu((0x54 << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port_reg & 63) << 2) | 2, commit=commit)
         self.lsu((0x5C << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port4_reg & 63) << 2) | 2, commit=commit)
+
+    # --- Hardware MMX 32x32->64 Multiply & Coupled SHLD|CATNE20 Divide-Step (verified in CMS 4.3.0#7) ---
+
+    def st32_local5(self, idx: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 on-chip local5 scratchpad store (e.g. 0x0af270: op=0x047, d=29, x=val, imm=idx)
+        assert idx in (8, 9)
+        self.lsu((0x047 << 20) | (29 << 14) | ((val_reg & 63) << 8) | (idx & 0xFF), commit=commit)
+
+    def ld32_local5(self, d: int, idx: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 on-chip local5 scratchpad load (e.g. 0x0af328: op=0x053, d=dst, x=21, imm=idx)
+        assert idx in (8, 9)
+        self.lsu((0x053 << 20) | ((d & 63) << 14) | (21 << 8) | (idx & 0xFF), commit=commit)
+
+    def fild_local5(self, w_d: int, idx: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 FILD.local.64 wD, [local5+idx] (e.g. 0x0af278: op=0x08A, d=wD, x=21, imm=idx)
+        assert 0 <= w_d < 32 and idx in (8, 9)
+        self.lsu((0x08A << 20) | ((w_d & 63) << 14) | (21 << 8) | (idx & 0xFF), commit=commit)
+
+    def fist_local5(self, idx: int, w_x: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 FIST.local.64 [local5+idx], wX (e.g. 0x0af388: op=0x08F, d=29, x=wX, imm=idx)
+        assert 0 <= w_x < 32 and idx == 8
+        self.lsu((0x08F << 20) | (29 << 14) | ((w_x & 63) << 8) | (idx & 0xFF), commit=commit)
+
+    def imuls(self, w_d: int, w_x: int, w_y: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 MMX IMULS 32x32->64 signed (e.g. 0x0af360: ALU1 op=0x860, k=3; 110 hits, 100 CMIT=1)
+        assert 0 <= w_d < 32 and 0 <= w_x < 32 and 0 <= w_y < 32
+        self.alu1((0x860 << 20) | ((w_d & 63) << 14) | ((w_x & 63) << 8) | ((w_y & 63) << 2) | 3, commit=commit)
+
+    def imulus(self, w_d: int, w_x: int, w_y: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 MMX IMULUS 32x32->64 unsigned (e.g. 0x097028: ALU1 op=0x868, k=3)
+        assert 0 <= w_d < 32 and 0 <= w_x < 32 and 0 <= w_y < 32
+        self.alu1((0x868 << 20) | ((w_d & 63) << 14) | ((w_x & 63) << 8) | ((w_y & 63) << 2) | 3, commit=commit)
+
+    def div_start(self, q_reg: int, sh: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 __udivsi3/__divsi3 shift-into-CF setup (ALU1 op=0x097, sh in {1, 25})
+        assert sh in (1, 25)
+        self.alu1(_imm(0x097, q_reg, q_reg, sh), commit=commit)
+
+    def div_step(self, rem_d: int, rem_x: int, den_y: int, q_reg: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 coupled restoring divide-step pair (Form 2):
+        #   w0 (ALU1): CATNE20 rem_d, rem_x, den_y (op=0x068, k=3)
+        #   w1 (ALU0): SHLD    q_reg, q_reg, 1     (op=0x0D7, imm=1)
+        if self.load_delay > 0:
+            self._wait_loads([rem_x, den_y, q_reg], commit=commit)
+        w0 = (0x068 << 20) | ((rem_d & 63) << 14) | ((rem_x & 63) << 8) | ((den_y & 63) << 2) | 3
+        w1 = self._cbit(commit) | 0x40000000 | _imm(0x0D7, q_reg, q_reg, 1)
+        self.code.extend(struct.pack("<II", w0, w1))
+        self._record_write(q_reg)
+
+    def fbarr(self, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 divide-end barrier (ALU1 0x30B0000E, e.g. 0x174df8 / 0x174e68)
+        self.alu1(0x30B0000E, commit=commit)
 
     # --- Call direct label (writes return PC to link) ---
 
@@ -498,6 +665,8 @@ class RV32Asm(TM5Asm):
         self.st32_cms(tmp, v_lo)
         self.addi(tmp, tmp, 4)
         self.st32_cms(tmp, v_hi)
+        # RISC-V sstatus.FS: any FPR write marks FS = Dirty (3 << 13) for Linux lazy FPU save/restore
+        self.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
 
     def push(self, reg: int) -> None:
         self.addi(R_SP, R_SP, -4)
@@ -524,13 +693,19 @@ class RV32Asm(TM5Asm):
 # Helper subroutines: TLB flush, Sv32 MMU, MMIO, Traps, SBI, MULDIV, FP, CSR
 # =============================================================================
 
-def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False) -> None:
-    """Leaf subroutine `tlb_flush`: zeroes all 1024 valid tags in ITLB, DTLB_R, DTLB_W.
+def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False, enable_hw_tlb: bool = False) -> None:
+    """Subroutine `tlb_flush`: zeroes all 1024 valid tags in ITLB, DTLB_R, DTLB_W.
 
     When `enable_jit=True`, also performs O(1) generation-tagged JIT TB/cache flush
-    (covers SFENCE.VMA, SBI RFNC, and `csrw satp`) while preserving `%link` and r1..r15.
+    (covers SFENCE.VMA, SBI RFNC, and `csrw satp`) while preserving `%link` and r1..r51.
+    When `enable_hw_tlb=True`, also flushes the TM5800 4-way hardware TLB + micro-TLB
+    and clears the JIT fault-PC -> stub divert table.
     """
     a.label("tlb_flush")
+    if enable_hw_tlb:
+        a.push_lr(R_LR_SAVE)
+        a.call("hw_tlb_flush")
+        a.call("jit_zero_fault_map")
     if enable_jit:
         from rv32_jit_vliw import JIT_CODE_BASE, OFF_JIT_CURSOR, OFF_JIT_FLUSHES, OFF_JIT_GEN
 
@@ -545,10 +720,12 @@ def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False) -> None:
         no_wrap = a.uid("tlb_jgen_ok")
         a.cmpi(R_TMP, 0)
         a.br_cc(CC_NE, no_wrap)
-        a.push_lr(R_LR_SAVE)
+        if not enable_hw_tlb:
+            a.push_lr(R_LR_SAVE)
         a.call("jit_zero_tb_table")
-        a.pop(R_LR_SAVE)
-        a.mtlr(R_LR_SAVE)
+        if not enable_hw_tlb:
+            a.pop(R_LR_SAVE)
+            a.mtlr(R_LR_SAVE)
         a.addi(R_M0, 63, 1)
         a.label(no_wrap)
         a.st_state(OFF_JIT_GEN, R_M0)
@@ -559,6 +736,9 @@ def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False) -> None:
     a.addi(R_M0, R_M0, 8)
     a.cmp(R_M0, R_M1)
     a.br_cc(CC_B, "tlb_flush_loop")
+    if enable_hw_tlb:
+        a.pop(R_LR_SAVE)
+        a.mtlr(R_LR_SAVE)
     a.ret()
 
 
@@ -1141,6 +1321,14 @@ def _emit_mmio(
             a.andl(R_M1, 0, 0xFFFF)
             a.ret()
             a.label(nxt)
+        nxt_diag = a.uid("acpidiag")
+        a.cmpi(R_M2, 0x1C)
+        a.br_cc(CC_NE, nxt_diag)
+        a.movl(R_M3, 0x0001FF0C)
+        a.ld32_phys(R_M1, R_M3)
+        a.mov(R_T2, R_M4)
+        a.ret()
+        a.label(nxt_diag)
         a.mov(R_T2, R_M4)
         a.ret()
 
@@ -1812,6 +2000,7 @@ def _emit_traps_irqs_sbi(
     i8042_fifo: bool = False,
     hw_reboot: bool = False,
     pci_passthru: bool = False,
+    enable_hw_tlb: bool = False,
 ) -> None:
     """Trap entry, interrupt poll, and OpenSBI shim."""
     # --- take_trap_entry: R_T0 = cause, R_T1 = tval ---
@@ -1843,7 +2032,13 @@ def _emit_traps_irqs_sbi(
     a.cmpi(R_PRIV, 0)
     a.br_cc(CC_E, "tt_wasu")
     a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_SPP)
+    if enable_hw_tlb:
+        a.br("tt_priv_done")
     a.label("tt_wasu")
+    if enable_hw_tlb:
+        # Transitioning U -> S: flush TM5800 HW TLB so user-mode entries cannot leak into S-mode!
+        a.call("hw_tlb_flush")
+        a.label("tt_priv_done")
     a.st_state(OFF_SEPC, R_PC)
     a.st_state(OFF_SCAUSE, R_T0)
     a.st_state(OFF_STVAL, R_T1)
@@ -2167,146 +2362,205 @@ def _emit_traps_irqs_sbi(
 
 
 def _emit_muldiv(a: RV32Asm) -> None:
-    """RV32M handler `exec_muldiv`:
-    Inputs: R_RS1 (a), R_RS2 (b), R_RD, R_T0 = funct3 (0..7)
-    Computes result into R_T1 and writes R_RD, then branches to `retire`.
+    """Hardware-accelerated RV32M subroutines (`hw_divu`, `hw_remu`, `hw_div`, `hw_rem`)
+    and Stage-2 interpreter handler `exec_muldiv`.
+
+    Uses TM5800 native hardware primitives verified in stock CMS 4.3.0#7:
+      - MMX `IMULS` (0x860) / `IMULUS` (0x868) via `local5[8..9]` + `w16..w18`
+        with exact stock CMS spacing (`FILD->IMUL >= 2`, `IMUL->FIST == 5`).
+      - Coupled `CATNE20 | SHLD` (0x068 | 0x0D7) hardware restoring divide-step
+        (matching stock CMS `__udivsi3`/`__divsi3`/`__umodsi3`, including 7-bit
+        8-step fast path + full 32-step path + `FBARR` 0x30B0000E).
+
+    Leaf Divide ABI (shared by BOTH Stage-2 interpreter AND native VLIW JIT!):
+      Inputs:   R_T0 (r38) = dividend a, R_T1 (r39) = divisor b
+      Output:   R_T0 (r38) = quotient or remainder (RISC-V exact edge cases)
+      Clobbers: R_T0, R_T1, R_T2, R_M0, R_M1, R_TMP, native flags, csr(0x460, 0)
+      Preserves: ALL 31 pinned RV32 GPRs (r1..r15, r32..r37, r41..r46, r48..r51),
+                 ALL pinned VM state (r16..r31), and R_SP (r47)! Zero stack/MTLR!
     """
+    # =========================================================================
+    # Leaf Hardware Divide/Remainder Subroutines (`hw_divu`, `hw_remu`, `hw_div`, `hw_rem`)
+    # R_T2 mode bits: bit 0 = return remainder (1) vs quotient (0); bit 1 = negate result (2).
+    # =========================================================================
+
+    # --- hw_remu(R_T0=a, R_T1=b) -> R_T0 = a %u b ---
+    a.label("hw_remu")
+    a.cmpi(R_T1, 0)                   # sets Z (b==0) AND N (b>=0x80000000) for hw_udiv_body_flagged!
+    a.br_cc_alu0(CC_E, "hw_div_ret", _imm(0x103, R_T2, 63, 1))  # mode = 1 (rem, positive)
+    a.br_alu0("hw_udiv_body_flagged", _rr(0x138, R_M1, R_T0, R_T1))  # R_M1 = num | den (preserves flags!)
+
+    # --- hw_div(R_T0=a, R_T1=b) -> R_T0 = a /s b ---
+    a.label("hw_div")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_E, "hw_div_by_zero_q")  # b == 0 -> -1
+    a.cmpi(R_T1, -1)
+    a.br_cc(CC_NE, "hw_div_no_ovf")
+    a.cmpl(R_T0, 0x80000000)
+    a.br_cc(CC_E, "hw_div_ret")       # INT32_MIN / -1 -> INT32_MIN (already in R_T0!)
+    a.label("hw_div_no_ovf")
+    a.mov(R_T2, 63)                   # mode = 0 (quot, positive)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_GE, "hw_div_apos")
+    a.sub(R_T0, 63, R_T0)
+    a.addi(R_T2, 63, 2)               # negate quot
+    a.label("hw_div_apos")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_GE, "hw_udiv_body")
+    a.sub(R_T1, 63, R_T1)
+    a.addi(R_TMP, 63, 2)
+    a.xor(R_T2, R_T2, R_TMP)          # flip negate bit
+    a.br("hw_udiv_body")
+
+    # --- hw_rem(R_T0=a, R_T1=b) -> R_T0 = a %s b ---
+    a.label("hw_rem")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_E, "hw_div_ret")       # b == 0 -> a
+    a.cmpi(R_T1, -1)
+    a.br_cc(CC_NE, "hw_rem_no_ovf")
+    a.cmpl(R_T0, 0x80000000)
+    a.br_cc(CC_NE, "hw_rem_no_ovf")
+    a.mov(R_T0, 63)                   # INT32_MIN % -1 -> 0
+    a.ret()
+    a.label("hw_rem_no_ovf")
+    a.addi(R_T2, 63, 1)               # mode = 1 (rem, positive)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_GE, "hw_rem_apos")
+    a.sub(R_T0, 63, R_T0)
+    a.addi(R_T2, 63, 3)               # mode = 3 (rem, negate — sign follows dividend!)
+    a.label("hw_rem_apos")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_GE, "hw_udiv_body")
+    a.sub(R_T1, 63, R_T1)
+    a.br("hw_udiv_body")
+
+    a.label("hw_div_by_zero_q")
+    a.addi(R_T0, 63, -1)
+    a.ret()
+
+    # --- hw_divu(R_T0=a, R_T1=b) -> R_T0 = a /u b ---
+    a.label("hw_divu")
+    a.cmpi(R_T1, 0)                   # sets Z (b==0) AND N (b>=0x80000000)!
+    a.br_cc_alu0(CC_E, "hw_div_by_zero_q", _rr(0x138, R_T2, 63, 63))  # mode = 0 (quot, positive)
+    a.br_alu0("hw_udiv_body_flagged", _rr(0x138, R_M1, R_T0, R_T1))  # R_M1 = num | den (preserves flags!)
+
+    # --- Shared Unsigned Core: R_T0=num, R_T1=den (>= 1), R_T2=mode ---
+    a.label("hw_udiv_body")
+    # Guard den >= 0x80000000: q is 0 or 1 in 4 bundles, and guarantees den <= 0x7FFFFFFF for CATNE20!
+    a.cmpi(R_T1, 0)
+    a.or_(R_M1, R_T0, R_T1)           # R_M1 = num | den (preserves flags from cmpi!)
+    a.label("hw_udiv_body_flagged")
+    a.br_cc(CC_L, "hw_udiv_large_den")
+    # Fast 7-bit path: (num | den) < 128 -> 8 hardware SHLD|CATNE20 steps (matches stock CMS __udivsi3!)
+    a.testi(R_M1, -128)
+    a.br_cc(CC_E, "hw_udiv_fast7")
+    # Full 32-bit hardware restoring divide: 1 div_start + 32 coupled CATNE20|SHLD + FBARR
+    a.div_start(R_T0, 1)
+    a.div_step(R_M0, 63, R_T1, R_T0)
+    for _ in range(31):
+        a.div_step(R_M0, R_M0, R_T1, R_T0)
+    a.fbarr()
+    a.br("hw_udiv_finish")
+
+    a.label("hw_udiv_fast7")
+    a.div_start(R_T0, 25)
+    a.div_step(R_M0, 63, R_T1, R_T0)
+    for _ in range(7):
+        a.div_step(R_M0, R_M0, R_T1, R_T0)
+    a.fbarr()
+    # Falls straight into hw_udiv_finish (0 extra branch bundles on hot 7-bit path!)
+
+    a.label("hw_udiv_finish")
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_E, "hw_div_ret")       # mode == 0 (divu / +div): immediate exit!
+    a.cmpi(R_T2, 1)
+    a.br_cc(CC_NE, "hw_udiv_neg")
+    a.ret_alu0(_rr(0x138, R_T0, R_M0, 63))  # mode == 1 (remu / +rem): 1-cycle {RET | mov R_T0, R_M0}!
+    a.label("hw_udiv_neg")
+    a.testi(R_T2, 1)
+    a.br_cc(CC_E, "hw_udiv_do_neg")
+    a.mov(R_T0, R_M0)                 # mode == 3 (-rem)
+    a.label("hw_udiv_do_neg")
+    a.ret_alu0(_rr(0x130, R_T0, 63, R_T0))  # mode == 2 (-div) or 3 (-rem): {RET | sub R_T0, 0, R_T0}!
+    a.label("hw_div_ret")
+    a.ret()
+
+    a.label("hw_udiv_large_den")
+    a.mov(R_M0, R_T0)                 # r = num
+    a.mov(R_T0, 63)                   # q = 0
+    a.cmp(R_M0, R_T1)
+    a.br_cc(CC_B, "hw_udiv_finish")
+    a.sub(R_M0, R_M0, R_T1)           # r = num - den
+    a.addi(R_T0, 63, 1)               # q = 1
+    a.br("hw_udiv_finish")
+
+    # =========================================================================
+    # Stage-2 Interpreter RV32M Handler `exec_muldiv`:
+    # Inputs: R_RS1 (a), R_RS2 (b), R_RD, R_T0 = funct3 (0..7)
+    # =========================================================================
     a.label("exec_muldiv")
     a.cmpi(R_T0, 4)
     a.br_cc(CC_AE, "md_divrem")
 
-    # --- Unsigned 32x32 -> 64 multiply: (R_M1:R_M0) = R_RS1 * R_RS2 ---
-    # R_M0 = lo, R_M1 = hi, R_M2 = a_lo, R_M3 = a_hi, R_M4 = b_cur, R_M5 = tmp
-    a.mov(R_M0, 63)
-    a.mov(R_M1, 63)
-    a.mov(R_M2, R_RS1)
-    a.mov(R_M3, 63)
-    a.mov(R_M4, R_RS2)
-    a.label("md_mul_loop")
-    a.cmpi(R_M4, 0)
-    a.br_cc(CC_E, "md_mul_done")
-    a.testi(R_M4, 1)
-    a.br_cc(CC_E, "md_mul_skip")
-    a.add(R_M5, R_M0, R_M2)
-    a.cmp(R_M5, R_M0)
-    a.mov(R_M0, R_M5)
-    a.add(R_M1, R_M1, R_M3)
-    a.br_cc(CC_AE, "md_mul_skip")
-    a.addi(R_M1, R_M1, 1)
-    a.label("md_mul_skip")
-    a.shri(R_M5, R_M2, 31)
-    a.shli(R_M3, R_M3, 1)
-    a.or_(R_M3, R_M3, R_M5)
-    a.shli(R_M2, R_M2, 1)
-    a.shri(R_M4, R_M4, 1)
-    a.br("md_mul_loop")
-
-    a.label("md_mul_done")
-    # funct3: 0=mul, 1=mulh, 2=mulhsu, 3=mulhu
-    a.cmpi(R_T0, 0)
-    a.br_cc(CC_NE, "md_mulh_family")
-    a.mov(R_T1, R_M0)
+    # Hardware 32x32->64 Multiply via local5[8..9] + w16..w18 (IMULS / IMULUS)
+    a.st32_local5(8, R_RS1)
+    a.st32_local5(9, R_RS2)
+    a.fild_local5(17, 8)
+    a.fild_local5(18, 9)
+    a.cmpi(R_T0, 2)                   # fills FILD -> IMUL gap (dist = 3 >= 2)
+    a.br_cc(CC_AE, "md_mul_u")
+    # MUL (0) / MULH (1): signed 32x32->64 via IMULS
+    a.imuls(16, 17, 18)
+    a.nop()
+    a.nop()
+    a.nop()
+    a.cmpi(R_T0, 0)                   # slot +4
+    a.fist_local5(8, 16)              # slot +5 (exact 117/117 stock CMS dist=5!)
+    a.br_cc(CC_NE, "md_mul_hi")
+    a.ld32_local5(R_T1, 8)
+    a.br("wb_retire")
+    a.label("md_mul_hi")
+    a.ld32_local5(R_T1, 9)
     a.br("wb_retire")
 
-    a.label("md_mulh_family")
-    a.cmpi(R_T0, 3)
-    a.br_cc(CC_E, "md_mul_ret_hi")
-    # mulh (1) or mulhsu (2): if a < 0 -> hi -= b
-    a.cmpi(R_RS1, 0)
-    a.br_cc(CC_GE, "md_mulh_apos")
-    a.sub(R_M1, R_M1, R_RS2)
-    a.label("md_mulh_apos")
-    a.cmpi(R_T0, 1)
-    a.br_cc(CC_NE, "md_mul_ret_hi")
-    # mulh (1): if b < 0 -> hi -= a
-    a.cmpi(R_RS2, 0)
-    a.br_cc(CC_GE, "md_mul_ret_hi")
-    a.sub(R_M1, R_M1, R_RS1)
-    a.label("md_mul_ret_hi")
-    a.mov(R_T1, R_M1)
+    # MULHSU (2) / MULHU (3): unsigned 32x32->64 via IMULUS + sign correction in latency slots
+    a.label("md_mul_u")
+    a.imulus(16, 17, 18)
+    a.srai(R_TMP, R_RS1, 31)          # slot +1: sign mask of rs1
+    a.and_(R_TMP, R_TMP, R_RS2)       # slot +2: (rs1 < 0) ? rs2 : 0
+    a.nop()                           # slot +3
+    a.cmpi(R_T0, 2)                   # slot +4: MULHSU (2) vs MULHU (3)
+    a.fist_local5(8, 16)              # slot +5 (exact dist=5!)
+    a.ld32_local5(R_T1, 9)
+    a.br_cc(CC_NE, "wb_retire")       # MULHU done!
+    a.sub(R_T1, R_T1, R_TMP)          # MULHSU: hi32 - ((rs1 >>s 31) & rs2)
     a.br("wb_retire")
 
     # --- DIV / DIVU / REM / REMU (funct3 = 4, 5, 6, 7) ---
     a.label("md_divrem")
-    # Div by 0?
-    a.cmpi(R_RS2, 0)
-    a.br_cc(CC_NE, "md_div_nz")
-    # div/divu (4,5) -> -1; rem/remu (6,7) -> a
-    a.testi(R_T0, 2)
-    a.br_cc(CC_NE, "md_rem_zero")
-    a.addi(R_T1, 63, -1)
+    a.mov(R_T2, R_T0)
+    a.mov(R_T0, R_RS1)
+    a.mov(R_T1, R_RS2)
+    a.cmpi(R_T2, 4)
+    a.br_cc(CC_NE, "md_not_div")
+    a.call("hw_div")
+    a.mov(R_T1, R_T0)
     a.br("wb_retire")
-    a.label("md_rem_zero")
-    a.mov(R_T1, R_RS1)
+    a.label("md_not_div")
+    a.cmpi(R_T2, 5)
+    a.br_cc(CC_NE, "md_not_divu")
+    a.call("hw_divu")
+    a.mov(R_T1, R_T0)
     a.br("wb_retire")
-
-    a.label("md_div_nz")
-    # Signed ops have bit 0 == 0 (4=div, 6=rem)
-    a.mov(R_M2, R_RS1)                 # num
-    a.mov(R_M3, R_RS2)                 # den
-    a.mov(R_T2, 63)                    # sign_n = 0
-    a.mov(R_T3, 63)                    # sign_d = 0
-    a.testi(R_T0, 1)
-    a.br_cc(CC_NE, "md_udiv")
-    # Signed overflow: a == 0x80000000 && b == -1
-    a.cmpl(R_RS1, 0x80000000)
-    a.br_cc(CC_NE, "md_s_abs")
-    a.cmpi(R_RS2, -1)
-    a.br_cc(CC_NE, "md_s_abs")
-    a.testi(R_T0, 2)
-    a.br_cc(CC_NE, "md_ovf_rem")
-    a.movl(R_T1, 0x80000000)
+    a.label("md_not_divu")
+    a.cmpi(R_T2, 6)
+    a.br_cc(CC_NE, "md_remu")
+    a.call("hw_rem")
+    a.mov(R_T1, R_T0)
     a.br("wb_retire")
-    a.label("md_ovf_rem")
-    a.mov(R_T1, 63)
-    a.br("wb_retire")
-
-    a.label("md_s_abs")
-    a.cmpi(R_M2, 0)
-    a.br_cc(CC_GE, "md_s_npos")
-    a.sub(R_M2, 63, R_M2)
-    a.addi(R_T2, 63, 1)
-    a.label("md_s_npos")
-    a.cmpi(R_M3, 0)
-    a.br_cc(CC_GE, "md_udiv")
-    a.sub(R_M3, 63, R_M3)
-    a.addi(R_T3, 63, 1)
-
-    a.label("md_udiv")
-    # Unsigned restoring division: R_M2 / R_M3 -> q in R_M0, r in R_M1
-    a.mov(R_M0, 63)                    # q = 0
-    a.mov(R_M1, 63)                    # r = 0
-    a.addi(R_M4, 63, 32)               # cnt = 32
-    a.label("md_div_loop")
-    a.shri(R_M5, R_M2, 31)             # top bit of num
-    a.shli(R_M2, R_M2, 1)
-    a.shli(R_M1, R_M1, 1)
-    a.or_(R_M1, R_M1, R_M5)
-    a.shli(R_M0, R_M0, 1)
-    a.cmp(R_M1, R_M3)
-    a.br_cc(CC_B, "md_div_next")
-    a.sub(R_M1, R_M1, R_M3)
-    a.ori(R_M0, R_M0, 1)
-    a.label("md_div_next")
-    a.addi(R_M4, R_M4, -1)
-    a.cmpi(R_M4, 0)
-    a.br_cc(CC_NE, "md_div_loop")
-
-    # Select q or r, and apply signs for signed ops
-    a.testi(R_T0, 2)
-    a.br_cc(CC_NE, "md_sel_rem")
-    a.mov(R_T1, R_M0)
-    a.xor(R_TMP, R_T2, R_T3)
-    a.cmpi(R_TMP, 0)
-    a.br_cc(CC_E, "wb_retire")
-    a.sub(R_T1, 63, R_T1)
-    a.br("wb_retire")
-
-    a.label("md_sel_rem")
-    a.mov(R_T1, R_M1)
-    a.cmpi(R_T2, 0)
-    a.br_cc(CC_E, "wb_retire")
-    a.sub(R_T1, 63, R_T1)
+    a.label("md_remu")
+    a.call("hw_remu")
+    a.mov(R_T1, R_T0)
     a.br("wb_retire")
 
 
@@ -2317,6 +2571,8 @@ def _emit_fp(a: RV32Asm) -> None:
     """
     # --- Floating-point loads: R_RS1=base, R_IMM=offset, R_RD=f_rd, R_T0=width (4 or 8) ---
     a.label("exec_fload")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.add(R_T2, R_RS1, R_IMM)          # va
     a.cmpi(R_T0, 8)
     a.br_cc(CC_NE, "flw_exec")
@@ -2347,6 +2603,8 @@ def _emit_fp(a: RV32Asm) -> None:
 
     # --- Floating-point stores: R_RS1=base, R_IMM=offset, R_RS2=f_rs2_idx, R_T0=width (4 or 8) ---
     a.label("exec_fstore")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.add(R_T2, R_RS1, R_IMM)
     a.ld_freg(R_T3, R_T4, R_RS2)       # lo=R_T3, hi=R_T4
     a.cmpi(R_T0, 8)
@@ -2379,7 +2637,7 @@ def _emit_fp(a: RV32Asm) -> None:
     emit_rv32_fp_ops(a)
 
 
-def _emit_csr(a: RV32Asm) -> None:
+def _emit_csr(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None:
     """CSR execution handler `exec_csr`:
     Inputs: R_INSN (full 32-bit SYSTEM CSR insn), R_T0 = funct3 (1,2,3,5,6,7), R_RD
     """
@@ -2478,21 +2736,27 @@ def _emit_csr(a: RV32Asm) -> None:
         a.br("csr_read_done")
         a.label(nxt)
 
-    # FP CSRs: fflags (0x001), frm (0x002), fcsr (0x003)
+    # FP CSRs: fflags (0x001), frm (0x002), fcsr (0x003) — trap illegal if sstatus.FS == 0 (Off)
     a.cmpi(R_T1, 3)
     a.br_cc(CC_NE, "csrr_fflags")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.ld_state(R_T5, OFF_FCSR)
     a.andl(R_T5, R_T5, 0xFF)
     a.br("csr_read_done")
     a.label("csrr_fflags")
     a.cmpi(R_T1, 1)
     a.br_cc(CC_NE, "csrr_frm")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.ld_state(R_T5, OFF_FCSR)
     a.andi(R_T5, R_T5, 0x1F)
     a.br("csr_read_done")
     a.label("csrr_frm")
     a.cmpi(R_T1, 2)
     a.br_cc(CC_NE, "illegal_insn")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.ld_state(R_T5, OFF_FCSR)
     a.shri(R_T5, R_T5, 5)
     a.andi(R_T5, R_T5, 7)
@@ -2519,7 +2783,17 @@ def _emit_csr(a: RV32Asm) -> None:
     a.label("csr_do_write")
     a.cmpl(R_T1, 0x100)
     a.br_cc(CC_NE, "csrw_satp")
-    a.andl(R_SSTATUS, R_T6, SSTATUS_MASK)
+    if enable_hw_tlb:
+        a.andl(R_M0, R_T6, SSTATUS_MASK)
+        a.xor(R_TMP, R_SSTATUS, R_M0)
+        a.mov(R_SSTATUS, R_M0)
+        skip_sstat_hwf = a.uid("sstat_hwf_skip")
+        a.testl(R_TMP, SSTATUS_SUM | SSTATUS_MXR)
+        a.br_cc(CC_E, skip_sstat_hwf)
+        a.call("hw_tlb_flush")
+        a.label(skip_sstat_hwf)
+    else:
+        a.andl(R_SSTATUS, R_T6, SSTATUS_MASK)
     a.st_xreg(R_RD, R_T5)
     a.add(R_PC, R_PC, R_ILEN)
     a.br("retire_and_check_irq")
@@ -2564,11 +2838,12 @@ def _emit_csr(a: RV32Asm) -> None:
             a.br("csr_finish")
         a.label(nxt)
 
-    # FP CSRs write
+    # FP CSRs write (also marks sstatus.FS = Dirty)
     a.cmpi(R_T1, 3)
     a.br_cc(CC_NE, "csrw_fflags")
     a.andl(R_T6, R_T6, 0xFF)
     a.st_state(OFF_FCSR, R_T6)
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
     a.br("csr_finish")
     a.label("csrw_fflags")
     a.cmpi(R_T1, 1)
@@ -2578,6 +2853,7 @@ def _emit_csr(a: RV32Asm) -> None:
     a.andi(R_T6, R_T6, 0x1F)
     a.or_(R_TMP, R_TMP, R_T6)
     a.st_state(OFF_FCSR, R_TMP)
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
     a.br("csr_finish")
     a.label("csrw_frm")
     a.ld_state(R_TMP, OFF_FCSR)
@@ -2586,6 +2862,7 @@ def _emit_csr(a: RV32Asm) -> None:
     a.shli(R_T6, R_T6, 5)
     a.or_(R_TMP, R_TMP, R_T6)
     a.st_state(OFF_FCSR, R_TMP)
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
 
     a.label("csr_finish")
     a.mov(R_T1, R_T5)
@@ -3029,6 +3306,7 @@ def _emit_main_loop(
     debug_vga: bool = False,
     wfi_fast_forward: bool = True,
     enable_jit: bool = False,
+    enable_hw_tlb: bool = False,
     ram_guest_base: int = RV_GUEST_BASE,
     ram_size: int = RV_RAM_SIZE,
 ) -> None:
@@ -3052,9 +3330,9 @@ def _emit_main_loop(
     a.movl(R_RAM_OFF, ram_off)
     a.movl(R_RAM_SIZE, ram_size)
 
-    # Zero RV32 state struct (0x00440000 .. +0x220) plus PS/2 FIFO & PCI poll counters at +0xC00
+    # Zero RV32 state struct (0x00440000 .. +0x240) plus PS/2 FIFO & PCI poll counters at +0xC00
     a.mov(R_T0, R_STATE)
-    a.addl(R_T1, R_STATE, 0x220)
+    a.addl(R_T1, R_STATE, 0x240)
     a.label("init_zero_state")
     a.st32_cms(R_T0, 63, commit=True)
     a.addi(R_T0, R_T0, 4)
@@ -3804,6 +4082,13 @@ def _emit_main_loop(
     a.br_cc(CC_E, "illegal_insn")
     a.shri(R_PRIV, R_SSTATUS, 8)
     a.andi(R_PRIV, R_PRIV, 1)          # PRIV = SPP
+    if enable_hw_tlb:
+        # Transitioning S -> U (R_PRIV became 0): flush TM5800 HW TLB so S-mode entries cannot leak!
+        skip_sret_hwf = a.uid("sret_hwf_skip")
+        a.cmpi(R_PRIV, 0)
+        a.br_cc(CC_NE, skip_sret_hwf)
+        a.call("hw_tlb_flush")
+        a.label(skip_sret_hwf)
     a.andl(R_T1, R_SSTATUS, SSTATUS_SPIE)
     a.andl(R_SSTATUS, R_SSTATUS, (~(SSTATUS_SIE | SSTATUS_SPIE | SSTATUS_SPP)) & MASK32)
     a.cmpi(R_T1, 0)
@@ -3903,6 +4188,7 @@ def build_rv32_stage2(
     i8042_fifo: bool = False,
     hw_reboot: bool = False,
     enable_jit: bool = False,
+    enable_hw_tlb: bool = False,
     ram_guest_base: int = RV_GUEST_BASE,
     ram_size: int = RV_RAM_SIZE,
     fb_shadow: bool = True,
@@ -3915,10 +4201,16 @@ def build_rv32_stage2(
     vga_sel=25 emits real TM5800 CMS 4.3.0#7 #86a MMIO stores (e.g. 0x000AAB38).
     When `enable_jit=True`, appends the Phase 2 native RV32IMAC -> TM5800 VLIW
     dynamic binary translator (JIT) and translation cache runtime.
+    When `enable_hw_tlb=True` (requires `enable_jit=True`), replaces inline
+    software Sv32 DTLB probes in compiled JIT blocks with single-molecule TM5800
+    hardware-TLB guest-virtual loads/stores (`op=0x40 x=32` / `op=0x44 d=40`)
+    backed by patched `IRAM+0x080/+0x090` Sv32 refill/divert handlers.
     When `pci_passthru=True`, exposes Bus-0 PCI ECAM (0x30000000), uncached #86a
     PCI MMIO (0xE8000000..0xE8300000, 0x000C0000..0x000E1000, 0xF0000000..0xF8000000),
     and bridges hardware PCI IRQ 9 (Slave 8259A IRR bit 1) to PLIC IRQ 11.
     """
+    if enable_hw_tlb and not enable_jit:
+        raise ValueError("enable_hw_tlb=True requires enable_jit=True")
     a = RV32Asm()
     _emit_main_loop(
         a,
@@ -3926,11 +4218,12 @@ def build_rv32_stage2(
         debug_vga=debug_vga,
         wfi_fast_forward=wfi_fast_forward,
         enable_jit=enable_jit,
+        enable_hw_tlb=enable_hw_tlb,
         ram_guest_base=ram_guest_base,
         ram_size=ram_size,
     )
     _emit_compressed(a)
-    _emit_tlb_flush(a, enable_jit=enable_jit)
+    _emit_tlb_flush(a, enable_jit=enable_jit, enable_hw_tlb=enable_hw_tlb)
     _emit_sv32_walk(a)
     _emit_mmio(
         a,
@@ -3954,10 +4247,11 @@ def build_rv32_stage2(
         i8042_fifo=i8042_fifo,
         hw_reboot=hw_reboot,
         pci_passthru=pci_passthru,
+        enable_hw_tlb=enable_hw_tlb,
     )
     _emit_muldiv(a)
     _emit_fp(a)
-    _emit_csr(a)
+    _emit_csr(a, enable_hw_tlb=enable_hw_tlb)
     syms = None
     if enable_jit:
         from rv32_jit_vliw import emit_rv32_jit
@@ -3968,6 +4262,7 @@ def build_rv32_stage2(
             debug_vga=debug_vga,
             vga_sel=vga_sel,
             pci_passthru=pci_passthru,
+            enable_hw_tlb=enable_hw_tlb,
         )
     code, labels = a.finalize(dest_addr)
     if syms is not None:

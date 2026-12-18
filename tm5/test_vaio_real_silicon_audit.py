@@ -33,6 +33,7 @@ EXPECTED_BANK0_SHA256 = "e4c31dba69a994446e15495e503b8632f9101c77fa0d4fd23aed2ad
 
 
 ALU1_ONLY_OPS = frozenset((0x048, 0x050, 0x058, 0x088, 0x08B, 0x090, 0x093, 0x098, 0x09B))
+NATIVE_FLAG_OPS = frozenset((0x150, 0x153, 0x160, 0x163, 0x170, 0x173, 0x178, 0x17B, 0x1E3, 0x1F3))
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -66,13 +67,25 @@ def audit_tm5_blob(
         "fence": 0,
         "ld_cms": 0,
         "ld_phys": 0,
+        "ld_guest_va": 0,
         "ld_mmio": 0,
+        "ld_local6": 0,
         "in8": 0,
         "st_cms": 0,
         "st_phys": 0,
+        "st_guest_va": 0,
         "st_vga": 0,
+        "st_local6": 0,
         "out8": 0,
         "calls": 0,
+        "imuls": 0,
+        "imulus": 0,
+        "fild": 0,
+        "fist": 0,
+        "local_st": 0,
+        "local_ld": 0,
+        "div_step": 0,
+        "fbarr": 0,
     }
     flush_pending = False
     call_targets: set[int] = set()
@@ -110,6 +123,8 @@ def audit_tm5_blob(
                 stats["ld_cms"] += 1
             elif op == 0x040 and x == 16 and k in (1, 2, 3):
                 stats["ld_phys"] += 1
+            elif op == 0x040 and x == 32 and k in (1, 2, 3):
+                stats["ld_guest_va"] += 1  # TM5800 HW-TLB user-space guest VA load (CMS 4.3.0#7)
             elif op == 0x040 and x == 17 and k in (1, 2, 3):
                 stats["ld_mmio"] += 1
             elif op == 0x040 and x == 18 and k == 1:
@@ -119,8 +134,40 @@ def audit_tm5_blob(
             else:
                 raise AssertionError(
                     f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (lsu=0x{lsu_word:08x}); "
-                    "real CMS 4.3.0#7 uses (0x50, x=20) for #p95, (0x40, x=16) for #x86 phys, and (0x40, x=17) for #86a MMIO"
+                    "real CMS 4.3.0#7 uses (0x50, x=20) for #p95, (0x40, x=16) for #x86 phys, (0x40, x=32) for HW-TLB VA, and (0x40, x=17) for #86a MMIO"
                 )
+        elif op == 0x043:
+            imm8 = atom & 0xFF
+            assert x == 6 and imm8 in (0x08,), (
+                f"{name}+0x{off:x}: unexpected local load op=0x043 x={x} imm=0x{imm8:02x} (lsu=0x{lsu_word:08x})"
+            )
+            stats["ld_local6"] += 1
+        elif op == 0x047:
+            imm8 = atom & 0xFF
+            if d == 29 and imm8 in (8, 9):
+                stats["local_st"] += 1
+            elif d == 14 and imm8 in (0x10, 0x18, 0x20, 0x40, 0x48, 0x59):
+                stats["st_local6"] += 1
+            else:
+                raise AssertionError(
+                    f"{name}+0x{off:x}: unexpected local store op=0x047 d={d} imm=0x{imm8:02x} (lsu=0x{lsu_word:08x})"
+                )
+        elif op == 0x053:
+            assert x == 21 and (atom & 0xFF) in (8, 9), (
+                f"{name}+0x{off:x}: invalid LDR.local (x={x}, slot={atom & 0xFF}, lsu=0x{lsu_word:08x}); "
+                "stock CMS 4.3.0#7 uses x=21, local5[8..9]"
+            )
+            stats["local_ld"] += 1
+        elif op == 0x08A:
+            assert x == 21 and d < 32 and (atom & 0xFF) in (8, 9), (
+                f"{name}+0x{off:x}: invalid FILD.local.64 (d={d}, x={x}, slot={atom & 0xFF}, lsu=0x{lsu_word:08x})"
+            )
+            stats["fild"] += 1
+        elif op == 0x08F:
+            assert d == 29 and x < 32 and (atom & 0xFF) == 8, (
+                f"{name}+0x{off:x}: invalid FIST.local.64 (d={d}, x={x}, slot={atom & 0xFF}, lsu=0x{lsu_word:08x})"
+            )
+            stats["fist"] += 1
         elif op in (0x044, 0x054, 0x05C):
             if d in (12, 28):
                 stats["st_cms"] += 1
@@ -132,7 +179,7 @@ def audit_tm5_blob(
             elif d == 10 and k in (1, 2, 3):
                 stats["out8"] += 1
             elif d == 40:
-                pass  # guest linear store (Stage-1 mailbox)
+                stats["st_guest_va"] += 1  # guest linear store (Stage-1 mailbox / HW-TLB VA)
             else:
                 raise AssertionError(
                     f"{name}+0x{off:x}: non-silicon store op=0x{op:03x} d={d} k={k} (lsu=0x{lsu_word:08x}); "
@@ -145,13 +192,63 @@ def audit_tm5_blob(
             return
         stats["atoms"] += 1
         op0 = (atom0 >> 20) & 0x1FF
-        assert op0 not in ALU1_ONLY_OPS, (
+        assert op0 not in ALU1_ONLY_OPS and op0 != 0x097, (
             f"{name}+0x{off:x}: ALU1-only op 0x{op0:03x} emitted in ALU0 slot (w1=0x{w1:08x}); "
             "real TM5800 barrel shifter and shladd exist strictly in ALU1 (w0/w2)"
         )
 
-    def _audit_bru(bru_word: int) -> None:
+    def _audit_alu1(off: int, alu1_word: int, alu0_word: int | None = None, *, is_form0: bool = False) -> None:
+        if alu1_word != tm5.NOP:
+            stats["atoms"] += 1
+            op1 = (alu1_word >> 20) & 0xFFF
+            if op1 in (0x860, 0x868):
+                assert not is_form0, (
+                    f"{name}+0x{off:x}: IMULS/IMULUS (0x{op1:03x}) forbidden in 128-bit form=0 "
+                    "(0/130 in stock CMS 4.3.0#7; must use 64-bit)"
+                )
+                wd, wx, wy, wk = (alu1_word >> 14) & 63, (alu1_word >> 8) & 63, (alu1_word >> 2) & 63, alu1_word & 3
+                assert wk == 3 and wd < 32 and wx < 32 and wy < 32, (
+                    f"{name}+0x{off:x}: invalid MMX IMUL (op=0x{op1:03x} d={wd} x={wx} y={wy} k={wk})"
+                )
+                stats["imuls" if op1 == 0x860 else "imulus"] += 1
+            elif alu1_word == 0x30B0000E:
+                assert not is_form0, (
+                    f"{name}+0x{off:x}: FBARR forbidden in 128-bit form=0 (0/25 in stock CMS 4.3.0#7)"
+                )
+                stats["fbarr"] += 1
+            elif (alu1_word >> 20) == 0x068:
+                assert not is_form0, (
+                    f"{name}+0x{off:x}: SHLD divide-step forbidden in 128-bit form=0 (0/552 in stock CMS 4.3.0#7)"
+                )
+        if alu0_word is not None:
+            op0 = (alu0_word >> 20) & 0x1FF
+            if op0 == 0x0D7:
+                assert not is_form0, (
+                    f"{name}+0x{off:x}: CATNE20 divide-step forbidden in 128-bit form=0 (0/552 in stock CMS 4.3.0#7)"
+                )
+                assert (alu1_word >> 20) == 0x068 and (alu1_word & 3) == 3 and (alu0_word & 0xFF) == 1, (
+                    f"{name}+0x{off:x}: malformed SHLD|CATNE20 divide-step pair (alu1=0x{alu1_word:08x}, alu0=0x{alu0_word:08x})"
+                )
+                stats["div_step"] += 1
+            # Stock CMS 4.3.0#7 audit: NEVER pack two same-domain integer flag writers in one molecule (0 vs E=166.2)
+            if (
+                alu1_word != tm5.NOP
+                and ((alu1_word >> 29) & 7) == 0
+                and ((alu1_word >> 20) & 0x1FF) in NATIVE_FLAG_OPS
+                and (alu0_word & 0x1FFFFFFF) != tm5.NOP
+                and op0 in NATIVE_FLAG_OPS
+            ):
+                raise AssertionError(
+                    f"{name}+0x{off:x}: two integer flag writers in one molecule "
+                    f"(alu0=0x{alu0_word:08x}, alu1=0x{alu1_word:08x})"
+                )
+
+    def _audit_bru(off: int, bru_word: int, *, is_form0: bool = False) -> None:
         stats["atoms"] += 1
+        if is_form0 and ((bru_word >> 29) & 7) == 6:
+            raise AssertionError(
+                f"{name}+0x{off:x}: FBRCC forbidden in 128-bit form=0 (0/85 in stock CMS 4.3.0#7; bru=0x{bru_word:08x})"
+            )
         if (bru_word & 0xFE000000) == 0x82000000:
             stats["calls"] += 1
             if base is not None:
@@ -179,10 +276,9 @@ def audit_tm5_blob(
             )
             stats["molecules_128"] += 1
             if w1 & 0x80000000:
-                _audit_bru(w0)
+                _audit_bru(off, w0, is_form0=True)
             _audit_alu0(off, w1)
-            if w2 != tm5.NOP:
-                stats["atoms"] += 1
+            _audit_alu1(off, w2, alu0_word=w1, is_form0=True)
             _audit_lsu(off, w3)
             # Cross-verify clean decode in BOTH tm5.py and tools/cms_lift/isa.py!
             words4 = (w0, w1, w2, w3)
@@ -195,19 +291,17 @@ def audit_tm5_blob(
         else:
             stats["molecules_64"] += 1
             if form == 1:  # ALU1 + LSU
-                if w0 != tm5.NOP:
-                    stats["atoms"] += 1
+                _audit_alu1(off, w0)
                 _audit_lsu(off, w1)
             elif form == 2:  # ALU1/LIT + ALU0
                 _audit_alu0(off, w1)
                 b2 = tm5.decode((w0, w1))
-                if b2.literal is None and w0 != tm5.NOP:
-                    stats["atoms"] += 1
+                if b2.literal is None:
+                    _audit_alu1(off, w0, alu0_word=w1)
             else:  # form == 3: BRU + ALU0
-                _audit_bru(w0)
+                _audit_bru(off, w0)
                 _audit_alu0(off, w1)
             off += 8
-
     assert not flush_pending, f"{name}: emitted FLUSHC without a following FENCE (0x02C00003)"
     if base is not None:
         # Real-silicon Rule 8: never execute MFLR at molecule 0 of a direct CALL target
@@ -270,6 +364,10 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         st2 = audit_tm5_blob("STAGE2", stage2_code, allow_vga_sel=(25,), base=rv32_stage2_cms.STAGE2_CODE_BASE)
         self.assertGreater(st2["ld_phys"], 0)
         self.assertGreater(st2["st_phys"], 0)
+        self.assertGreaterEqual(st2["imuls"], 1)
+        self.assertGreaterEqual(st2["imulus"], 1)
+        self.assertEqual(st2["div_step"], 40, "Stage-2 hw_div must emit 32-step + 8-step SHLD|CATNE20 chains")
+        self.assertEqual(st2["fbarr"], 2)
         self.assertEqual(
             st2["st_vga"],
             5,
@@ -288,6 +386,26 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         self.assertGreater(st2j["flushc"], 0)
         self.assertGreater(st2j["fence"], 0)
         self.assertEqual(st2j["st_vga"], 5)
+
+        stage2_jit_hwtlb_code, _ = rv32_stage2_cms.build_rv32_stage2(
+            rv32_stage2_cms.STAGE2_CODE_BASE,
+            i8042_fifo=True,
+            hw_reboot=True,
+            enable_jit=True,
+            enable_hw_tlb=True,
+        )
+        st2h = audit_tm5_blob(
+            "STAGE2_JIT_HWTLB",
+            stage2_jit_hwtlb_code,
+            allow_vga_sel=(25,),
+            base=rv32_stage2_cms.STAGE2_CODE_BASE,
+        )
+        self.assertGreater(st2h["ld_phys"], 0)
+        self.assertGreater(st2h["st_phys"], 0)
+        self.assertGreater(st2h["st_local6"], 0, "HW-TLB Stage-2 must emit local6 TLB/IRAM control writes")
+        self.assertGreater(st2h["flushc"], 0)
+        self.assertGreater(st2h["fence"], 0)
+        self.assertEqual(st2h["st_vga"], 5)
 
         stage2_pci_code, _ = rv32_stage2_cms.build_rv32_stage2(
             rv32_stage2_cms.STAGE2_CODE_BASE,

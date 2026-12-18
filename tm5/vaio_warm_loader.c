@@ -158,13 +158,14 @@ static void pci_snapshot_bus0(void) {
     /* Take ACPI ownership cleanly in x86 ring-0 BEFORE Stage-2 (FADT: SMI_CMD=0xB1, ACPI_ENABLE=0xF0,
      * PM1a_CNT=0x8086), then mask all ACPI PM1/GPE0 enables so ACPI SCI never asserts IRQ 9.
      * Note: before ACPI_ENABLE, inw(0x8086) can return 0xFFFF (whose bit 0 is 1!), so explicitly
-     * check pm1_pre == 0xFFFFU || (pm1_pre & 1U) == 0U! */
+     * check pm1_pre == 0xFFFFU || (pm1_pre & 1U) == 0U! Record pre/post values in diag[3..4]. */
     uint16_t pm1_pre = inw(0x8086);
+    uint16_t pm1_post = pm1_pre;
     if (pm1_pre == 0xFFFFU || (pm1_pre & 1U) == 0U) {
         outb(0xB1, 0xF0);
-        for (int i = 0; i < 100; i++) {
-            uint16_t v = inw(0x8086);
-            if (v != 0xFFFFU && (v & 1U) != 0U) break;
+        for (int i = 0; i < 400; i++) {
+            pm1_post = inw(0x8086);
+            if (pm1_post != 0xFFFFU && (pm1_post & 1U) != 0U) break;
             io_delay_ms(5);
         }
     }
@@ -172,6 +173,9 @@ static void pci_snapshot_bus0(void) {
     outw(0x8000, 0xFFFF);
     for (uint16_t p = 0x8020; p < 0x8028; p++) outb(p, 0x00);
     for (uint16_t p = 0x8018; p < 0x8020; p++) outb(p, 0xFF);
+    volatile uint32_t *acpi_diag = (volatile uint32_t *)(uintptr_t)0x0001FF0CU;
+    acpi_diag[0] = ((uint32_t)pm1_pre << 16) | (uint32_t)pm1_post;
+    acpi_diag[1] = ((uint32_t)inw(0x8000) << 16) | (uint32_t)inw(0x8002);
 
     /* Mask all 8259A IRQs, ensure IRQ 9 is level-triggered in ELCR2 (0x4D1 bit 1),
      * clear any lingering BIOS/GRUB ISR, and leave Slave 8259A in OCW3 IRR-read mode! */

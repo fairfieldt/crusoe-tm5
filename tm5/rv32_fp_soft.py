@@ -42,6 +42,7 @@ from rv32_stage2_cms import (
     R_RD,
     R_RS1,
     R_RS2,
+    R_SSTATUS,
     R_T0,
     R_T1,
     R_T2,
@@ -54,24 +55,51 @@ from rv32_stage2_cms import (
     R_TMP,
     R_TMP2,
     RV32Asm,
+    SSTATUS_FS,
 )
 
 # Canonical quiet NaNs (RISC-V Unprivileged Spec)
 F64_QNAN_HI = 0x7FF80000
 F32_QNAN = 0x7FC00000
 
+# IEEE-754 / RISC-V fcsr.fflags exception bits (bits 4:0)
+FFLAGS_NX = 0x01  # Inexact
+FFLAGS_UF = 0x02  # Underflow (tininess after rounding + inexact)
+FFLAGS_OF = 0x04  # Overflow
+FFLAGS_DZ = 0x08  # Divide by zero
+FFLAGS_NV = 0x10  # Invalid operation
+
 
 def _emit_helpers(a: RV32Asm) -> None:
     """Emit shared low-level IEEE-754 soft-float subroutines (`fpu_*`)."""
 
     # -------------------------------------------------------------------------
+    # fpu_raise_flags (leaf): OR R_TMP (fflags mask) into OFF_FCSR and mark FS Dirty.
+    # Preserves ALL registers except R_TMP and R_TMP2.
+    # -------------------------------------------------------------------------
+    a.label("fpu_raise_flags")
+    a.push(R_TMP)
+    a.ld_state(R_TMP2, OFF_FCSR)
+    a.pop(R_TMP)
+    a.or_(R_TMP2, R_TMP2, R_TMP)
+    a.st_state(OFF_FCSR, R_TMP2)
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
+    a.ret()
+
+    # -------------------------------------------------------------------------
     # Shared non-leaf return epilogues (saves ~700 B across 7 callees)
     # -------------------------------------------------------------------------
+    a.label("fpu_ret_qnan64_nv")
+    a.addi(R_TMP, 63, FFLAGS_NV)
+    a.call("fpu_raise_flags")
     a.label("fpu_ret_qnan64")
     a.movl(R_A1, F64_QNAN_HI)
     a.mov(R_A0, 63)
     a.br("fpu_ret_lr")
 
+    a.label("fpu_ret_inf64_dz")
+    a.addi(R_TMP, 63, FFLAGS_DZ)
+    a.call("fpu_raise_flags")
     a.label("fpu_ret_inf64")
     a.orl(R_A1, R_T8, 0x7FF00000)
     a.mov(R_A0, 63)
@@ -119,7 +147,7 @@ def _emit_helpers(a: RV32Asm) -> None:
     # -------------------------------------------------------------------------
     # fpu_cmp64_info (leaf):
     #   Inputs: a=(R_A0, R_A1), b=(R_A2, R_A3)
-    #   Outputs: R_T4=a_is_nan(0/1), R_T5=b_is_nan(0/1),
+    #   Outputs: R_T4=a_nan (0=no, 1=qNaN, 3=sNaN), R_T5=b_nan (0=no, 1=qNaN, 3=sNaN),
     #            R_T6=-1 if key(a)<key(b), 0 if ==, +1 if > (with -0.0 < +0.0)
     # -------------------------------------------------------------------------
     a.label("fpu_cmp64_info")
@@ -132,6 +160,9 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br_cc(CC_E, "fpu_ci_bnan")
     a.label("fpu_ci_anan_set")
     a.addi(R_T4, 63, 1)
+    a.testl(R_A1, 0x00080000)
+    a.br_cc(CC_NE, "fpu_ci_bnan")
+    a.addi(R_T4, 63, 3)
 
     a.label("fpu_ci_bnan")
     a.mov(R_T5, 63)
@@ -143,6 +174,9 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br_cc(CC_E, "fpu_ci_keys")
     a.label("fpu_ci_bnan_set")
     a.addi(R_T5, 63, 1)
+    a.testl(R_A3, 0x00080000)
+    a.br_cc(CC_NE, "fpu_ci_keys")
+    a.addi(R_T5, 63, 3)
 
     a.label("fpu_ci_keys")
     a.movl(R_TMP, MASK32)
@@ -388,6 +422,19 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br_cc(CC_GE, "fpu_rp64_ovf")
 
     a.label("fpu_rp64_pack")
+    # Update NX (and UF if subnormal after rounding + inexact)
+    a.or_(R_TMP, R_M4, R_M5)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fpu_rp64_flags_done")
+    a.addi(R_TMP, 63, FFLAGS_NX)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "fpu_rp64_raise")
+    a.testl(R_M1, 0x00100000)
+    a.br_cc(CC_NE, "fpu_rp64_raise")
+    a.addi(R_TMP, 63, FFLAGS_UF | FFLAGS_NX)
+    a.label("fpu_rp64_raise")
+    a.call("fpu_raise_flags")
+    a.label("fpu_rp64_flags_done")
     a.mov(R_A0, R_M0)
     a.cmpi(R_T0, 0)
     a.br_cc(CC_NE, "fpu_rp64_pack_norm")
@@ -402,6 +449,8 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br("fpu_ret_lr")
 
     a.label("fpu_rp64_ovf")
+    a.addi(R_TMP, 63, FFLAGS_OF | FFLAGS_NX)
+    a.call("fpu_raise_flags")
     a.call("fpu_ovf_is_inf")
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_NE, "fpu_ret_inf64")
@@ -425,11 +474,19 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.cmpl(R_M1, 0xFF)
     a.br_cc(CC_NE, "fpu_s2d_fin")
     a.cmpi(R_M2, 0)
-    a.br_cc(CC_NE, "fpu_s2d_qnan")
+    a.br_cc(CC_NE, "fpu_s2d_nan")
     a.orl(R_A1, R_M0, 0x7FF00000)
     a.mov(R_A0, 63)
     a.ret()
 
+    a.label("fpu_s2d_nan")
+    # Signal NV if f32 NaN is an sNaN (quiet bit 22 == 0)
+    a.testl(R_M2, 0x00400000)
+    a.br_cc(CC_NE, "fpu_s2d_qnan")
+    a.ld_state(R_TMP2, OFF_FCSR)
+    a.ori(R_TMP2, R_TMP2, FFLAGS_NV)
+    a.st_state(OFF_FCSR, R_TMP2)
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
     a.label("fpu_s2d_qnan")
     a.movl(R_A1, F64_QNAN_HI)
     a.mov(R_A0, 63)
@@ -486,6 +543,11 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br("fpu_d2s_ret")
 
     a.label("fpu_d2s_qnan")
+    a.testl(R_M1, 0x00080000)
+    a.br_cc(CC_NE, "fpu_d2s_qnan_ret")
+    a.addi(R_TMP, 63, FFLAGS_NV)
+    a.call("fpu_raise_flags")
+    a.label("fpu_d2s_qnan_ret")
     a.movl(R_A0, F32_QNAN)
     a.br("fpu_d2s_ret")
 
@@ -499,6 +561,8 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br("fpu_d2s_ret")
 
     a.label("fpu_d2s_tiny")
+    a.addi(R_TMP, 63, FFLAGS_UF | FFLAGS_NX)
+    a.call("fpu_raise_flags")
     a.mov(R_M0, 63)
     a.mov(R_M4, 63)
     a.addi(R_M5, 63, 1)
@@ -553,6 +617,18 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br_cc(CC_GE, "fpu_d2s_ovf")
 
     a.label("fpu_d2s_pack")
+    a.or_(R_TMP, R_M4, R_M5)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fpu_d2s_flags_done")
+    a.addi(R_TMP, 63, FFLAGS_NX)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "fpu_d2s_raise")
+    a.testl(R_M0, 0x00800000)
+    a.br_cc(CC_NE, "fpu_d2s_raise")
+    a.addi(R_TMP, 63, FFLAGS_UF | FFLAGS_NX)
+    a.label("fpu_d2s_raise")
+    a.call("fpu_raise_flags")
+    a.label("fpu_d2s_flags_done")
     a.cmpi(R_T0, 0)
     a.br_cc(CC_NE, "fpu_d2s_pack_norm")
     a.or_(R_A0, R_T8, R_M0)
@@ -565,6 +641,8 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br("fpu_d2s_ret")
 
     a.label("fpu_d2s_ovf")
+    a.addi(R_TMP, 63, FFLAGS_OF | FFLAGS_NX)
+    a.call("fpu_raise_flags")
     a.call("fpu_ovf_is_inf")
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, "fpu_d2s_maxfin")
@@ -625,22 +703,36 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br_cc(CC_NE, "fpu_add_chk_b")
     a.or_(R_TMP, R_T6, R_T5)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_add_anan")
     a.cmpl(R_T4, 0x7FF)
     a.br_cc(CC_NE, "fpu_ret_lr")
     a.or_(R_TMP, R_T8, R_T7)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_add_bnan")
     a.cmp(R_T1, R_T2)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_ret_qnan64_nv")
     a.br("fpu_ret_lr")
+
+    a.label("fpu_add_anan")
+    a.testl(R_T6, 0x00080000)
+    a.br_cc(CC_E, "fpu_ret_qnan64_nv")
+    # a is qNaN: still check if b is sNaN!
+    a.cmpl(R_T4, 0x7FF)
+    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.or_(R_TMP, R_T8, R_T7)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fpu_ret_qnan64")
+    a.label("fpu_add_bnan")
+    a.testl(R_T8, 0x00080000)
+    a.br_cc(CC_E, "fpu_ret_qnan64_nv")
+    a.br("fpu_ret_qnan64")
 
     a.label("fpu_add_chk_b")
     a.cmpl(R_T4, 0x7FF)
     a.br_cc(CC_NE, "fpu_add_chk_z")
     a.or_(R_TMP, R_T8, R_T7)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_add_bnan")
     a.label("fpu_add_ret_b")
     a.mov(R_A0, R_A2)
     a.mov(R_A1, R_A3)
@@ -804,26 +896,39 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br_cc(CC_NE, "fpu_mul_chk_b")
     a.or_(R_TMP, R_RS2, R_RS1)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_mul_anan")
     a.cmpl(R_T6, 0x7FF)
     a.br_cc(CC_NE, "fpu_mul_ainf_chkz")
     a.or_(R_TMP, R_A3, R_A2)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_mul_bnan")
     a.br("fpu_ret_inf64")
     a.label("fpu_mul_ainf_chkz")
     a.cmpi(R_T2, 0)
-    a.br_cc(CC_E, "fpu_ret_qnan64")
+    a.br_cc(CC_E, "fpu_ret_qnan64_nv")
     a.br("fpu_ret_inf64")
+
+    a.label("fpu_mul_anan")
+    a.testl(R_RS2, 0x00080000)
+    a.br_cc(CC_E, "fpu_ret_qnan64_nv")
+    a.cmpl(R_T6, 0x7FF)
+    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.or_(R_TMP, R_A3, R_A2)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fpu_ret_qnan64")
+    a.label("fpu_mul_bnan")
+    a.testl(R_A3, 0x00080000)
+    a.br_cc(CC_E, "fpu_ret_qnan64_nv")
+    a.br("fpu_ret_qnan64")
 
     a.label("fpu_mul_chk_b")
     a.cmpl(R_T6, 0x7FF)
     a.br_cc(CC_NE, "fpu_mul_chk_z")
     a.or_(R_TMP, R_A3, R_A2)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_mul_bnan")
     a.cmpi(R_T1, 0)
-    a.br_cc(CC_E, "fpu_ret_qnan64")
+    a.br_cc(CC_E, "fpu_ret_qnan64_nv")
     a.br("fpu_ret_inf64")
 
     a.label("fpu_mul_chk_z")
@@ -936,17 +1041,33 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br_cc(CC_NE, "fpu_div_chk_b")
     a.or_(R_TMP, R_T5, R_T4)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_div_anan")
     a.cmpl(R_T2, 0x7FF)
+    a.br_cc(CC_NE, "fpu_ret_inf64")
+    a.or_(R_TMP, R_T7, R_T6)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "fpu_div_bnan")
+    a.br("fpu_ret_qnan64_nv")
+
+    a.label("fpu_div_anan")
+    a.testl(R_T5, 0x00080000)
+    a.br_cc(CC_E, "fpu_ret_qnan64_nv")
+    a.cmpl(R_T2, 0x7FF)
+    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.or_(R_TMP, R_T7, R_T6)
+    a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, "fpu_ret_qnan64")
-    a.br("fpu_ret_inf64")
+    a.label("fpu_div_bnan")
+    a.testl(R_T7, 0x00080000)
+    a.br_cc(CC_E, "fpu_ret_qnan64_nv")
+    a.br("fpu_ret_qnan64")
 
     a.label("fpu_div_chk_b")
     a.cmpl(R_T2, 0x7FF)
     a.br_cc(CC_NE, "fpu_div_chk_z")
     a.or_(R_TMP, R_T7, R_T6)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_div_bnan")
     a.br("fpu_ret_zero64")
 
     a.label("fpu_div_chk_z")
@@ -957,8 +1078,8 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.cmpi(R_TMP2, 0)
     a.br_cc(CC_NE, "fpu_div_b_nz")
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_E, "fpu_ret_qnan64")
-    a.br("fpu_ret_inf64")
+    a.br_cc(CC_E, "fpu_ret_qnan64_nv")
+    a.br("fpu_ret_inf64_dz")
     a.label("fpu_div_b_nz")
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, "fpu_ret_zero64")
@@ -1044,10 +1165,14 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br_cc(CC_NE, "fpu_sqrt_fin")
     a.or_(R_TMP, R_M1, R_M0)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_sqrt_nan")
     a.cmpi(R_T8, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_ret_qnan64_nv")
     a.br("fpu_ret_lr")
+    a.label("fpu_sqrt_nan")
+    a.testl(R_M1, 0x00080000)
+    a.br_cc(CC_E, "fpu_ret_qnan64_nv")
+    a.br("fpu_ret_qnan64")
 
     a.label("fpu_sqrt_fin")
     a.or_(R_TMP, R_M2, R_M1)
@@ -1055,7 +1180,7 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, "fpu_ret_lr")
     a.cmpi(R_T8, 0)
-    a.br_cc(CC_NE, "fpu_ret_qnan64")
+    a.br_cc(CC_NE, "fpu_ret_qnan64_nv")
 
     a.call("fpu_norm_sig")
     a.addl(R_T0, R_M2, 1023)
@@ -1230,22 +1355,36 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.cmpl(R_M0, 0x80000000)
     a.br_cc(CC_AE, "fpu_d2i_sat_pos")
     a.mov(R_T1, R_M0)
-    a.br("fpu_ret_lr")
+    a.br("fpu_d2i_ok")
 
     a.label("fpu_d2i_w_neg")
     a.cmpi(R_T3, 0)
     a.br_cc(CC_NE, "fpu_d2i_sat_neg")
     a.cmpl(R_M0, 0x80000000)
-    a.br_cc(CC_AE, "fpu_d2i_sat_neg")
+    a.br_cc(CC_A, "fpu_d2i_sat_neg")
     a.sub(R_T1, 63, R_M0)
-    a.br("fpu_ret_lr")
+    a.br("fpu_d2i_ok")
 
     a.label("fpu_d2i_wu")
     a.cmpi(R_T8, 0)
+    a.br_cc(CC_E, "fpu_d2i_wu_pos")
+    # Negative float -> unsigned int: if rounded magnitude == 0, in-range 0 (only NX, NOT NV!)
+    a.or_(R_TMP, R_M0, R_T3)
+    a.cmpi(R_TMP, 0)
     a.br_cc(CC_NE, "fpu_d2i_sat_neg")
+    a.mov(R_T1, 63)
+    a.br("fpu_d2i_ok")
+    a.label("fpu_d2i_wu_pos")
     a.cmpi(R_T3, 0)
     a.br_cc(CC_NE, "fpu_d2i_sat_pos")
     a.mov(R_T1, R_M0)
+
+    a.label("fpu_d2i_ok")
+    a.or_(R_TMP, R_M4, R_M5)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fpu_ret_lr")
+    a.addi(R_TMP, 63, FFLAGS_NX)
+    a.call("fpu_raise_flags")
     a.br("fpu_ret_lr")
 
     a.label("fpu_d2i_oor")
@@ -1253,6 +1392,8 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br_cc(CC_NE, "fpu_d2i_sat_neg")
 
     a.label("fpu_d2i_sat_pos")
+    a.addi(R_TMP, 63, FFLAGS_NV)
+    a.call("fpu_raise_flags")
     a.movl(R_T1, 0x7FFFFFFF)
     a.cmpi(R_T2, 0)
     a.br_cc(CC_E, "fpu_ret_lr")
@@ -1260,6 +1401,8 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.br("fpu_ret_lr")
 
     a.label("fpu_d2i_sat_neg")
+    a.addi(R_TMP, 63, FFLAGS_NV)
+    a.call("fpu_raise_flags")
     a.mov(R_T1, 63)
     a.cmpi(R_T2, 0)
     a.br_cc(CC_NE, "fpu_ret_lr")
@@ -1315,6 +1458,8 @@ def _emit_helpers(a: RV32Asm) -> None:
 def _emit_exec_op_fp(a: RV32Asm) -> None:
     """Emit `exec_op_fp` (opcode 0x53) for all RV32F/D computational & conversion ops."""
     a.label("exec_op_fp")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.shri(R_T0, R_INSN, 25)           # funct7 (bits 31:25)
     a.shri(R_T1, R_INSN, 12)
     a.andi(R_T1, R_T1, 7)              # rm / funct3
@@ -1441,6 +1586,13 @@ def _emit_exec_op_fp(a: RV32Asm) -> None:
     a.mov(R_IMM, 63)
     a.call("fpu_ld_ab_fmt")
     a.call("fpu_cmp64_info")
+    # Signal NV if either operand is sNaN (bit 1 of R_T4/R_T5)
+    a.or_(R_TMP, R_T4, R_T5)
+    a.testi(R_TMP, 2)
+    a.br_cc(CC_E, "fpu_mm_no_snan")
+    a.addi(R_TMP, 63, FFLAGS_NV)
+    a.call("fpu_raise_flags")
+    a.label("fpu_mm_no_snan")
     a.cmpi(R_T4, 0)
     a.br_cc(CC_E, "fpu_mm_a_ok")
     a.cmpi(R_T5, 0)
@@ -1478,7 +1630,17 @@ def _emit_exec_op_fp(a: RV32Asm) -> None:
     a.call("fpu_cmp64_info")
     a.or_(R_TMP, R_T4, R_T5)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_cmp_false")
+    a.br_cc(CC_E, "fpu_cmp_nonan")
+    # NaN operand: FLT/FLE (R_T1 < 2) ALWAYS signal NV; FEQ (R_T1 == 2) signals NV only on sNaN (bit 1)
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_NE, "fpu_cmp_nan_nv")
+    a.testi(R_TMP, 2)
+    a.br_cc(CC_E, "fpu_cmp_false")
+    a.label("fpu_cmp_nan_nv")
+    a.addi(R_TMP, 63, FFLAGS_NV)
+    a.call("fpu_raise_flags")
+    a.br("fpu_cmp_false")
+    a.label("fpu_cmp_nonan")
     # Both ±0? Treat as equal (R_T6 = 0)
     a.or_(R_TMP, R_A1, R_A3)
     a.andl(R_TMP, R_TMP, 0x7FFFFFFF)
@@ -1627,6 +1789,8 @@ def _emit_exec_op_fp(a: RV32Asm) -> None:
 def _emit_exec_op_fmadd(a: RV32Asm) -> None:
     """Emit `exec_op_fmadd` for opcodes 0x43 (FMADD), 0x47 (FMSUB), 0x4B (FNMSUB), 0x4F (FNMADD)."""
     a.label("exec_op_fmadd")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.shri(R_T0, R_INSN, 25)
     a.andi(R_T0, R_T0, 3)
     a.cmpi(R_T0, 2)
