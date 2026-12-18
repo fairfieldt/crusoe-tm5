@@ -1194,9 +1194,21 @@ def _cms_copy_prop_block(atoms: list[Atom], live_out: set[int]) -> list[Atom]:
             out = keep
             continue
 
-        # Pass B: Forward copy propagation from `or rD, rS, r63`
+        # Pass B: Forward copy propagation from `or rD, rS, r63` (including `rS = r63` zero-prop!)
         for i in range(n):
             mv = _is_reg_move(out[i])
+            if mv is None:
+                a0 = out[i]
+                if (
+                    a0.kind == "alu_any"
+                    and a0.mnemonic == "or"
+                    and ((a0.word >> 20) & 0x1FF) == 0x138
+                    and ((a0.word >> 8) & 63) == REG_ZERO
+                    and ((a0.word >> 2) & 63) == REG_ZERO
+                ):
+                    d0 = (a0.word >> 14) & 63
+                    if d0 not in (REG_SINK, REG_ZERO):
+                        mv = (d0, REG_ZERO)
             if mv is None:
                 continue
             rd, rs = mv
@@ -1218,12 +1230,18 @@ def _cms_copy_prop_block(atoms: list[Atom], live_out: set[int]) -> list[Atom]:
                         break
                     for sf in fj[1]:
                         if ((aj.word >> _FIELD_SHIFT[sf]) & 63) == rd:
+                            # Never propagate r63 into a memory address operand (`y` of LDR/ST)
+                            if rs == REG_ZERO and (aj.is_ram_load or aj.is_ram_store) and sf == "y":
+                                all_uses_safe = False
+                                break
                             use_sites.append((j, sf))
+                    if not all_uses_safe:
+                        break
                 # Check writes to rd or rs
                 if f"r{rd}" in aj.writes:
                     rd_killed = True
                     break
-                if f"r{rs}" in aj.writes:
+                if rs != REG_ZERO and f"r{rs}" in aj.writes:
                     rs_killed = True
             # We can substitute every safe use of rd -> rs even if rd stays live,
             # and we can delete the copy `out[i]` iff rd is dead on exit (rd_killed or rd not in live_out)!
@@ -2047,19 +2065,24 @@ def _schedule_all_text_blocks(
         extra_out: list[set[int]] = [set() for _ in range(num_b)]
 
         for bi, pos in enumerate(block_positions):
-            atoms = fn_slice[pos].atoms or []
+            blk_item = fn_slice[pos]
+            atoms = blk_item.atoms or []
+            guest_fixed = frozenset(range(0, 25)) if blk_item.blk_preserve_guest else frozenset()
+            ret_live = _RET_LIVE_GPRS | guest_fixed
+            call_reads = _CALL_ARG_GPRS | guest_fixed
+            call_clobbers = _CALLER_SAVED_GPRS - guest_fixed
             u_set: set[int] = set()
             d_set: set[int] = set()
             for a in atoms:
                 r_g = _gpr_set(a.reads)
                 if a.is_call:
-                    r_g |= _CALL_ARG_GPRS
+                    r_g |= call_reads
                 elif a.is_ret:
-                    r_g |= _RET_LIVE_GPRS
+                    r_g |= ret_live
                 u_set |= (r_g - d_set)
                 w_g = _gpr_set(a.writes)
                 if a.is_call:
-                    w_g |= _CALLER_SAVED_GPRS
+                    w_g |= call_clobbers
                 d_set |= w_g
             use_sets[bi] = u_set
             def_sets[bi] = d_set
@@ -2076,9 +2099,9 @@ def _schedule_all_text_blocks(
                 if bi + 1 < num_b:
                     succs[bi].append(bi + 1)
                 else:
-                    extra_out[bi] |= _RET_LIVE_GPRS
+                    extra_out[bi] |= ret_live
             elif last.is_ret:
-                extra_out[bi] |= _RET_LIVE_GPRS
+                extra_out[bi] |= ret_live
                 if last.is_cond_ret and bi + 1 < num_b:
                     succs[bi].append(bi + 1)
             elif last.mnemonic in ("br", "jmp", "b"):
@@ -2086,7 +2109,7 @@ def _schedule_all_text_blocks(
                     succs[bi].append(label_to_blk[last.branch_sym])
                 else:
                     # External tail call (sibcall): all arg regs + callee-saved live!
-                    extra_out[bi] |= _CALL_ARG_GPRS | _RET_LIVE_GPRS
+                    extra_out[bi] |= call_reads | ret_live
             else:
                 # Conditional branch (abrcc_*, brcc_*)
                 if last.branch_sym in label_to_blk:

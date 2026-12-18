@@ -823,6 +823,16 @@ class P95GccIntegrationTests(unittest.TestCase):
                         iram_trampoline=False,
                         only_functions={"__get_cms_version_ptr"},
                     ),
+                    COverrideSpec(
+                        name="hal_exact",
+                        c_source=(c_dir / "hal_cpuid.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=False,
+                        preserve_guest=True,
+                        x86_flags=False,
+                        iram_trampoline=True,
+                        only_functions={"fn_0a7c10"},
+                    ),
                 ],
                 external_symbols={
                     "cms_version_ptr_global": 0x1A89C8,
@@ -831,10 +841,13 @@ class P95GccIntegrationTests(unittest.TestCase):
                     "g_sched_1cca00": 0x1CCA00,
                     "fn_0e5920": 0x0E5920,
                     "g_tcache_256418": 0x256418,
+                    "cpuid_std_table": 0x00183980,
+                    "cpuid_ext_table": 0x001839C0,
+                    "cpuid_tm_table": 0x00183A30,
                 },
                 allow_any_path=True,
             )
-            self.assertEqual(len(cms_linked.overrides), 10)
+            self.assertEqual(len(cms_linked.overrides), 11)
             for rep in cms_linked.overrides:
                 self.assertTrue(rep.identical, f"{rep.name} not 100% byte-exact: {rep.exact_bytes}/{rep.total_bytes}")
             self.assertEqual(cms_linked.sha256, CMS_EXPECTED_SHA256)
@@ -943,6 +956,105 @@ class P95GccIntegrationTests(unittest.TestCase):
             ref3 = run_tm5_function(cms, 0x0F3650, {}, ram_patches={0x242A9C: b"\x55" * 0x1308}, read_ranges=[(0x242A9C, 0x1308)])
             got3 = run_tm5_function(sot_img, 0x0F3650, {}, ram_patches={0x242A9C: b"\x55" * 0x1308}, read_ranges=[(0x242A9C, 0x1308)])
             self.assertEqual(got3.mem_slices[(0x242A9C, 0x1308)], ref3.mem_slices[(0x242A9C, 0x1308)])
+
+    def test_ship_of_theseus_hal_cpuid_in_tm5(self):
+        """Differentially verify clean-room C 02_hal_cpuid_msr (cpuid_handler + fn_0a7c10)
+        across all 23 standard/extended/Transmeta CPUID leaves in tm5/tm5.py."""
+        if not DEFAULT_CC1.exists():
+            self.skipTest("GCC 3.0.4 p95 cc1 not built")
+        try:
+            from tools.cms_lift.loader import load_cms_image
+            cms = load_cms_image()
+        except FileNotFoundError:
+            self.skipTest("VAIO flash dumps not present")
+
+        import tempfile
+        from tools.cms_lift.symbols import IRAM_OVERLAYS
+        from tools.cms_lift.verify import run_tm5_function
+        from tools.p95_cc.ship_of_theseus import COverrideSpec, build_ship_of_theseus
+
+        c_dir = Path(__file__).resolve().parent / "cms_c"
+        with tempfile.TemporaryDirectory() as td:
+            linked = build_ship_of_theseus(
+                cms,
+                Path(td) / "cms_tree",
+                [
+                    COverrideSpec(
+                        name="hal_cpuid",
+                        c_source=(c_dir / "hal_cpuid.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=False,
+                        preserve_guest=True,
+                        x86_flags=False,
+                        iram_trampoline=True,
+                    ),
+                ],
+                external_symbols={
+                    "cpuid_std_table": 0x00183980,
+                    "cpuid_ext_table": 0x001839C0,
+                    "cpuid_tm_table": 0x00183A30,
+                },
+                override_va_map={"cpuid_handler": (0x0A6820, 0x0A6950 - 0x0A6820)},
+                allow_any_path=True,
+            )
+            by_name = {r.name: r for r in linked.overrides}
+            self.assertEqual(len(by_name), 2)
+            self.assertTrue(by_name["fn_0a7c10"].identical)
+
+            def exec_sot(pc: int, regs: dict[int, int], ram_patches: dict[int, bytes]):
+                sentinel = 0x002F8000
+                mem = tm5.Memory()
+                ram = bytearray(0x00300000 - cms.base)
+                ram[: len(linked.image)] = linked.image
+                for addr, data in ram_patches.items():
+                    ram[addr - cms.base : addr - cms.base + len(data)] = data
+                iram0_lo, iram0_hi, _ = IRAM_OVERLAYS[0]
+                iram0_bytes = linked.image[iram0_lo - cms.base : iram0_hi - cms.base]
+                mem.map(tm5.CODE, cms.base, linked.image)
+                mem.map(tm5.CODE, tm5.IRAM_BASE, iram0_bytes)
+                for seg_va, seg_bytes in linked.overflow_segments:
+                    mem.map(tm5.CODE, seg_va, seg_bytes)
+                    mem.map(tm5.RAM, seg_va, seg_bytes)
+                mem.map(tm5.RAM, 0, bytes(0x1000))
+                mem.map(tm5.RAM, cms.base, bytes(ram))
+                init_regs = {i: 0 for i in range(62)}
+                init_regs[47] = 0x002F0000
+                init_regs.update(regs)
+                init_csrs: dict[object, int] = {tm5.LINK: sentinel, (0x460, 0): 0x202, tm5.IRAM_IMAGE: 0}
+                for idx, (qw,) in enumerate(struct.iter_unpack("<Q", iram0_bytes)):
+                    init_csrs[(tm5.IRAM, idx)] = qw
+                for bank in (4, 5):
+                    for idx in range(256):
+                        init_csrs[(tm5.LOCAL + bank, idx)] = 0
+                cpu = tm5.CPU(mem, pc, regs=init_regs, csrs=init_csrs, sony=True)
+                for _ in range(100000):
+                    if cpu.pc == sentinel:
+                        break
+                    cpu.step()
+                self.assertEqual(cpu.pc, sentinel)
+                return cpu.regs
+
+            leaves = (
+                0x00000000, 0x00000001, 0x00000002, 0x00000003, 0x00000004,
+                0x80000000, 0x80000001, 0x80000002, 0x80000003, 0x80000004,
+                0x80000005, 0x80000006, 0x80000007,
+                0x80860000, 0x80860001, 0x80860002, 0x80860003, 0x80860004,
+                0x80860005, 0x80860006, 0x80860007, 0x80860008, 0xDEADBEEF,
+            )
+            oem_patch = {0x24BE24: struct.pack("<I", 0x2E4000)}
+            for leaf in leaves:
+                init_r = {0: leaf, 1: 0x11111111, 2: 0x22222222, 3: 0x33333333, 25: 0xCAFE0025, 26: 0xCAFE0026}
+                for gr in range(4, 25):
+                    init_r[gr] = 0xA0000000 + gr
+                ref = run_tm5_function(cms, 0x0A6820, init_r, ram_patches=oem_patch)
+                got_r = exec_sot(0x0A6820, init_r, ram_patches=oem_patch)
+                self.assertEqual(
+                    (got_r[0], got_r[3], got_r[1], got_r[2]),
+                    (ref.regs[0], ref.regs[3], ref.regs[1], ref.regs[2]),
+                    f"CPUID leaf 0x{leaf:08x} mismatch",
+                )
+                for gr in list(range(4, 25)) + [25, 26]:
+                    self.assertEqual(got_r[gr], init_r[gr], f"CPUID leaf 0x{leaf:08x} clobbered r{gr}")
 
 
 if __name__ == "__main__":
