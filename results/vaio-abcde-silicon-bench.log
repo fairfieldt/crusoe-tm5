@@ -1,0 +1,94 @@
+
+=== KILL_OLD ===
+ps; killall vaio-bench-hf vaio-bench-sf rv32-linux-stress vaio-s4-reboot 2>/dev/null; printf '__END_%s__\n' KILL
+    1 0          496 S    /bin/sh
+    2 0            0 SW   [kthreadd]
+    3 0            0 SW   [pool_workqueue_]
+    4 0            0 IW<  [kworker/R-slub_]
+    5 0            0 IW<  [kworker/R-netns]
+    6 0            0 IW   [kworker/0:0-eve]
+    7 0            0 IW<  [kworker/0:0H]
+    8 0            0 IW   [kworker/0:1-eve]
+    9 0            0 IW   [kworker/u4:0-ev]
+   10 0            0 IW<  [kworker/R-mm_pe]
+   11 0            0 SW   [ksoftirqd/0]
+   12 0            0 SW   [kdevtmpfs]
+   13 0            0 IW<  [kworker/R-inet_]
+   14 0            0 SW   [oom_reaper]
+   15 0            0 IW<  [kworker/R-write]
+   16 0            0 IW<  [kworker/R-kbloc]
+   17 0            0 SW   [kswapd0]
+   18 0            0 IW   [kworker/u4:1-ev]
+   19 0            0 RW   [kworker/u4:2+ev]
+   20 0            0 SW   [khvcd]
+   21 0            0 IW<  [kworker/u5:0]
+   22 0            0 IW<  [kworker/R-ttm]
+   23 0            0 SW   [card0-crtc0]
+   24 0            0 SW   [card0-crtc1]
+   25 0            0 IW   [kworker/0:2-eve]
+   26 0            0 IW   [kworker/0:3-eve]
+   27 0            0 IW<  [kworker/R-mld]
+   28 0            0 IW<  [kworker/R-ipv6_]
+   47 0          500 S    telnetd -l /bin/sh -p 2323
+   54 0            0 Z    [vaio-bench-hf]
+   55 0          496 S    /bin/sh
+   56 0          496 R    ps
+__END_KILL__
+# 
+=== BENCH_HF ===
+/bin/vaio-bench-hf --quick; printf '__END_%s__\n' HF
+=== VAIO PCG-C1MSX Apples-to-Apples Linux Benchmark (QUICK) ===
+Host: Linux 6.12.20 (riscv32) | ptr=4B | compiler: Clang 19.1.7 (https://github.com/ziglang/zig-bootstrap de1b01a8c1dddf75a560123ac1c2ab182b4830da)
+
+Benchmark            | Time (s) | Throughput/Score |   Checksum
+---------------------+----------+------------------+-----------
+SHA-256 (int/rot)    |    1.071 |      0.12 MiB/s  | 0xbfd006b1
+Sieve (primes)       |    0.131 |      7.65 runs/s | 0x00002578
+Dhrystone-class      |    0.475 |     11.97 DMIPS  | 0x32c8aa7b
+CoreMark-mix (MUL)   |    0.098 |    204.89 iter/s | 0x4b6ed64f
+Quicksort (u32)      |    0.178 |      0.06 Mkeys/s | 0x81522275
+Mem XOR blit         |    0.874 |      9.15 MiB/s  | 0x43dd7e4d
+FP Mandelbrot (f64)  |    0.070 |      3.58 MFLOPS | 0x2d8d9568
+Linux syscalls       |    0.103 |     23.26 kcalls/s | 0x0000460a
+---------------------+----------+------------------+-----------
+Total wall time: 3.000 s
+__END_HF__
+# 
+=== BENCH_SF ===
+/bin/vaio-bench-sf --quick; printf '__END_%s__\n' SF
+=== VAIO PCG-C1MSX Apples-to-Apples Linux Benchmark (QUICK) ===
+Host: Linux 6.12.20 (riscv32) | ptr=4B | compiler: Clang 19.1.7 (https://github.com/ziglang/zig-bootstrap de1b01a8c1dddf75a560123ac1c2ab182b4830da)
+
+Benchmark            | Time (s) | Throughput/Score |   Checksum
+---------------------+----------+------------------+-----------
+SHA-256 (int/rot)    |    1.071 |      0.12 MiB/s  | 0xbfd006b1
+Sieve (primes)       |    0.130 |      7.72 runs/s | 0x00002578
+Dhrystone-class      |    0.475 |     11.97 DMIPS  | 0x32c8aa7b
+CoreMark-mix (MUL)   |    0.099 |    202.33 iter/s | 0x4b6ed64f
+Quicksort (u32)      |    0.180 |      0.06 Mkeys/s | 0x81522275
+Mem XOR blit         |    0.874 |      9.15 MiB/s  | 0x43dd7e4d
+FP Mandelbrot (f64)  |    3.971 |      0.06 MFLOPS | 0x2d8d9568
+Linux syscalls       |    0.104 |     23.07 kcalls/s | 0x0000460a
+---------------------+----------+------------------+-----------
+Total wall time: 6.904 s
+__END_SF__
+# 
+=== STRESS ===
+/bin/rv32-linux-stress --quick; printf '__END_%s__\n' STRESS
+rv32_linux_stress (quick mode) on Linux 6.12.20 (riscv32)
+  [PASS] fpu_preempt         0.612s  chk=0xb88cf535  (FPU sstatus.FS preemption + SIGALRM torture)
+  [ieee754] FAIL fma_cancel: got=0x0000000000000000 exp=0x3c90000000000000
+  [FAIL] ieee754_matrix      0.002s  chk=0xe2012e80  (IEEE-754 rounding modes, subnormals, NaN/FMA)
+  [PASS] vm_cow_mprotect     0.098s  chk=0x1b3d5981  (Sv32 fork() COW + mprotect/SIGSEGV recovery)
+  [PASS] atomics_futex       0.187s  chk=0x9e681509  (RV32A AMO/LR-SC atomics + pthread_mutex futex)
+  [PASS] rv32m_smc_sig       0.175s  chk=0xc0dd8308  (RV32M corners + jump-table + fence.i + SIGILL)
+SUMMARY: 4/5 passed in 1.091s
+__END_STRESS__
+# 
+=== S4_REBOOT ===
+/sbin/vaio-s4-reboot; printf '__END_%s__\n' S4
+vaio-s4: PM1_CNT=0x01ff (SCI_EN=1)
+vaio-s4: wake=8s ok_alarm=1 ok_wake=0
+vaio-s4: ABORT alarm/wake readback failed!
+__END_S4__
+# 

@@ -755,9 +755,9 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             /* Copy checksummed Stage-2 descriptor + Stage-2 payload to guest PA 0x00020000 */
             memcpy_bytes((volatile uint8_t *)(uintptr_t)0x00020000U,
                          stage2_pkg_bin, STAGE2_PKG_LEN);
-            /* Arm 60-second ALi M7101 safety watchdog unless built with --no-wdt (interactive demo) */
+            /* Arm ALi M7101 safety watchdog (default 60s = 0x7C; minutes mode = 0x80|N) unless --no-wdt */
             if (!RV32_NO_WATCHDOG) {
-                arm_ali_m7101_watchdog(0x7CU);
+                arm_ali_m7101_watchdog((uint8_t)RV32_WDT_REGCC);
             }
             if (RV32_FB_WIDTH > 0) {
                 /* Native 1280x600x32 Radeon M6 linear framebuffer at 0xF0000000 + RV32_FB_OFFSET */

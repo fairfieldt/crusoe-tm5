@@ -465,6 +465,7 @@ def build_multiboot_elf(
     hop_limit: int = 4,
     enable_fb: bool = False,
     no_wdt: bool = False,
+    wdt_min: int = 0,
     enable_jit: bool = False,
     debug_vga: bool = False,
     enable_pci: bool = False,
@@ -616,6 +617,7 @@ def build_multiboot_elf(
         f"#define RV32_FB_SHADOW_BASE 0x{fb_shad_base:08X}U",
         f"#define RV32_PCI_PASSTHRU {1 if enable_pci else 0}U",
         f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",
+        f"#define RV32_WDT_REGCC 0x{(0x80 | min(max(wdt_min, 1), 63)) if wdt_min > 0 else 0x7C:02X}U",
         "",
         _c_array("vliw_hello_p1_bin", vliw_hello_p1),
         _c_array("vliw_hello_hi_bin", vliw_hello_hi),
@@ -695,7 +697,8 @@ def main() -> int:
     parser.add_argument("--initrd", type=Path, default=None)
     parser.add_argument("--hop-limit", type=int, default=4)
     parser.add_argument("--fb", action="store_true", help="Enable 1280x600x32 Radeon M6 simple-framebuffer")
-    parser.add_argument("--no-wdt", action="store_true", help="Disable 60s Stage-2 safety watchdog (interactive demo)")
+    parser.add_argument("--no-wdt", action="store_true", help="Disable Stage-2 safety watchdog (interactive demo)")
+    parser.add_argument("--wdt-min", type=int, default=0, help="ALi M7101 safety watchdog timeout in minutes (1..63; 0=60s default)")
     parser.add_argument("--jit", action="store_true", help="Enable Phase 2 native RV32->TM5800 VLIW JIT")
     parser.add_argument("--pci", action="store_true", help="Enable Bus-0 PCI ECAM + #86a MMIO + PCI IRQ 9 -> PLIC 11")
     parser.add_argument("--ram-mb", type=int, default=64, help="RV32 RAM size in MiB (64 default; 106 with FB shadow; 109 direct)")
@@ -713,6 +716,7 @@ def main() -> int:
         hop_limit=args.hop_limit,
         enable_fb=args.fb,
         no_wdt=args.no_wdt,
+        wdt_min=args.wdt_min,
         enable_jit=args.jit,
         debug_vga=args.debug_vga,
         enable_pci=args.pci,
