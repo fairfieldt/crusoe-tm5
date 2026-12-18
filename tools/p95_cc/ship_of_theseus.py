@@ -46,6 +46,7 @@ from tools.p95_cc.p95_as import (  # noqa: E402
 )
 from tools.p95_cc.p95_cc import compile_c_to_asm  # noqa: E402
 from tools.p95_cc.p95_ld import LinkResult, link_objects, link_ship_of_theseus  # noqa: E402
+from tools.p95_cc.p95_symbolic import disassemble_bundle_symbolic  # noqa: E402
 
 # Forensically verified Boot ROM leaf/helper symbols
 KNOWN_BOOT_SYMBOLS: dict[int, str] = {
@@ -112,10 +113,15 @@ def _emit_code_subsystem_asm(
     end_va: int,
     sym_map: dict[int, str],
     title: str,
+    *,
+    symbolic: bool = True,
 ) -> tuple[str, int, int]:
-    """Emit exact-bundle P95 `.s` text for `[start_va, end_va)` with symbolic BR23 relocs."""
+    """Emit exact P95 `.s` text for `[start_va, end_va)` with symbolic BR23 relocs."""
+    from tools.cms_lift.loader import load_isa_table
+
+    isa = load_isa_table() if symbolic else None
     lines: list[str] = [
-        f"; Auto-generated baseline P95 assembly for {title}",
+        f"; Auto-generated baseline P95 {'symbolic VLIW' if symbolic else 'raw-bundle'} assembly for {title}",
         f"; Range: 0x{start_va:08x}..0x{end_va:08x} ({end_va - start_va} bytes)",
         f".p95_base 0x{start_va:08x}",
         ".text",
@@ -136,19 +142,33 @@ def _emit_code_subsystem_asm(
 
         w0, w1 = struct.unpack_from("<2I", data, off)
         if (w0, w1) == ILLEGAL_PAD_WORDS or (w0, w1) == (0, 0):
-            lines.append(f"  .bundle 0x{w0:08x}, 0x{w1:08x}")
+            if symbolic:
+                tok, _ = disassemble_bundle_symbolic((w0, w1), pc, sym_map, isa)
+                lines.append(f"  {tok}")
+            else:
+                lines.append(f"  .bundle 0x{w0:08x}, 0x{w1:08x}")
             off += 8
             n_bundles += 1
             continue
 
         form = (w1 >> 29) & 3
         is_128 = (form == 0) and ((pc & 15) == 0) and (off + 16 <= end_off)
-        has_br = (form == 3) or (is_128 and bool(w1 & 0x80000000))
+        if symbolic:
+            if is_128:
+                w2, w3 = struct.unpack_from("<2I", data, off + 8)
+                tok, nr = disassemble_bundle_symbolic((w0, w1, w2, w3), pc, sym_map, isa)
+                off += 16
+            else:
+                tok, nr = disassemble_bundle_symbolic((w0, w1), pc, sym_map, isa)
+                off += 8
+            lines.append(f"  {tok}")
+            n_relocs += nr
+            n_bundles += 1
+            continue
 
+        has_br = (form == 3) or (is_128 and bool(w1 & 0x80000000))
         w0_str = f"0x{w0:08x}"
         if has_br:
-            # Check direct non-IRAM branch/call: top bit 31 set, IRAM bit 23 clear
-            # Opcodes: 0x80 (BR), 0x82 (CALL), 0xA0..0xBE (ABRCC), 0xE0..0xFE (BRCC)
             if (w0 & 0x80000000) and not (w0 & 0x00800000):
                 tgt = (w0 & 0x7FFFFF) << 3
                 if tgt in sym_map:
@@ -222,6 +242,7 @@ def generate_baseline_tree(
     image: BinaryImage,
     out_dir: Path,
     *,
+    symbolic: bool = True,
     allow_any_path: bool = False,
 ) -> BaselineTreeInfo:
     """Split a CMS 4.3.0#7 or Boot ROM image into a buildable P95 `.s` source tree."""
@@ -241,7 +262,7 @@ def generate_baseline_tree(
                 asm_text = _emit_data_subsystem_asm(image, sub.start, sub.end, sub.title)
             else:
                 asm_text, nb, nr = _emit_code_subsystem_asm(
-                    image, sub.start, sub.end, sym_map, sub.title
+                    image, sub.start, sub.end, sym_map, sub.title, symbolic=symbolic
                 )
                 total_bundles += nb
                 total_relocs += nr
@@ -250,7 +271,7 @@ def generate_baseline_tree(
     else:
         path = sub_dir / "00_boot_rom.s"
         asm_text, nb, nr = _emit_code_subsystem_asm(
-            image, image.code_start, image.code_end, sym_map, "Boot ROM"
+            image, image.code_start, image.code_end, sym_map, "Boot ROM", symbolic=symbolic
         )
         total_bundles += nb
         total_relocs += nr

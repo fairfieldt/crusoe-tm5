@@ -1944,10 +1944,18 @@ def _parse_and_layout(
                 cur_data_list().append(SectionItem(kind="data", data=bytes(cnt)))
             continue
 
-        # Explicit bundle syntax: `{ atom1 | atom2 | ... [| CMIT] }`
+        # Explicit bundle syntax: `{ ... }` (supports both lossless symbolic 249-mnemonic VLIW and concise hand-written syntax)
         if line.startswith("{") and line.endswith("}"):
             flush_block()
             inner = line[1:-1].strip()
+            from .p95_symbolic import is_symbolic_vliw_line, parse_symbolic_vliw_line
+
+            if is_symbolic_vliw_line(inner):
+                raw_ws, raw_rels = parse_symbolic_vliw_line(inner)
+                text_items.append(
+                    SectionItem(kind="bundle", bundle=BundleIR(raw_words=raw_ws, raw_relocs=raw_rels))
+                )
+                continue
             slot_strs = [s.strip() for s in inner.split("|") if s.strip()]
             b_commit = cur_commit
             force_128 = False
