@@ -263,6 +263,28 @@ class RV32Asm(TM5Asm):
                 self.nop(commit=commit)
         return super()._br_raw(word, commit=commit)
 
+    def _br_alu0_raw(self, word: int, alu0_atom: int, *, commit: bool | None = None) -> int:
+        """Emit 64-bit form=3 `{BRU | ALU0}` molecule (drains load_delay=2; caller ensures target has no immediate LSU hazard)."""
+        while self.load_delay > 0 and any(r is not None for r in self._recent_loads[-self.load_delay:]):
+            self.nop(commit=commit)
+        off = len(self.code)
+        self.code.extend(struct.pack("<II", word & MASK32, self._cbit(commit) | 0x60000000 | (alu0_atom & 0x1FFFFFFF)))
+        d = (alu0_atom >> 14) & 63
+        self._record_write(None if d in (62, 63) else d)
+        return off
+
+    def br_alu0(self, label: str, alu0_atom: int, *, commit: bool | None = None) -> None:
+        off = self._br_alu0_raw(0x80000000, alu0_atom, commit=commit)
+        self._patches.append((off, 0x80000000, label))
+
+    def br_cc_alu0(self, cc: int, label: str, alu0_atom: int, *, commit: bool | None = None) -> None:
+        prefix = (5 << 29) | ((cc & 15) << 25)
+        off = self._br_alu0_raw(prefix, alu0_atom, commit=commit)
+        self._patches.append((off, prefix, label))
+
+    def ret_alu0(self, alu0_atom: int, *, commit: bool | None = None) -> None:
+        self._br_alu0_raw(0x00000000, alu0_atom, commit=commit)
+
     def vga_mark(self, col: int, ch: str, *, vga_sel: int = 25, attr: int = 0x2F) -> None:
         """Write a single `sr8`-paced diagnostic marker char at row 24, `col` (clobbers R_TMP, R_TMP2)."""
         w = self.uid("vmk_w")
@@ -2364,10 +2386,9 @@ def _emit_muldiv(a: RV32Asm) -> None:
 
     # --- hw_remu(R_T0=a, R_T1=b) -> R_T0 = a %u b ---
     a.label("hw_remu")
-    a.cmpi(R_T1, 0)
-    a.br_cc(CC_E, "hw_div_ret")       # b == 0 -> a
-    a.addi(R_T2, 63, 1)               # mode = 1 (rem, positive)
-    a.br("hw_udiv_body")
+    a.cmpi(R_T1, 0)                   # sets Z (b==0) AND N (b>=0x80000000) for hw_udiv_body_flagged!
+    a.br_cc_alu0(CC_E, "hw_div_ret", _imm(0x103, R_T2, 63, 1))  # mode = 1 (rem, positive)
+    a.br_alu0("hw_udiv_body_flagged", _rr(0x138, R_M1, R_T0, R_T1))  # R_M1 = num | den (preserves flags!)
 
     # --- hw_div(R_T0=a, R_T1=b) -> R_T0 = a /s b ---
     a.label("hw_div")
@@ -2417,19 +2438,20 @@ def _emit_muldiv(a: RV32Asm) -> None:
     a.addi(R_T0, 63, -1)
     a.ret()
 
-    # --- hw_divu(R_T0=a, R_T1=b) -> R_T0 = a /u b (falls straight into hw_udiv_body!) ---
+    # --- hw_divu(R_T0=a, R_T1=b) -> R_T0 = a /u b ---
     a.label("hw_divu")
-    a.cmpi(R_T1, 0)
-    a.br_cc(CC_E, "hw_div_by_zero_q")
-    a.mov(R_T2, 63)                   # mode = 0 (quot, positive)
+    a.cmpi(R_T1, 0)                   # sets Z (b==0) AND N (b>=0x80000000)!
+    a.br_cc_alu0(CC_E, "hw_div_by_zero_q", _rr(0x138, R_T2, 63, 63))  # mode = 0 (quot, positive)
+    a.br_alu0("hw_udiv_body_flagged", _rr(0x138, R_M1, R_T0, R_T1))  # R_M1 = num | den (preserves flags!)
 
     # --- Shared Unsigned Core: R_T0=num, R_T1=den (>= 1), R_T2=mode ---
     a.label("hw_udiv_body")
     # Guard den >= 0x80000000: q is 0 or 1 in 4 bundles, and guarantees den <= 0x7FFFFFFF for CATNE20!
     a.cmpi(R_T1, 0)
+    a.or_(R_M1, R_T0, R_T1)           # R_M1 = num | den (preserves flags from cmpi!)
+    a.label("hw_udiv_body_flagged")
     a.br_cc(CC_L, "hw_udiv_large_den")
     # Fast 7-bit path: (num | den) < 128 -> 8 hardware SHLD|CATNE20 steps (matches stock CMS __udivsi3!)
-    a.or_(R_M1, R_T0, R_T1)
     a.testi(R_M1, -128)
     a.br_cc(CC_E, "hw_udiv_fast7")
     # Full 32-bit hardware restoring divide: 1 div_start + 32 coupled CATNE20|SHLD + FBARR
@@ -2446,7 +2468,22 @@ def _emit_muldiv(a: RV32Asm) -> None:
     for _ in range(7):
         a.div_step(R_M0, R_M0, R_T1, R_T0)
     a.fbarr()
-    a.br("hw_udiv_finish")
+    # Falls straight into hw_udiv_finish (0 extra branch bundles on hot 7-bit path!)
+
+    a.label("hw_udiv_finish")
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_E, "hw_div_ret")       # mode == 0 (divu / +div): immediate exit!
+    a.cmpi(R_T2, 1)
+    a.br_cc(CC_NE, "hw_udiv_neg")
+    a.ret_alu0(_rr(0x138, R_T0, R_M0, 63))  # mode == 1 (remu / +rem): 1-cycle {RET | mov R_T0, R_M0}!
+    a.label("hw_udiv_neg")
+    a.testi(R_T2, 1)
+    a.br_cc(CC_E, "hw_udiv_do_neg")
+    a.mov(R_T0, R_M0)                 # mode == 3 (-rem)
+    a.label("hw_udiv_do_neg")
+    a.ret_alu0(_rr(0x130, R_T0, 63, R_T0))  # mode == 2 (-div) or 3 (-rem): {RET | sub R_T0, 0, R_T0}!
+    a.label("hw_div_ret")
+    a.ret()
 
     a.label("hw_udiv_large_den")
     a.mov(R_M0, R_T0)                 # r = num
@@ -2455,17 +2492,7 @@ def _emit_muldiv(a: RV32Asm) -> None:
     a.br_cc(CC_B, "hw_udiv_finish")
     a.sub(R_M0, R_M0, R_T1)           # r = num - den
     a.addi(R_T0, 63, 1)               # q = 1
-
-    a.label("hw_udiv_finish")
-    a.testi(R_T2, 1)
-    a.br_cc(CC_E, "hw_udiv_chk_neg")
-    a.mov(R_T0, R_M0)                 # select remainder
-    a.label("hw_udiv_chk_neg")
-    a.testi(R_T2, 2)
-    a.br_cc(CC_E, "hw_div_ret")
-    a.sub(R_T0, 63, R_T0)             # apply sign
-    a.label("hw_div_ret")
-    a.ret()
+    a.br("hw_udiv_finish")
 
     # =========================================================================
     # Stage-2 Interpreter RV32M Handler `exec_muldiv`:
