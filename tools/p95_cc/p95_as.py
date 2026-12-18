@@ -1990,7 +1990,8 @@ def _parse_and_layout(
 
     # Pass 2: Iterative layout + 16-byte alignment enforcement for 128-bit (form 0) molecules
     eff_base = pinned_base if pinned_base is not None else base
-    for _pass in range(64):
+    max_align_passes = max(256, len(text_items) * 2)
+    for _pass in range(max_align_passes):
         pc = eff_base
         changed = False
         i = 0

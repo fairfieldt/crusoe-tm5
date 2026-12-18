@@ -527,6 +527,192 @@ class P95GccIntegrationTests(unittest.TestCase):
                 _exec_standalone(blinked.image, base=boot.base, entry=0x046030, code_segments=blinked.overflow_segments, regs={40: 0x050100, 41: 0x050000, 42: 11}, ram_init={0x050000: b"HELLO WORLD"}, read_ranges=[(0x050100, 11)])[2],
             )
 
+    @unittest.skipUnless(
+        (DEFAULT_EVIDENCE_DIR / "transmeta-flash-bank0-run1-20261213.bin").exists(),
+        "Read-only VAIO flash dumps not present",
+    )
+    def test_ship_of_theseus_updater_crypto_sha1_bignum_dsa1024(self) -> None:
+        import tempfile
+        from tools.cms_lift.loader import IRAM_OVERLAYS, load_cms_image
+        from tools.cms_lift.verify import run_tm5_function
+        from tools.p95_cc.ship_of_theseus import (
+            COverrideSpec,
+            build_ship_of_theseus,
+            generate_baseline_tree,
+        )
+
+        c_dir = REPO_ROOT / "tools" / "p95_cc" / "cms_c"
+        with tempfile.TemporaryDirectory(prefix="p95_sot_crypto_") as td:
+            cms = load_cms_image()
+            cms_tree = Path(td) / "cms"
+            generate_baseline_tree(cms, cms_tree, allow_any_path=True)
+            linked = build_ship_of_theseus(
+                cms,
+                cms_tree,
+                [
+                    COverrideSpec(
+                        name="sha1",
+                        c_source=(c_dir / "sha1.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=False,
+                        iram_trampoline=True,
+                    ),
+                    COverrideSpec(
+                        name="bignum",
+                        c_source=(c_dir / "bignum.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=False,
+                        iram_trampoline=True,
+                    ),
+                ],
+                external_symbols={
+                    "cms_abort": 0x0AAC50,
+                    "cms_bn_arena": 0x1BC974,
+                    "cms_dsa_p": 0x179ED0,
+                    "cms_dsa_q": 0x179EE0,
+                    "cms_dsa_g": 0x179EF0,
+                    "cms_dsa_y": 0x179F00,
+                },
+                allow_any_path=True,
+            )
+            by_name = {r.name: r for r in linked.overrides}
+            self.assertEqual(len(by_name), 21)
+            self.assertTrue(by_name["sha1_init"].identical)
+
+            def exec_sot(pc: int, regs: dict[int, int], *, ram_patches=None, read_ranges=None, max_steps=2000000):
+                sentinel = 0x002F8000
+                mem = tm5.Memory()
+                ram = bytearray(0x00300000 - cms.base)
+                ram[: len(linked.image)] = linked.image
+                if ram_patches:
+                    for addr, data in ram_patches.items():
+                        ram[addr - cms.base : addr - cms.base + len(data)] = data
+                iram0_lo, iram0_hi, _ = IRAM_OVERLAYS[0]
+                iram0_bytes = linked.image[iram0_lo - cms.base : iram0_hi - cms.base]
+                mem.map(tm5.CODE, cms.base, linked.image)
+                mem.map(tm5.CODE, tm5.IRAM_BASE, iram0_bytes)
+                for seg_va, seg_bytes in linked.overflow_segments:
+                    mem.map(tm5.CODE, seg_va, seg_bytes)
+                    mem.map(tm5.RAM, seg_va, seg_bytes)
+                mem.map(tm5.RAM, 0, bytes(0x1000))
+                mem.map(tm5.RAM, cms.base, bytes(ram))
+
+                init_regs = {i: 0 for i in range(62)}
+                init_regs[47] = 0x002F0000
+                init_regs.update(regs)
+                init_csrs: dict[object, int] = {tm5.LINK: sentinel, (0x460, 0): 0x202, tm5.IRAM_IMAGE: 0}
+                for idx, (qw,) in enumerate(struct.iter_unpack("<Q", iram0_bytes)):
+                    init_csrs[(tm5.IRAM, idx)] = qw
+                for bank in (4, 5):
+                    for idx in range(256):
+                        init_csrs[(tm5.LOCAL + bank, idx)] = 0
+
+                cpu = tm5.CPU(mem, pc, regs=init_regs, csrs=init_csrs, sony=True)
+                for _ in range(max_steps):
+                    if cpu.pc == sentinel:
+                        break
+                    cpu.step()
+                self.assertEqual(cpu.pc, sentinel)
+                slices = {rng: mem.read(tm5.RAM, rng[0], rng[1]) for rng in (read_ranges or [])}
+                return cpu.regs[40], slices
+
+            # 1. SHA-1 (sha1_init + sha1_compress + sha1_final across 1-block & 2-block padding)
+            ctx_addr, blk_addr = 0x2E0000, 0x2E0100
+            _, sl_init = exec_sot(0x0AE690, {40: ctx_addr}, read_ranges=[(ctx_addr, 20)])
+            iv = sl_init[(ctx_addr, 20)]
+            for wc in (0, 3, 14, 15, 17):
+                tb = struct.pack("<16I", *[0x61626364 + i * 0x01020304 for i in range(16)])
+                ref = run_tm5_function(cms, 0x0AE700, {40: ctx_addr, 41: blk_addr, 42: wc}, ram_patches={ctx_addr: iv, blk_addr: tb}, read_ranges=[(ctx_addr, 20)])
+                _, got_sl = exec_sot(0x0AE700, {40: ctx_addr, 41: blk_addr, 42: wc}, ram_patches={ctx_addr: iv, blk_addr: tb}, read_ranges=[(ctx_addr, 20)])
+                self.assertEqual(got_sl[(ctx_addr, 20)], ref.mem_slices[(ctx_addr, 20)])
+
+            # 2. Bignum (plus, minus, times, Knuth D divide, exp_rem, inverse_rem)
+            def int_to_limbs(v: int) -> list[int]:
+                out = []
+                while v:
+                    out.append(v & 0xFFFFFFFF)
+                    v >>= 32
+                return out or [0]
+
+            def pack_bn(lptr: int, vals: list[int], cap: int = 16, sign: int = 1):
+                length = 0 if (len(vals) == 1 and vals[0] == 0) else len(vals)
+                return (
+                    struct.pack("<IIiI", cap, length, sign, lptr),
+                    struct.pack(f"<{cap}I", *(vals + [0] * (cap - len(vals)))),
+                )
+
+            def read_bn(db: bytes, lb: bytes) -> int:
+                _, length, sign, _ = struct.unpack_from("<IIiI", db, 0)
+                val = sum(struct.unpack_from("<I", lb, i * 4)[0] << (32 * i) for i in range(length))
+                return val if sign >= 0 else -val
+
+            arena_hdr = struct.pack("<3I", 0x2E4000, 0x2E4000, 0x2EC000)
+            bn_dst, bn_a, bn_b, bn_c, bn_rem = 0x2E1000, 0x2E1020, 0x2E1040, 0x2E1060, 0x2E1080
+            l_dst, l_a, l_b, l_c, l_rem = 0x2E1100, 0x2E1300, 0x2E1500, 0x2E1700, 0x2E1900
+
+            a_int = 0x123456789ABCDEF123456789
+            b_int = 0x0FEDCBA9876543210FEDCBA9
+            m_int = 0xFFFFFFFF000000010000000000000001
+            dd, ld = pack_bn(l_dst, [0], 16)
+            da, la = pack_bn(l_a, int_to_limbs(a_int), 8)
+            db, lb = pack_bn(l_b, int_to_limbs(b_int), 8)
+            dc, lc = pack_bn(l_c, int_to_limbs(m_int), 8)
+            dr, lr = pack_bn(l_rem, [0], 16)
+            base_p = {0x1BC974: arena_hdr, bn_dst: dd, l_dst: ld, bn_a: da, l_a: la, bn_b: db, l_b: lb, bn_c: dc, l_c: lc, bn_rem: dr, l_rem: lr}
+
+            for va, exp_v in ((0x0AF9B0, a_int + b_int), (0x0AFB90, a_int - b_int), (0x0AFD30, a_int * b_int)):
+                _, sl = exec_sot(va, {40: bn_dst, 41: bn_a, 42: bn_b}, ram_patches=base_p, read_ranges=[(bn_dst, 16), (l_dst, 64)])
+                self.assertEqual(read_bn(sl[(bn_dst, 16)], sl[(l_dst, 64)]), exp_v)
+
+            _, sl = exec_sot(0x0B0140, {40: bn_dst, 41: bn_rem, 42: bn_a, 43: bn_b}, ram_patches=base_p, read_ranges=[(bn_dst, 16), (l_dst, 64), (bn_rem, 16), (l_rem, 64)])
+            self.assertEqual(read_bn(sl[(bn_dst, 16)], sl[(l_dst, 64)]), a_int // b_int)
+            self.assertEqual(read_bn(sl[(bn_rem, 16)], sl[(l_rem, 64)]), a_int % b_int)
+
+            de, le = pack_bn(l_b, [17], 4)
+            p_exp = dict(base_p)
+            p_exp[bn_b], p_exp[l_b] = de, le
+            _, sl = exec_sot(0x0B0B30, {40: bn_dst, 41: bn_a, 42: bn_b, 43: bn_c}, ram_patches=p_exp, read_ranges=[(bn_dst, 16), (l_dst, 64)])
+            self.assertEqual(read_bn(sl[(bn_dst, 16)], sl[(l_dst, 64)]), pow(a_int, 17, m_int))
+
+            da_i, la_i = pack_bn(l_a, [17], 4)
+            dm_i, lm_i = pack_bn(l_b, [0xFFFFFFFB], 4)
+            p_inv = dict(base_p)
+            p_inv[bn_a], p_inv[l_a], p_inv[bn_b], p_inv[l_b] = da_i, la_i, dm_i, lm_i
+            _, sl = exec_sot(0x0B1398, {40: bn_dst, 41: bn_a, 42: bn_b}, ram_patches=p_inv, read_ranges=[(bn_dst, 16), (l_dst, 64)])
+            self.assertEqual(read_bn(sl[(bn_dst, 16)], sl[(l_dst, 64)]), pow(17, -1, 0xFFFFFFFB))
+
+            # 3. End-to-end 1024-bit DSA signature verification over the real CMS (p, q, g) group
+            def read_ro_bn(va: int) -> int:
+                _, length, _, lptr = struct.unpack_from("<IIiI", cms.read_bytes(va, 16), 0)
+                lb_ro = cms.read_bytes(lptr, length * 4)
+                return sum(struct.unpack_from("<I", lb_ro, i * 4)[0] << (32 * i) for i in range(length))
+
+            p_val, q_val, g_val = read_ro_bn(0x179ED0), read_ro_bn(0x179EE0), read_ro_bn(0x179EF0)
+            y_limbs_va = struct.unpack_from("<IIiI", cms.read_bytes(0x179F00, 16), 0)[3]
+            x_test = 0x123456789ABCDEF0123456789ABCDEF01234567 % (q_val - 2) + 1
+            y_test = pow(g_val, x_test, p_val)
+            u1, u2 = 3, 5
+            k_equiv = (u1 + x_test * u2) % q_val
+            r_sig = pow(g_val, k_equiv, p_val) % q_val
+            s_sig = (r_sig * pow(u2, -1, q_val)) % q_val
+            h_test = (u1 * s_sig) % q_val
+            yl = int_to_limbs(y_test)
+            yl_b = struct.pack("<32I", *(yl + [0] * (32 - len(yl))))
+            dh, lh = pack_bn(l_a, int_to_limbs(h_test), 5)
+            drs, lrs = pack_bn(l_b, int_to_limbs(r_sig), 5)
+            dss, lss = pack_bn(l_c, int_to_limbs(s_sig), 5)
+            p_dsa = {0x1BC974: arena_hdr, y_limbs_va: yl_b, bn_a: dh, l_a: lh, bn_b: drs, l_b: lrs, bn_c: dss, l_c: lss}
+
+            ret_ok, _ = exec_sot(0x0AE840, {40: bn_a, 41: bn_b, 42: bn_c}, ram_patches=p_dsa)
+            self.assertEqual(ret_ok, 1)
+            dh_t, lh_t = pack_bn(l_a, int_to_limbs(((u1 + 1) * s_sig) % q_val), 5)
+            p_t = dict(p_dsa)
+            p_t[bn_a], p_t[l_a] = dh_t, lh_t
+            ret_bad, _ = exec_sot(0x0AE840, {40: bn_a, 41: bn_b, 42: bn_c}, ram_patches=p_t)
+            self.assertEqual(ret_bad, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
