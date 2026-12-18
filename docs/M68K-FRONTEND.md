@@ -59,26 +59,61 @@ In addition, standalone `TM5T` fixture export (`to_tm5t_fixture`) was verified d
 
 ---
 
-## 5. Limitations & Future Work
+## 5. Stage-2 Native TM5800 CMS & Macintosh Plus System 6 (Milestones 1–5)
 
-- **Emulator scope only**: Currently implements the Tier-1 offline/daemon translator (`tm5.py` + `qemu-system-tm5 -M tm5-test`), analogous to `rv32_frontend.py` + `rv32_tm5.py`. No Stage-2 in-CMS (`vaio-c1msx`) native interpreter/JIT or physical VAIO hardware code is included yet.
-- **Unmodeled 68000 instructions**: `MOVEP` (peripheral byte-striped move) is not implemented; `ABCD`/`SBCD` are implemented in `Reference` (falling back via single-step) and `NBCD` is omitted; hardware trace mode (`SR.T=1` single-step trap) and external asynchronous IRQ lines (IPL 1–7) are not modeled.
-- **Native code density / optimization**: Current lowering emits 64-bit 1-ALU-per-bundle molecules with eager `SR` materialization (~22–31 native bundles per guest instruction on average loops). A Stage-2 VLIW JIT can cut this dramatically via 4-wide VLIW packing, dead-flag elimination, native `ld8_phys`/`ld16_phys` in Sony/VAIO mode, and direct block chaining.
-- **Original Macintosh system peripherals**: Running an actual Macintosh 128K/512K/Plus ROM requires adding a `MacBus` peripheral layer (6522 VIA, 8530 SCC, IWM floppy, 512×342 1-bit framebuffer, ROM/RAM overlay toggle at reset) on top of this CPU frontend.
+Building on the Tier-1 frontend above, a complete **Stage-2 native Transmeta Crusoe TM5800 VLIW binary** (`0x00400000` in CMS RAM via Stage-1 `WRMSR 0x8086C0DF`, `STAGE2_FLAG_TAKEOVER=2`) now boots the real **1986 Macintosh Plus 128 KiB ROM** (`vMac.ROM`, rev 3, checksum `0x4D1F8172`) and **Macintosh System 6** (`disk1.dsk`, 40 MiB HFS volume launching Lightspeed C) natively on `qemu-system-tm5 -M vaio-c1msx` — at both classic **`512×342`** and **native Sony VAIO PCG-C1MSX `1280×600`** widescreen resolution!
+
+### Architecture & Added Modules
+
+- **[`tm5/mac_plus.py`](../tm5/mac_plus.py)** *(Milestone 1 + 5B)*:
+  - Python Macintosh Plus 24-bit bus (`MacPlusBus`, `MacPlusVIA` with 6522 timers, RTC/20-byte PRAM, keyboard shift register, 60 Hz VBL / 1 Hz RTC IRQs, `OVERLAY` toggle, SCC 8530, IWM, SCSI, and paravirt `.Sony` MMIO at `0xF40000`).
+  - `patch_rom_sony_driver(rom)`: replaces the `.Sony` `DRVR` at `rom+0x17D30` with a ~150-byte 68000 driver (allocates 784B `SonyVars @ 0x0134`, calls `_InsTime` on `SonyVars+280` to initialize `TimeVars @ 0x0B30`, registers drive 1 / refNum `-5` via `_AddDrive`, and forwards `Open`/`Prime`/`Control`/`Status` to `0xF40000`) and recomputes the ROM checksum.
+  - `patch_rom_screen_size(rom, width=1280, height=600)`: **32-site in-place** Mac Plus rev 3 ROM patch (zero external trampolines; preserves the `0x3FFC80..0x3FFCFF` ROM debugger save area and `0x3FFD00..0x3FFFFF` Sound Buffer by placing `ScrnBase` at `MemTop - 0x18000 = 0x3E8000`, fixes signed 16-bit `SUBA.W` and signed 8-bit `MOVEQ` cursor-stride traps in-place, updates QuickDraw `screenBits`/`ScreenRow`/`CrsrPin`/boot-icon centering/`_Launch` bounds, and recomputes the ROM checksum).
+- **[`tm5/m68k_stage2_bus.py`](../tm5/m68k_stage2_bus.py)** *(Milestones 2–4)*:
+  - `M68kStage2Asm(RV32Asm)` enforcing all **9 empirically verified Sony VAIO PCG-C1MSX TM5800 silicon rules** (`lsu_delay=2`, `load_delay=2`, `st_cms_delay=2`, `mtlr` + 3 NOPs + `fence`, `push_lr`, ALU1-only shifters).
+  - Native TM5800 COM1 logger, PIIX3 IDE PIO LBA28 sector read/write (`ide_rw_sector` + arbitrary byte-range RMW in `sony_ide_xfer`), full 6522 VIA + RTC/PRAM + SCC + IWM + SCSI + `.Sony` paravirt bus, `i8042` PS/2 keyboard bridge, and optimized banked Bochs VBE 32bpp framebuffer blitter (`0xA0000..0xAFFFF` with per-8-pixel bank hoisting).
+- **[`tm5/m68k_stage2_cms.py`](../tm5/m68k_stage2_cms.py)** *(Milestones 2–4)*:
+  - Complete Stage-2 native TM5800 Motorola 68000 interpreter (`60.6 KiB`, 512 symbols at `0x00400000`) with all 16 opcode groups (including `MOVEP`, `MOVEM`, `ABCD`/`SBCD`/`NBCD`, `MULU`/`MULS`, `DIVU`/`DIVS`, Line-A Toolbox traps, User/Supervisor `USP`/`SSP` swap, level-1 VIA autovector IRQs, and `STOP` wake-on-VBL).
+- **[`tm5/m68k_jit_vliw.py`](../tm5/m68k_jit_vliw.py)** *(Milestone 5A)*:
+  - Stage-2 native TM5800 VLIW Dynamic Binary Translator (`74.5 KiB` combined Stage-2 + JIT binary) running inside CMS RAM:
+    - Hardware-pins all 16 68000 GPRs (`D0..D7` in `r1..r8`, `A0..A7` in `r9..r16`) across compiled blocks.
+    - **32,768-slot × 8B direct-mapped TB table** (`0x00450000..0x0048FFFF`, zero ROM hash collisions) + **3.44 MiB VLIW code cache** (`0x00490000..0x007FFFFF`).
+    - Real-silicon Rule-7 code publication (`FENCE -> FLUSHC(line) -> FLUSHC(line+32) -> FENCE -> MTLR(line) + 3 NOPs + FENCE -> INVAL -> FENCE`).
+    - Tight self-looping compilation for hot `Bcc`/`DBRA` loops, inline 32-bit `flags_logic` & `SUBQ.L`, and SMC-safe RAM fallback so System 6 self-modifying patches & `_LoadSeg` execute with zero corruption.
+- **[`tm5/test_m68k_stage2_cms.py`](../tm5/test_m68k_stage2_cms.py)**:
+  - End-to-end `qemu-system-tm5 -M vaio-c1msx` harness with reusable `save-mbr`/`load-mbr` snapshot support, x86 32-bit PM MBR + Bochs VBE setup, IDE Primary Slave disk attachment, and QMP `screendump` PNG capture.
+
+### Stage-2 Verified Results on `qemu-system-tm5 -M vaio-c1msx`
+
+| Milestone | Workload on `qemu-system-tm5 -M vaio-c1msx` | Resolution | Wall Time (from MBR snap) | Key Verified Result |
+|---|---|---|---:|---|
+| **M2** | 6 verified real 68000 programs (`fib`, `sort`, `crc`, `muldiv`, `stress`, `mac-linea`) | Flat 68k | `1.70s` total (`0.12–0.18s` ea) | 6/6 bit-for-bit match vs `Reference` |
+| **M3** | Unmodified 128 KiB `vMac.ROM` (no disk) | `512×342` | `32.50s` | Classic 50% gray desktop + arrow cursor + flashing `?` floppy icon |
+| **M4** | `vMac.ROM` (`.Sony` patch) + 40 MiB `disk1.dsk` via native TM5800 IDE PIO | `512×342` | `47.95s` (interp) | 228 IDE `.Sony` ops (`401,408 B` read), 0 exceptions, launches System 6 + `LightspeedC` |
+| **M5A** | Same System 6 IDE boot + 6 programs with **Stage-2 VLIW JIT** (`6,159` compiled ROM blocks) | `512×342` | **`38.91s`** (1.23× full boot) | 6/6 programs + pixel-identical System 6 + `LightspeedC` |
+| **M5B** | `vMac.ROM` (`.Sony` + 32-site `1280×600` patch) + `disk1.dsk` IDE + VLIW JIT | **`1280×600`** | `50.62s` | Full widescreen Sony VAIO System 6 + `LightspeedC` (`ScrnBase=0x3E8000`, `rowBytes=160`) |
+
+### Remaining Limitations
+
+- **Emulator scope only**: Verified exclusively on `qemu-system-tm5` (`tm5-test` & `vaio-c1msx`), `tm5.py`, and `qemu-system-m68k`; no physical Sony VAIO device testing has been performed.
+- **Audio & full interactive PS/2 mouse**: Startup chime timing executes accurately through the VIA VBL loop, but PCM audio is not wired to host sound hardware; `i8042` keyboard scaffolding is wired while full PS/2 AUX mouse quadrature -> VIA/SCC mouse-movement encoding is left for interactive hardware bringup.
+- **JIT scope**: Currently compiles immutable Mac Plus ROM (`>= 0x400000`) and all flat-mode code while falling back cleanly to the Stage-2 interpreter for mutable System 6 RAM code (guaranteed SMC-safe for `_LoadSeg` and trap patches). Expanding JIT opcode coverage (`MOVE.W/B`, shifts, `(d16,An)`) and adding per-block RAM SMC invalidation can accelerate System 6 further.
 
 ---
 
 ## 6. Reproducible Commands
 
 ```bash
-# 1. Run full differential test suite (Reference + tm5.py + qemu-system-tm5 + qemu-system-m68k)
+# 1. Run Tier-1 4-way differential test suite (Reference + tm5.py + qemu-system-tm5 + qemu-system-m68k)
 PYTHONPATH=tm5 python3 -m unittest -v test_tm5_m68k
 
-# 2. Run any built-in Motorola 68000 guest program on Python tm5.CPU
-PYTHONPATH=tm5 python3 tm5/m68k_tm5.py --demo fib
-PYTHONPATH=tm5 python3 tm5/m68k_tm5.py --demo mac-linea
-
-# 3. Run the same program natively on qemu-system-tm5 (Transmeta Crusoe emulator)
-PYTHONPATH=tm5 python3 tm5/m68k_tm5.py --demo fib --qemu-tm5 /path/to/qemu-system-tm5
+# 2. Run Tier-1 demo on qemu-system-tm5
 PYTHONPATH=tm5 python3 tm5/m68k_tm5.py --demo mac-linea --qemu-tm5 /path/to/qemu-system-tm5
+
+# 3. Assemble Stage-2 native TM5800 68000 / Mac Plus binary
+PYTHONPATH=tm5 python3 tm5/m68k_stage2_cms.py
+
+# 4. Run full Stage-2 vaio-c1msx suite (Milestones 2, 3, 4, 5A VLIW JIT, and 5B native VAIO 1280x600!)
+#    (Caches a reusable VAIO MBR snapshot on first run; set M68K_SCREENSHOT_DIR to keep PNG captures.)
+M68K_SCREENSHOT_DIR=/tmp/mac-vaio-shots PYTHONPATH=tm5 python3 -m unittest -v test_m68k_stage2_cms
 ```

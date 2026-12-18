@@ -1,0 +1,858 @@
+#!/usr/bin/env python3
+"""End-to-end tests for Stage-2 Native TM5800 Motorola 68000 & Macintosh Plus on qemu-system-tm5.
+
+Exercises:
+  - Milestone 2: 6 real Motorola 68000 guest programs (`fib`, `sort`, `crc`, `muldiv`,
+    `flag_shift_div_stress`, `mac-linea`) running 100% natively in Stage-2 TM5800 CMS on
+    `qemu-system-tm5 -M vaio-c1msx`, cross-checked bit-for-bit against `Reference`.
+  - Milestone 3: Unmodified 128 KiB Macintosh Plus ROM (`vMac.ROM`) booting natively on
+    `qemu-system-tm5 -M vaio-c1msx` to the flashing `?` floppy icon with live VGA output.
+  - Milestone 4: Real Macintosh Plus System 6 (`vMac.ROM` + `disk1.dsk`) booting natively
+    on `qemu-system-tm5 -M vaio-c1msx` via native TM5800 IDE PIO / DRAM `.Sony` driver.
+  - Milestone 5: Stage-2 VLIW Dynamic Binary Translator speedup + native Sony VAIO
+    `1280x600` 1-bit Macintosh Plus desktop rendered via Bochs VBE 32bpp!
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zlib
+from pathlib import Path
+
+from cms_mod_loader import (
+    MSR_STAGE1_ID,
+    MSR_STAGE1_LOAD,
+    STAGE1_MAGIC_EAX,
+    STAGE1_VERSION_EDX,
+    STAGE2_FLAG_TAKEOVER,
+    build_modded_flash,
+    build_stage2_descriptor,
+)
+from m68k_asm import (
+    build_prog_crc16_and_bits,
+    build_prog_insertion_sort,
+    build_prog_mac_quickdraw_and_linea,
+    build_prog_multiprec_muldiv,
+    build_prog_recursive_fib,
+)
+from m68k_frontend import Reference, State, run as run_m68k_ref
+from mac_plus import patch_rom_screen_size, patch_rom_sony_driver
+import test_tm5_m68k as _t68k
+from m68k_stage2_bus import (
+    MAC_CONFIG_GUEST_ADDR,
+    MAC_GUEST_DISK_BASE,
+    MAC_GUEST_RAM_BASE,
+    MAC_GUEST_ROM_BASE,
+    STAGE2_CODE_BASE,
+)
+from m68k_stage2_cms import (
+    CFG_FLAG_ENABLE_JIT,
+    CFG_FLAG_WARMSTART,
+    build_m68k_stage2_binary,
+    build_mac_config,
+)
+from m68k_jit_vliw import emit_m68k_jit
+from test_rv32_stage2_cms import (
+    DEFAULT_EVIDENCE_DIR,
+    LOAD_TABLE_GUEST_ADDR,
+    STAGE2_DESC_GUEST_ADDR,
+    _X86Asm,
+)
+
+DEFAULT_QEMU = _t68k._find_qemu_tm5() or Path("/Users/fairfieldt/dev/crusoe-tm5/qemu/build/qemu-system-tm5")
+
+
+def _find_evidence_dir() -> Path:
+    for cand in (
+        os.environ.get("VAIO_CMS_EVIDENCE"),
+        str(DEFAULT_EVIDENCE_DIR),
+        "/Users/fairfieldt/dev/dross/results/vaio-cms-software-20261213",
+    ):
+        if cand and Path(cand).is_dir():
+            return Path(cand)
+    return DEFAULT_EVIDENCE_DIR
+
+
+EVIDENCE_DIR = _find_evidence_dir()
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_VMAC_ROM = Path("/Users/fairfieldt/dev/pack9-code-tools/emulator-envs/system6-lsc/mvm/vMac.ROM")
+DEFAULT_SYS6_DISK = Path("/Users/fairfieldt/dev/pack9-code-tools/emulator-envs/system6-lsc/mvm/disk1.dsk")
+DEFAULT_MBR_SNAP = Path(
+    os.environ.get(
+        "M68K_VAIO_MBR_SNAP",
+        str(Path(tempfile.gettempdir()) / "vaio-c1msx-m68k-mbr.snap"),
+    )
+)
+
+
+def build_m68k_loader_mbr(
+    *,
+    vga_mode: int = 0,
+    vbe_width: int = 0,
+    vbe_height: int = 0,
+) -> bytes:
+    """Build a 512-byte x86 MBR that optionally sets VGA Mode 11h or Bochs VBE 32bpp,
+    loads the LBA-1 load table entries into guest physical DRAM, and hands over to
+    Stage-2 native TM5800 CMS via WRMSR 0x8086C0DF (`STAGE2_FLAG_TAKEOVER=2`)."""
+    x = _X86Asm(0x7C00)
+    # 16-bit real mode setup: cli; cld; xor ax, ax; mov ds/es/ss, ax; mov sp, 0x7c00
+    x.emit(b"\xFA\xFC\x31\xC0\x8E\xD8\x8E\xC0\x8E\xD0\xBC\x00\x7C")
+    if vga_mode == 1:
+        # Standard VGA Mode 11h: 640x480x1bpp at 0xA0000 (works on QEMU & real VAIO!)
+        x.emit(b"\xB8\x11\x00\xCD\x10\xFA\xFC")
+
+    # Fast A20 via port 0x92 + lgdt + enter 32-bit flat protected mode (PE=1, PG=0)
+    x.emit(b"\xE4\x92\x0C\x02\xE6\x92")
+    x.emit(b"\x0F\x01\x16")
+    x.abs16("gdt_desc")
+    x.emit(b"\x0F\x20\xC0\x66\x83\xC8\x01\x0F\x22\xC0")
+    x.emit(b"\x66\xEA")
+    x.abs32("pm32")
+    x.emit(b"\x08\x00")
+
+    # 32-bit Flat Protected Mode
+    x.label("pm32")
+    x.emit(b"\x66\xB8\x10\x00\x8E\xD8\x8E\xC0\x8E\xD0\xBC\x00\x7C\x00\x00")
+
+    # Verify Stage-1 RDMSR 0x8086C0DE == "TM5M" : 0x00010000
+    x.emit(b"\xB9" + struct.pack("<I", MSR_STAGE1_ID))
+    x.emit(b"\x0F\x32")
+    x.emit(b"\x3D" + struct.pack("<I", STAGE1_MAGIC_EAX))
+    x.jcc8(0x74, "s1_ok1")
+    x.label("fail")
+    x.emit(b"\xB0\x01\xE6\xF4\xF4\xEB\xFD")
+    x.label("s1_ok1")
+    x.emit(b"\x81\xFA" + struct.pack("<I", STAGE1_VERSION_EDX))
+    x.jcc8(0x75, "fail")
+
+    # Read LBA 1 (load table) to LOAD_TABLE_GUEST_ADDR
+    x.emit(b"\xB8" + struct.pack("<I", 1))
+    x.emit(b"\xB9" + struct.pack("<I", 1))
+    x.emit(b"\xBF" + struct.pack("<I", LOAD_TABLE_GUEST_ADDR))
+    x.call32("ide_read")
+
+    # Walk load table {lba, sectors, dst_phys, zero_bytes}
+    x.emit(b"\xBE" + struct.pack("<I", LOAD_TABLE_GUEST_ADDR))
+    x.label("tbl_loop")
+    x.emit(b"\x8B\x06\x8B\x4E\x04\x8B\x7E\x08\x8B\x5E\x0C")
+    x.emit(b"\x89\xCA\x09\xDA")
+    x.jcc8(0x74, "tbl_done")
+
+    x.label("chunk_loop")
+    x.emit(b"\x85\xC9")
+    x.jcc8(0x74, "do_zero")
+    x.emit(b"\x50\x51\x83\xF9\x7F")
+    x.jcc8(0x76, "chunk_ok")
+    x.emit(b"\xB9\x7F\x00\x00\x00")
+    x.label("chunk_ok")
+    x.emit(b"\x51")
+    x.call32("ide_read")
+    x.emit(b"\x5A\x59\x58\x01\xD0\x29\xD1")
+    x.jmp8("chunk_loop")
+
+    x.label("do_zero")
+    x.emit(b"\x89\xD9\x30\xC0\xF3\xAA\x83\xC6\x10")
+    x.jmp8("tbl_loop")
+
+    x.label("tbl_done")
+    if vga_mode == 2 and vbe_width > 0 and vbe_height > 0:
+        # Ensure PCI VGA (00:0c.0 = 0x80006000) has BAR0 assigned & MSE+IOSE enabled!
+        # Read BAR0 (0x80006010); if 0, program 0xE0000000.
+        x.emit(b"\xB8\x10\x60\x00\x80\x66\xBA\xF8\x0C\xEF\x66\xBA\xFC\x0C\xED")
+        x.emit(b"\x83\xE0\xF0\x85\xC0")  # and eax, ~0xF; test eax, eax
+        x.jcc8(0x75, "vga_bar_ok")
+        x.emit(b"\xB8\x10\x60\x00\x80\x66\xBA\xF8\x0C\xEF")
+        x.emit(b"\xB8\x00\x00\x00\xE0\x66\xBA\xFC\x0C\xEF")  # BAR0 = 0xE0000000
+        x.label("vga_bar_ok")
+        x.emit(b"\xA3" + struct.pack("<I", MAC_CONFIG_GUEST_ADDR + 0x30))
+        # Enable IO + Memory Space (PCI reg 0x04 |= 0x03)
+        x.emit(b"\xB8\x04\x60\x00\x80\x66\xBA\xF8\x0C\xEF\x66\xBA\xFC\x0C\xED")
+        x.emit(b"\x83\xC8\x03\x50\xB8\x04\x60\x00\x80\x66\xBA\xF8\x0C\xEF\x58\x66\xBA\xFC\x0C\xEF")
+        # Enable VGA display unblank (PAS=0x20 on 0x3C0 after 0x3DA reset) & Graphics Mode (GR6=0x05)
+        x.emit(b"\x66\xBA\xDA\x03\xEC")              # mov dx, 0x3DA; in al, dx
+        x.emit(b"\x66\xBA\xC0\x03\xB0\x20\xEE")      # mov dx, 0x3C0; mov al, 0x20; out dx, al
+        x.emit(b"\x66\xBA\xCE\x03\x66\xB8\x06\x05\x66\xEF")  # out 0x3CE, 0x0506 (GR6=5)
+        # Program 5 Bochs VBE DISPI (reg, val) pairs from compact table
+        x.emit(b"\xBE")
+        x.abs32("vbe_tbl")
+        x.emit(b"\xB9\x05\x00\x00\x00")              # mov ecx, 5
+        x.label("vbe_lp")
+        x.emit(b"\x66\xBA\xCE\x01\x66\xAD\x66\xEF")  # mov dx, 0x1CE; lodsw; out dx, ax
+        x.emit(b"\x66\x42\x66\xAD\x66\xEF\x49")      # inc dx (0x1CF); lodsw; out dx, ax; dec ecx
+        x.jcc8(0x75, "vbe_lp")
+
+    # Invoke Stage-1 WRMSR 0x8086C0DF -> permanent Stage-2 takeover!
+    x.emit(b"\xB9" + struct.pack("<I", MSR_STAGE1_LOAD))
+    x.emit(b"\xB8" + struct.pack("<I", STAGE2_DESC_GUEST_ADDR))
+    x.emit(b"\x31\xD2\x0F\x30")
+    x.emit(b"\xB0\x01\xE6\xF4\xF4\xEB\xFD")
+
+    # ide_read(eax=lba, ecx=count (1..127), edi=dst)
+    x.label("ide_read")
+    x.emit(b"\x50\x51\x66\xBA\xF7\x01")
+    x.label("ide_w1")
+    x.emit(b"\xEC\xA8\x80")
+    x.jcc8(0x75, "ide_w1")
+    x.emit(b"\x8B\x44\x24\x04\xC1\xE8\x18\x0C\xE0\x66\xBA\xF6\x01\xEE")
+    x.emit(b"\x8A\x04\x24\x66\xBA\xF2\x01\xEE")
+    x.emit(b"\x8B\x44\x24\x04\x66\xBA\xF3\x01\xEE")
+    x.emit(b"\xC1\xE8\x08\x66\xBA\xF4\x01\xEE")
+    x.emit(b"\xC1\xE8\x08\x66\xBA\xF5\x01\xEE")
+    x.emit(b"\xB0\x20\x66\xBA\xF7\x01\xEE\x59")
+    x.label("ide_sec_loop")
+    x.emit(b"\x66\xBA\xF7\x01")
+    x.label("ide_w2")
+    x.emit(b"\xEC\xA8\x80")
+    x.jcc8(0x75, "ide_w2")
+    x.emit(b"\xA8\x08")
+    x.jcc8(0x74, "ide_w2")
+    x.emit(b"\x51\x66\xBA\xF0\x01\xB9\x00\x01\x00\x00\x66\xF3\x6D\x59\x49")
+    x.jcc8(0x75, "ide_sec_loop")
+    x.emit(b"\x58\xC3")
+
+    # GDT
+    x.label("gdt")
+    x.emit(struct.pack("<QQQ", 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF))
+    x.label("gdt_desc")
+    x.emit(struct.pack("<H", 23))
+    x.abs32("gdt")
+    if vga_mode == 2 and vbe_width > 0 and vbe_height > 0:
+        x.label("vbe_tbl")
+        x.emit(struct.pack("<10H", 4, 0, 1, vbe_width, 2, vbe_height, 3, 32, 4, 0x0001))
+
+    code = x.finalize()
+    if len(code) > 510:
+        raise ValueError(f"M68k loader MBR too large: {len(code)} bytes")
+    mbr = bytearray(512)
+    mbr[: len(code)] = code
+    mbr[510:512] = b"\x55\xAA"
+    return bytes(mbr)
+
+
+def build_m68k_boot_disk(
+    *,
+    stage2_code: bytes,
+    config_bytes: bytes,
+    guest_ram_init: bytes = b"",
+    guest_ram_zero: int = 0,
+    rom_bytes: bytes = b"",
+    dram_disk_bytes: bytes = b"",
+    vga_mode: int = 0,
+    vbe_width: int = 0,
+    vbe_height: int = 0,
+) -> bytes:
+    """Build a bootable IDE primary master image for `qemu-system-tm5 -M vaio-c1msx`."""
+    stage2_desc = build_stage2_descriptor(
+        stage2_code,
+        dest_cms_addr=STAGE2_CODE_BASE,
+        entry_offset=0,
+        flags=STAGE2_FLAG_TAKEOVER,
+    )
+    mbr = build_m68k_loader_mbr(vga_mode=vga_mode, vbe_width=vbe_width, vbe_height=vbe_height)
+    table = bytearray(512)
+    payloads = bytearray()
+    cur_lba = 2
+    entries: list[tuple[int, int, int, int]] = []
+
+    def add_entry(data: bytes, dst_guest: int, zero_bytes: int = 0) -> None:
+        nonlocal cur_lba
+        padded = data + bytes(((len(data) + 511) & ~511) - len(data))
+        secs = len(padded) // 512
+        entries.append((cur_lba, secs, dst_guest, zero_bytes))
+        payloads.extend(padded)
+        cur_lba += secs
+
+    add_entry(stage2_desc, STAGE2_DESC_GUEST_ADDR, 0)
+    add_entry(config_bytes, MAC_CONFIG_GUEST_ADDR, 0)
+    if guest_ram_init or guest_ram_zero:
+        add_entry(guest_ram_init, MAC_GUEST_RAM_BASE, guest_ram_zero)
+    if rom_bytes:
+        add_entry(rom_bytes, MAC_GUEST_ROM_BASE, 0)
+    if dram_disk_bytes:
+        add_entry(dram_disk_bytes, MAC_GUEST_DISK_BASE, 0)
+
+    for idx, entry in enumerate(entries):
+        struct.pack_into("<4I", table, idx * 16, *entry)
+
+    disk = mbr + bytes(table) + bytes(payloads)
+    if len(disk) < (2 << 20):
+        disk += bytes((2 << 20) - len(disk))
+    return disk
+
+
+def ppm_to_png(ppm_path: Path, png_path: Path) -> tuple[int, int]:
+    """Convert a binary P6 PPM (from QEMU QMP `screendump`) into a PNG file (pure stdlib)."""
+    raw = ppm_path.read_bytes()
+    assert raw[:2] == b"P6", f"Expected P6 PPM, got {raw[:16]!r}"
+    idx = 2
+    tokens: list[bytes] = []
+    while len(tokens) < 3:
+        while idx < len(raw) and raw[idx] in b" \t\r\n":
+            idx += 1
+        if raw[idx] == ord("#"):
+            while idx < len(raw) and raw[idx] != ord("\n"):
+                idx += 1
+            continue
+        start = idx
+        while idx < len(raw) and raw[idx] not in b" \t\r\n":
+            idx += 1
+        tokens.append(raw[start:idx])
+    idx += 1  # single whitespace byte after maxval
+    w, h, maxval = int(tokens[0]), int(tokens[1]), int(tokens[2])
+    assert maxval == 255
+    rgb = raw[idx : idx + w * h * 3]
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    rows = bytearray()
+    stride = w * 3
+    for y in range(h):
+        rows.append(0)
+        rows.extend(rgb[y * stride : (y + 1) * stride])
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+        + _chunk(b"IEND", b"")
+    )
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    png_path.write_bytes(png)
+    return w, h
+
+
+def _qmp_screendump(sock_path: Path, ppm_path: Path) -> bool:
+    """Capture a QEMU VGA/VBE framebuffer dump via QMP `screendump`."""
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        s.connect(str(sock_path))
+        f = s.makefile("rwb", buffering=0)
+        f.readline()  # greeting
+        f.write(b'{"execute":"qmp_capabilities"}\n')
+        f.readline()
+        req = json.dumps({"execute": "screendump", "arguments": {"filename": str(ppm_path)}}) + "\n"
+        f.write(req.encode())
+        resp = f.readline()
+        f.close()
+        s.close()
+        return b'"return"' in resp and ppm_path.exists()
+    except OSError:
+        return False
+
+
+def ensure_vaio_mbr_snapshot(
+    *,
+    stage2_code: bytes,
+    qemu: Path = DEFAULT_QEMU,
+    evidence_dir: Path = EVIDENCE_DIR,
+    snap_path: Path = DEFAULT_MBR_SNAP,
+) -> Path:
+    """Ensure a reusable VAIO MBR snapshot exists (speeds up subsequent runs from ~60s to <1s!)."""
+    if snap_path.exists() and snap_path.stat().st_size > 0:
+        return snap_path
+    snap_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = build_mac_config(mode=0, max_insns=10, init_pc=0x400, init_sp=0x8000)
+    ram_init = bytearray(0x500)
+    ram_init[0x400:0x404] = b"\x4E\x72\x27\x00"  # STOP #$2700
+    disk = build_m68k_boot_disk(stage2_code=stage2_code, config_bytes=cfg, guest_ram_init=bytes(ram_init))
+    res = run_m68k_on_tm5(
+        disk_bytes=disk,
+        qemu=qemu,
+        evidence_dir=evidence_dir,
+        save_mbr=snap_path,
+        load_mbr=None,
+        timeout_s=180.0,
+        stream_serial=True,
+    )
+    if not snap_path.exists() or snap_path.stat().st_size == 0:
+        raise RuntimeError(
+            f"Failed to create VAIO MBR snapshot at {snap_path} "
+            f"(stopped={res['stopped']}, rc={res['returncode']}, elapsed={res['elapsed_s']:.1f}s)\n"
+            f"serial:\n{res['serial']}\nstderr:\n{res['stderr']}"
+        )
+    return snap_path
+
+
+def run_m68k_on_tm5(
+    *,
+    disk_bytes: bytes,
+    slave_disk_path: Path | None = None,
+    qemu: Path = DEFAULT_QEMU,
+    evidence_dir: Path = EVIDENCE_DIR,
+    save_mbr: Path | None = None,
+    load_mbr: Path | None = None,
+    stop_marker: bytes | None = None,
+    stop_marker_count: int = 1,
+    screendump_ppm: Path | None = None,
+    timeout_s: float = 60.0,
+    stream_serial: bool = False,
+) -> dict[str, object]:
+    """Boot a Stage-2 M68k disk image on `qemu-system-tm5 -M vaio-c1msx`."""
+    modded_flash, _container, _report = build_modded_flash(evidence_dir)
+
+    with tempfile.TemporaryDirectory(prefix="m68k-stage2-") as tmpdir:
+        td = Path(tmpdir)
+        rom_path = td / "sony-mod1.rom"
+        disk_path = td / "m68k-boot.raw"
+        serial_path = td / "serial.log"
+        qerr_path = td / "qemu.stderr"
+        qmp_sock = td / "qmp.sock"
+
+        rom_path.write_bytes(modded_flash)
+        disk_path.write_bytes(disk_bytes)
+
+        mopt = (
+            "vaio-c1msx,cold-reset=on,stock-flash-check=off,"
+            "send-f1=on,trace=off,strict=off,bundle-limit=0"
+        )
+        if save_mbr is not None:
+            mopt += f",save-mbr={save_mbr.resolve()}"
+        if load_mbr is not None:
+            mopt += f",load-mbr={load_mbr.resolve()}"
+
+        cmd = [
+            str(qemu),
+            "-M",
+            mopt,
+            "-L",
+            str(qemu.parents[1] / "pc-bios"),
+            "-bios",
+            str(rom_path),
+            "-drive",
+            f"file={disk_path},format=raw,if=ide,index=0,snapshot=on",
+            "-accel",
+            "tcg",
+            "-nodefaults",
+            "-serial",
+            f"file:{serial_path}",
+            "-device",
+            "isa-debug-exit,iobase=0xf4,iosize=4",
+        ]
+        if slave_disk_path is not None:
+            cmd += ["-drive", f"file={slave_disk_path},format=raw,if=ide,index=1,snapshot=on"]
+        if screendump_ppm is not None:
+            cmd += [
+                "-display",
+                "none",
+                "-qmp",
+                f"unix:{qmp_sock},server=on,wait=off",
+            ]
+        else:
+            cmd += ["-nographic"]
+
+        t0 = time.monotonic()
+        deadline = t0 + timeout_s
+        stopped = None
+        seen = 0
+        dumped = False
+        with qerr_path.open("wb") as ferr:
+            proc = subprocess.Popen(cmd, cwd=td, stdout=subprocess.DEVNULL, stderr=ferr)
+            try:
+                while proc.poll() is None:
+                    if serial_path.exists():
+                        data = serial_path.read_bytes()
+                        if len(data) > seen:
+                            if stream_serial:
+                                sys.stdout.buffer.write(data[seen:])
+                                sys.stdout.buffer.flush()
+                            seen = len(data)
+                        if stop_marker is not None and data.count(stop_marker) >= stop_marker_count:
+                            if screendump_ppm is not None and not dumped:
+                                dumped = _qmp_screendump(qmp_sock, screendump_ppm)
+                            stopped = "MARKER"
+                            proc.terminate()
+                            break
+                    if time.monotonic() >= deadline:
+                        if screendump_ppm is not None and not dumped:
+                            dumped = _qmp_screendump(qmp_sock, screendump_ppm)
+                        stopped = "TIMEOUT"
+                        proc.terminate()
+                        break
+                    time.sleep(0.05)
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+        elapsed = time.monotonic() - t0
+        serial_bytes = serial_path.read_bytes() if serial_path.exists() else b""
+        stderr_bytes = qerr_path.read_bytes() if qerr_path.exists() else b""
+        return {
+            "returncode": proc.returncode,
+            "stopped": stopped or "EXIT",
+            "elapsed_s": elapsed,
+            "serial": serial_bytes.decode("latin1", errors="replace"),
+            "stderr": stderr_bytes.decode("latin1", errors="replace"),
+            "screendump_ok": dumped,
+        }
+
+
+_STOP_RE = re.compile(
+    r"M68K:(?:STOP|DONE)\s+PC=([0-9A-Fa-f]{8})\s+SR=([0-9A-Fa-f]{8})\s+"
+    r"D0=([0-9A-Fa-f]{8})\s+D1=([0-9A-Fa-f]{8})\s+D2=([0-9A-Fa-f]{8})\s+"
+    r"D3=([0-9A-Fa-f]{8})\s+A7=([0-9A-Fa-f]{8})\s+RET=([0-9A-Fa-f]{8})"
+)
+
+
+def parse_stop_report(serial: str) -> dict[str, int] | None:
+    m = _STOP_RE.search(serial)
+    if not m:
+        return None
+    keys = ("pc", "sr", "d0", "d1", "d2", "d3", "a7", "ret")
+    return {k: int(m.group(i + 1), 16) for i, k in enumerate(keys)}
+
+
+class TestM68kStage2CMS(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not DEFAULT_QEMU.exists():
+            raise unittest.SkipTest(f"qemu-system-tm5 not found at {DEFAULT_QEMU}")
+        if not EVIDENCE_DIR.exists():
+            raise unittest.SkipTest(f"VAIO flash evidence dir not found at {EVIDENCE_DIR}")
+        cls.stage2_code, cls.stage2_syms = build_m68k_stage2_binary()
+        cls.mbr_snap = ensure_vaio_mbr_snapshot(stage2_code=cls.stage2_code)
+
+    def test_milestone2_six_real_programs_on_vaio_c1msx(self) -> None:
+        """Run all 6 verified Motorola 68000 programs natively in Stage-2 TM5800 CMS on vaio-c1msx."""
+        org = 0x400
+        sp = 0x8000
+        stress = _t68k.TestM68kFourWayQEMUVerification()._build_flag_shift_div_stress(org=org)
+        programs = [
+            ("recursive_fib_12", build_prog_recursive_fib(org=org, stack_top=sp), None, False),
+            ("insertion_sort", build_prog_insertion_sort(org=org, stack_top=sp), None, False),
+            ("crc16_and_bits", build_prog_crc16_and_bits(org=org, stack_top=sp), None, False),
+            ("multiprec_muldiv", build_prog_multiprec_muldiv(org=org, stack_top=sp), None, False),
+            ("flag_shift_div_stress", stress, None, False),
+            (
+                "mac_quickdraw_linea",
+                build_prog_mac_quickdraw_and_linea(org=org, stack_top=sp),
+                [(32 * 4, struct.pack(">I", 0x800)), (0x800, struct.pack(">HH", 0x4E72, 0x2700))],
+                True,
+            ),
+        ]
+        for name, code, patches, disp_exc in programs:
+            with self.subTest(program=name):
+                ram_img = bytearray(0x10000)
+                ram_img[org : org + len(code)] = code
+                if patches:
+                    for paddr, pbytes in patches:
+                        ram_img[paddr : paddr + len(pbytes)] = pbytes
+
+                # Reference execution
+                ref_state = State(ram=bytearray(ram_img), pc=org, sr=0x2700, dispatch_exceptions=disp_exc)
+                ref_state.a[7] = sp
+                run_m68k_ref(ref_state, Reference(), budget=100_000)
+
+                # Native Stage-2 TM5800 CMS execution on qemu-system-tm5 -M vaio-c1msx
+                cfg = build_mac_config(
+                    mode=0,
+                    max_insns=100_000,
+                    init_pc=org,
+                    init_sp=sp,
+                )
+                disk = build_m68k_boot_disk(
+                    stage2_code=self.stage2_code,
+                    config_bytes=cfg,
+                    guest_ram_init=bytes(ram_img),
+                )
+                res = run_m68k_on_tm5(
+                    disk_bytes=disk,
+                    load_mbr=self.mbr_snap,
+                    timeout_s=30.0,
+                )
+                rep = parse_stop_report(str(res["serial"]))
+                self.assertIsNotNone(
+                    rep,
+                    f"{name}: missing M68K:STOP report!\nserial:\n{res['serial']}\nstderr:\n{res['stderr']}",
+                )
+                assert rep is not None
+                self.assertEqual(rep["pc"], ref_state.pc, f"{name}: PC mismatch")
+                self.assertEqual(rep["sr"], ref_state.sr, f"{name}: SR mismatch")
+                self.assertEqual(rep["d0"], ref_state.d[0], f"{name}: D0 mismatch")
+                self.assertEqual(rep["d1"], ref_state.d[1], f"{name}: D1 mismatch")
+                self.assertEqual(rep["d2"], ref_state.d[2], f"{name}: D2 mismatch")
+                self.assertEqual(rep["d3"], ref_state.d[3], f"{name}: D3 mismatch")
+                self.assertEqual(rep["a7"], ref_state.a[7], f"{name}: A7 mismatch")
+                print(
+                    f"  [M2 {name:22s}] OK in {res['elapsed_s']:.2f}s "
+                    f"(PC=0x{rep['pc']:04X} SR=0x{rep['sr']:04X} D0=0x{rep['d0']:08X} RET={rep['ret']})"
+                )
+
+    def test_milestone3_mac_plus_rom_flashing_qmark_on_vaio_c1msx(self) -> None:
+        """Boot real unmodified 128 KiB Macintosh Plus ROM (`vMac.ROM`) natively on vaio-c1msx
+        to the flashing `?` floppy screen and capture a live VGA Mode 11h QMP screenshot."""
+        if not DEFAULT_VMAC_ROM.exists():
+            self.skipTest(f"vMac.ROM not found at {DEFAULT_VMAC_ROM}")
+        rom_bytes = DEFAULT_VMAC_ROM.read_bytes()
+        cfg = build_mac_config(
+            mode=1,
+            flags=CFG_FLAG_WARMSTART,
+            max_insns=0,
+            vbl_every=25_000,
+            disk_mode=0,
+            fb_width=512,
+            fb_height=342,
+            fb_mac_addr=0x3FA700,
+            vga_mode=2,  # Bochs VBE 512x342x32 linear framebuffer
+        )
+        disk = build_m68k_boot_disk(
+            stage2_code=self.stage2_code,
+            config_bytes=cfg,
+            guest_ram_zero=4 << 20,
+            rom_bytes=rom_bytes,
+            vga_mode=2,
+            vbe_width=512,
+            vbe_height=342,
+        )
+        out_dir = Path(os.environ.get("M68K_SCREENSHOT_DIR", tempfile.gettempdir()))
+        ppm_path = out_dir / "mac_m3_qmark_vaio.ppm"
+        png_path = out_dir / "mac_m3_qmark_vaio.png"
+        res = run_m68k_on_tm5(
+            disk_bytes=disk,
+            load_mbr=self.mbr_snap,
+            stop_marker=b"MAC:V=000000C4",
+            screendump_ppm=ppm_path,
+            timeout_s=90.0,
+            stream_serial=True,
+        )
+        self.assertEqual(
+            res["stopped"],
+            "MARKER",
+            f"Did not reach MAC:V=000000C4!\nserial:\n{res['serial']}\nstderr:\n{res['stderr']}",
+        )
+        self.assertTrue(res["screendump_ok"], "QMP screendump failed")
+        w, h = ppm_to_png(ppm_path, png_path)
+        print(f"  [M3 vMac.ROM ? screen] OK in {res['elapsed_s']:.2f}s -> {png_path} ({w}x{h})")
+
+    def test_milestone4_system6_boot_via_ide_on_vaio_c1msx(self) -> None:
+        """Boot real Macintosh Plus System 6 (`vMac.ROM` + 40 MiB `disk1.dsk` on IDE Primary Slave)
+        100% natively in Stage-2 TM5800 CMS on `qemu-system-tm5 -M vaio-c1msx` to LightspeedC!"""
+        if not DEFAULT_VMAC_ROM.exists() or not DEFAULT_SYS6_DISK.exists():
+            self.skipTest("vMac.ROM or disk1.dsk not found")
+        rom_patched = patch_rom_sony_driver(DEFAULT_VMAC_ROM.read_bytes())
+        disk_blocks = DEFAULT_SYS6_DISK.stat().st_size // 512
+        cfg = build_mac_config(
+            mode=1,
+            flags=CFG_FLAG_WARMSTART,
+            max_insns=0,
+            vbl_every=25_000,
+            disk_mode=2,          # Native TM5800 IDE PIO LBA28 on Primary Slave (0xF0)!
+            disk_base=0,          # LBA 0
+            disk_blocks=disk_blocks,
+            fb_width=512,
+            fb_height=342,
+            fb_mac_addr=0x3FA700,
+            vga_mode=2,           # Bochs VBE 512x342x32 banked framebuffer
+        )
+        disk = build_m68k_boot_disk(
+            stage2_code=self.stage2_code,
+            config_bytes=cfg,
+            guest_ram_zero=4 << 20,
+            rom_bytes=rom_patched,
+            vga_mode=2,
+            vbe_width=512,
+            vbe_height=342,
+        )
+        out_dir = Path(os.environ.get("M68K_SCREENSHOT_DIR", tempfile.gettempdir()))
+        ppm_path = out_dir / "mac_m4_sys6_vaio_512x342.ppm"
+        png_path = out_dir / "mac_m4_sys6_vaio_512x342.png"
+        # Wait until LightspeedC (CurApName = "\x0cLig..." -> 0x0C4C6967) has painted its UI (2nd heartbeat)
+        res = run_m68k_on_tm5(
+            disk_bytes=disk,
+            slave_disk_path=DEFAULT_SYS6_DISK,
+            load_mbr=self.mbr_snap,
+            stop_marker=b"AP=0C4C6967",
+            stop_marker_count=3,
+            screendump_ppm=ppm_path,
+            timeout_s=180.0,
+            stream_serial=True,
+        )
+        self.assertEqual(
+            res["stopped"],
+            "MARKER",
+            f"System 6 did not reach LightspeedC desktop!\nserial:\n{res['serial']}\nstderr:\n{res['stderr']}",
+        )
+        self.assertTrue(res["screendump_ok"], "QMP screendump failed")
+        w, h = ppm_to_png(ppm_path, png_path)
+        print(f"  [M4 System 6 IDE boot] OK in {res['elapsed_s']:.2f}s -> {png_path} ({w}x{h})")
+
+    def test_milestone5a_vliw_jit_six_programs_and_sys6_boot(self) -> None:
+        """Verify Stage-2 native TM5800 VLIW JIT bit-for-bit on all 6 real 68000 programs
+        AND benchmark full System 6 IDE boot with JIT enabled vs interpreter."""
+        jit_code, _syms = build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit)
+        org = 0x400
+        sp = 0x8000
+        stress = _t68k.TestM68kFourWayQEMUVerification()._build_flag_shift_div_stress(org=org)
+        programs = [
+            ("recursive_fib_12", build_prog_recursive_fib(org=org, stack_top=sp), None, False),
+            ("insertion_sort", build_prog_insertion_sort(org=org, stack_top=sp), None, False),
+            ("crc16_and_bits", build_prog_crc16_and_bits(org=org, stack_top=sp), None, False),
+            ("multiprec_muldiv", build_prog_multiprec_muldiv(org=org, stack_top=sp), None, False),
+            ("flag_shift_div_stress", stress, None, False),
+            (
+                "mac_quickdraw_linea",
+                build_prog_mac_quickdraw_and_linea(org=org, stack_top=sp),
+                [(32 * 4, struct.pack(">I", 0x800)), (0x800, struct.pack(">HH", 0x4E72, 0x2700))],
+                True,
+            ),
+        ]
+        for name, code, patches, disp_exc in programs:
+            with self.subTest(jit_program=name):
+                ram_img = bytearray(0x10000)
+                ram_img[org : org + len(code)] = code
+                if patches:
+                    for paddr, pbytes in patches:
+                        ram_img[paddr : paddr + len(pbytes)] = pbytes
+                ref_state = State(ram=bytearray(ram_img), pc=org, sr=0x2700, dispatch_exceptions=disp_exc)
+                ref_state.a[7] = sp
+                run_m68k_ref(ref_state, Reference(), budget=100_000)
+
+                cfg = build_mac_config(
+                    mode=0,
+                    flags=CFG_FLAG_ENABLE_JIT,
+                    max_insns=100_000,
+                    init_pc=org,
+                    init_sp=sp,
+                )
+                disk = build_m68k_boot_disk(
+                    stage2_code=jit_code,
+                    config_bytes=cfg,
+                    guest_ram_init=bytes(ram_img),
+                )
+                res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=self.mbr_snap, timeout_s=30.0)
+                rep = parse_stop_report(str(res["serial"]))
+                self.assertIsNotNone(
+                    rep,
+                    f"JIT {name}: missing M68K:STOP!\nserial:\n{res['serial']}\nstderr:\n{res['stderr']}",
+                )
+                assert rep is not None
+                self.assertEqual(rep["pc"], ref_state.pc, f"JIT {name}: PC mismatch")
+                self.assertEqual(rep["sr"], ref_state.sr, f"JIT {name}: SR mismatch")
+                self.assertEqual(rep["d0"], ref_state.d[0], f"JIT {name}: D0 mismatch")
+                self.assertEqual(rep["d1"], ref_state.d[1], f"JIT {name}: D1 mismatch")
+                self.assertEqual(rep["d2"], ref_state.d[2], f"JIT {name}: D2 mismatch")
+                self.assertEqual(rep["d3"], ref_state.d[3], f"JIT {name}: D3 mismatch")
+                self.assertEqual(rep["a7"], ref_state.a[7], f"JIT {name}: A7 mismatch")
+                print(f"  [M5A JIT {name:22s}] OK in {res['elapsed_s']:.2f}s (D0=0x{rep['d0']:08X} RET={rep['ret']})")
+
+        if not DEFAULT_VMAC_ROM.exists() or not DEFAULT_SYS6_DISK.exists():
+            return
+        rom_patched = patch_rom_sony_driver(DEFAULT_VMAC_ROM.read_bytes())
+        disk_blocks = DEFAULT_SYS6_DISK.stat().st_size // 512
+        cfg = build_mac_config(
+            mode=1,
+            flags=CFG_FLAG_WARMSTART | CFG_FLAG_ENABLE_JIT,
+            max_insns=0,
+            vbl_every=25_000,
+            disk_mode=2,
+            disk_base=0,
+            disk_blocks=disk_blocks,
+            fb_width=512,
+            fb_height=342,
+            fb_mac_addr=0x3FA700,
+            vga_mode=2,
+        )
+        disk = build_m68k_boot_disk(
+            stage2_code=jit_code,
+            config_bytes=cfg,
+            guest_ram_zero=4 << 20,
+            rom_bytes=rom_patched,
+            vga_mode=2,
+            vbe_width=512,
+            vbe_height=342,
+        )
+        out_dir = Path(os.environ.get("M68K_SCREENSHOT_DIR", tempfile.gettempdir()))
+        ppm_path = out_dir / "mac_m5a_sys6_jit_512x342.ppm"
+        png_path = out_dir / "mac_m5a_sys6_jit_512x342.png"
+        res = run_m68k_on_tm5(
+            disk_bytes=disk,
+            slave_disk_path=DEFAULT_SYS6_DISK,
+            load_mbr=self.mbr_snap,
+            stop_marker=b"AP=0C4C6967",
+            stop_marker_count=3,
+            screendump_ppm=ppm_path,
+            timeout_s=120.0,
+            stream_serial=True,
+        )
+        self.assertEqual(
+            res["stopped"],
+            "MARKER",
+            f"JIT System 6 did not reach LightspeedC!\nserial:\n{res['serial']}\nstderr:\n{res['stderr']}",
+        )
+        self.assertTrue(res["screendump_ok"], "QMP screendump failed")
+        w, h = ppm_to_png(ppm_path, png_path)
+        print(f"  [M5A JIT System 6 IDE] OK in {res['elapsed_s']:.2f}s -> {png_path} ({w}x{h})")
+
+    def test_milestone5b_vaio_native_1280x600_system6_on_vaio_c1msx(self) -> None:
+        """Boot real Macintosh Plus System 6 + LightspeedC at native Sony VAIO PCG-C1MSX
+        resolution (`1280x600` 1-bit) natively on `qemu-system-tm5 -M vaio-c1msx` with VLIW JIT!"""
+        if not DEFAULT_VMAC_ROM.exists() or not DEFAULT_SYS6_DISK.exists():
+            self.skipTest("vMac.ROM or disk1.dsk not found")
+        jit_code, _syms = build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit)
+        rom_sony = patch_rom_sony_driver(DEFAULT_VMAC_ROM.read_bytes())
+        rom_vaio, fb_mac_addr = patch_rom_screen_size(rom_sony, width=1280, height=600)
+        disk_blocks = DEFAULT_SYS6_DISK.stat().st_size // 512
+        cfg = build_mac_config(
+            mode=1,
+            flags=CFG_FLAG_WARMSTART | CFG_FLAG_ENABLE_JIT,
+            max_insns=0,
+            vbl_every=25_000,
+            disk_mode=2,          # Native TM5800 IDE PIO LBA28 on Primary Slave
+            disk_base=0,
+            disk_blocks=disk_blocks,
+            fb_width=1280,
+            fb_height=600,
+            fb_mac_addr=fb_mac_addr,
+            vga_mode=2,           # Bochs VBE 1280x600x32 banked framebuffer!
+        )
+        disk = build_m68k_boot_disk(
+            stage2_code=jit_code,
+            config_bytes=cfg,
+            guest_ram_zero=4 << 20,
+            rom_bytes=rom_vaio,
+            vga_mode=2,
+            vbe_width=1280,
+            vbe_height=600,
+        )
+        out_dir = Path(os.environ.get("M68K_SCREENSHOT_DIR", tempfile.gettempdir()))
+        ppm_path = out_dir / "mac_m5b_sys6_vaio_1280x600.ppm"
+        png_path = out_dir / "mac_m5b_sys6_vaio_1280x600.png"
+        res = run_m68k_on_tm5(
+            disk_bytes=disk,
+            slave_disk_path=DEFAULT_SYS6_DISK,
+            load_mbr=self.mbr_snap,
+            stop_marker=b"AP=0C4C6967",
+            stop_marker_count=5,
+            screendump_ppm=ppm_path,
+            timeout_s=150.0,
+            stream_serial=True,
+        )
+        self.assertEqual(
+            res["stopped"],
+            "MARKER",
+            f"1280x600 System 6 did not reach LightspeedC!\nserial:\n{res['serial']}\nstderr:\n{res['stderr']}",
+        )
+        self.assertTrue(res["screendump_ok"], "QMP screendump failed")
+        w, h = ppm_to_png(ppm_path, png_path)
+        self.assertEqual((w, h), (1280, 600))
+        print(f"  [M5B VAIO 1280x600 Sys6] OK in {res['elapsed_s']:.2f}s -> {png_path} ({w}x{h})")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

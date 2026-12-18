@@ -202,6 +202,7 @@ class State:
     ram_base: int = 0
     addr_mask: int = MASK32     # Use 0x00FFFFFF for strict 24-bit original Mac 68000 bus
     dispatch_exceptions: bool = False  # If True & vector != 0, push 68000 frame and vector
+    bus: object | None = None   # Optional MacPlusBus / MMIO bus overriding flat RAM
 
     def clone(self) -> State:
         return State(
@@ -216,6 +217,7 @@ class State:
             ram_base=self.ram_base,
             addr_mask=self.addr_mask,
             dispatch_exceptions=self.dispatch_exceptions,
+            bus=self.bus,
         )
 
     def supervisor(self) -> bool:
@@ -242,14 +244,26 @@ class State:
         return off
 
     def read_u8(self, addr: int, kind: str = "load") -> int:
+        if self.bus is not None:
+            return self.bus.read_u8(addr & self.addr_mask, kind)
         off = self._check_addr(addr, 1, kind)
         return self.ram[off]
 
     def read_u16(self, addr: int, kind: str = "load") -> int:
+        if self.bus is not None:
+            masked = addr & self.addr_mask
+            if masked & 1:
+                raise Trap(f"{kind}-address-error", addr, VEC_ADDR_ERROR)
+            return self.bus.read_u16(masked, kind)
         off = self._check_addr(addr, 2, kind)
         return (self.ram[off] << 8) | self.ram[off + 1]
 
     def read_u32(self, addr: int, kind: str = "load") -> int:
+        if self.bus is not None:
+            masked = addr & self.addr_mask
+            if masked & 1:
+                raise Trap(f"{kind}-address-error", addr, VEC_ADDR_ERROR)
+            return self.bus.read_u32(masked, kind)
         off = self._check_addr(addr, 4, kind)
         return (
             (self.ram[off] << 24)
@@ -268,16 +282,31 @@ class State:
         raise ValueError(f"bad read size {size}")
 
     def write_u8(self, addr: int, val: int, kind: str = "store") -> None:
+        if self.bus is not None:
+            self.bus.write_u8(addr & self.addr_mask, val & MASK8, kind)
+            return
         off = self._check_addr(addr, 1, kind)
         self.ram[off] = val & MASK8
 
     def write_u16(self, addr: int, val: int, kind: str = "store") -> None:
+        if self.bus is not None:
+            masked = addr & self.addr_mask
+            if masked & 1:
+                raise Trap(f"{kind}-address-error", addr, VEC_ADDR_ERROR)
+            self.bus.write_u16(masked, val & MASK16, kind)
+            return
         off = self._check_addr(addr, 2, kind)
         v = val & MASK16
         self.ram[off] = (v >> 8) & MASK8
         self.ram[off + 1] = v & MASK8
 
     def write_u32(self, addr: int, val: int, kind: str = "store") -> None:
+        if self.bus is not None:
+            masked = addr & self.addr_mask
+            if masked & 1:
+                raise Trap(f"{kind}-address-error", addr, VEC_ADDR_ERROR)
+            self.bus.write_u32(masked, val & MASK32, kind)
+            return
         off = self._check_addr(addr, 4, kind)
         v = val & MASK32
         self.ram[off] = (v >> 24) & MASK8
@@ -326,7 +355,7 @@ class State:
         self.a[7] = (self.a[7] + 4) & MASK32
         return v
 
-    def take_exception(self, vector: int, saved_pc: int) -> bool:
+    def take_exception(self, vector: int, saved_pc: int, *, new_ipl: int | None = None) -> bool:
         """Dispatch a 68000 exception through vector table if enabled and vector != 0."""
         if not self.dispatch_exceptions:
             return False
@@ -338,11 +367,24 @@ class State:
         if handler == 0:
             return False
         old_sr = self.sr
-        self.set_sr((old_sr | SR_S) & ~SR_T)
+        next_sr = (old_sr | SR_S) & ~SR_T
+        if new_ipl is not None:
+            next_sr = (next_sr & ~SR_I_MASK) | ((new_ipl & 7) << 8)
+        self.set_sr(next_sr)
         self.push32(saved_pc)
         self.push16(old_sr)
         self.pc = handler
+        self.halted = False
         return True
+
+    def deliver_irq(self, ipl: int) -> bool:
+        """Deliver an autovector external interrupt (level 1..7) if unmasked."""
+        if ipl <= 0:
+            return False
+        cur_ipl = (self.sr >> 8) & 7
+        if ipl < 7 and ipl <= cur_ipl:
+            return False
+        return self.take_exception(24 + ipl, self.pc, new_ipl=ipl)
 
 
 def _decode_ea(
@@ -430,10 +472,14 @@ def decode(fetch16: Callable[[int], int], pc: int) -> Op:
 
     # --- Group 0x0: Immediate ALU, Bit Ops, MOVEP ---
     if hi4 == 0x0:
-        # Dynamic bit ops: 0000 rrr 1 tt mmm rrr (BTST/BCHG/BCLR/BSET Dn, <ea>)
+        # Dynamic bit ops or MOVEP: 0000 rrr 1 tt mmm rrr
         if (w & 0x0100) != 0:
             if ea_mode == 1:
-                raise Trap("illegal-instruction", w, VEC_ILLEGAL)  # MOVEP not yet modeled
+                # MOVEP: 0000 ddd 1 m s 001 aaa + disp16
+                disp16 = sext(fetch16(cur), 16)
+                op_sz = 4 if (w & 0x0040) else 2
+                to_mem = (w >> 7) & 1
+                return done("movep", (cur + 2) & MASK32, op_size=op_sz, reg=(w >> 9) & 7, reg2=ea_reg, imm=disp16, direction=to_mem)
             bop = ("btst", "bchg", "bclr", "bset")[(w >> 6) & 3]
             src_reg = (w >> 9) & 7
             dst, cur = _decode_ea(fetch16, cur, ea_mode, ea_reg, 1)
@@ -548,6 +594,12 @@ def decode(fetch16: Callable[[int], int], pc: int) -> Op:
             if src.is_addr_reg():
                 raise Trap("illegal-instruction", w, VEC_ILLEGAL)
             return done("chk", cur, op_size=2, src=src, reg=(w >> 9) & 7)
+        # NBCD <ea> (0100 1000 00 mmm rrr)
+        if (w & 0xFFC0) == 0x4800:
+            dst, cur = _decode_ea(fetch16, cur, ea_mode, ea_reg, 1)
+            if not dst.is_data_alterable():
+                raise Trap("illegal-instruction", w, VEC_ILLEGAL)
+            return done("nbcd", cur, op_size=1, dst=dst)
         # SWAP Dn (0100 1000 0100 0rrr)
         if (w & 0xFFF8) == 0x4840:
             return done("swap", cur, op_size=4, reg=w & 7)
@@ -1472,6 +1524,43 @@ class Reference:
                 elif name == "bset":
                     _write_ea(state, op.dst, 1, val | (1 << bit), addr=addr)
             ccr = (state.sr & (SR_CCR & ~SR_Z)) | (0 if was_set else SR_Z)
+            state.set_ccr(ccr)
+
+        elif name == "movep":
+            addr = (state.a[op.reg2] + op.imm) & MASK32
+            if op.direction == 0:  # mem -> Dn
+                if sz == 2:
+                    v = (state.read_u8(addr) << 8) | state.read_u8((addr + 2) & MASK32)
+                    state.write_d(op.reg, 2, v)
+                else:
+                    v = (
+                        (state.read_u8(addr) << 24)
+                        | (state.read_u8((addr + 2) & MASK32) << 16)
+                        | (state.read_u8((addr + 4) & MASK32) << 8)
+                        | state.read_u8((addr + 6) & MASK32)
+                    )
+                    state.d[op.reg] = v
+            else:  # Dn -> mem
+                v = state.d[op.reg]
+                if sz == 2:
+                    state.write_u8(addr, (v >> 8) & MASK8)
+                    state.write_u8((addr + 2) & MASK32, v & MASK8)
+                else:
+                    state.write_u8(addr, (v >> 24) & MASK8)
+                    state.write_u8((addr + 2) & MASK32, (v >> 16) & MASK8)
+                    state.write_u8((addr + 4) & MASK32, (v >> 8) & MASK8)
+                    state.write_u8((addr + 6) & MASK32, v & MASK8)
+
+        elif name == "nbcd":
+            assert op.dst is not None
+            x_in = 1 if (state.sr & SR_X) else 0
+            dval, addr = _read_ea(state, op.dst, 1)
+            res, borrow = _bcd_sub(0, dval, x_in)
+            _write_ea(state, op.dst, 1, res, addr=addr)
+            z = bool(state.sr & SR_Z) if (res == 0) else False
+            ccr = (SR_X | SR_C) if borrow else 0
+            if z:
+                ccr |= SR_Z
             state.set_ccr(ccr)
 
         elif name in ("abcd", "sbcd"):

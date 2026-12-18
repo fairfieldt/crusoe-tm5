@@ -1,0 +1,2203 @@
+#!/usr/bin/env python3
+"""Stage-2 Native TM5800 VLIW Hardware Bus & Peripherals for Motorola 68000 / Macintosh Plus.
+
+Provides:
+  - `M68kStage2Asm(RV32Asm)`: inherits all 9 real-silicon Sony VAIO PCG-C1MSX
+    TM5800 microarchitecture hazard rules (`lsu_delay=2`, `load_delay=2`,
+    `st_cms_delay=2`, `mtlr + 3 NOPs + fence`, `push_lr`, ALU1-only shifters)
+    and adds 68000-specific big-endian byte-swap, sign-extension, and CMS state helpers.
+  - Shared CMS RAM state layout (`STAGE2_STATE_BASE = 0x00440000`) and permanent
+    register map (keeping `r1..r16` contiguous for Milestone 5 JIT-pinned D0..D7/A0..A7).
+  - COM1 serial logger (`com1_putc`, `com1_hex32`, `com1_puts`), `qemu_exit`.
+  - Native TM5800 IDE PIO LBA28 sector read/write (`ide_read_sector`, `ide_write_sector`).
+  - Macintosh Plus 24-bit big-endian memory bus (`mem_r8/r16/r32`, `mem_w8/w16/w32`, `fetch16`)
+    with VIA 6522 + RTC/PRAM + Keyboard SR, SCC 8530, IWM, SCSI, and Replacement `.Sony`
+    paravirt MMIO (`0xF40000`, supporting both in-DRAM disk and IDE PIO disk!).
+  - 60 Hz VBL tick + VAIO `i8042` PS/2 keyboard/mouse bridge + 1-bit Macintosh framebuffer
+    blitter (supports 512x342 and custom VAIO resolutions up to 1280x600!).
+"""
+
+from __future__ import annotations
+
+from cms_mod_loader import (
+    CC_A,
+    CC_AE,
+    CC_B,
+    CC_BE,
+    CC_E,
+    CC_NE,
+    MASK32,
+    TM5_NOP,
+    _imm,
+    _rr,
+)
+from rv32_stage2_cms import (
+    CC_G,
+    CC_GE,
+    CC_L,
+    CC_LE,
+    CC_NS,
+    CC_S,
+    RV32Asm,
+)
+
+# --- Stage-2 CMS RAM Layout (inside lower 8 MiB exposed TM5800 CMS window) ---
+STAGE2_CODE_BASE = 0x00400000
+STAGE2_STACK_TOP = 0x0043FFF0
+STAGE2_STATE_BASE = 0x00440000
+JIT_TB_BASE = 0x00450000       # 32768 x 8B = 256 KiB direct-mapped TB table (zero ROM collisions!)
+JIT_CODE_BASE = 0x00490000     # 3.44 MiB bump-allocated VLIW JIT code cache
+JIT_CODE_END = 0x00800000
+JIT_CODE_WATERMARK = 0x007F0000
+JIT_DIRTY_BITMAP = 0x00448000  # 1024-byte dirty-page bitmap
+
+# --- x86 Guest Physical DRAM Map (VAIO TOM = 112 MiB) ---
+MAC_CONFIG_GUEST_ADDR = 0x00010000  # 64-byte boot config struct from MBR load table (below STAGE2_DESC @ 0x20000)
+MAC_GUEST_RAM_BASE = 0x01000000     # 4 MiB Mac Plus RAM (0x01000000..0x013FFFFF)
+MAC_GUEST_ROM_BASE = 0x01400000     # 128 KiB Mac Plus ROM (0x01400000..0x0141FFFF)
+MAC_GUEST_DISK_BASE = 0x02000000    # Optional in-DRAM disk image (up to 48 MiB)
+FB_SHADOW_BASE = 0x05000000         # 4 MiB DRAM framebuffer mirror (raw 1-bit + 32bpp)
+VGA_MODE11_BASE = 0x000A0000        # Standard VGA Mode 11h 640x480x1bpp framebuffer
+
+MAC_CONFIG_MAGIC = 0x4D36384B       # "M68K"
+
+# --- Permanent Pinned TM5800 Register Map ---
+# r1..r8  = JIT D0..D7, r9..r16 = JIT A0..A7 (contiguous for Milestone 5 JIT!)
+R_PC = 17           # Guest 68000 PC
+R_SR = 18           # Guest 16-bit Status Register (T/S/IPL/X/N/Z/V/C)
+R_STATE = 19        # STAGE2_STATE_BASE (0x00440000)
+R_RAM = 20          # MAC_GUEST_RAM_BASE (0x01000000)
+R_ROM = 21          # MAC_GUEST_ROM_BASE (0x01400000)
+R_OVL = 22          # Cached VIA OVERLAY bit (1=ROM at 0, 0=RAM at 0)
+R_MODE = 23         # 0 = flat 68k test mode, 1 = Mac Plus hardware mode
+R_TICK = 24         # Countdown to next VBL tick (or retired chunk)
+R_IRQ = 25          # 1 if VIA IRQ pending, 0 otherwise
+R_INSN = 26         # Current 16-bit opcode word
+R_OP_SZ = 27        # Current operand size (1, 2, 4)
+R_EA_ADDR = 28      # Resolved memory address or register index
+R_EA_KIND = 29      # 0=Dn, 1=An, 2=mem, 3=imm
+R_EA_VAL = 30       # Immediate value when R_EA_KIND == 3
+R_RET_LO = 31       # Retired guest instruction counter (low 32 bits)
+
+# Scratch / argument / helper registers (r32..r46, r48..r60; r47 = R_SP; r0 = in8/in16 result!)
+R_T0 = 32
+R_T1 = 33
+R_T2 = 34
+R_T3 = 35
+R_T4 = 36
+R_T5 = 37
+R_A0 = 38           # Subroutine arg 0
+R_A1 = 39           # Subroutine arg 1
+R_A2 = 40           # Subroutine arg 2 (also hardcoded port reg for in8_r0_r40()!)
+R_V0 = 41           # Subroutine return value 0
+R_V1 = 42           # Extra arg / scratch
+R_V2 = 43
+R_V3 = 44
+R_V4 = 45
+R_V5 = 46
+R_SP = 47           # Native CMS stack pointer (MUST be 47 for RV32Asm.push/pop/push_lr!)
+R_M0 = 48
+R_M1 = 49
+R_M2 = 50
+R_M3 = 51
+R_M4 = 52
+R_M5 = 53
+R_F0 = 54
+R_F1 = 55
+R_F2 = 56
+R_F3 = 57
+R_LR = 58           # Link register save
+R_TMP = 59          # MUST be 59 (RV32Asm.R_TMP)
+R_TMP2 = 60         # MUST be 60 (RV32Asm.R_TMP2)
+R_JIT_EN = 61       # 1 if VLIW JIT enabled
+
+# --- Offsets inside STAGE2_STATE_BASE (0x00440000) ---
+OFF_D0 = 0x000      # D0..D7 (32 bytes: +0x000..+0x01C)
+OFF_A0 = 0x020      # A0..A7 (32 bytes: +0x020..+0x03C)
+OFF_ALT_SP = 0x040  # Shadow USP / SSP
+OFF_HALTED = 0x044
+OFF_RET_HI = 0x048
+OFF_MAX_INSNS = 0x04C
+OFF_VBL_EVERY = 0x050
+OFF_VBL_COUNT = 0x054
+OFF_DISK_MODE = 0x058  # 0=none, 1=DRAM @ OFF_DISK_BASE, 2=IDE slave (0xF0), 3=IDE master (0xE0)
+OFF_DISK_BASE = 0x05C  # Guest DRAM PA or starting LBA
+OFF_DISK_BLOCKS = 0x060
+OFF_FB_WIDTH = 0x064
+OFF_FB_HEIGHT = 0x068
+OFF_FB_ROWBYTES = 0x06C
+OFF_FB_MAC_ADDR = 0x070
+OFF_VGA_MODE = 0x074   # 0=shadow only, 1=VGA Mode 11h @ 0xA0000, 2=VBE 32bpp @ OFF_FB_PHYS
+OFF_FB_PHYS = 0x078
+OFF_FB_STRIDE = 0x07C
+
+# Mac Plus VIA 6522 + RTC/PRAM + SCC + .Sony state (+0x080..+0x15F)
+OFF_VIA_ORA = 0x080
+OFF_VIA_ORB = 0x084
+OFF_VIA_IN_B = 0x088
+OFF_VIA_DDRA = 0x08C
+OFF_VIA_DDRB = 0x090
+OFF_VIA_T1C = 0x094
+OFF_VIA_T1L = 0x098
+OFF_VIA_T1_RUN = 0x09C
+OFF_VIA_T2C = 0x0A0
+OFF_VIA_T2L_LO = 0x0A4
+OFF_VIA_T2_RUN = 0x0A8
+OFF_VIA_SR = 0x0AC
+OFF_VIA_ACR = 0x0B0
+OFF_VIA_PCR = 0x0B4
+OFF_VIA_IFR = 0x0B8
+OFF_VIA_IER = 0x0BC
+OFF_KBD_REPLY = 0x0C0
+OFF_KBD_CNT = 0x0C4
+OFF_RTC_SECS = 0x0C8
+OFF_RTC_WP = 0x0CC
+OFF_RTC_BIT = 0x0D0
+OFF_RTC_CMD = 0x0D4
+OFF_RTC_VAL = 0x0D8
+OFF_RTC_OUT = 0x0DC
+OFF_RTC_PCLK = 0x0E0
+OFF_SCC_PTR_B = 0x0E4
+OFF_SCC_PTR_A = 0x0E8
+OFF_PV_PB = 0x0EC
+OFF_PV_DCE = 0x0F0
+OFF_PV_ERR = 0x0F4
+OFF_SONY_OPS = 0x0F8
+OFF_SONY_RD = 0x0FC
+OFF_SONY_WR = 0x100
+OFF_PRAM = 0x110          # 20 bytes stored as 20 x u32 (+0x110..+0x15C) for clean ld32_cms!
+OFF_VBL_SUB = 0x160       # 0..59 counter for 1 Hz RTC tick
+OFF_LOG_NEXT = 0x164      # next VBL count for periodic COM1 heartbeat
+OFF_FAULT_PC = 0x168      # start PC of current instruction (for precise exceptions)
+OFF_EXC_COUNT = 0x16C
+
+# JIT runtime state (+0x200..+0x23F)
+OFF_JIT_CURSOR = 0x200
+OFF_JIT_GEN = 0x204
+OFF_JIT_BLOCKS = 0x208
+OFF_JIT_HITS = 0x20C
+OFF_JIT_MISSES = 0x210
+OFF_JIT_FLUSHES = 0x214
+OFF_JIT_IN_SYNC = 0x218
+
+# PS/2 keyboard & mouse state (+0x300..+0x33F)
+OFF_MOUSE_X = 0x300
+OFF_MOUSE_Y = 0x304
+OFF_MOUSE_BTN = 0x308
+OFF_KBD_Q_HEAD = 0x310
+OFF_KBD_Q_TAIL = 0x314
+OFF_KBD_Q_BUF = 0x320     # 32 x u32 Mac keycode ring buffer (+0x320..+0x39C)
+
+# IDE 512-byte sector bounce buffer in CMS RAM (+0x1000..+0x11FF)
+OFF_IDE_BUF = 0x1000
+
+
+class M68kStage2Asm(RV32Asm):
+    """TM5800 native assembler extending `RV32Asm` with 68000 / Mac Plus helpers."""
+
+    def roli(self, d: int, x: int, sh: int, *, commit: bool | None = None) -> None:
+        assert 0 <= sh <= 31
+        self.alu1(_imm(0x0A3, d, x, sh), commit=commit)
+
+    def xori(self, d: int, x: int, imm8: int, *, commit: bool | None = None) -> None:
+        assert x != R_TMP and -128 <= imm8 <= 127
+        self.addi(R_TMP, 63, imm8, commit=commit)
+        self.xor(d, x, R_TMP, commit=commit)
+
+    def ld_st(self, dst: int, off: int) -> None:
+        """Load 32-bit word from `STAGE2_STATE_BASE + off` (clobbers R_TMP)."""
+        if -128 <= off <= 127:
+            self.addi(R_TMP, R_STATE, off)
+        else:
+            self.addl(R_TMP, R_STATE, off)
+        self.ld32_cms(dst, R_TMP)
+
+    def st_st(self, off: int, val_reg: int) -> None:
+        """Store 32-bit word to `STAGE2_STATE_BASE + off` (clobbers R_TMP)."""
+        if -128 <= off <= 127:
+            self.addi(R_TMP, R_STATE, off)
+        else:
+            self.addl(R_TMP, R_STATE, off)
+        self.st32_cms(R_TMP, val_reg)
+
+    def read_d(self, dst: int, idx_reg: int) -> None:
+        """Load 68000 `D[idx_reg]` (0..7) into `dst` (clobbers R_TMP)."""
+        self.shladd(R_TMP, idx_reg, R_STATE, 2)
+        self.ld32_cms(dst, R_TMP)
+
+    def write_d_full(self, idx_reg: int, val_reg: int) -> None:
+        """Store full 32-bit `val_reg` into `D[idx_reg]` (clobbers R_TMP)."""
+        self.shladd(R_TMP, idx_reg, R_STATE, 2)
+        self.st32_cms(R_TMP, val_reg)
+
+    def read_a(self, dst: int, idx_reg: int) -> None:
+        """Load 68000 `A[idx_reg]` (0..7) into `dst` (clobbers R_TMP, R_TMP2)."""
+        self.addi(R_TMP2, idx_reg, 8)
+        self.shladd(R_TMP, R_TMP2, R_STATE, 2)
+        self.ld32_cms(dst, R_TMP)
+
+    def write_a(self, idx_reg: int, val_reg: int) -> None:
+        """Store full 32-bit `val_reg` into `A[idx_reg]` (clobbers R_TMP, R_TMP2)."""
+        self.addi(R_TMP2, idx_reg, 8)
+        self.shladd(R_TMP, R_TMP2, R_STATE, 2)
+        self.st32_cms(R_TMP, val_reg)
+
+    def read_reg16(self, dst: int, idx0_15: int) -> None:
+        """Load D0..D7 (0..7) or A0..A7 (8..15) into `dst` (clobbers R_TMP)."""
+        self.shladd(R_TMP, idx0_15, R_STATE, 2)
+        self.ld32_cms(dst, R_TMP)
+
+    def write_reg16(self, idx0_15: int, val_reg: int) -> None:
+        """Store D0..D7 (0..7) or A0..A7 (8..15) (clobbers R_TMP)."""
+        self.shladd(R_TMP, idx0_15, R_STATE, 2)
+        self.st32_cms(R_TMP, val_reg)
+
+    def bswap16(self, dst: int, src: int) -> None:
+        """Byte-swap low 16 bits of `src` -> zero-extended 16-bit `dst` (clobbers R_TMP, R_TMP2)."""
+        self.andl(R_TMP, src, 0xFF)
+        self.shli(R_TMP, R_TMP, 8)
+        self.shri(R_TMP2, src, 8)
+        self.andl(R_TMP2, R_TMP2, 0xFF)
+        self.or_(dst, R_TMP, R_TMP2)
+
+    def bswap32(self, dst: int, src: int) -> None:
+        """Byte-swap 32-bit `src` -> `dst` using native `roli 16` (clobbers R_TMP, R_TMP2)."""
+        self.andl(R_TMP, src, 0x00FF00FF)
+        self.shli(R_TMP, R_TMP, 8)
+        self.shri(R_TMP2, src, 8)
+        self.andl(R_TMP2, R_TMP2, 0x00FF00FF)
+        self.or_(dst, R_TMP, R_TMP2)
+        self.roli(dst, dst, 16)
+
+    def sext8(self, dst: int, src: int) -> None:
+        self.shli(dst, src, 24)
+        self.srai(dst, dst, 24)
+
+    def sext16(self, dst: int, src: int) -> None:
+        self.shli(dst, src, 16)
+        self.srai(dst, dst, 16)
+
+    def emit_com1_lit_str(self, text: str) -> None:
+        """Emit inline calls to `com1_putc` for a short ASCII status string."""
+        for ch in text:
+            self.addi(R_A0, 63, ord(ch))
+            self.call("com1_putc")
+
+    def pop_lr_ret(self) -> None:
+        self.pop(R_LR)
+        self.mtlr(R_LR)
+        self.ret()
+
+
+def emit_io_helpers(a: M68kStage2Asm) -> None:
+    """Emit COM1 serial, QEMU exit, IDE PIO LBA28, PS/2 i8042, and Mac FB blitter routines."""
+
+    # --- com1_putc(R_A0 = byte) — leaf, clobbers R_TMP, R_TMP2 ---
+    a.label("com1_putc")
+    a.label("com1_wait")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "com1_wait")
+    a.movl(R_TMP, 0x03F8)
+    a.out8(R_TMP, R_A0)
+    a.ret()
+
+    # --- com1_hex32(R_A0 = u32) — prints 8 hex chars to COM1 ---
+    a.label("com1_hex32")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.mov(R_M0, R_A0)
+    a.addi(R_M1, 63, 8)
+    a.label("chx_loop")
+    a.shri(R_A0, R_M0, 28)
+    a.shli(R_M0, R_M0, 4)
+    a.cmpi(R_A0, 10)
+    a.br_cc(CC_B, "chx_dig")
+    a.addi(R_A0, R_A0, 7)
+    a.label("chx_dig")
+    a.addi(R_A0, R_A0, ord("0"))
+    a.call("com1_putc")
+    a.addi(R_M1, R_M1, -1)
+    a.cmpi(R_M1, 0)
+    a.br_cc(CC_NE, "chx_loop")
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
+    # --- qemu_exit(R_A0 = exit code) ---
+    a.label("qemu_exit")
+    a.movl(R_TMP, 0x00F4)
+    a.out8(R_TMP, R_A0)
+    a.fence()
+    a.label("qemu_halt_spin")
+    a.br("qemu_halt_spin")
+
+    # --- port_out8_sync(R_A0 = port, R_A1 = val) — real-silicon paced ISA out8 ---
+    a.label("port_out8_sync")
+    a.label("po8_wait")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "po8_wait")
+    a.out8(R_A0, R_A1)
+    a.nop()
+    a.nop()
+    a.fence()
+    a.ret()
+
+    # --- ide_wait_not_bsy() — waits for IDE 0x1F7 BSY (bit 7) == 0; clobbers r0, R_A2 ---
+    a.label("ide_wait_not_bsy")
+    a.movl(R_A2, 0x01F7)
+    a.label("iwnb_loop")
+    a.in8_r0_r40()
+    a.testl(0, 0x80)
+    a.br_cc(CC_NE, "iwnb_loop")
+    a.ret()
+
+    # --- ide_wait_drq() — waits for BSY==0 and DRQ (bit 3)==1; clobbers r0, R_A2 ---
+    a.label("ide_wait_drq")
+    a.movl(R_A2, 0x01F7)
+    a.label("iwd_loop")
+    a.in8_r0_r40()
+    a.testl(0, 0x80)
+    a.br_cc(CC_NE, "iwd_loop")
+    a.testi(0, 0x08)
+    a.br_cc(CC_E, "iwd_loop")
+    a.ret()
+
+    # --- ide_rw_sector(R_A0 = lba, R_A1 = is_write (0=rd, 1=wr), R_M4 = drive_sel (0xE0/0xF0)) ---
+    # Transfers 512 bytes between IDE and CMS RAM `R_STATE + OFF_IDE_BUF`.
+    a.label("ide_rw_sector")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.push(R_M2)
+    a.push(R_M3)
+    a.mov(R_M0, R_A0)   # lba
+    a.mov(R_M1, R_A1)   # is_write
+    a.call("ide_wait_not_bsy")
+    # Drive/Head register 0x1F6 = drive_sel | ((lba >> 24) & 0x0F)
+    a.shri(R_A1, R_M0, 24)
+    a.andi(R_A1, R_A1, 0x0F)
+    a.or_(R_A1, R_A1, R_M4)
+    a.movl(R_A0, 0x01F6)
+    a.call("port_out8_sync")
+    # Sector count 0x1F2 = 1
+    a.movl(R_A0, 0x01F2)
+    a.addi(R_A1, 63, 1)
+    a.call("port_out8_sync")
+    # LBA low 0x1F3, mid 0x1F4, high 0x1F5
+    a.movl(R_A0, 0x01F3)
+    a.andl(R_A1, R_M0, 0xFF)
+    a.call("port_out8_sync")
+    a.movl(R_A0, 0x01F4)
+    a.shri(R_A1, R_M0, 8)
+    a.andl(R_A1, R_A1, 0xFF)
+    a.call("port_out8_sync")
+    a.movl(R_A0, 0x01F5)
+    a.shri(R_A1, R_M0, 16)
+    a.andl(R_A1, R_A1, 0xFF)
+    a.call("port_out8_sync")
+    # Command 0x1F7: 0x20 READ SECTORS or 0x30 WRITE SECTORS
+    a.movl(R_A0, 0x01F7)
+    a.addi(R_A1, 63, 0x20)
+    a.cmpi(R_M1, 0)
+    a.br_cc(CC_E, "ide_send_cmd")
+    a.addi(R_A1, 63, 0x30)
+    a.label("ide_send_cmd")
+    a.call("port_out8_sync")
+    a.call("ide_wait_drq")
+
+    # Transfer 128 x 32-bit words (256 x 16-bit PIO) between 0x1F0 and R_STATE + OFF_IDE_BUF
+    a.addl(R_M2, R_STATE, OFF_IDE_BUF)
+    a.movl(R_M3, 128)
+    a.movl(R_A0, 0x01F0)
+    a.movl(R_A2, 0x01F4)
+    a.cmpi(R_M1, 0)
+    a.br_cc(CC_NE, "ide_wr_loop")
+
+    a.label("ide_rd_loop")
+    a.in16_r0(R_A0, R_A2)
+    a.andl(R_V0, 0, 0xFFFF)
+    a.in16_r0(R_A0, R_A2)
+    a.shli(R_V1, 0, 16)
+    a.or_(R_V0, R_V0, R_V1)
+    a.st32_cms(R_M2, R_V0)
+    a.addi(R_M2, R_M2, 4)
+    a.addi(R_M3, R_M3, -1)
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_NE, "ide_rd_loop")
+    a.br("ide_done")
+
+    a.label("ide_wr_loop")
+    a.ld32_cms(R_V0, R_M2)
+    a.andl(R_V1, R_V0, 0xFFFF)
+    a.out16(R_A0, R_A2, R_V1)
+    a.shri(R_V1, R_V0, 16)
+    a.out16(R_A0, R_A2, R_V1)
+    a.addi(R_M2, R_M2, 4)
+    a.addi(R_M3, R_M3, -1)
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_NE, "ide_wr_loop")
+    a.call("ide_wait_not_bsy")
+
+    a.label("ide_done")
+    a.pop(R_M3)
+    a.pop(R_M2)
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
+    # --- mac_fb_blit() — copy 1-bit Mac FB to FB_SHADOW_BASE and optional VGA/VBE ---
+    a.label("mac_fb_blit")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.push(R_M2)
+    a.push(R_M3)
+    a.push(R_M4)
+    a.push(R_M5)
+    # Determine source Mac FB address (use OFF_FB_MAC_ADDR; alt if page2==0 and default 512x342)
+    a.ld_st(R_M0, OFF_FB_MAC_ADDR)
+    a.add(R_M0, R_RAM, R_M0)           # src_pa in guest DRAM
+    a.ld_st(R_M2, OFF_FB_ROWBYTES)
+    a.ld_st(R_M3, OFF_FB_HEIGHT)
+
+    # Always copy raw 1-bit Mac framebuffer to FB_SHADOW_BASE (fast 32-bit word copy!)
+    a.movl(R_M1, FB_SHADOW_BASE)
+    a.mov(R_M4, R_M3)                  # rows
+    a.mov(R_V4, R_M0)
+    a.label("fb_sh_row")
+    a.shri(R_M5, R_M2, 2)              # words per row
+    a.label("fb_sh_w")
+    a.ld32_phys(R_V0, R_V4)
+    a.st32_guest(R_M1, R_V0)
+    a.addi(R_V4, R_V4, 4)
+    a.addi(R_M1, R_M1, 4)
+    a.addi(R_M5, R_M5, -1)
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_NE, "fb_sh_w")
+    a.addi(R_M4, R_M4, -1)
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_NE, "fb_sh_row")
+
+    # Check OFF_VGA_MODE: 0=shadow only, 1=VGA Mode 11h (640x480x1bpp @ 0xA0000), 2=VBE 32bpp
+    a.ld_st(R_V1, OFF_VGA_MODE)
+    a.cmpi(R_V1, 1)
+    a.br_cc(CC_E, "fb_vga_mode11")
+    a.cmpi(R_V1, 2)
+    a.br_cc(CC_E, "fb_vbe_32bpp")
+    a.br("fb_blit_done")
+
+    # Mode 1: VGA Mode 11h (640x480x1bpp @ 0xA0000, stride 80B, centered at x=64, y=69; invert 0=white->1)
+    a.label("fb_vga_mode11")
+    a.movl(R_M1, VGA_MODE11_BASE + 69 * 80 + 8)
+    a.mov(R_V4, R_M0)
+    a.mov(R_M4, R_M3)
+    a.label("fb11_row")
+    a.shri(R_M5, R_M2, 2)              # 16 dwords per 512px row
+    a.label("fb11_w")
+    a.ld32_phys(R_V0, R_V4)
+    a.movl(R_V2, 0xFFFFFFFF)
+    a.xor(R_V0, R_V0, R_V2)            # Mac 0=white -> VGA 1=white!
+    a.st32_vga(R_M1, R_V0, vga_sel=25)
+    a.addi(R_V4, R_V4, 4)
+    a.addi(R_M1, R_M1, 4)
+    a.addi(R_M5, R_M5, -1)
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_NE, "fb11_w")
+    a.sub(R_V2, R_M2, R_M2)
+    a.movl(R_V2, 80)
+    a.sub(R_V2, R_V2, R_M2)
+    a.add(R_M1, R_M1, R_V2)            # advance to next 80B VGA row
+    a.addi(R_M4, R_M4, -1)
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_NE, "fb11_row")
+    a.fence()
+    a.br("fb_blit_done")
+
+    # Mode 2: Bochs VBE 32bpp Banked Framebuffer @ 0xA0000..0xAFFFF (works for 512x342 AND 1280x600!)
+    # Optimized: 1 byte = 8 pixels = 32 bytes (never crosses a 64 KiB bank boundary mid-byte!),
+    # so bank check + white constant 0x00FFFFFF are hoisted out of the inner pixel loop!
+    a.label("fb_vbe_32bpp")
+    a.movl(R_M1, 0)                    # R_M1 = linear byte offset in VBE VRAM (0 .. W*H*4-4)
+    a.movl(R_F0, 0xFFFFFFFF)           # R_F0 = current active 64 KiB bank (-1 = unset)
+    a.movl(R_V5, 0x00FFFFFF)           # hoisted white RGB constant
+    a.mov(R_V4, R_M0)                  # src 1-bit Mac FB byte ptr
+    a.mov(R_M4, R_M3)                  # row counter
+    a.label("fb32_row")
+    a.mov(R_M5, R_M2)                  # bytes per row (64 for 512px, 160 for 1280px)
+    a.label("fb32_byte")
+    # Bank check ONCE per 8 pixels (32 bytes)!
+    a.shri(R_F1, R_M1, 16)
+    a.cmp(R_F1, R_F0)
+    a.br_cc(CC_E, "fb32_bank_ok")
+    a.mov(R_F0, R_F1)
+    a.movl(R_A0, 0x01CE)
+    a.movl(R_A2, 0x01D2)
+    a.addi(R_V1, 63, 5)                # VBE_DISPI_INDEX_BANK = 5
+    a.out16(R_A0, R_A2, R_V1)
+    a.movl(R_A0, 0x01CF)
+    a.movl(R_A2, 0x01D3)
+    a.out16(R_A0, R_A2, R_F0)
+    a.fence()
+    a.label("fb32_bank_ok")
+    a.ld8_phys(R_V0, R_V4)
+    a.andl(R_V3, R_M1, 0xFFFF)
+    a.addl(R_V3, R_V3, VGA_MODE11_BASE)
+    a.addi(R_V2, 63, 8)                # 8 pixels per byte, MSB first
+    a.label("fb32_bit")
+    a.mov(R_V1, R_V5)                  # white (0x00FFFFFF)
+    a.testl(R_V0, 0x80)
+    a.br_cc(CC_E, "fb32_white")
+    a.addi(R_V1, 63, 0)                # black (0x00000000)
+    a.label("fb32_white")
+    a.st32_vga(R_V3, R_V1, vga_sel=25)
+    a.shli(R_V0, R_V0, 1)
+    a.addi(R_V3, R_V3, 4)
+    a.addi(R_V2, R_V2, -1)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "fb32_bit")
+    a.addi(R_M1, R_M1, 32)
+    a.addi(R_V4, R_V4, 1)
+    a.addi(R_M5, R_M5, -1)
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_NE, "fb32_byte")
+    a.addi(R_M4, R_M4, -1)
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_NE, "fb32_row")
+    a.fence()
+
+    a.label("fb_blit_done")
+    a.pop(R_M5)
+    a.pop(R_M4)
+    a.pop(R_M3)
+    a.pop(R_M2)
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
+    # --- ps2_poll_mac() — drain VAIO i8042 port 0x64/0x60 into Mac Plus keyboard queue ---
+    a.label("ps2_poll_mac")
+    a.push_lr(R_LR)
+    a.movl(R_A2, 0x0064)
+    a.in8_r0_r40()
+    a.testi(0, 1)                      # OBF (bit 0) set?
+    a.br_cc(CC_E, "ps2_done")
+    a.mov(R_V1, 0)                     # save status (bit 5 = AUX mouse)
+    a.movl(R_A2, 0x0060)
+    a.in8_r0_r40()                     # r0 = scancode byte
+    a.testi(R_V1, 0x20)
+    a.br_cc(CC_NE, "ps2_done")         # mouse packet ignored for now; keyboard handled below
+    # Translate basic PC Set-1 Return (0x1C -> Mac 0x49) / Space (0x39 -> Mac 0x63) / generic
+    # Queue raw byte if room in 32-entry ring buffer
+    a.ld_st(R_V2, OFF_KBD_Q_TAIL)
+    a.addi(R_V3, R_V2, 1)
+    a.andi(R_V3, R_V3, 31)
+    a.ld_st(R_V4, OFF_KBD_Q_HEAD)
+    a.cmp(R_V3, R_V4)
+    a.br_cc(CC_E, "ps2_done")
+    # Simple keycode map for common keys (Return 0x1C -> 0x49, Space 0x39 -> 0x63)
+    a.mov(R_V5, 0)
+    a.andl(R_V5, R_V5, 0x7F)
+    a.addi(R_V4, 63, 0x7B)             # default Null
+    a.cmpi(R_V5, 0x1C)
+    a.br_cc(CC_NE, "ps2_k1")
+    a.addi(R_V4, 63, 0x49)             # Mac Return key
+    a.label("ps2_k1")
+    a.cmpi(R_V5, 0x39)
+    a.br_cc(CC_NE, "ps2_k2")
+    a.addi(R_V4, 63, 0x63)             # Mac Space key
+    a.label("ps2_k2")
+    a.cmpi(R_V4, 0x7B)
+    a.br_cc(CC_E, "ps2_done")
+    a.testl(0, 0x80)
+    a.br_cc(CC_E, "ps2_kdown")
+    a.orl(R_V4, R_V4, 0x80)            # Mac key-up bit 7
+    a.label("ps2_kdown")
+    a.addl(R_TMP, R_STATE, OFF_KBD_Q_BUF)
+    a.shladd(R_TMP, R_V2, R_TMP, 2)
+    a.st32_cms(R_TMP, R_V4)
+    a.st_st(OFF_KBD_Q_TAIL, R_V3)
+    a.label("ps2_done")
+    a.pop_lr_ret()
+
+
+def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
+    """Emit Mac Plus 24-bit big-endian memory bus, 6522 VIA + RTC/PRAM, SCC/IWM/SCSI, and .Sony paravirt."""
+
+    # --- via_update_irq() — recomputes R_IRQ = ((IFR & IER & 0x7F) != 0) ---
+    a.label("via_update_irq")
+    a.ld_st(R_V0, OFF_VIA_IFR)
+    a.ld_st(R_V1, OFF_VIA_IER)
+    a.and_(R_V0, R_V0, R_V1)
+    a.andi(R_V0, R_V0, 0x7F)
+    a.addi(R_IRQ, 63, 0)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "vui_done")
+    a.addi(R_IRQ, 63, 1)
+    a.label("vui_done")
+    a.ret()
+
+    # --- via_update_overlay() — updates R_OVL = (ORA & 0x10) if (DDRA & 0x10) else 1 ---
+    a.label("via_update_overlay")
+    a.ld_st(R_V0, OFF_VIA_DDRA)
+    a.testi(R_V0, 0x10)
+    a.br_cc(CC_E, "vuo_one")
+    a.ld_st(R_V0, OFF_VIA_ORA)
+    a.shri(R_OVL, R_V0, 4)
+    a.andi(R_OVL, R_OVL, 1)
+    a.ret()
+    a.label("vuo_one")
+    a.addi(R_OVL, 63, 1)
+    a.ret()
+
+    # --- rtc_read_reg(R_A0 = cmd) -> R_V0 ---
+    a.label("rtc_read_reg")
+    a.andi(R_V1, R_A0, 0x7F)
+    a.cmpi(R_V1, 0x35)
+    a.br_cc(CC_NE, "rtc_r_chk_sec")
+    a.ld_st(R_V0, OFF_RTC_WP)
+    a.ret()
+    a.label("rtc_r_chk_sec")
+    a.cmpi(R_V1, 0x10)
+    a.br_cc(CC_AE, "rtc_r_chk_p2")
+    # Seconds bytes 0x01, 0x05, 0x09, 0x0D
+    a.shri(R_V2, R_V1, 2)
+    a.andi(R_V2, R_V2, 3)
+    a.shli(R_V2, R_V2, 3)
+    a.ld_st(R_V0, OFF_RTC_SECS)
+    a.srl(R_V0, R_V0, R_V2)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.ret()
+    a.label("rtc_r_chk_p2")
+    a.cmpi(R_V1, 0x21)
+    a.br_cc(CC_B, "rtc_r_zero")
+    a.cmpi(R_V1, 0x2E)
+    a.br_cc(CC_AE, "rtc_r_chk_p1")
+    # PRAM 16..19
+    a.shri(R_V2, R_V1, 2)
+    a.andi(R_V2, R_V2, 3)
+    a.addi(R_V2, R_V2, 16)
+    a.addl(R_TMP, R_STATE, OFF_PRAM)
+    a.shladd(R_TMP, R_V2, R_TMP, 2)
+    a.ld32_cms(R_V0, R_TMP)
+    a.ret()
+    a.label("rtc_r_chk_p1")
+    a.cmpi(R_V1, 0x41)
+    a.br_cc(CC_B, "rtc_r_zero")
+    a.addi(R_V2, R_V1, -0x41)
+    a.shri(R_V2, R_V2, 2)
+    a.cmpi(R_V2, 16)
+    a.br_cc(CC_AE, "rtc_r_zero")
+    a.addl(R_TMP, R_STATE, OFF_PRAM)
+    a.shladd(R_TMP, R_V2, R_TMP, 2)
+    a.ld32_cms(R_V0, R_TMP)
+    a.ret()
+    a.label("rtc_r_zero")
+    a.addi(R_V0, 63, 0)
+    a.ret()
+
+    # --- rtc_write_reg(R_A0 = cmd, R_A1 = val) ---
+    a.label("rtc_write_reg")
+    a.andi(R_V1, R_A0, 0x7F)
+    a.cmpi(R_V1, 0x35)
+    a.br_cc(CC_NE, "rtc_w_wpchk")
+    a.andl(R_V0, R_A1, 0x80)
+    a.st_st(OFF_RTC_WP, R_V0)
+    a.ret()
+    a.label("rtc_w_wpchk")
+    a.ld_st(R_V0, OFF_RTC_WP)
+    a.testl(R_V0, 0x80)
+    a.br_cc(CC_NE, "rtc_w_done")
+    a.cmpi(R_V1, 0x10)
+    a.br_cc(CC_AE, "rtc_w_p2")
+    a.shri(R_V2, R_V1, 2)
+    a.andi(R_V2, R_V2, 3)
+    a.shli(R_V2, R_V2, 3)
+    a.movl(R_V3, 0xFF)
+    a.sll(R_V3, R_V3, R_V2)
+    a.ld_st(R_V0, OFF_RTC_SECS)
+    a.andn(R_V0, R_V0, R_V3)
+    a.andl(R_V4, R_A1, 0xFF)
+    a.sll(R_V4, R_V4, R_V2)
+    a.or_(R_V0, R_V0, R_V4)
+    a.st_st(OFF_RTC_SECS, R_V0)
+    a.ret()
+    a.label("rtc_w_p2")
+    a.cmpi(R_V1, 0x21)
+    a.br_cc(CC_B, "rtc_w_done")
+    a.cmpi(R_V1, 0x2E)
+    a.br_cc(CC_AE, "rtc_w_p1")
+    a.shri(R_V2, R_V1, 2)
+    a.andi(R_V2, R_V2, 3)
+    a.addi(R_V2, R_V2, 16)
+    a.addl(R_TMP, R_STATE, OFF_PRAM)
+    a.shladd(R_TMP, R_V2, R_TMP, 2)
+    a.andl(R_V4, R_A1, 0xFF)
+    a.st32_cms(R_TMP, R_V4)
+    a.ret()
+    a.label("rtc_w_p1")
+    a.cmpi(R_V1, 0x41)
+    a.br_cc(CC_B, "rtc_w_done")
+    a.addi(R_V2, R_V1, -0x41)
+    a.shri(R_V2, R_V2, 2)
+    a.cmpi(R_V2, 16)
+    a.br_cc(CC_AE, "rtc_w_done")
+    a.addl(R_TMP, R_STATE, OFF_PRAM)
+    a.shladd(R_TMP, R_V2, R_TMP, 2)
+    a.andl(R_V4, R_A1, 0xFF)
+    a.st32_cms(R_TMP, R_V4)
+    a.label("rtc_w_done")
+    a.ret()
+
+    # --- rtc_step(R_A0 = pins) ---
+    a.label("rtc_step")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.mov(R_M0, R_A0)                  # pins
+    a.shri(R_M1, R_M0, 1)
+    a.andi(R_M1, R_M1, 1)              # clk
+    a.testi(R_M0, 4)                   # enb == 1 -> reset RTC state machine
+    a.br_cc(CC_E, "rtcs_active")
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_RTC_BIT, R_V0)
+    a.st_st(OFF_RTC_CMD, R_V0)
+    a.st_st(OFF_RTC_VAL, R_V0)
+    a.st_st(OFF_RTC_PCLK, R_M1)
+    a.br("rtcs_done")
+
+    a.label("rtcs_active")
+    a.ld_st(R_V0, OFF_RTC_PCLK)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "rtcs_chk_fall")
+    a.cmpi(R_M1, 1)
+    a.br_cc(CC_NE, "rtcs_save_clk")
+    # Rising edge (0 -> 1)
+    a.ld_st(R_V1, OFF_RTC_BIT)
+    a.cmpi(R_V1, 8)
+    a.br_cc(CC_AE, "rtcs_rise_hi")
+    # Shift in cmd bit
+    a.ld_st(R_V2, OFF_RTC_CMD)
+    a.shli(R_V2, R_V2, 1)
+    a.andi(R_V3, R_M0, 1)
+    a.or_(R_V2, R_V2, R_V3)
+    a.andl(R_V2, R_V2, 0xFF)
+    a.st_st(OFF_RTC_CMD, R_V2)
+    a.addi(R_V1, R_V1, 1)
+    a.st_st(OFF_RTC_BIT, R_V1)
+    a.cmpi(R_V1, 8)
+    a.br_cc(CC_NE, "rtcs_save_clk")
+    a.testl(R_V2, 0x80)
+    a.br_cc(CC_E, "rtcs_save_clk")
+    a.mov(R_A0, R_V2)
+    a.call("rtc_read_reg")
+    a.st_st(OFF_RTC_VAL, R_V0)
+    a.shri(R_V0, R_V0, 7)
+    a.andi(R_V0, R_V0, 1)
+    a.st_st(OFF_RTC_OUT, R_V0)
+    a.br("rtcs_save_clk")
+
+    a.label("rtcs_rise_hi")
+    a.ld_st(R_V2, OFF_RTC_CMD)
+    a.testl(R_V2, 0x80)
+    a.br_cc(CC_E, "rtcs_rise_wr")
+    # Read phase
+    a.addi(R_V1, R_V1, 1)
+    a.st_st(OFF_RTC_BIT, R_V1)
+    a.addi(R_V3, R_V1, -8)
+    a.cmpi(R_V3, 8)
+    a.br_cc(CC_AE, "rtcs_save_clk")
+    a.addi(R_V4, 63, 7)
+    a.sub(R_V4, R_V4, R_V3)
+    a.ld_st(R_V5, OFF_RTC_VAL)
+    a.srl(R_V5, R_V5, R_V4)
+    a.andi(R_V5, R_V5, 1)
+    a.st_st(OFF_RTC_OUT, R_V5)
+    a.br("rtcs_save_clk")
+
+    a.label("rtcs_rise_wr")
+    a.ld_st(R_V5, OFF_RTC_VAL)
+    a.shli(R_V5, R_V5, 1)
+    a.andi(R_V3, R_M0, 1)
+    a.or_(R_V5, R_V5, R_V3)
+    a.andl(R_V5, R_V5, 0xFF)
+    a.st_st(OFF_RTC_VAL, R_V5)
+    a.addi(R_V1, R_V1, 1)
+    a.st_st(OFF_RTC_BIT, R_V1)
+    a.cmpi(R_V1, 16)
+    a.br_cc(CC_NE, "rtcs_save_clk")
+    a.mov(R_A0, R_V2)
+    a.mov(R_A1, R_V5)
+    a.call("rtc_write_reg")
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_RTC_BIT, R_V0)
+    a.br("rtcs_save_clk")
+
+    a.label("rtcs_chk_fall")
+    a.cmpi(R_M1, 0)
+    a.br_cc(CC_NE, "rtcs_save_clk")
+    a.ld_st(R_V1, OFF_RTC_BIT)
+    a.cmpi(R_V1, 8)
+    a.br_cc(CC_B, "rtcs_save_clk")
+    a.ld_st(R_V2, OFF_RTC_CMD)
+    a.testl(R_V2, 0x80)
+    a.br_cc(CC_E, "rtcs_save_clk")
+    a.addi(R_V3, R_V1, -8)
+    a.cmpi(R_V3, 8)
+    a.br_cc(CC_AE, "rtcs_save_clk")
+    a.addi(R_V4, 63, 7)
+    a.sub(R_V4, R_V4, R_V3)
+    a.ld_st(R_V5, OFF_RTC_VAL)
+    a.srl(R_V5, R_V5, R_V4)
+    a.andi(R_V5, R_V5, 1)
+    a.st_st(OFF_RTC_OUT, R_V5)
+
+    a.label("rtcs_save_clk")
+    a.st_st(OFF_RTC_PCLK, R_M1)
+    a.label("rtcs_done")
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
+    # --- via_read(R_A0 = reg 0..15) -> R_V0 ---
+    a.label("via_read")
+    a.push_lr(R_LR)
+    a.cmpi(R_A0, 0)
+    a.br_cc(CC_NE, "vr_1")
+    # reg 0: vBufB
+    a.ld_st(R_V0, OFF_VIA_ORB)
+    a.ld_st(R_V1, OFF_VIA_DDRB)
+    a.and_(R_V0, R_V0, R_V1)
+    a.ld_st(R_V2, OFF_VIA_IN_B)
+    a.andn(R_V2, R_V2, R_V1)
+    a.testi(R_V1, 1)
+    a.br_cc(CC_NE, "vr_0_end")
+    a.andl(R_V2, R_V2, 0xFE)
+    a.ld_st(R_V3, OFF_RTC_OUT)
+    a.andi(R_V3, R_V3, 1)
+    a.or_(R_V2, R_V2, R_V3)
+    a.label("vr_0_end")
+    a.or_(R_V0, R_V0, R_V2)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.pop_lr_ret()
+
+    a.label("vr_1")
+    a.cmpi(R_A0, 1)
+    a.br_cc(CC_NE, "vr_2")
+    a.ld_st(R_V1, OFF_VIA_IFR)
+    a.andl(R_V1, R_V1, 0x7C)
+    a.st_st(OFF_VIA_IFR, R_V1)
+    a.call("via_update_irq")
+    a.ld_st(R_V0, OFF_VIA_ORA)
+    a.pop_lr_ret()
+
+    a.label("vr_2")
+    a.cmpi(R_A0, 2)
+    a.br_cc(CC_NE, "vr_3")
+    a.ld_st(R_V0, OFF_VIA_DDRB)
+    a.pop_lr_ret()
+
+    a.label("vr_3")
+    a.cmpi(R_A0, 3)
+    a.br_cc(CC_NE, "vr_4")
+    a.ld_st(R_V0, OFF_VIA_DDRA)
+    a.pop_lr_ret()
+
+    a.label("vr_4")
+    a.cmpi(R_A0, 4)
+    a.br_cc(CC_NE, "vr_5")
+    a.ld_st(R_V1, OFF_VIA_IFR)
+    a.andl(R_V1, R_V1, 0x3F)
+    a.st_st(OFF_VIA_IFR, R_V1)
+    a.call("via_update_irq")
+    a.ld_st(R_V0, OFF_VIA_T1C)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.pop_lr_ret()
+
+    a.label("vr_5")
+    a.cmpi(R_A0, 5)
+    a.br_cc(CC_NE, "vr_6")
+    a.ld_st(R_V0, OFF_VIA_T1C)
+    a.shri(R_V0, R_V0, 8)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.pop_lr_ret()
+
+    a.label("vr_6")
+    a.cmpi(R_A0, 6)
+    a.br_cc(CC_NE, "vr_7")
+    a.ld_st(R_V0, OFF_VIA_T1L)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.pop_lr_ret()
+
+    a.label("vr_7")
+    a.cmpi(R_A0, 7)
+    a.br_cc(CC_NE, "vr_8")
+    a.ld_st(R_V0, OFF_VIA_T1L)
+    a.shri(R_V0, R_V0, 8)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.pop_lr_ret()
+
+    a.label("vr_8")
+    a.cmpi(R_A0, 8)
+    a.br_cc(CC_NE, "vr_9")
+    a.ld_st(R_V1, OFF_VIA_IFR)
+    a.andl(R_V1, R_V1, 0x5F)
+    a.st_st(OFF_VIA_IFR, R_V1)
+    a.call("via_update_irq")
+    a.ld_st(R_V0, OFF_VIA_T2C)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.pop_lr_ret()
+
+    a.label("vr_9")
+    a.cmpi(R_A0, 9)
+    a.br_cc(CC_NE, "vr_10")
+    a.ld_st(R_V0, OFF_VIA_T2C)
+    a.shri(R_V0, R_V0, 8)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.pop_lr_ret()
+
+    a.label("vr_10")
+    a.cmpi(R_A0, 10)
+    a.br_cc(CC_NE, "vr_11")
+    a.ld_st(R_V1, OFF_VIA_IFR)
+    a.andl(R_V1, R_V1, 0x7B)
+    a.st_st(OFF_VIA_IFR, R_V1)
+    a.call("via_update_irq")
+    a.ld_st(R_V0, OFF_VIA_SR)
+    a.pop_lr_ret()
+
+    a.label("vr_11")
+    a.cmpi(R_A0, 11)
+    a.br_cc(CC_NE, "vr_12")
+    a.ld_st(R_V0, OFF_VIA_ACR)
+    a.pop_lr_ret()
+
+    a.label("vr_12")
+    a.cmpi(R_A0, 12)
+    a.br_cc(CC_NE, "vr_13")
+    a.ld_st(R_V0, OFF_VIA_PCR)
+    a.pop_lr_ret()
+
+    a.label("vr_13")
+    a.cmpi(R_A0, 13)
+    a.br_cc(CC_NE, "vr_14")
+    a.ld_st(R_V0, OFF_VIA_IFR)
+    a.andi(R_V0, R_V0, 0x7F)
+    a.cmpi(R_IRQ, 0)
+    a.br_cc(CC_E, "vr_13_done")
+    a.orl(R_V0, R_V0, 0x80)
+    a.label("vr_13_done")
+    a.pop_lr_ret()
+
+    a.label("vr_14")
+    a.cmpi(R_A0, 14)
+    a.br_cc(CC_NE, "vr_15")
+    a.ld_st(R_V0, OFF_VIA_IER)
+    a.orl(R_V0, R_V0, 0x80)
+    a.pop_lr_ret()
+
+    a.label("vr_15")
+    a.ld_st(R_V0, OFF_VIA_ORA)
+    a.pop_lr_ret()
+
+    # --- via_write(R_A0 = reg 0..15, R_A1 = byte) ---
+    a.label("via_write")
+    a.push_lr(R_LR)
+    a.andl(R_A1, R_A1, 0xFF)
+    a.cmpi(R_A0, 0)
+    a.br_cc(CC_NE, "vw_1")
+    a.st_st(OFF_VIA_ORB, R_A1)
+    a.ld_st(R_V1, OFF_VIA_DDRB)
+    a.and_(R_A0, R_A1, R_V1)
+    a.ld_st(R_V2, OFF_VIA_IN_B)
+    a.andn(R_V2, R_V2, R_V1)
+    a.or_(R_A0, R_A0, R_V2)
+    a.call("rtc_step")
+    a.pop_lr_ret()
+
+    a.label("vw_1")
+    a.cmpi(R_A0, 1)
+    a.br_cc(CC_NE, "vw_2")
+    a.ld_st(R_V1, OFF_VIA_IFR)
+    a.andl(R_V1, R_V1, 0x7C)
+    a.st_st(OFF_VIA_IFR, R_V1)
+    a.call("via_update_irq")
+    a.st_st(OFF_VIA_ORA, R_A1)
+    a.call("via_update_overlay")
+    a.pop_lr_ret()
+
+    a.label("vw_2")
+    a.cmpi(R_A0, 2)
+    a.br_cc(CC_NE, "vw_3")
+    a.st_st(OFF_VIA_DDRB, R_A1)
+    a.ld_st(R_V0, OFF_VIA_ORB)
+    a.and_(R_A0, R_V0, R_A1)
+    a.ld_st(R_V2, OFF_VIA_IN_B)
+    a.andn(R_V2, R_V2, R_A1)
+    a.or_(R_A0, R_A0, R_V2)
+    a.call("rtc_step")
+    a.pop_lr_ret()
+
+    a.label("vw_3")
+    a.cmpi(R_A0, 3)
+    a.br_cc(CC_NE, "vw_4")
+    a.st_st(OFF_VIA_DDRA, R_A1)
+    a.call("via_update_overlay")
+    a.pop_lr_ret()
+
+    a.label("vw_4")
+    a.cmpi(R_A0, 4)
+    a.br_cc(CC_E, "vw_t1l_lo")
+    a.cmpi(R_A0, 6)
+    a.br_cc(CC_NE, "vw_5")
+    a.label("vw_t1l_lo")
+    a.ld_st(R_V0, OFF_VIA_T1L)
+    a.andl(R_V0, R_V0, 0xFF00)
+    a.or_(R_V0, R_V0, R_A1)
+    a.st_st(OFF_VIA_T1L, R_V0)
+    a.pop_lr_ret()
+
+    a.label("vw_5")
+    a.cmpi(R_A0, 5)
+    a.br_cc(CC_NE, "vw_7")
+    a.ld_st(R_V0, OFF_VIA_T1L)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.shli(R_V1, R_A1, 8)
+    a.or_(R_V0, R_V0, R_V1)
+    a.st_st(OFF_VIA_T1L, R_V0)
+    a.st_st(OFF_VIA_T1C, R_V0)
+    a.addi(R_V1, 63, 1)
+    a.st_st(OFF_VIA_T1_RUN, R_V1)
+    a.ld_st(R_V1, OFF_VIA_IFR)
+    a.andl(R_V1, R_V1, 0x3F)
+    a.st_st(OFF_VIA_IFR, R_V1)
+    a.call("via_update_irq")
+    a.pop_lr_ret()
+
+    a.label("vw_7")
+    a.cmpi(R_A0, 7)
+    a.br_cc(CC_NE, "vw_8")
+    a.ld_st(R_V0, OFF_VIA_T1L)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.shli(R_V1, R_A1, 8)
+    a.or_(R_V0, R_V0, R_V1)
+    a.st_st(OFF_VIA_T1L, R_V0)
+    a.ld_st(R_V1, OFF_VIA_IFR)
+    a.andl(R_V1, R_V1, 0x3F)
+    a.st_st(OFF_VIA_IFR, R_V1)
+    a.call("via_update_irq")
+    a.pop_lr_ret()
+
+    a.label("vw_8")
+    a.cmpi(R_A0, 8)
+    a.br_cc(CC_NE, "vw_9")
+    a.st_st(OFF_VIA_T2L_LO, R_A1)
+    a.pop_lr_ret()
+
+    a.label("vw_9")
+    a.cmpi(R_A0, 9)
+    a.br_cc(CC_NE, "vw_10")
+    a.ld_st(R_V0, OFF_VIA_T2L_LO)
+    a.shli(R_V1, R_A1, 8)
+    a.or_(R_V0, R_V0, R_V1)
+    a.st_st(OFF_VIA_T2C, R_V0)
+    a.addi(R_V1, 63, 1)
+    a.st_st(OFF_VIA_T2_RUN, R_V1)
+    a.ld_st(R_V1, OFF_VIA_IFR)
+    a.andl(R_V1, R_V1, 0x5F)
+    a.st_st(OFF_VIA_IFR, R_V1)
+    a.call("via_update_irq")
+    a.pop_lr_ret()
+
+    a.label("vw_10")
+    a.cmpi(R_A0, 10)
+    a.br_cc(CC_NE, "vw_11")
+    a.ld_st(R_V1, OFF_VIA_IFR)
+    a.andl(R_V1, R_V1, 0x7B)
+    a.st_st(OFF_VIA_IFR, R_V1)
+    a.call("via_update_irq")
+    a.st_st(OFF_VIA_SR, R_A1)
+    a.ld_st(R_V0, OFF_VIA_ACR)
+    a.shri(R_V0, R_V0, 2)
+    a.andi(R_V0, R_V0, 7)
+    a.cmpi(R_V0, 4)
+    a.br_cc(CC_B, "vw_10_done")
+    # Keyboard command reply
+    a.addi(R_V2, 63, 0x7B)             # default Null
+    a.cmpi(R_A1, 0x16)
+    a.br_cc(CC_NE, "vw_10_t")
+    a.addi(R_V2, 63, 0x0B)             # Model Number
+    a.br("vw_10_set")
+    a.label("vw_10_t")
+    a.cmpi(R_A1, 0x36)
+    a.br_cc(CC_NE, "vw_10_inq")
+    a.addi(R_V2, 63, 0x7D)             # Test ACK
+    a.br("vw_10_set")
+    a.label("vw_10_inq")
+    a.cmpi(R_A1, 0x10)
+    a.br_cc(CC_E, "vw_10_popq")
+    a.cmpi(R_A1, 0x14)
+    a.br_cc(CC_NE, "vw_10_set")
+    a.label("vw_10_popq")
+    a.ld_st(R_V3, OFF_KBD_Q_HEAD)
+    a.ld_st(R_V4, OFF_KBD_Q_TAIL)
+    a.cmp(R_V3, R_V4)
+    a.br_cc(CC_E, "vw_10_set")
+    a.addl(R_TMP, R_STATE, OFF_KBD_Q_BUF)
+    a.shladd(R_TMP, R_V3, R_TMP, 2)
+    a.ld32_cms(R_V2, R_TMP)
+    a.addi(R_V3, R_V3, 1)
+    a.andi(R_V3, R_V3, 31)
+    a.st_st(OFF_KBD_Q_HEAD, R_V3)
+    a.label("vw_10_set")
+    a.st_st(OFF_KBD_REPLY, R_V2)
+    a.movl(R_V3, 2500)
+    a.st_st(OFF_KBD_CNT, R_V3)
+    a.label("vw_10_done")
+    a.pop_lr_ret()
+
+    a.label("vw_11")
+    a.cmpi(R_A0, 11)
+    a.br_cc(CC_NE, "vw_12")
+    a.ld_st(R_V0, OFF_VIA_ACR)
+    a.shri(R_V0, R_V0, 2)
+    a.andi(R_V0, R_V0, 7)
+    a.st_st(OFF_VIA_ACR, R_A1)
+    a.shri(R_V1, R_A1, 2)
+    a.andi(R_V1, R_V1, 7)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_E, "vw_11_done")
+    a.cmpi(R_V1, 1)
+    a.br_cc(CC_B, "vw_11_done")
+    a.cmpi(R_V1, 4)
+    a.br_cc(CC_AE, "vw_11_done")
+    a.ld_st(R_V2, OFF_KBD_REPLY)
+    a.st_st(OFF_VIA_SR, R_V2)
+    a.movl(R_V3, 12000)
+    a.st_st(OFF_KBD_CNT, R_V3)
+    a.label("vw_11_done")
+    a.pop_lr_ret()
+
+    a.label("vw_12")
+    a.cmpi(R_A0, 12)
+    a.br_cc(CC_NE, "vw_13")
+    a.st_st(OFF_VIA_PCR, R_A1)
+    a.pop_lr_ret()
+
+    a.label("vw_13")
+    a.cmpi(R_A0, 13)
+    a.br_cc(CC_NE, "vw_14")
+    a.ld_st(R_V0, OFF_VIA_IFR)
+    a.andi(R_V1, R_A1, 0x7F)
+    a.andn(R_V0, R_V0, R_V1)
+    a.st_st(OFF_VIA_IFR, R_V0)
+    a.call("via_update_irq")
+    a.pop_lr_ret()
+
+    a.label("vw_14")
+    a.cmpi(R_A0, 14)
+    a.br_cc(CC_NE, "vw_15")
+    a.ld_st(R_V0, OFF_VIA_IER)
+    a.andi(R_V1, R_A1, 0x7F)
+    a.testl(R_A1, 0x80)
+    a.br_cc(CC_E, "vw_14_clr")
+    a.or_(R_V0, R_V0, R_V1)
+    a.br("vw_14_st")
+    a.label("vw_14_clr")
+    a.andn(R_V0, R_V0, R_V1)
+    a.label("vw_14_st")
+    a.st_st(OFF_VIA_IER, R_V0)
+    a.call("via_update_irq")
+    a.pop_lr_ret()
+
+    a.label("vw_15")
+    a.st_st(OFF_VIA_ORA, R_A1)
+    a.call("via_update_overlay")
+    a.pop_lr_ret()
+
+    # --- sony_handle_cmd(R_A0 = cmd 1..4) — Replacement .Sony Disk Driver Backend! ---
+    a.label("sony_handle_cmd")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.push(R_M2)
+    a.push(R_M3)
+    a.push(R_M4)
+    a.push(R_M5)
+    a.ld_st(R_V0, OFF_SONY_OPS)
+    a.addi(R_V0, R_V0, 1)
+    a.st_st(OFF_SONY_OPS, R_V0)
+
+    a.ld_st(R_M0, OFF_PV_PB)
+    a.andl(R_M0, R_M0, 0x00FFFFFF)     # pb
+    a.ld_st(R_M1, OFF_PV_DCE)
+    a.andl(R_M1, R_M1, 0x00FFFFFF)     # dce
+
+    a.cmpi(R_A0, 1)
+    a.br_cc(CC_NE, "sony_chk_prime")
+    # Open -> 0
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_PV_ERR, R_V0)
+    a.br("sony_done")
+
+    a.label("sony_chk_prime")
+    a.cmpi(R_A0, 2)
+    a.br_cc(CC_NE, "sony_chk_ctl")
+    # Prime (_Read / _Write)
+    a.ld_st(R_V0, OFF_DISK_MODE)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "sony_has_disk")
+    a.movl(R_V0, (-65) & 0xFFFF)       # offLinErr
+    a.st_st(OFF_PV_ERR, R_V0)
+    a.br("sony_done")
+
+    a.label("sony_has_disk")
+    # Read ioTrap (pb+6), buf (pb+32), req_cnt (pb+36), posMode (pb+44), posOff (pb+46), dcePos (dce+28)
+    a.addi(R_A0, R_M0, 6)
+    a.call("mem_r16")
+    a.push(R_V0)                       # [sp+8] = ioTrap
+    a.addi(R_A0, R_M0, 32)
+    a.call("mem_r32")
+    a.andl(R_M2, R_V0, 0x00FFFFFF)     # R_M2 = buf_ptr (Mac RAM)
+    a.addi(R_A0, R_M0, 36)
+    a.call("mem_r32")
+    a.mov(R_M3, R_V0)                  # R_M3 = req_cnt
+    a.addi(R_A0, R_M0, 44)
+    a.call("mem_r16")
+    a.andi(R_V4, R_V0, 3)              # posMode & 3
+    a.addi(R_A0, R_M0, 46)
+    a.call("mem_r32")
+    a.mov(R_V5, R_V0)                  # posOff
+    a.addi(R_A0, R_M1, 28)
+    a.call("mem_r32")                  # R_V0 = dcePos
+    a.cmpi(R_V4, 1)
+    a.br_cc(CC_NE, "sony_pm_chk3")
+    a.mov(R_M4, R_V5)                  # fsFromStart -> pos = posOff
+    a.br("sony_pm_ok")
+    a.label("sony_pm_chk3")
+    a.cmpi(R_V4, 3)
+    a.br_cc(CC_NE, "sony_pm_mark")
+    a.add(R_M4, R_V0, R_V5)            # fsFromMark
+    a.br("sony_pm_ok")
+    a.label("sony_pm_mark")
+    a.mov(R_M4, R_V0)                  # fsAtMark
+    a.label("sony_pm_ok")
+    # Clamp req_cnt against disk_blocks * 512
+    a.ld_st(R_V0, OFF_DISK_BLOCKS)
+    a.shli(R_V0, R_V0, 9)              # disk_bytes
+    a.add(R_V1, R_M4, R_M3)
+    a.cmp(R_V1, R_V0)
+    a.br_cc(CC_BE, "sony_cnt_ok")
+    a.sub(R_M3, R_V0, R_M4)
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_GE, "sony_cnt_ok")
+    a.addi(R_M3, 63, 0)
+    a.label("sony_cnt_ok")
+    a.pop(R_V5)                        # R_V5 = ioTrap
+    a.andl(R_V5, R_V5, 0xFF)
+    a.cmpi(R_V5, 0x03)
+    a.addi(R_V4, 63, 0)
+    a.br_cc(CC_NE, "sony_rd_flag")
+    a.addi(R_V4, 63, 1)                # R_V4 = is_write
+    a.label("sony_rd_flag")
+
+    # Save (req_cnt, end_pos) before transfer loop
+    a.push(R_M3)                       # saved req_cnt
+    a.add(R_V0, R_M4, R_M3)
+    a.push(R_V0)                       # saved new_pos
+    a.push(R_V4)                       # saved is_write
+
+    a.ld_st(R_V0, OFF_DISK_MODE)
+    a.cmpi(R_V0, 1)
+    a.br_cc(CC_NE, "sony_ide_xfer")
+
+    # --- Disk Mode 1: Direct in-DRAM disk @ OFF_DISK_BASE ---
+    a.ld_st(R_V1, OFF_DISK_BASE)
+    a.add(R_V1, R_V1, R_M4)            # disk_pa
+    a.add(R_V2, R_RAM, R_M2)           # mac_buf_pa
+    a.mov(R_M5, R_M3)                  # remaining bytes
+    a.cmpi(R_V4, 0)
+    a.br_cc(CC_NE, "sony_dram_wr")
+    a.label("sony_dram_rd")
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_E, "sony_rd_dirty")
+    a.ld8_phys(R_V0, R_V1)
+    a.st8_guest(R_V2, R_V0)
+    a.addi(R_V1, R_V1, 1)
+    a.addi(R_V2, R_V2, 1)
+    a.addi(R_M5, R_M5, -1)
+    a.br("sony_dram_rd")
+    a.label("sony_dram_wr")
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_E, "sony_xfer_done")
+    a.ld8_phys(R_V0, R_V2)
+    a.st8_guest(R_V1, R_V0)
+    a.addi(R_V1, R_V1, 1)
+    a.addi(R_V2, R_V2, 1)
+    a.addi(R_M5, R_M5, -1)
+    a.br("sony_dram_wr")
+
+    # --- Disk Mode 2/3: Native TM5800 IDE PIO LBA28 (handles arbitrary offsets & sizes!) ---
+    # Register allocation inside sony_ide_loop:
+    #   stack top: [is_write, orig_dce (R_M1), orig_pb (R_M0)]
+    #   R_M2 = current mac_buf (24-bit Mac RAM addr), R_M3 = remaining bytes, R_M5 = byte pos on disk
+    #   R_M0 = lba, R_M1 = sec_off (0..511), R_M4 = drive_sel (0xF0 slave / 0xE0 master)
+    a.label("sony_ide_xfer")
+    a.push(R_M0)                       # save pb
+    a.push(R_M1)                       # save dce
+    a.push(R_M2)                       # save orig mac_buf (for dirty marking!)
+    a.push(R_M3)                       # save orig req_cnt
+    a.push(R_V4)                       # save is_write
+    a.mov(R_M5, R_M4)                  # R_M5 = byte pos on disk
+    a.ld_st(R_V3, OFF_DISK_MODE)
+    a.movl(R_M4, 0xF0)                 # Primary Slave
+    a.cmpi(R_V3, 2)
+    a.br_cc(CC_E, "sony_ide_loop")
+    a.movl(R_M4, 0xE0)                 # Primary Master
+
+    a.label("sony_ide_loop")
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_E, "sony_ide_end")
+    # lba = OFF_DISK_BASE + (pos >> 9), sec_off = pos & 511
+    a.shri(R_V0, R_M5, 9)
+    a.ld_st(R_V1, OFF_DISK_BASE)
+    a.add(R_M0, R_V0, R_V1)            # R_M0 = target LBA
+    a.andl(R_M1, R_M5, 511)            # R_M1 = sec_off
+    a.movl(R_V2, 512)
+    a.sub(R_V2, R_V2, R_M1)            # chunk = min(512 - sec_off, remaining)
+    a.cmp(R_V2, R_M3)
+    a.br_cc(CC_BE, "sony_ide_chk")
+    a.mov(R_V2, R_M3)
+    a.label("sony_ide_chk")
+    # Peek is_write from top of stack ([R_SP])
+    a.ld32_cms(R_V4, R_SP)
+    a.push(R_V2)                       # [R_SP] = chunk_len, [R_SP+4] = is_write
+
+    a.cmpi(R_V4, 0)
+    a.br_cc(CC_NE, "sony_ide_do_wr")
+
+    # IDE READ: read sector into OFF_IDE_BUF, copy chunk bytes -> R_RAM + R_M2
+    a.mov(R_A0, R_M0)
+    a.addi(R_A1, 63, 0)                # is_write = 0
+    a.call("ide_rw_sector")
+    a.ld32_cms(R_V2, R_SP)             # reload chunk_len
+    a.addl(R_V0, R_STATE, OFF_IDE_BUF)
+    a.add(R_V0, R_V0, R_M1)            # src CMS byte addr
+    a.add(R_V1, R_RAM, R_M2)           # dst Guest DRAM PA
+    a.mov(R_V3, R_V2)                  # byte count
+    a.label("sony_ide_rcopy")
+    a.andl(R_TMP, R_V0, 0xFFFFFFFC)
+    a.ld32_cms(R_V5, R_TMP)
+    a.andi(R_TMP2, R_V0, 3)
+    a.shli(R_TMP2, R_TMP2, 3)
+    a.srl(R_V5, R_V5, R_TMP2)
+    a.st8_guest(R_V1, R_V5)
+    a.addi(R_V0, R_V0, 1)
+    a.addi(R_V1, R_V1, 1)
+    a.addi(R_V3, R_V3, -1)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "sony_ide_rcopy")
+    a.br("sony_ide_next")
+
+    # IDE WRITE: if partial sector (sec_off != 0 or chunk < 512), read-modify-write!
+    a.label("sony_ide_do_wr")
+    a.cmpi(R_M1, 0)
+    a.br_cc(CC_NE, "sony_ide_rmw")
+    a.cmpl(R_V2, 512)
+    a.br_cc(CC_E, "sony_ide_wfill")
+    a.label("sony_ide_rmw")
+    a.mov(R_A0, R_M0)
+    a.addi(R_A1, 63, 0)
+    a.call("ide_rw_sector")
+    a.label("sony_ide_wfill")
+    a.ld32_cms(R_V2, R_SP)             # reload chunk_len
+    a.addl(R_V0, R_STATE, OFF_IDE_BUF)
+    a.add(R_V0, R_V0, R_M1)            # dst CMS byte addr
+    a.add(R_V1, R_RAM, R_M2)           # src Guest DRAM PA
+    a.mov(R_V3, R_V2)                  # byte count
+    a.label("sony_ide_wcopy")
+    a.ld8_phys(R_V5, R_V1)
+    a.andl(R_TMP, R_V0, 0xFFFFFFFC)
+    a.ld32_cms(R_F0, R_TMP)
+    a.andi(R_TMP2, R_V0, 3)
+    a.shli(R_TMP2, R_TMP2, 3)
+    a.movl(R_F1, 0xFF)
+    a.sll(R_F1, R_F1, R_TMP2)
+    a.andn(R_F0, R_F0, R_F1)
+    a.andl(R_V5, R_V5, 0xFF)
+    a.sll(R_V5, R_V5, R_TMP2)
+    a.or_(R_F0, R_F0, R_V5)
+    a.st32_cms(R_TMP, R_F0)
+    a.addi(R_V0, R_V0, 1)
+    a.addi(R_V1, R_V1, 1)
+    a.addi(R_V3, R_V3, -1)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "sony_ide_wcopy")
+    a.mov(R_A0, R_M0)
+    a.addi(R_A1, 63, 1)                # is_write = 1
+    a.call("ide_rw_sector")
+
+    a.label("sony_ide_next")
+    a.pop(R_V2)                        # chunk_len
+    a.add(R_M2, R_M2, R_V2)
+    a.add(R_M5, R_M5, R_V2)
+    a.sub(R_M3, R_M3, R_V2)
+    a.br("sony_ide_loop")
+
+    a.label("sony_ide_end")
+    a.pop(R_V4)                        # is_write
+    a.pop(R_M3)                        # orig req_cnt
+    a.pop(R_M2)                        # orig mac_buf
+    a.pop(R_M1)                        # orig dce
+    a.pop(R_M0)                        # orig pb
+    a.cmpi(R_V4, 0)
+    a.br_cc(CC_NE, "sony_xfer_done")
+
+    # Mark all 4 KiB pages touched by a disk read dirty in JIT_DIRTY_BITMAP (handles _LoadSeg!)
+    a.label("sony_rd_dirty")
+    a.cmpi(R_JIT_EN, 0)
+    a.br_cc(CC_E, "sony_xfer_done")
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_E, "sony_xfer_done")
+    a.shri(R_V0, R_M2, 12)             # start_page
+    a.add(R_V1, R_M2, R_M3)
+    a.addi(R_V1, R_V1, -1)
+    a.shri(R_V1, R_V1, 12)             # end_page
+    a.label("sony_dirty_lp")
+    a.andl(R_V2, R_V0, 0x3FF)          # clamp to 0..1023 (4 MiB)
+    a.addl(R_TMP, R_V2, JIT_DIRTY_BITMAP)
+    a.andl(R_TMP, R_TMP, 0xFFFFFFFC)
+    a.addi(R_TMP2, 63, 1)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_AE, "sony_xfer_done")
+    a.addi(R_V0, R_V0, 1)
+    a.br("sony_dirty_lp")
+
+    a.label("sony_xfer_done")
+    a.pop(R_V4)                        # is_write
+    a.pop(R_V5)                        # new_pos
+    a.pop(R_M3)                        # req_cnt
+    # Update stats
+    a.cmpi(R_V4, 0)
+    a.br_cc(CC_NE, "sony_stat_wr")
+    a.ld_st(R_V0, OFF_SONY_RD)
+    a.add(R_V0, R_V0, R_M3)
+    a.st_st(OFF_SONY_RD, R_V0)
+    a.br("sony_stat_ok")
+    a.label("sony_stat_wr")
+    a.ld_st(R_V0, OFF_SONY_WR)
+    a.add(R_V0, R_V0, R_M3)
+    a.st_st(OFF_SONY_WR, R_V0)
+    a.label("sony_stat_ok")
+    # Write ioActCount (pb+40), ioPosOffset (pb+46), dCtlPosition (dce+28)
+    a.addi(R_A0, R_M0, 40)
+    a.mov(R_A1, R_M3)
+    a.call("mem_w32")
+    a.addi(R_A0, R_M0, 46)
+    a.mov(R_A1, R_V5)
+    a.call("mem_w32")
+    a.addi(R_A0, R_M1, 28)
+    a.mov(R_A1, R_V5)
+    a.call("mem_w32")
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_PV_ERR, R_V0)
+    a.br("sony_done")
+
+    # Control
+    a.label("sony_chk_ctl")
+    a.cmpi(R_A0, 3)
+    a.br_cc(CC_NE, "sony_chk_stat")
+    a.addi(R_A0, R_M0, 26)
+    a.call("mem_r16")                  # csCode
+    a.cmpi(R_V0, 23)
+    a.br_cc(CC_NE, "sony_ctl_okchk")
+    a.addi(R_A0, R_M0, 28)
+    a.movl(R_A1, 0x00000101)
+    a.call("mem_w32")
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_PV_ERR, R_V0)
+    a.br("sony_done")
+    a.label("sony_ctl_okchk")
+    for ok_cs in (1, 5, 6, 7, 8, 65):
+        a.cmpi(R_V0, ok_cs)
+        a.br_cc(CC_E, "sony_ctl_zero")
+    a.movl(R_V0, (-17) & 0xFFFF)
+    a.st_st(OFF_PV_ERR, R_V0)
+    a.br("sony_done")
+    a.label("sony_ctl_zero")
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_PV_ERR, R_V0)
+    a.br("sony_done")
+
+    # Status
+    a.label("sony_chk_stat")
+    a.addi(R_A0, R_M0, 26)
+    a.call("mem_r16")                  # csCode
+    a.cmpi(R_V0, 8)
+    a.br_cc(CC_NE, "sony_stat_err")
+    # Zero 22 bytes at pb+28..pb+49
+    a.addi(R_M2, R_M0, 28)
+    a.addi(R_M3, 63, 22)
+    a.label("sony_z_loop")
+    a.mov(R_A0, R_M2)
+    a.addi(R_A1, 63, 0)
+    a.call("mem_w8")
+    a.addi(R_M2, R_M2, 1)
+    a.addi(R_M3, R_M3, -1)
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_NE, "sony_z_loop")
+    # diskInPlace=8 (+3), installed=1 (+4), sides=0x80 (+5), qType=1 (+10), dQDrive=1 (+12), dQRefNum=-5 (+14), blks (+18,+20)
+    a.addi(R_A0, R_M0, 31)
+    a.addi(R_A1, 63, 8)
+    a.call("mem_w8")
+    a.addi(R_A0, R_M0, 32)
+    a.addi(R_A1, 63, 1)
+    a.call("mem_w8")
+    a.addi(R_A0, R_M0, 33)
+    a.movl(R_A1, 0x80)
+    a.call("mem_w8")
+    a.addi(R_A0, R_M0, 38)
+    a.addi(R_A1, 63, 1)
+    a.call("mem_w16")
+    a.addi(R_A0, R_M0, 40)
+    a.addi(R_A1, 63, 1)
+    a.call("mem_w16")
+    a.addi(R_A0, R_M0, 42)
+    a.movl(R_A1, 0xFFFB)
+    a.call("mem_w16")
+    a.ld_st(R_M4, OFF_DISK_BLOCKS)
+    a.addi(R_A0, R_M0, 46)
+    a.andl(R_A1, R_M4, 0xFFFF)
+    a.call("mem_w16")
+    a.addi(R_A0, R_M0, 48)
+    a.shri(R_A1, R_M4, 16)
+    a.call("mem_w16")
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_PV_ERR, R_V0)
+    a.br("sony_done")
+
+    a.label("sony_stat_err")
+    a.movl(R_V0, (-18) & 0xFFFF)
+    a.st_st(OFF_PV_ERR, R_V0)
+
+    a.label("sony_done")
+    a.pop(R_M5)
+    a.pop(R_M4)
+    a.pop(R_M3)
+    a.pop(R_M2)
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
+    # =========================================================================
+    # Mac Plus 24-bit Big-Endian Memory Bus: mem_r8, mem_r16, mem_r32, mem_w8, mem_w16, mem_w32, fetch16
+    # =========================================================================
+
+    # --- mem_r8(R_A0 = addr) -> R_V0 ---
+    a.label("mem_r8")
+    a.cmpi(R_MODE, 0)
+    a.br_cc(CC_NE, "mr8_mac")
+    # Flat test mode
+    a.andl(R_TMP, R_A0, 0x003FFFFF)
+    a.add(R_TMP, R_RAM, R_TMP)
+    a.ld8_phys(R_V0, R_TMP)
+    a.ret()
+
+    a.label("mr8_mac")
+    a.andl(R_V1, R_A0, 0x00FFFFFF)
+    # Fast path: RAM < 0x400000 and R_OVL == 0
+    a.cmpl(R_V1, 0x00400000)
+    a.br_cc(CC_AE, "mr8_hi")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "mr8_ovl")
+    a.add(R_TMP, R_RAM, R_V1)
+    a.ld8_phys(R_V0, R_TMP)
+    a.ret()
+
+    a.label("mr8_ovl")
+    a.cmpl(R_V1, 0x00200000)
+    a.br_cc(CC_AE, "mr8_ff")
+    a.andl(R_TMP, R_V1, 0x0001FFFF)
+    a.add(R_TMP, R_ROM, R_TMP)
+    a.ld8_phys(R_V0, R_TMP)
+    a.ret()
+
+    a.label("mr8_hi")
+    # 0x400000..0x57FFFF: ROM
+    a.cmpl(R_V1, 0x00580000)
+    a.br_cc(CC_AE, "mr8_scsi")
+    a.andl(R_TMP, R_V1, 0x0001FFFF)
+    a.add(R_TMP, R_ROM, R_TMP)
+    a.ld8_phys(R_V0, R_TMP)
+    a.ret()
+
+    a.label("mr8_scsi")
+    a.cmpl(R_V1, 0x00600000)
+    a.br_cc(CC_AE, "mr8_ovlram")
+    a.addi(R_V0, 63, 0)                # SCSI idle -> 0
+    a.ret()
+
+    a.label("mr8_ovlram")
+    a.cmpl(R_V1, 0x00800000)
+    a.br_cc(CC_AE, "mr8_scc")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_E, "mr8_ramwrap")
+    a.addl(R_TMP, R_V1, (-0x00600000) & MASK32)
+    a.add(R_TMP, R_RAM, R_TMP)
+    a.ld8_phys(R_V0, R_TMP)
+    a.ret()
+    a.label("mr8_ramwrap")
+    a.andl(R_TMP, R_V1, 0x003FFFFF)
+    a.add(R_TMP, R_RAM, R_TMP)
+    a.ld8_phys(R_V0, R_TMP)
+    a.ret()
+
+    a.label("mr8_scc")
+    a.cmpl(R_V1, 0x00900000)
+    a.br_cc(CC_B, "mr8_zero")
+    a.cmpl(R_V1, 0x00A00000)
+    a.br_cc(CC_AE, "mr8_iwm")
+    # SCC read: data if bit 2 set -> 0; else RR0=0x2C, RR1=0x01
+    a.testi(R_V1, 4)
+    a.br_cc(CC_NE, "mr8_zero")
+    a.testi(R_V1, 2)
+    a.br_cc(CC_NE, "mr8_scc_a")
+    a.ld_st(R_V2, OFF_SCC_PTR_B)
+    a.addi(R_V3, 63, 0)
+    a.st_st(OFF_SCC_PTR_B, R_V3)
+    a.br("mr8_scc_val")
+    a.label("mr8_scc_a")
+    a.ld_st(R_V2, OFF_SCC_PTR_A)
+    a.addi(R_V3, 63, 0)
+    a.st_st(OFF_SCC_PTR_A, R_V3)
+    a.label("mr8_scc_val")
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "mr8_scc_r1")
+    a.addi(R_V0, 63, 0x2C)
+    a.ret()
+    a.label("mr8_scc_r1")
+    a.cmpi(R_V2, 1)
+    a.br_cc(CC_NE, "mr8_zero")
+    a.addi(R_V0, 63, 1)
+    a.ret()
+
+    a.label("mr8_iwm")
+    a.cmpl(R_V1, 0x00D00000)
+    a.br_cc(CC_B, "mr8_zero")
+    a.cmpl(R_V1, 0x00E00000)
+    a.br_cc(CC_AE, "mr8_via")
+    a.addi(R_V0, 63, 0x1F)
+    a.ret()
+
+    a.label("mr8_via")
+    a.cmpl(R_V1, 0x00E80000)
+    a.br_cc(CC_B, "mr8_zero")
+    a.cmpl(R_V1, 0x00F00000)
+    a.br_cc(CC_AE, "mr8_pv")
+    a.shri(R_A0, R_V1, 9)
+    a.andi(R_A0, R_A0, 15)
+    a.br("via_read")                   # tail-call via_read!
+
+    a.label("mr8_pv")
+    a.cmpl(R_V1, 0x00F40000)
+    a.br_cc(CC_B, "mr8_zero")
+    a.cmpl(R_V1, 0x00F40020)
+    a.br_cc(CC_AE, "mr8_zero")         # >= 0xF00000 unmapped -> 0x00 (needed for _DisposPtr(NIL)!)
+    a.addl(R_V2, R_V1, (-0x00F40000) & MASK32)
+    a.cmpi(R_V2, 0x0C)
+    a.br_cc(CC_NE, "mr8_pv_d")
+    a.ld_st(R_V0, OFF_PV_ERR)
+    a.shri(R_V0, R_V0, 8)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.ret()
+    a.label("mr8_pv_d")
+    a.cmpi(R_V2, 0x0D)
+    a.br_cc(CC_NE, "mr8_pv_blks")
+    a.ld_st(R_V0, OFF_PV_ERR)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.ret()
+    a.label("mr8_pv_blks")
+    a.cmpi(R_V2, 0x10)
+    a.br_cc(CC_B, "mr8_zero")
+    a.cmpi(R_V2, 0x14)
+    a.br_cc(CC_AE, "mr8_zero")
+    a.addi(R_V3, 63, 0x13)
+    a.sub(R_V3, R_V3, R_V2)
+    a.shli(R_V3, R_V3, 3)
+    a.ld_st(R_V0, OFF_DISK_BLOCKS)
+    a.srl(R_V0, R_V0, R_V3)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.ret()
+
+    a.label("mr8_ff")
+    a.movl(R_V0, 0xFF)
+    a.ret()
+    a.label("mr8_zero")
+    a.addi(R_V0, 63, 0)
+    a.ret()
+
+    # --- mem_w8(R_A0 = addr, R_A1 = val) ---
+    a.label("mem_w8")
+    a.cmpi(R_MODE, 0)
+    a.br_cc(CC_NE, "mw8_mac")
+    a.andl(R_TMP, R_A0, 0x003FFFFF)
+    a.add(R_TMP, R_RAM, R_TMP)
+    a.st8_guest(R_TMP, R_A1)
+    a.ret()
+
+    a.label("mw8_mac")
+    a.andl(R_V1, R_A0, 0x00FFFFFF)
+    a.cmpl(R_V1, 0x00400000)
+    a.br_cc(CC_AE, "mw8_hi")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "mw8_ret")          # writes to ROM overlay ignored
+    a.add(R_TMP, R_RAM, R_V1)
+    a.st8_guest(R_TMP, R_A1)
+    # Mark dirty page in JIT bitmap if JIT active (1 byte per 4 KiB page)
+    a.cmpi(R_JIT_EN, 0)
+    a.br_cc(CC_E, "mw8_ret")
+    a.shri(R_TMP, R_V1, 12)
+    a.addl(R_TMP, R_TMP, JIT_DIRTY_BITMAP)
+    a.andl(R_TMP, R_TMP, 0xFFFFFFFC)
+    a.addi(R_TMP2, 63, 1)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.ret()
+
+    a.label("mw8_hi")
+    # 0x600000..0x7FFFFF RAM mirror during OVERLAY=1
+    a.cmpl(R_V1, 0x00600000)
+    a.br_cc(CC_B, "mw8_ret")
+    a.cmpl(R_V1, 0x00800000)
+    a.br_cc(CC_AE, "mw8_scc")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_E, "mw8_ret")
+    a.addl(R_TMP, R_V1, (-0x00600000) & MASK32)
+    a.add(R_TMP, R_RAM, R_TMP)
+    a.st8_guest(R_TMP, R_A1)
+    a.ret()
+
+    a.label("mw8_scc")
+    a.cmpl(R_V1, 0x00A00000)
+    a.br_cc(CC_B, "mw8_ret")
+    a.cmpl(R_V1, 0x00C00000)
+    a.br_cc(CC_AE, "mw8_via")
+    a.testi(R_V1, 4)
+    a.br_cc(CC_NE, "mw8_ret")
+    a.testi(R_V1, 2)
+    a.br_cc(CC_NE, "mw8_scc_a")
+    a.ld_st(R_V2, OFF_SCC_PTR_B)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "mw8_sccb_z")
+    a.andi(R_V3, R_A1, 15)
+    a.st_st(OFF_SCC_PTR_B, R_V3)
+    a.ret()
+    a.label("mw8_sccb_z")
+    a.addi(R_V3, 63, 0)
+    a.st_st(OFF_SCC_PTR_B, R_V3)
+    a.ret()
+    a.label("mw8_scc_a")
+    a.ld_st(R_V2, OFF_SCC_PTR_A)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "mw8_scca_z")
+    a.andi(R_V3, R_A1, 15)
+    a.st_st(OFF_SCC_PTR_A, R_V3)
+    a.ret()
+    a.label("mw8_scca_z")
+    a.addi(R_V3, 63, 0)
+    a.st_st(OFF_SCC_PTR_A, R_V3)
+    a.ret()
+
+    a.label("mw8_via")
+    a.cmpl(R_V1, 0x00E80000)
+    a.br_cc(CC_B, "mw8_ret")
+    a.cmpl(R_V1, 0x00F00000)
+    a.br_cc(CC_AE, "mw8_pv")
+    a.shri(R_A0, R_V1, 9)
+    a.andi(R_A0, R_A0, 15)
+    a.br("via_write")                  # tail-call via_write!
+
+    a.label("mw8_pv")
+    a.cmpl(R_V1, 0x00F40000)
+    a.br_cc(CC_B, "mw8_ret")
+    a.cmpl(R_V1, 0x00F40020)
+    a.br_cc(CC_AE, "mw8_ret")
+    a.addl(R_V2, R_V1, (-0x00F40000) & MASK32)
+    a.cmpi(R_V2, 4)
+    a.br_cc(CC_AE, "mw8_pv_dce")
+    # Update byte in OFF_PV_PB
+    a.addi(R_V3, 63, 3)
+    a.sub(R_V3, R_V3, R_V2)
+    a.shli(R_V3, R_V3, 3)
+    a.movl(R_V4, 0xFF)
+    a.sll(R_V4, R_V4, R_V3)
+    a.ld_st(R_V0, OFF_PV_PB)
+    a.andn(R_V0, R_V0, R_V4)
+    a.andl(R_V5, R_A1, 0xFF)
+    a.sll(R_V5, R_V5, R_V3)
+    a.or_(R_V0, R_V0, R_V5)
+    a.st_st(OFF_PV_PB, R_V0)
+    a.ret()
+    a.label("mw8_pv_dce")
+    a.cmpi(R_V2, 8)
+    a.br_cc(CC_AE, "mw8_pv_cmd")
+    a.addi(R_V3, 63, 7)
+    a.sub(R_V3, R_V3, R_V2)
+    a.shli(R_V3, R_V3, 3)
+    a.movl(R_V4, 0xFF)
+    a.sll(R_V4, R_V4, R_V3)
+    a.ld_st(R_V0, OFF_PV_DCE)
+    a.andn(R_V0, R_V0, R_V4)
+    a.andl(R_V5, R_A1, 0xFF)
+    a.sll(R_V5, R_V5, R_V3)
+    a.or_(R_V0, R_V0, R_V5)
+    a.st_st(OFF_PV_DCE, R_V0)
+    a.ret()
+    a.label("mw8_pv_cmd")
+    a.cmpi(R_V2, 9)
+    a.br_cc(CC_NE, "mw8_ret")
+    a.andl(R_A0, R_A1, 0xFF)
+    a.br("sony_handle_cmd")            # tail-call!
+    a.label("mw8_ret")
+    a.ret()
+
+    # --- mem_r16(R_A0 = addr) -> R_V0 (big-endian u16) ---
+    a.label("mem_r16")
+    a.cmpi(R_MODE, 0)
+    a.br_cc(CC_NE, "mr16_mac")
+    a.andl(R_TMP, R_A0, 0x003FFFFE)
+    a.add(R_TMP, R_RAM, R_TMP)
+    a.ld16_phys(R_V0, R_TMP)
+    a.bswap16(R_V0, R_V0)
+    a.ret()
+
+    a.label("mr16_mac")
+    a.andl(R_V1, R_A0, 0x00FFFFFE)
+    a.cmpl(R_V1, 0x00400000)
+    a.br_cc(CC_AE, "mr16_rom")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "mr16_slow")
+    a.add(R_TMP, R_RAM, R_V1)
+    a.ld16_phys(R_V0, R_TMP)
+    a.bswap16(R_V0, R_V0)
+    a.ret()
+    a.label("mr16_rom")
+    a.cmpl(R_V1, 0x00580000)
+    a.br_cc(CC_AE, "mr16_slow")
+    a.andl(R_TMP, R_V1, 0x0001FFFE)
+    a.add(R_TMP, R_ROM, R_TMP)
+    a.ld16_phys(R_V0, R_TMP)
+    a.bswap16(R_V0, R_V0)
+    a.ret()
+    a.label("mr16_slow")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.mov(R_M0, R_V1)
+    a.mov(R_A0, R_M0)
+    a.call("mem_r8")
+    a.shli(R_M1, R_V0, 8)
+    a.addi(R_A0, R_M0, 1)
+    a.call("mem_r8")
+    a.or_(R_V0, R_M1, R_V0)
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
+    # --- mem_r32(R_A0 = addr) -> R_V0 (big-endian u32; handles addr&3==2!) ---
+    a.label("mem_r32")
+    a.cmpi(R_MODE, 0)
+    a.br_cc(CC_NE, "mr32_mac")
+    a.andl(R_V1, R_A0, 0x003FFFFE)
+    a.br("mr32_ram_do")
+    a.label("mr32_mac")
+    a.andl(R_V1, R_A0, 0x00FFFFFE)
+    a.cmpl(R_V1, 0x00400000)
+    a.br_cc(CC_AE, "mr32_rom")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "mr32_slow")
+    a.label("mr32_ram_do")
+    a.add(R_V2, R_RAM, R_V1)
+    a.testi(R_V2, 2)
+    a.br_cc(CC_NE, "mr32_split")
+    a.ld32_phys(R_V0, R_V2)
+    a.bswap32(R_V0, R_V0)
+    a.ret()
+    a.label("mr32_rom")
+    a.cmpl(R_V1, 0x00580000)
+    a.br_cc(CC_AE, "mr32_slow")
+    a.andl(R_V2, R_V1, 0x0001FFFE)
+    a.add(R_V2, R_ROM, R_V2)
+    a.testi(R_V2, 2)
+    a.br_cc(CC_NE, "mr32_split")
+    a.ld32_phys(R_V0, R_V2)
+    a.bswap32(R_V0, R_V0)
+    a.ret()
+    a.label("mr32_split")
+    a.ld16_phys(R_V0, R_V2)
+    a.bswap16(R_V0, R_V0)
+    a.shli(R_V0, R_V0, 16)
+    a.addi(R_V2, R_V2, 2)
+    a.ld16_phys(R_V3, R_V2)
+    a.bswap16(R_V3, R_V3)
+    a.or_(R_V0, R_V0, R_V3)
+    a.ret()
+    a.label("mr32_slow")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.mov(R_M0, R_V1)
+    a.mov(R_A0, R_M0)
+    a.call("mem_r16")
+    a.shli(R_M1, R_V0, 16)
+    a.addi(R_A0, R_M0, 2)
+    a.call("mem_r16")
+    a.or_(R_V0, R_M1, R_V0)
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
+    # --- mem_w16(R_A0 = addr, R_A1 = val) ---
+    a.label("mem_w16")
+    a.cmpi(R_MODE, 0)
+    a.br_cc(CC_NE, "mw16_mac")
+    a.andl(R_V1, R_A0, 0x003FFFFE)
+    a.br("mw16_ram")
+    a.label("mw16_mac")
+    a.andl(R_V1, R_A0, 0x00FFFFFE)
+    a.cmpl(R_V1, 0x00400000)
+    a.br_cc(CC_AE, "mw16_slow")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "mw16_ret")
+    a.label("mw16_ram")
+    a.bswap16(R_V0, R_A1)
+    a.add(R_TMP, R_RAM, R_V1)
+    a.st16_guest(R_TMP, R_V0)
+    a.cmpi(R_JIT_EN, 0)
+    a.br_cc(CC_E, "mw16_ret")
+    a.shri(R_TMP, R_V1, 12)
+    a.addl(R_TMP, R_TMP, JIT_DIRTY_BITMAP)
+    a.andl(R_TMP, R_TMP, 0xFFFFFFFC)
+    a.addi(R_TMP2, 63, 1)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.label("mw16_ret")
+    a.ret()
+    a.label("mw16_slow")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.mov(R_M0, R_V1)
+    a.mov(R_M1, R_A1)
+    a.mov(R_A0, R_M0)
+    a.shri(R_A1, R_M1, 8)
+    a.call("mem_w8")
+    a.addi(R_A0, R_M0, 1)
+    a.mov(R_A1, R_M1)
+    a.call("mem_w8")
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
+    # --- mem_w32(R_A0 = addr, R_A1 = val) ---
+    a.label("mem_w32")
+    a.cmpi(R_MODE, 0)
+    a.br_cc(CC_NE, "mw32_mac")
+    a.andl(R_V1, R_A0, 0x003FFFFE)
+    a.br("mw32_ram")
+    a.label("mw32_mac")
+    a.andl(R_V1, R_A0, 0x00FFFFFE)
+    a.cmpl(R_V1, 0x00400000)
+    a.br_cc(CC_AE, "mw32_slow")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "mw32_ret")
+    a.label("mw32_ram")
+    a.add(R_V2, R_RAM, R_V1)
+    a.testi(R_V2, 2)
+    a.br_cc(CC_NE, "mw32_split")
+    a.bswap32(R_V0, R_A1)
+    a.st32_guest(R_V2, R_V0)
+    a.br("mw32_dirty")
+    a.label("mw32_split")
+    a.shri(R_V0, R_A1, 16)
+    a.bswap16(R_V0, R_V0)
+    a.st16_guest(R_V2, R_V0)
+    a.addi(R_V2, R_V2, 2)
+    a.bswap16(R_V0, R_A1)
+    a.st16_guest(R_V2, R_V0)
+    a.label("mw32_dirty")
+    a.cmpi(R_JIT_EN, 0)
+    a.br_cc(CC_E, "mw32_ret")
+    a.shri(R_TMP, R_V1, 12)
+    a.addl(R_TMP, R_TMP, JIT_DIRTY_BITMAP)
+    a.andl(R_TMP, R_TMP, 0xFFFFFFFC)
+    a.addi(R_TMP2, 63, 1)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.label("mw32_ret")
+    a.ret()
+    a.label("mw32_slow")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.mov(R_M0, R_V1)
+    a.mov(R_M1, R_A1)
+    a.mov(R_A0, R_M0)
+    a.shri(R_A1, R_M1, 16)
+    a.call("mem_w16")
+    a.addi(R_A0, R_M0, 2)
+    a.mov(R_A1, R_M1)
+    a.call("mem_w16")
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
+    # --- fetch16() -> R_V0 (fetches big-endian u16 at R_PC, advances R_PC += 2) ---
+    a.label("fetch16")
+    a.mov(R_A0, R_PC)
+    a.addi(R_PC, R_PC, 2)
+    a.br("mem_r16")                    # tail-call!
+
+    # --- mem_read_sz(R_A0 = addr, R_A1 = size 1/2/4) -> R_V0 ---
+    a.label("mem_read_sz")
+    a.cmpi(R_A1, 1)
+    a.br_cc(CC_E, "mem_r8")
+    a.cmpi(R_A1, 2)
+    a.br_cc(CC_E, "mem_r16")
+    a.br("mem_r32")
+
+    # --- mem_write_sz(R_A0 = addr, R_A1 = val, R_A2 = size 1/2/4) ---
+    a.label("mem_write_sz")
+    a.cmpi(R_A2, 1)
+    a.br_cc(CC_E, "mem_w8")
+    a.cmpi(R_A2, 2)
+    a.br_cc(CC_E, "mem_w16")
+    a.br("mem_w32")
+
+    # --- vbl_tick() — called every OFF_VBL_EVERY guest instructions in Mac Plus mode ---
+    a.label("vbl_tick")
+    a.push_lr(R_LR)
+    # Reload R_TICK
+    a.ld_st(R_TICK, OFF_VBL_EVERY)
+    # Tick VIA T1/T2 & keyboard countdown by VBL_EVERY
+    a.ld_st(R_V0, OFF_VIA_T1_RUN)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "vt_t2")
+    a.ld_st(R_V1, OFF_VIA_T1C)
+    a.sub(R_V1, R_V1, R_TICK)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_GE, "vt_t1_st")
+    a.ld_st(R_V2, OFF_VIA_IFR)
+    a.ori(R_V2, R_V2, 0x40)
+    a.st_st(OFF_VIA_IFR, R_V2)
+    a.ld_st(R_V1, OFF_VIA_T1L)
+    a.ld_st(R_V2, OFF_VIA_ACR)
+    a.testi(R_V2, 0x40)
+    a.br_cc(CC_NE, "vt_t1_st")
+    a.addi(R_V3, 63, 0)
+    a.st_st(OFF_VIA_T1_RUN, R_V3)
+    a.label("vt_t1_st")
+    a.st_st(OFF_VIA_T1C, R_V1)
+
+    a.label("vt_t2")
+    a.ld_st(R_V0, OFF_VIA_T2_RUN)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "vt_kbd")
+    a.ld_st(R_V1, OFF_VIA_T2C)
+    a.sub(R_V1, R_V1, R_TICK)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_GE, "vt_t2_st")
+    a.ld_st(R_V2, OFF_VIA_IFR)
+    a.ori(R_V2, R_V2, 0x20)
+    a.st_st(OFF_VIA_IFR, R_V2)
+    a.addi(R_V3, 63, 0)
+    a.st_st(OFF_VIA_T2_RUN, R_V3)
+    a.andl(R_V1, R_V1, 0xFFFF)
+    a.label("vt_t2_st")
+    a.st_st(OFF_VIA_T2C, R_V1)
+
+    a.label("vt_kbd")
+    a.ld_st(R_V0, OFF_KBD_CNT)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "vt_vbl_irq")
+    a.sub(R_V0, R_V0, R_TICK)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_G, "vt_kbd_st")
+    a.addi(R_V0, 63, 0)
+    a.ld_st(R_V2, OFF_VIA_IFR)
+    a.ori(R_V2, R_V2, 0x04)
+    a.st_st(OFF_VIA_IFR, R_V2)
+    a.label("vt_kbd_st")
+    a.st_st(OFF_KBD_CNT, R_V0)
+
+    a.label("vt_vbl_irq")
+    # Fire 60 Hz VBL IRQ (bit 1 = 0x02)
+    a.ld_st(R_V2, OFF_VIA_IFR)
+    a.ori(R_V2, R_V2, 0x02)
+    a.st_st(OFF_VIA_IFR, R_V2)
+    # Increment VBL count & 1 Hz RTC every 60 VBLs
+    a.ld_st(R_V0, OFF_VBL_COUNT)
+    a.addi(R_V0, R_V0, 1)
+    a.st_st(OFF_VBL_COUNT, R_V0)
+    a.ld_st(R_V1, OFF_VBL_SUB)
+    a.addi(R_V1, R_V1, 1)
+    a.cmpi(R_V1, 60)
+    a.br_cc(CC_B, "vt_sub_st")
+    a.addi(R_V1, 63, 0)
+    a.ld_st(R_V2, OFF_RTC_SECS)
+    a.addi(R_V2, R_V2, 1)
+    a.st_st(OFF_RTC_SECS, R_V2)
+    a.ld_st(R_V2, OFF_VIA_IFR)
+    a.ori(R_V2, R_V2, 0x01)
+    a.st_st(OFF_VIA_IFR, R_V2)
+    a.label("vt_sub_st")
+    a.st_st(OFF_VBL_SUB, R_V1)
+    a.call("via_update_irq")
+    a.call("ps2_poll_mac")
+
+    # Blit Mac framebuffer every 10 VBLs (6 Hz visual refresh keeps emulation fast!)
+    a.ld_st(R_V0, OFF_VBL_COUNT)
+    a.ld_st(R_V1, OFF_LOG_NEXT)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_B, "vt_done")
+    a.addi(R_V1, R_V0, 15)
+    a.st_st(OFF_LOG_NEXT, R_V1)
+    a.call("mac_fb_blit")
+    # Emit compact COM1 heartbeat: "MAC:V=<vbl> PC=<pc> S=<sony> R=<rd>\r\n"
+    a.emit_com1_lit_str("MAC:V=")
+    a.ld_st(R_A0, OFF_VBL_COUNT)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str(" PC=")
+    a.mov(R_A0, R_PC)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str(" S=")
+    a.ld_st(R_A0, OFF_SONY_OPS)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str(" R=")
+    a.ld_st(R_A0, OFF_SONY_RD)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str(" AP=")
+    a.movl(R_A0, 0x0910)
+    a.call("mem_r32")
+    a.mov(R_A0, R_V0)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str(" SB=")
+    a.movl(R_A0, 0x0824)
+    a.call("mem_r32")
+    a.mov(R_A0, R_V0)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str(" FB0=")
+    a.ld_st(R_A0, OFF_FB_MAC_ADDR)
+    a.call("mem_r32")
+    a.mov(R_A0, R_V0)
+    a.call("com1_hex32")
+    a.cmpi(R_JIT_EN, 0)
+    a.br_cc(CC_E, "vt_nl")
+    a.emit_com1_lit_str(" JB=")
+    a.ld_st(R_A0, OFF_JIT_BLOCKS)
+    a.call("com1_hex32")
+    a.label("vt_nl")
+    a.emit_com1_lit_str("\r\n")
+
+    a.label("vt_done")
+    a.pop_lr_ret()
