@@ -223,6 +223,7 @@ class Atom:
     is_call: bool = False
     is_branch: bool = False
     is_imuls: bool = False
+    forbids_128: bool = False
     is_fence: bool = False
     is_barrier: bool = False
     is_ext_width_merge: bool = False
@@ -242,6 +243,12 @@ class BundleIR:
     force_128: bool = False
     pc: int = 0
     is_pad_illegal: bool = False
+
+    def forbids_128(self) -> bool:
+        return any(
+            a is not None and a.forbids_128
+            for a in (self.alu0, self.alu1, self.lsu, self.bru)
+        )
 
     def needs_128(self) -> bool:
         if self.is_pad_illegal:
@@ -301,6 +308,8 @@ class BundleIR:
         has_lit = self.alu0 is not None and self.alu0.kind == "alu0_lit"
 
         if self.needs_128():
+            if self.forbids_128():
+                raise ValueError(f"Bundle at 0x{self.pc:x} contains a 64-bit-only atom in 128-bit form=0")
             if has_bru and has_lit:
                 raise ValueError(f"Bundle at 0x{self.pc:x} cannot combine literal and branch")
             a0_w = self.alu0.word if has_a0 else NOP_ATOM
@@ -593,7 +602,7 @@ def parse_atom(text: str) -> Atom:
         return Atom(
             kind="alu1", mnemonic=mnem, word=_enc_rr(op, wd, wx, wy),
             reads=frozenset({f"w{wx}", f"w{wy}"}), writes=frozenset({f"w{wd}"}),
-            is_imuls=True, src_line=raw_line,
+            is_imuls=True, forbids_128=True, src_line=raw_line,
         )
 
     # TRIADD1 d, x, y, disp5
@@ -902,39 +911,63 @@ def parse_atom(text: str) -> Atom:
     raise ValueError(f"Unknown P95 mnemonic {mnem!r} in line: {raw_line}")
 
 
+def _would_need_128(bnd: BundleIR, slot: str, atom: Atom) -> bool:
+    """Return True if placing `atom` in `slot` of `bnd` would require 128-bit form=0."""
+    if bnd.force_128:
+        return True
+    a0 = atom if slot == "alu0" else bnd.alu0
+    a1 = atom if slot == "alu1" else bnd.alu1
+    ls = atom if slot == "lsu" else bnd.lsu
+    br = atom if slot == "bru" else bnd.bru
+    has_a0 = a0 is not None
+    has_a1 = a1 is not None
+    has_lsu = ls is not None
+    has_bru = br is not None
+    has_lit = a0 is not None and a0.kind == "alu0_lit"
+    if not has_lsu and not has_bru:
+        return has_lit and has_a1
+    if has_lsu and not has_a0 and not has_lit and not has_bru:
+        return False
+    if has_bru and not has_a1 and not has_lit and not has_lsu:
+        return False
+    return True
+
+
 def _can_pack_into_bundle(bnd: BundleIR, atom: Atom) -> str | None:
     """Return slot ('alu0', 'alu1', 'lsu', 'bru') if atom fits in bnd, else None."""
     if atom.kind == "nop":
         return None
+    forbid_128 = bnd.forbids_128() or atom.forbids_128
+    candidates: list[str] = []
     if atom.kind == "lsu":
-        return "lsu" if bnd.lsu is None else None
-    if atom.kind == "bru":
-        if bnd.bru is not None:
-            return None
-        # Branch and 32-bit literal share word 0 in form 0
-        if bnd.alu0 is not None and bnd.alu0.kind == "alu0_lit":
-            return None
-        return "bru"
-    if atom.kind == "alu0_lit":
-        if bnd.alu0 is not None or bnd.bru is not None:
-            return None
-        return "alu0"
-    if atom.kind == "alu1":
-        return "alu1" if bnd.alu1 is None else None
-    if atom.kind == "alu_any":
+        if bnd.lsu is None:
+            candidates = ["lsu"]
+    elif atom.kind == "bru":
+        if bnd.bru is None and not (bnd.alu0 is not None and bnd.alu0.kind == "alu0_lit"):
+            candidates = ["bru"]
+    elif atom.kind == "alu0_lit":
+        if bnd.alu0 is None and bnd.bru is None:
+            candidates = ["alu0"]
+    elif atom.kind == "alu1":
+        if bnd.alu1 is None:
+            candidates = ["alu1"]
+    elif atom.kind == "alu_any":
         # Match CMS 4.3.0#7: prefer alu1 when empty (packs with lsu in form 1 & with alu0 in form 2),
         # unless bru is present and lsu is absent (form 3 prefers alu0).
         if bnd.bru is not None and bnd.lsu is None:
             if bnd.alu0 is None:
-                return "alu0"
+                candidates.append("alu0")
             if bnd.alu1 is None:
-                return "alu1"
-            return None
-        if bnd.alu1 is None:
-            return "alu1"
-        if bnd.alu0 is None:
-            return "alu0"
-        return None
+                candidates.append("alu1")
+        else:
+            if bnd.alu1 is None:
+                candidates.append("alu1")
+            if bnd.alu0 is None:
+                candidates.append("alu0")
+    for slot in candidates:
+        if forbid_128 and _would_need_128(bnd, slot, atom):
+            continue
+        return slot
     return None
 
 
@@ -964,7 +997,17 @@ def _raw_latency(prod: Atom, cons: Atom, *, load_delay: int, st_cms_delay: int, 
     # LDR -> use
     if prod.is_load:
         if prod.is_local_mem:
-            return 1  # FILD.local -> IMULS or LDR.local -> ALU
+            # CMS 4.3.0#7 empirical silicon timing:
+            #   FILD.local -> IMULS/IMULUS >= 2 (0/130 at dist 1)
+            #   LDR.local  -> LSU (addr or store-data) >= 2 (0 at dist 1)
+            #   LDR.local  -> ALU >= 1
+            if cons.is_imuls or cons.kind == "lsu":
+                return 2
+            return 1
+        # CMS 4.3.0#7 empirical silicon timing:
+        #   LD -> ST (address or store-data) >= 2 (0 at dist 1)
+        if cons.kind == "lsu":
+            return max(load_delay, 2)
         return load_delay
     # ST.ram -> LDR.ram
     if prod.is_ram_store and cons.is_ram_load:
@@ -1464,6 +1507,7 @@ def assemble(
                         and text_items[i - 1].kind == "bundle"
                         and text_items[i - 1].bundle is not None
                         and not text_items[i - 1].bundle.is_pad_illegal
+                        and not text_items[i - 1].bundle.forbids_128()
                         and text_items[i - 1].bundle.size == 8
                     ):
                         text_items[i - 1].bundle.force_128 = True
@@ -1610,6 +1654,25 @@ def audit_p95_blob(
         bnd = tm5.decode(words)
         stats["bundles"] += 1
         st_cms_dist += 1
+
+        # Verify silicon-forbidden 128-bit form=0 ops (CMS 4.3.0#7 0/100,693 empirical invariant):
+        #   IMULS (0x860), IMULUS (0x868), FBARR (0x308), CATNE20 (0x068), SHLD (0x0D0..0x0D7), FBRCC
+        if form == 0:
+            for slot, raw in bnd.alu:
+                if slot == "alu1":
+                    op12 = (raw >> 20) & 0xFFF
+                    if op12 in (0x860, 0x868, 0x308, 0x068):
+                        raise AssertionError(
+                            f"{name} @ 0x{pc:x}: ALU1 op 0x{op12:03x} (IMULS/IMULUS/FBARR/CATNE20) forbidden in 128-bit form=0"
+                        )
+                elif slot == "alu0":
+                    op9 = (raw >> 20) & 0x1FF
+                    if 0x0D0 <= op9 <= 0x0D7:
+                        raise AssertionError(
+                            f"{name} @ 0x{pc:x}: ALU0 SHLD op 0x{op9:03x} forbidden in 128-bit form=0"
+                        )
+            if bnd.branch is not None and ((bnd.branch >> 29) & 7) == 6:
+                raise AssertionError(f"{name} @ 0x{pc:x}: FBRCC forbidden in 128-bit form=0")
 
         # Verify ALU0 never contains ALU1-only opcodes (barrel shifter, shladd, pvs, sel)
         for slot, raw in bnd.alu:

@@ -137,10 +137,13 @@ class P95AssemblerBundlerTests(unittest.TestCase):
         """
         res = assemble(asm, base=0x08E000, commit=True, use_iram_trampoline=False)
         audit_p95_blob("mul_hi_lo", res.code, base=0x08E000)
-        # Verify exact 5-cycle gap between IMULS and FIST
+        # Verify exact 5-cycle gap between IMULS and FIST, >=2 cycles after FILD, and 64-bit form
+        fild_indices = [i for i, b in enumerate(res.bundles) if b.lsu and b.lsu.mnemonic == "fild.local.64"]
         imuls_idx = next(i for i, b in enumerate(res.bundles) if b.alu1 and b.alu1.is_imuls)
         fist_idx = next(i for i, b in enumerate(res.bundles) if b.lsu and b.lsu.mnemonic == "fist.local.64")
+        self.assertGreaterEqual(imuls_idx - max(fild_indices), 2)
         self.assertEqual(fist_idx - imuls_idx, 5)
+        self.assertEqual(res.bundles[imuls_idx].size, 8)
         ret, regs, _ = _exec_standalone(res.code, regs={40: 100000, 41: 100000})
         prod = 100000 * 100000
         self.assertEqual(ret, prod & 0xFFFFFFFF)
@@ -204,6 +207,53 @@ class P95AssemblerBundlerTests(unittest.TestCase):
         st_idx = next(i for i, b in enumerate(res.bundles) if b.lsu and b.lsu.is_ram_store)
         ret_idx = next(i for i, b in enumerate(res.bundles) if b.bru and b.bru.is_ret)
         self.assertGreaterEqual(ret_idx - st_idx, 2)
+
+    def test_imuls_never_in_128b_form0_including_alignment_expansion(self) -> None:
+        # Place IMULS at pc % 16 == 8 immediately followed by a 128-bit bundle (lit32 + alu1)
+        # to verify BOTH scheduler packing AND Pass-2 16B alignment expansion keep IMULS in 64-bit form!
+        asm = """
+        .globl imul_align
+        imul_align:
+            add r1, r40, 1
+            imuls w18, w16, w17
+            ori r2, r63, 0x12345678
+            shl r3, r41, 3
+            add r4, r40, 2
+            ret
+        """
+        res = assemble(asm, base=0x08E000, commit=True, schedule_reorder=False, use_iram_trampoline=False)
+        audit_p95_blob("imul_align", res.code, base=0x08E000)
+        for b in res.bundles:
+            if b.alu1 and b.alu1.is_imuls:
+                self.assertEqual(b.size, 8, "IMULS must stay 64-bit, never form=0")
+        # Also verify audit_p95_blob rejects a hand-crafted 128-bit form=0 IMULS bundle
+        bad_w0 = 0x14B00000
+        bad_w1 = 0x14B00000  # form=0
+        bad_w2 = (0x860 << 20) | (18 << 14) | (16 << 8) | (17 << 2) | 3
+        bad_w3 = 0x80000000 | 0x03B00600
+        bad_blob = struct.pack("<4I", bad_w0, bad_w1, bad_w2, bad_w3)
+        with self.assertRaises(AssertionError):
+            audit_p95_blob("bad_imuls_128", bad_blob, base=0x08E000)
+
+    def test_load_to_lsu_and_local_load_to_lsu_latency_2(self) -> None:
+        asm = """
+        .globl ld_st_lat
+        ld_st_lat:
+            ldr r1, [r40]
+            st [r41], r1
+            ldr.local r2, [local5+0x8]
+            st [r41], r2
+            ret
+        """
+        res = assemble(asm, base=0x08E000, commit=True, load_delay=1, use_iram_trampoline=False)
+        audit_p95_blob("ld_st_lat", res.code, base=0x08E000)
+        ld_ram_idx = next(i for i, b in enumerate(res.bundles) if b.lsu and b.lsu.is_ram_load)
+        st_idxs = [i for i, b in enumerate(res.bundles) if b.lsu and b.lsu.is_ram_store]
+        ld_loc_idx = next(i for i, b in enumerate(res.bundles) if b.lsu and b.lsu.mnemonic == "ldr.local")
+        # LD.ram -> ST(store-data) >= 2 even with load_delay=1
+        self.assertGreaterEqual(st_idxs[0] - ld_ram_idx, 2)
+        # LDR.local -> ST(store-data) >= 2
+        self.assertGreaterEqual(st_idxs[1] - ld_loc_idx, 2)
 
 
 @unittest.skipUnless(DEFAULT_CC1.exists(), "GCC 3.0.4 p95 cc1 not built in build/gcc-p95/gcc/cc1")
