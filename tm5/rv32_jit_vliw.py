@@ -182,8 +182,8 @@ OFF_JIT_HW_TLB_FLUSHES = 0x250 # Total TM5800 HW-TLB flushes (diagnostic)
 OFF_JIT_FL_FENCEI = 0x254      # Flush reason: FENCE.I
 OFF_JIT_FL_SFENCE = 0x258      # Flush reason: SFENCE.VMA (all or VA-hit)
 OFF_JIT_FL_FCSR = 0x25C        # Flush reason: CSRW fcsr/frm rounding-mode change
-OFF_JIT_FL_FULL = 0x260        # Flush reason: code cache / fault map full
-OFF_JIT_FL_RFNC = 0x264        # Flush reason: SBI RFNC
+OFF_JIT_FL_FULL = 0x294        # Flush reason: code cache / fault map full
+OFF_JIT_FL_RFNC = 0x298        # Flush reason: SBI RFNC
 
 # Track E inline HW FPU compile/runtime state (+0x280..+0x293; +0x260..+0x27F owned by Stage-2 FPU state)
 OFF_JIT_FP_USED = 0x280        # 1 once any JIT block has compiled inline HW FP ops
@@ -1066,6 +1066,25 @@ def _emit_pipelined_reg_sync(a: RV32Asm, indices: list[int], *, store: bool) -> 
             a.addi(p, p, (indices[i + 3] - idx) * 4)
 
 
+def _emit_eff_satp(a: RV32Asm, dst: int, tmp: int) -> None:
+    """Compute canonical TB `satp` tag in `dst` (clobbers `tmp` and flags):
+    For Sv32 S-mode kernel code (`R_SATP < 0 && R_PRIV != 0 && R_PC >= 0xC0000000`),
+    returns `0x80000000` so every Linux process shares ONE hot compiled copy of the
+    kernel instead of duplicating the entire kernel per user ASID.
+    """
+    keep = a.uid("esatp_keep")
+    a.mov(dst, R_SATP)
+    a.cmpi(R_SATP, 0)
+    a.br_cc(CC_GE, keep)
+    a.cmpi(R_PRIV, 0)
+    a.br_cc(CC_E, keep)
+    a.movl(tmp, 0xC0000000)
+    a.cmp(R_PC, tmp)
+    a.br_cc(CC_B, keep)
+    a.movl(dst, 0x80000000)
+    a.label(keep)
+
+
 def _emit_jit_runtime(
     a: RV32Asm,
     syms: _JitTargetTable,
@@ -1518,13 +1537,14 @@ def _emit_jit_runtime(
     # PC must be 2-byte aligned; misaligned PC traps via interpreter
     a.testi(R_PC, 1)
     a.br_cc(CC_NE, "jit_enter_interp_misaligned")
+    _emit_eff_satp(a, R_TMP2, R_TMP)  # R_TMP2 = canonical kernel 0x80000000 or user R_SATP
     # Start OFF_JIT_GEN address calc early so lsu_delay=2 and load_delay=2 are 100% hidden!
     a.addl(R_M5, R_STATE, OFF_JIT_GEN)
     a.shri(R_T0, R_PC, 1)
     a.shri(R_T1, R_PC, 14)
     a.xor(R_T0, R_T0, R_T1)
     a.ld32_cms(R_M5, R_M5)            # 3 bundles after addl -> 0 lsu_delay NOPs!
-    a.shri(R_T1, R_SATP, 18)          # spread ASID/PPN across TB slots to avoid cross-process collisions
+    a.shri(R_T1, R_TMP2, 18)          # spread ASID/PPN across TB slots to avoid cross-process collisions
     a.xor(R_T0, R_T0, R_T1)
     a.andl(R_T0, R_T0, JIT_TB_MASK)
     a.shli(R_T0, R_T0, 4)
@@ -1551,7 +1571,7 @@ def _emit_jit_runtime(
     a.ld32_cms(R_M3, R_M3)            # +12: tag_flags (3 after ld R_M0 -> R_M0 ready!)
     a.cmp(R_M0, R_T1)
     a.br_cc(CC_NE, "jit_dispatch_miss")
-    a.cmp(R_M1, R_SATP)
+    a.cmp(R_M1, R_TMP2)
     a.br_cc(CC_NE, "jit_dispatch_miss")
     a.cmp(R_M3, R_T2)
     a.br_cc(CC_NE, "jit_dispatch_miss")
@@ -1585,10 +1605,11 @@ def _emit_jit_runtime(
     # First check TB table for R_PC (maybe target is ALREADY compiled!)
     a.testi(R_PC, 1)
     a.br_cc(CC_NE, "jit_chain_to_interp")
+    _emit_eff_satp(a, R_M4, R_TMP)
     a.shri(R_T0, R_PC, 1)
     a.shri(R_T1, R_PC, 14)
     a.xor(R_T0, R_T0, R_T1)
-    a.shri(R_T1, R_SATP, 18)
+    a.shri(R_T1, R_M4, 18)
     a.xor(R_T0, R_T0, R_T1)
     a.andl(R_T0, R_T0, JIT_TB_MASK)
     a.shli(R_T0, R_T0, 4)
@@ -1613,7 +1634,7 @@ def _emit_jit_runtime(
     a.ld32_cms(R_T3, R_T4)
     a.addi(R_T6, R_T0, 12)
     a.ld32_cms(R_T7, R_T5)            # native_pc -> R_T7 (distinct from R_T3!)
-    a.cmp(R_T3, R_SATP)
+    a.cmp(R_T3, R_M4)
     a.br_cc(CC_NE, "jit_chain_compile")
     a.ld32_cms(R_T3, R_T6)
     a.cmp(R_T3, R_T2)
@@ -7712,11 +7733,12 @@ def _emit_jit_compiler(
     if debug_vga:
         a.vga_mark(18, "E", vga_sel=vga_sel, attr=0x4F)
 
-    # 4. Register block in direct-mapped TB table at hash(R_PC, R_SATP)
+    # 4. Register block in direct-mapped TB table at hash(R_PC, eff_satp)
+    _emit_eff_satp(a, R_M5, R_TMP)
     a.shri(R_TMP, R_PC, 1)
     a.shri(R_TMP2, R_PC, 14)
     a.xor(R_TMP, R_TMP, R_TMP2)
-    a.shri(R_TMP2, R_SATP, 18)
+    a.shri(R_TMP2, R_M5, 18)
     a.xor(R_TMP, R_TMP, R_TMP2)
     a.andl(R_TMP, R_TMP, JIT_TB_MASK)
     a.shli(R_TMP, R_TMP, 4)
@@ -7724,7 +7746,7 @@ def _emit_jit_compiler(
     a.ori(R_TMP, R_PC, 1)             # tag_pc = R_PC | 1
     a.st32_cms(J_S0, R_TMP)
     a.addi(R_TMP2, J_S0, 4)
-    a.st32_cms(R_TMP2, R_SATP)        # tag_satp
+    a.st32_cms(R_TMP2, R_M5)          # tag_satp (canonical 0x80000000 for kernel, full R_SATP for user)
     a.addi(R_TMP2, J_S0, 8)
     a.st32_cms(R_TMP2, J_BLK_START)   # native_pc
     a.ld_state(R_TMP2, OFF_JIT_GEN)
@@ -7741,10 +7763,14 @@ def _emit_jit_compiler(
     a.addi(R_TMP2, J_S0, 12)
     a.st32_cms(R_TMP2, R_TMP)
 
-    # Mark guest VA page `(R_PC >> 12) & 0x1FFFF` in JIT_CODE_PAGE_BITMAP so single-page
-    # `sfence.vma va` only flushes the JIT cache when a compiled code page is remapped.
+    # Mark guest VA page in JIT_CODE_PAGE_BITMAP with top-3-bit region spread so
+    # 0x00000000 (user), 0xC0000000 (kernel .text), and 0xE0000000 (vmalloc/ioremap)
+    # map to disjoint regions of the 16 KiB bitmap (eliminates vmalloc false flushes!).
     # Hold word address in J_S0 because `a.sll()` uses R_TMP as internal 0x07B scratch!
     a.shri(J_S0, R_PC, 17)
+    a.shri(R_TMP2, R_PC, 29)
+    a.shli(R_TMP2, R_TMP2, 8)
+    a.xor(J_S0, J_S0, R_TMP2)
     a.andl(J_S0, J_S0, 0xFFF)
     a.shli(J_S0, J_S0, 2)
     a.addl(J_S0, J_S0, JIT_CODE_PAGE_BITMAP)

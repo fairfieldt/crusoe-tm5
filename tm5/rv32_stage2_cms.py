@@ -1437,8 +1437,8 @@ def _emit_mmio(
             (0x40, 0x254),  # OFF_JIT_FL_FENCEI
             (0x44, 0x258),  # OFF_JIT_FL_SFENCE
             (0x48, 0x25C),  # OFF_JIT_FL_FCSR
-            (0x4C, 0x260),  # OFF_JIT_FL_FULL
-            (0x50, 0x264),  # OFF_JIT_FL_RFNC
+            (0x4C, 0x294),  # OFF_JIT_FL_FULL
+            (0x50, 0x298),  # OFF_JIT_FL_RFNC
         ):
             nxt_st = a.uid("jitstat")
             a.cmpi(R_M2, off_b)
@@ -2375,9 +2375,9 @@ def _emit_traps_irqs_sbi(
     a.cmpi(R_T0, 7)
     a.br_cc(CC_A, "sbi_not_rfnc")
     a.label("sbi_rfnc")
-    a.ld_state(R_TMP, 0x264)
+    a.ld_state(R_TMP, 0x298)
     a.addi(R_TMP, R_TMP, 1)
-    a.st_state(0x264, R_TMP)
+    a.st_state(0x298, R_TMP)
     a.call("tlb_flush")
     a.br("sbi_done")
 
@@ -4205,6 +4205,7 @@ def _emit_main_loop(
     a.label("op_fence")
     if enable_jit:
         skip_fi = a.uid("fence_not_i")
+        fi_full = a.uid("fence_i_full")
         a.shri(R_TMP, R_INSN, 12)
         a.andi(R_TMP, R_TMP, 7)
         a.cmpi(R_TMP, 1)
@@ -4212,6 +4213,20 @@ def _emit_main_loop(
         a.ld_state(R_TMP, 0x254)
         a.addi(R_TMP, R_TMP, 1)
         a.st_state(0x254, R_TMP)
+        # Under Sv32 with a non-zero user ASID (Linux `flush_icache_pte` / user SMC),
+        # invalidate ONLY that ASID's TB entries (`jit_flush_asid`), keeping the global
+        # kernel (`0x80000000`) and all other processes (Xorg/Fluxbox/xterm) hot in the
+        # 7.5 MiB cache! Bare mode and ASID 0 (early kernel boot / static_branch / tests)
+        # perform a full `jit_flush`.
+        a.cmpi(R_SATP, 0)
+        a.br_cc(CC_GE, fi_full)
+        a.shri(R_A0, R_SATP, 22)
+        a.andl(R_A0, R_A0, 0x1FF)
+        a.cmpi(R_A0, 0)
+        a.br_cc(CC_E, fi_full)
+        a.call("jit_flush_asid")
+        a.br(skip_fi)
+        a.label(fi_full)
         a.call("jit_flush")
         a.label(skip_fi)
     a.br("retire")
@@ -4382,6 +4397,9 @@ def _emit_main_loop(
         from rv32_jit_vliw import JIT_CODE_PAGE_BITMAP
         sfence_va_full = a.uid("sfence_va_full")
         a.shri(R_M0, R_T0, 17)
+        a.shri(R_TMP, R_T0, 29)
+        a.shli(R_TMP, R_TMP, 8)
+        a.xor(R_M0, R_M0, R_TMP)
         a.andl(R_M0, R_M0, 0xFFF)
         a.shli(R_M0, R_M0, 2)
         a.addl(R_M0, R_M0, JIT_CODE_PAGE_BITMAP)
