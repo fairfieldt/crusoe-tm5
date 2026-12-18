@@ -1328,12 +1328,16 @@ def _emit_mmio(
         a.ret()
 
         # Direct uncached PCI MMIO (#86a, op=0x40 x=17):
-        # First check ACPI/CMOS I/O port bridge [0x10002000, 0x10002020) for zero-0211 S4 reboot:
+        # First check ACPI/CMOS I/O port bridge [0x10002000, 0x10002028) for zero-0211 S4 reboot:
         #   8-bit ISA CMOS:  +0x00=0x70, +0x04=0x71
-        #   16-bit ALi ACPI: +0x08=0x8000 (PM1_STS), +0x10=0x8002 (PM1_EN), +0x18=0x8086 (PM1_CNT)
+        #   16-bit ALi ACPI: +0x08=0x8000 (PM1_STS), +0x10=0x8002 (PM1_EN),
+        #                    +0x14=0x8004 (real ALi M7101 PM1_CNT; Sony FADT 0x8086 is an SMM trap
+        #                                  via 00:11.0:0xA8=0x8085 that floats 0xFFFF when s49=0),
+        #                    +0x18=0x8086 (FADT PM1a_CNT, diagnostic)
+        #   32-bit x86 diag: +0x1C=0x0001FF0C (pm1_8086 pre<<16|post), +0x20=0x0001FF10 (pm1_8004<<16|pm1_sts)
         a.label("mmio_r_pci_mmio")
         a.addl(R_M2, R_A0, (-ACPI_IO_BASE) & MASK32)
-        a.cmpl(R_M2, 0x20)
+        a.cmpl(R_M2, 0x28)
         a.br_cc(CC_AE, "mmio_r_pci_mmio_real")
         a.mov(R_M0, 63)
         a.mov(R_M1, 63)
@@ -1348,7 +1352,7 @@ def _emit_mmio(
             a.andl(R_M1, 0, 0xFF)
             a.ret()
             a.label(nxt)
-        for off_b, port_num in ((0x08, 0x8000), (0x10, 0x8002), (0x18, 0x8086)):
+        for off_b, port_num in ((0x08, 0x8000), (0x10, 0x8002), (0x14, 0x8004), (0x18, 0x8086)):
             nxt = a.uid("acpir16")
             a.cmpi(R_M2, off_b)
             a.br_cc(CC_NE, nxt)
@@ -1359,14 +1363,15 @@ def _emit_mmio(
             a.andl(R_M1, 0, 0xFFFF)
             a.ret()
             a.label(nxt)
-        nxt_diag = a.uid("acpidiag")
-        a.cmpi(R_M2, 0x1C)
-        a.br_cc(CC_NE, nxt_diag)
-        a.movl(R_M3, 0x0001FF0C)
-        a.ld32_phys(R_M1, R_M3)
-        a.mov(R_T2, R_M4)
-        a.ret()
-        a.label(nxt_diag)
+        for off_b, diag_pa in ((0x1C, 0x0001FF0C), (0x20, 0x0001FF10)):
+            nxt_diag = a.uid("acpidiag")
+            a.cmpi(R_M2, off_b)
+            a.br_cc(CC_NE, nxt_diag)
+            a.movl(R_M3, diag_pa)
+            a.ld32_phys(R_M1, R_M3)
+            a.mov(R_T2, R_M4)
+            a.ret()
+            a.label(nxt_diag)
         a.mov(R_T2, R_M4)
         a.ret()
 
@@ -1715,10 +1720,10 @@ def _emit_mmio(
         a.ret()
 
         # Direct uncached PCI MMIO write (#86a, op=0x44 d=25 + FENCE)
-        # First check ACPI/CMOS I/O port bridge [0x10002000, 0x10002020)
+        # First check ACPI/CMOS I/O port bridge [0x10002000, 0x10002028)
         a.label("mmio_w_pci_mmio")
         a.addl(R_M2, R_A0, (-ACPI_IO_BASE) & MASK32)
-        a.cmpl(R_M2, 0x20)
+        a.cmpl(R_M2, 0x28)
         a.br_cc(CC_AE, "mmio_w_pci_mmio_real")
         a.mov(R_M0, 63)
         for off_b, port_num in ((0x00, 0x0070), (0x04, 0x0071)):
@@ -1729,7 +1734,7 @@ def _emit_mmio(
             a.movl(R_M3, port_num)
             a.br("acpi_w8_do")
             a.label(nxt)
-        for off_b, port_num in ((0x08, 0x8000), (0x10, 0x8002), (0x18, 0x8086)):
+        for off_b, port_num in ((0x08, 0x8000), (0x10, 0x8002), (0x14, 0x8004), (0x18, 0x8086)):
             nxt = a.uid("acpiw16")
             a.cmpi(R_M2, off_b)
             a.br_cc(CC_NE, nxt)

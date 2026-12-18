@@ -443,6 +443,18 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         st2p = audit_tm5_blob("STAGE2_JIT_PCI", stage2_pci_code, allow_vga_sel=(25,), base=rv32_stage2_cms.STAGE2_CODE_BASE)
         self.assertEqual(st2p["ld_mmio"], 3, "Stage-2 PCI passthru must emit 8/16/32-bit #86a MMIO loads (x=17)")
         self.assertEqual(st2p["st_vga"], 8, "Stage-2 PCI passthru must emit d=25 (#86a) stores for VGA + FB + direct PCI MMIO")
+        # Real ALi M7101 PM1_CNT (0x8004, PM_BASE+4) must appear in both MMIO read & write paths
+        # (Sony FADT 0x8086 is an SMM trap via 00:11.0:0xA8=0x8085 that floats 0xFFFF under s49=0).
+        self.assertGreaterEqual(
+            stage2_pci_code.count(struct.pack("<I", 0x8004)),
+            2,
+            "Stage-2 PCI ACPI bridge must map real ALi M7101 PM1_CNT port 0x8004 for read & write",
+        )
+        self.assertIn(
+            struct.pack("<I", 0x0001FF10),
+            stage2_pci_code,
+            "Stage-2 PCI ACPI bridge must expose x86 acpi_diag[1] (0x0001FF10) at +0x20",
+        )
         self.assertGreaterEqual(st2p["in8"], 6, "Stage-2 PCI passthru must include Slave 8259A IRR in8 polls")
 
     def test_loader_c_pass2_and_reset_invariants(self) -> None:
