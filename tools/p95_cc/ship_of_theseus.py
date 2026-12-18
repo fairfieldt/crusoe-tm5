@@ -442,6 +442,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ap = argparse.ArgumentParser(description="CMS 4.3.0#7 & Boot ROM Ship-of-Theseus Builder")
     ap.add_argument("--verify-baseline", action="store_true", help="Generate & prove 100%% SHA-256 rebuild of CMS + Boot ROM")
+    ap.add_argument("--verify-c-subsystems", action="store_true", help="Build & audit all 35 clean-room C overrides in CMS + Boot ROM")
     ap.add_argument("--verify-dir", type=Path, help="Assemble & verify an existing baseline tree directory")
     ap.add_argument("--cms-dir", type=Path, default=REPO_ROOT / "build" / "cms_tree")
     ap.add_argument("--boot-dir", type=Path, default=REPO_ROOT / "build" / "boot_tree")
@@ -459,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if args.verify_baseline or not args.verify_dir:
+    if args.verify_baseline or (not args.verify_dir and not args.verify_c_subsystems):
         cms = load_cms_image()
         info, linked, dt = verify_baseline_roundtrip(cms, args.cms_dir)
         print(
@@ -476,6 +477,54 @@ def main(argv: list[str] | None = None) -> int:
             f"{binfo.num_symbols:,} symbols, {binfo.num_relocs:,} BR23 relocs) "
             f"SHA-256={blinked.sha256} in {bdt:.2f}s"
         )
+
+    if args.verify_c_subsystems:
+        c_dir = REPO_ROOT / "tools" / "p95_cc" / "cms_c"
+        cms = load_cms_image()
+        generate_baseline_tree(cms, args.cms_dir)
+        cms_linked = build_ship_of_theseus(
+            cms,
+            args.cms_dir,
+            [
+                COverrideSpec(name="libgcc_mem", c_source=(c_dir / "libgcc_mem.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=True, iram_trampoline=False),
+                COverrideSpec(name="libgcc_arith", c_source=(c_dir / "libgcc_arith.c").read_text(encoding="utf-8"), opt_level="-O2", commit=False, preserve_guest=True, iram_trampoline=False),
+                COverrideSpec(name="sha1", c_source=(c_dir / "sha1.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, iram_trampoline=True),
+                COverrideSpec(name="bignum", c_source=(c_dir / "bignum.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, iram_trampoline=True),
+            ],
+            external_symbols={
+                "cms_version_ptr_global": 0x1A89C8,
+                "cms_abort": 0x0AAC50,
+                "cms_bn_arena": 0x1BC974,
+                "cms_dsa_p": 0x179ED0,
+                "cms_dsa_q": 0x179EE0,
+                "cms_dsa_g": 0x179EF0,
+                "cms_dsa_y": 0x179F00,
+            },
+        )
+        print(f"\n[OK] CMS 4.3.0#7 Ship-of-Theseus C overrides ({len(cms_linked.overrides)} functions, audited):")
+        for r in cms_linked.overrides:
+            print(
+                f"  {r.name:24s} @ 0x{r.va:06x} | {r.placement:10s} | "
+                f"sz {r.new_size:4d}/{r.orig_size:4d}B | bytes {r.exact_bytes:4d}/{r.total_bytes:4d} ({r.byte_match_pct:5.1f}%)"
+                + (" [EXACT]" if r.identical else "")
+            )
+        boot = load_boot_image()
+        generate_baseline_tree(boot, args.boot_dir)
+        boot_linked = build_ship_of_theseus(
+            boot,
+            args.boot_dir,
+            [
+                COverrideSpec(name="boot_helpers", c_source=(c_dir / "boot_helpers.c").read_text(encoding="utf-8"), opt_level="-O2", commit=False, preserve_guest=False, iram_trampoline=False),
+            ],
+            external_symbols={"boot_state_47a00": 0x47A00, "boot_reg_475d0": 0x475D0, "boot_reg_47a04": 0x47A04},
+        )
+        print(f"\n[OK] Boot ROM Ship-of-Theseus C overrides ({len(boot_linked.overrides)} functions, audited):")
+        for r in boot_linked.overrides:
+            print(
+                f"  {r.name:24s} @ 0x{r.va:06x} | {r.placement:10s} | "
+                f"sz {r.new_size:4d}/{r.orig_size:4d}B | bytes {r.exact_bytes:4d}/{r.total_bytes:4d} ({r.byte_match_pct:5.1f}%)"
+                + (" [EXACT]" if r.identical else "")
+            )
     return 0
 
 
