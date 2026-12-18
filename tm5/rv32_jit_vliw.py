@@ -107,6 +107,7 @@ from rv32_stage2_cms import (  # noqa: E402
     R_RAM_OFF,
     R_RAM_SIZE,
     R_RD,
+    R_RESV,
     R_RS1,
     R_RS2,
     R_SATP,
@@ -150,9 +151,9 @@ JIT_CODE_BASE = 0x00480000
 JIT_CODE_END = 0x00800000                           # 3.5 MiB code cache
 JIT_CODE_WATERMARK = 0x007F0000                     # 64 KiB safety margin
 
-# Max RV32 instructions per compiled basic block (strictly < 128 IRQ cadence & < 64 stub queue!)
+# Max RV32 instructions per compiled superblock (strictly < IRQ cadence & < 64 stub queue!)
 JIT_MAX_BLOCK_INSNS = 48
-JIT_IRQ_RELOAD = 128
+JIT_IRQ_RELOAD = 256
 
 # Offsets inside STAGE2_STATE_BASE (0x00440000)
 OFF_JIT_CURSOR = 0x200         # Next free native address in code cache
@@ -164,11 +165,33 @@ OFF_JIT_CHAIN_PATCHES = 0x214  # Total direct block-chain patches applied (diagn
 OFF_JIT_TB_HITS = 0x218        # Reserved / optional counter
 OFF_JIT_COMPILES = 0x21C       # Reserved / optional counter
 OFF_JIT_LAST_TIME_LO = 0x220   # Last R_TIME_LO snapshot for lazy 64-bit R_TIME_HI carry
+OFF_JIT_SEG_INSNS = 0x224      # Compile-time: RV32 insns since last R_TIME_LO update
+OFF_JIT_FWD_CNT = 0x228        # Compile-time: total forward branch fixup slots allocated
+OFF_JIT_FWD_ACTIVE = 0x22C     # Compile-time: currently unresolved forward branch fixups (0 -> skip scan!)
+OFF_JIT_SUPERBLOCKS = 0x230    # Diagnostic: direct self-loops + inlined branches/JALs
+OFF_JIT_FAST_ECALLS = 0x234    # Diagnostic: compiled fast inline ECALL sites
+OFF_JIT_FAST_SRETS = 0x238     # Diagnostic: compiled fast inline SRET sites
+OFF_JIT_FAST_CSRS = 0x23C      # Diagnostic: compiled fast inline CSR ops
+OFF_JIT_HAS_BACK_JAL = 0x240   # Compile-time: 1 if a backward JAL was inlined (triggers pc_map cycle scan)
 
 # Compile-time stub descriptor queue inside STAGE2_STATE_BASE (64 x 32 B = 2 KiB)
 JIT_STUB_QUEUE_BASE = STAGE2_STATE_BASE + 0x400
 JIT_STUB_STRIDE = 32
 JIT_STUB_MAX = 64
+
+# Compile-time intra-block PC map (64 x 8 B = 512 B @ +0x1100..+0x12FF):
+#   +0x00: guest_pc
+#   +0x04: native_pc
+JIT_PC_MAP_BASE = STAGE2_STATE_BASE + 0x1100
+JIT_PC_MAP_STRIDE = 8
+
+# Compile-time pending forward branch fixups (16 x 16 B = 256 B @ +0x1300..+0x13FF):
+#   +0x00: br_addr
+#   +0x04: br_prefix
+#   +0x08: target_guest_pc (0 = resolved intra-block!)
+JIT_FWD_FIXUP_BASE = STAGE2_STATE_BASE + 0x1300
+JIT_FWD_FIXUP_STRIDE = 16
+JIT_MAX_FWD_FIXUPS = 16
 
 # Stub kinds
 STUB_IRQ = 1
@@ -283,6 +306,11 @@ class _JitTargetTable:
         "hw_divu",
         "hw_rem",
         "hw_remu",
+        "jit_sync_time_hi",
+        "jit_ecall_u_fast",
+        "jit_ecall_s_fast",
+        "jit_sret_fast",
+        "jit_csr_recheck_irq",
     )
 
     def __init__(self) -> None:
@@ -507,6 +535,14 @@ def _emit_jit_runtime(
     a.st_state(OFF_JIT_FLUSHES, 63)
     a.st_state(OFF_JIT_CHAIN_PATCHES, 63)
     a.st_state(OFF_JIT_LAST_TIME_LO, R_TIME_LO)
+    a.st_state(OFF_JIT_SEG_INSNS, 63)
+    a.st_state(OFF_JIT_FWD_CNT, 63)
+    a.st_state(OFF_JIT_FWD_ACTIVE, 63)
+    a.st_state(OFF_JIT_HAS_BACK_JAL, 63)
+    a.st_state(OFF_JIT_SUPERBLOCKS, 63)
+    a.st_state(OFF_JIT_FAST_ECALLS, 63)
+    a.st_state(OFF_JIT_FAST_SRETS, 63)
+    a.st_state(OFF_JIT_FAST_CSRS, 63)
     a.movl(R_IRQ_CNT, JIT_IRQ_RELOAD)
     # Zero TB table once at boot (hardware CMS RAM may hold non-zero data across warm reset)
     a.call("jit_zero_tb_table")
@@ -813,12 +849,12 @@ def _emit_jit_runtime(
     a.label("jit_irq_no_wrap")
     a.st_state(OFF_JIT_LAST_TIME_LO, R_TIME_LO)
     if i8042_fifo:
-        # Drain hardware PS/2 i8042 every 32nd jit_check_irqs (4096 RV32 insns ≈ 0.1-0.2ms
+        # Drain hardware PS/2 i8042 every 16th jit_check_irqs (4096 RV32 insns ≈ 0.1-0.2ms
         # at JIT speeds) so keystrokes & pointing stick packets queue cleanly during draws
         # without adding measurable ISA port 0x64 I/O overhead.
         a.ld_state(R_M0, s2.OFF_PS2_POLL)
         a.addi(R_M0, R_M0, 1)
-        a.andi(R_M0, R_M0, 31)
+        a.andi(R_M0, R_M0, 15)
         a.st_state(s2.OFF_PS2_POLL, R_M0)
         a.cmpi(R_M0, 0)
         a.br_cc(CC_NE, "jit_irq_nops2")
@@ -828,11 +864,11 @@ def _emit_jit_runtime(
         a.mtlr(J_LR)
         a.label("jit_irq_nops2")
     if pci_passthru:
-        # Poll hardware PCI IRQ 9 (Slave 8259A IRR bit 1 @ port 0xA0) every 8th jit_check_irqs
+        # Poll hardware PCI IRQ 9 (Slave 8259A IRR bit 1 @ port 0xA0) every 4th jit_check_irqs
         # (1024 RV32 insns ≈ 50 us), ONLY when PLIC IRQ 11 is enabled and not already claimed.
         a.ld_state(R_M0, s2.OFF_PCI_POLL)
         a.addi(R_M0, R_M0, 1)
-        a.andi(R_M0, R_M0, 7)
+        a.andi(R_M0, R_M0, 3)
         a.st_state(s2.OFF_PCI_POLL, R_M0)
         a.cmpi(R_M0, 0)
         a.br_cc(CC_NE, "jit_irq_nopci")
@@ -867,6 +903,105 @@ def _emit_jit_runtime(
     a.label("jit_irq_slow")
     a.mov(R_PC, R_T0)
     a.call("jit_sync_to_mem")         # check_irqs clobbers R_T3/R_T4 (x22/x23)!
+    a.addi(R_TMP, 63, 1)
+    a.st_state(OFF_JIT_SYNC_STATE, R_TMP)
+    a.br("check_irqs")
+
+    # --- jit_ecall_u_fast: zero-sync U-mode ECALL -> S-mode trap entry -> jit_dispatch ---
+    # Inputs: R_PC = ecall guest PC, R_PRIV == 0 (guaranteed by TB tag_flags!), R_TIME_LO updated.
+    # Uses ONLY R_T0..R_T2, R_M0..R_M4 -> preserves ALL 31 pinned RV32 GPRs!
+    a.label("jit_ecall_u_fast")
+    a.addl(R_M4, R_STATE, s2.OFF_STVEC)
+    a.addl(R_M0, R_STATE, s2.OFF_SEPC)
+    a.addl(R_M1, R_STATE, s2.OFF_SCAUSE)
+    a.ld32_cms(R_T2, R_M4)            # 3 bundles after addl R_M4 -> 0 lsu_delay / 0 Rule-9 NOPs!
+    a.addl(R_M2, R_STATE, s2.OFF_STVAL)
+    a.addi(R_T1, 63, s2.CAUSE_ECALL_U)
+    a.andi(R_T0, R_SSTATUS, s2.SSTATUS_SIE)
+    a.shli(R_T0, R_T0, 4)             # ALU1! bit 1 (SIE) -> bit 5 (SPIE)
+    a.andl(R_SSTATUS, R_SSTATUS, (~(s2.SSTATUS_SIE | s2.SSTATUS_SPIE | s2.SSTATUS_SPP)) & MASK32)
+    a.or_(R_SSTATUS, R_SSTATUS, R_T0)
+    if debug_vga:
+        a.cmpi(R_T2, 0)
+        a.br_cc(CC_E, "jit_enter_interp")
+    a.st32_cms(R_M0, R_PC)            # OFF_SEPC = ecall_pc
+    a.st32_cms(R_M1, R_T1)            # OFF_SCAUSE = 8 (CAUSE_ECALL_U)
+    a.st32_cms(R_M2, 63)              # OFF_STVAL = 0
+    a.addi(R_PRIV, 63, 1)             # S-mode (hides st_cms_delay=2!)
+    a.movl(R_RESV, MASK32)            # clear LR/SC reservation (hides st_cms_delay=2!)
+    a.andl(R_PC, R_T2, 0xFFFFFFFC)    # direct/vectored base (cause=8 >= 0, synchronous!)
+    a.br("jit_dispatch")
+
+    # --- jit_ecall_s_fast: S-mode ECALL fast path for SBI SET_TIMER (0x54494D45) ---
+    # All other SBI EIDs (PUTCHAR, SHUTDOWN, RFNC, BASE, etc.) fall back cleanly to interpreter!
+    a.label("jit_ecall_s_fast")
+    a.cmpl(RV_TO_HOST[17], 0x54494D45)
+    a.br_cc(CC_NE, "jit_enter_interp")
+    a.mov(R_STCMP_LO, RV_TO_HOST[10])
+    a.mov(R_STCMP_HI, RV_TO_HOST[11])
+    a.addl(R_M2, R_STATE, s2.OFF_SIP)
+    a.nop()
+    a.nop()
+    a.ld32_cms(R_M0, R_M2)
+    a.mov(RV_TO_HOST[10], 63)         # a0 = SBI_SUCCESS (0)
+    a.mov(RV_TO_HOST[11], 63)         # a1 = 0
+    a.andl(R_M0, R_M0, (~s2.IRQ_STIP) & MASK32)
+    a.addi(R_PC, R_PC, 4)
+    a.nop()
+    a.st32_cms(R_M2, R_M0)
+    a.br("jit_csr_recheck_irq")
+
+    # --- jit_csr_recheck_irq: zero-sync pending-IRQ guard after SRET / csrw sstatus / csrw sie / SBI SET_TIMER ---
+    # Preserves ALL 31 pinned RV32 GPRs; jumps directly to `jit_dispatch` if no IRQ is pending!
+    a.label("jit_csr_recheck_irq")
+    a.addl(R_M1, R_STATE, OFF_JIT_LAST_TIME_LO)
+    a.addl(R_M2, R_STATE, s2.OFF_SIP)
+    a.addl(R_M5, R_STATE, s2.OFF_UART_THRE)
+    a.ld32_cms(R_M3, R_M1)
+    a.ld32_cms(R_M4, R_M2)
+    a.ld32_cms(R_M5, R_M5)
+    a.br("jit_recheck_irq_loaded")
+
+    # --- jit_sret_fast: zero-sync S-mode SRET -> pending-IRQ check -> jit_dispatch ---
+    # Inputs: R_PRIV == 1 (guaranteed by TB tag_flags!), R_TIME_LO updated.
+    # Pipelines OFF_SEPC / LAST_TIME_LO / SIP / UART_THRE loads across branchless sstatus update!
+    a.label("jit_sret_fast")
+    a.addl(R_M0, R_STATE, s2.OFF_SEPC)
+    a.addl(R_M1, R_STATE, OFF_JIT_LAST_TIME_LO)
+    a.addl(R_M2, R_STATE, s2.OFF_SIP)
+    a.ld32_cms(R_PC, R_M0)            # 3 after addl R_M0 -> 0 NOPs!
+    a.ld32_cms(R_M3, R_M1)            # 3 after addl R_M1 -> 0 NOPs!
+    a.ld32_cms(R_M4, R_M2)            # 3 after addl R_M2 -> 0 NOPs!
+    a.addl(R_M5, R_STATE, s2.OFF_UART_THRE)
+    a.shri(R_PRIV, R_SSTATUS, 8)      # ALU1! R_PRIV = SPP
+    a.andi(R_PRIV, R_PRIV, 1)
+    a.ld32_cms(R_M5, R_M5)            # 3 after addl R_M5 -> 0 NOPs!
+    a.andi(R_T0, R_SSTATUS, s2.SSTATUS_SPIE)
+    a.shri(R_T0, R_T0, 4)             # ALU1! bit 5 (SPIE) -> bit 1 (SIE)
+    a.andl(R_SSTATUS, R_SSTATUS, (~(s2.SSTATUS_SIE | s2.SSTATUS_SPIE | s2.SSTATUS_SPP)) & MASK32)
+    a.or_(R_SSTATUS, R_SSTATUS, R_T0)
+    a.ori(R_SSTATUS, R_SSTATUS, s2.SSTATUS_SPIE)
+    a.movl(R_RESV, MASK32)
+    # Fall through directly into jit_recheck_irq_loaded!
+
+    a.label("jit_recheck_irq_loaded")
+    a.cmp(R_TIME_LO, R_M3)
+    a.br_cc(CC_AE, "jri_no_wrap")
+    a.addi(R_TIME_HI, R_TIME_HI, 1)
+    a.label("jri_no_wrap")
+    a.st32_cms(R_M1, R_TIME_LO)
+    a.cmp(R_TIME_HI, R_STCMP_HI)
+    a.br_cc(CC_A, "jri_slow")
+    a.br_cc(CC_B, "jri_chk_sip")
+    a.cmp(R_TIME_LO, R_STCMP_LO)
+    a.br_cc(CC_AE, "jri_slow")
+    a.label("jri_chk_sip")
+    a.or_(R_M4, R_M4, R_M5)
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_NE, "jri_slow")
+    a.br("jit_dispatch")
+    a.label("jri_slow")
+    a.call("jit_sync_to_mem")
     a.addi(R_TMP, 63, 1)
     a.st_state(OFF_JIT_SYNC_STATE, R_TMP)
     a.br("check_irqs")
@@ -1016,17 +1151,66 @@ def _emit_jit_molecule_helpers(a: RV32Asm) -> None:
     a.br("jit_emit_pair")
 
     # --- jit_emit_br_time(J_E3=prefix, J_E2=target_addr) ---
-    # Form 3 dual-issue: { br/br_cc target | addi R_TIME_LO, R_TIME_LO, J_INSNS }!
-    # Updates R_TIME_LO in ZERO extra bundles on both taken and fallthrough paths;
-    # later STUB_CHAIN patching overwrites w0 only, preserving w1!
+    # Form 3 dual-issue: { br/br_cc target | addi R_TIME_LO, R_TIME_LO, OFF_JIT_SEG_INSNS }!
+    # Updates R_TIME_LO in ZERO extra bundles on both taken and fallthrough paths and resets
+    # OFF_JIT_SEG_INSNS = 0; later STUB_CHAIN patching overwrites w0 only, preserving w1!
     a.label("jit_emit_br_time")
     a.shri(J_W0, J_E2, 3)
     a.andl(J_W0, J_W0, 0x7FFFFF)
     a.or_(J_W0, J_W0, J_E3)
-    a.andl(R_TMP, J_INSNS, 0xFF)
+    a.ld_state(R_TMP, OFF_JIT_SEG_INSNS)
+    a.st_state(OFF_JIT_SEG_INSNS, 63, tmp=R_TMP2)
+    a.andl(R_TMP, R_TMP, 0xFF)
     a.movl(J_W1, 0xE0000000 | (0x103 << 20) | (R_TIME_LO << 14) | (R_TIME_LO << 8))
     a.or_(J_W1, J_W1, R_TMP)
     a.br("jit_emit_pair")
+
+    # --- jit_inc_insns (leaf): increment both J_INSNS and OFF_JIT_SEG_INSNS ---
+    a.label("jit_inc_insns")
+    a.addi(J_INSNS, J_INSNS, 1)
+    a.ld_state(R_TMP, OFF_JIT_SEG_INSNS)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_SEG_INSNS, R_TMP)
+    a.ret()
+
+    # --- jit_drain_seg_insns (non-leaf): emit `addi R_TIME_LO, seg_insns` if seg_insns > 0 ---
+    a.label("jit_drain_seg_insns")
+    a.ld_state(R_TMP, OFF_JIT_SEG_INSNS)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jdsi_ret")
+    a.push_lr(J_LR)
+    a.st_state(OFF_JIT_SEG_INSNS, 63, tmp=R_TMP2)
+    a.addi(J_E0, 63, R_TIME_LO)
+    a.addi(J_E1, 63, R_TIME_LO)
+    a.mov(J_E2, R_TMP)
+    a.movl(J_E3, 0x103)
+    a.call("jit_emit_alu0_imm")
+    a.pop(J_LR)
+    a.mtlr(J_LR)
+    a.label("jdsi_ret")
+    a.ret()
+
+    # --- jit_pcmap_find(J_E0 = guest_pc) -> J_E0 = native_pc (or 0 if absent) ---
+    # Leaf; uses J_INSNS as exact entry count; clobbers J_E0, J_E1, J_E2, R_TMP only!
+    a.label("jit_pcmap_find")
+    a.mov(J_E1, J_INSNS)
+    a.movl(J_E2, JIT_PC_MAP_BASE)
+    a.label("jpmf_loop")
+    a.cmpi(J_E1, 0)
+    a.br_cc(CC_E, "jpmf_miss")
+    a.ld32_cms(R_TMP, J_E2)
+    a.cmp(R_TMP, J_E0)
+    a.br_cc(CC_E, "jpmf_hit")
+    a.addi(J_E2, J_E2, JIT_PC_MAP_STRIDE)
+    a.addi(J_E1, J_E1, -1)
+    a.br("jpmf_loop")
+    a.label("jpmf_hit")
+    a.addi(R_TMP, J_E2, 4)
+    a.ld32_cms(J_E0, R_TMP)
+    a.ret()
+    a.label("jpmf_miss")
+    a.mov(J_E0, 63)
+    a.ret()
 
     # --- jit_rv_to_host(J_E0 = rv_reg 0..31) -> J_E0 = pinned TM5800 reg (0 bundles emitted!) ---
     # x0 -> 63, x1..x15 -> r1..r15, x16..x21 -> r32..r37, x22..x27 -> r41..r46, x28..x31 -> r48..r51
@@ -2063,12 +2247,17 @@ def _emit_jit_codegen_helpers(
     a.ret()
 
     # =========================================================================
-    # Block Terminators (each increments J_INSNS, dual-issues R_TIME_LO+=J_INSNS, & finishes block!)
+    # Block Terminators & Superblock Control-Flow (Direct Loops, Diamonds, JAL Inlining!)
     # =========================================================================
 
-    # --- jcg_branch: J_OP=tm5_cc, J_RS1, J_RS2, J_IMM=offset -> branches to jit_finish_block! ---
+    # --- jcg_branch: J_OP=tm5_cc, J_RS1, J_RS2, J_IMM=offset ---
+    # 1. If taken_pc == block_start_pc (R_PC): emit direct 1-bundle native loop backedge!
+    # 2. Else if superblock budget/page allows and taken_pc not already in pc_map:
+    #    record pending forward fixup (resolved intra-block if reached, else STUB_CHAIN)
+    #    and continue compiling the fallthrough path into the same superblock!
+    # 3. Else: emit two chainable exits and finish block.
     a.label("jcg_branch")
-    a.addi(J_INSNS, J_INSNS, 1)
+    a.call("jit_inc_insns")
     # Map rs1 -> J_E4, rs2 -> J_E5 (0 bundles emitted!)
     a.mov(J_E0, J_RS1)
     a.call("jit_rv_to_host")
@@ -2082,20 +2271,92 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E2, J_E5)
     a.movl(J_E3, 0x170)               # cmp
     a.call("jit_emit_alu0_rr")
-    # Patchable { br_cc cc, taken_target | addi R_TIME_LO, R_TIME_LO, J_INSNS } (Form 3!)
-    a.shli(J_E3, J_OP, 25)
-    a.orl(J_E3, J_E3, 5 << 29)
-    a.add(J_E2, J_PC, J_IMM)          # target_guest_pc
-    a.call("jcg_queue_chain_br_time")
-    # Patchable br fallthrough_target
+
+    # taken_pc -> J_E4, fall_pc -> J_E5, br_prefix -> J_S1
+    a.add(J_E4, J_PC, J_IMM)
+    a.add(J_E5, J_PC, J_ILEN)
+    a.shli(J_S1, J_OP, 25)
+    a.orl(J_S1, J_S1, 5 << 29)
+
+    # Case 1: Direct native self-loop backedge (taken_pc == block_start_pc == R_PC)!
+    a.cmp(J_E4, R_PC)
+    a.br_cc(CC_NE, "jbr_not_self")
+    a.mov(J_E3, J_S1)
+    a.mov(J_E2, J_BLK_START)
+    a.call("jit_emit_br_time")
+    a.ld_state(R_TMP, OFF_JIT_SUPERBLOCKS)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_SUPERBLOCKS, R_TMP)
     a.movl(J_E3, 0x80000000)
-    a.add(J_E2, J_PC, J_ILEN)         # fall_guest_pc
+    a.mov(J_E2, J_E5)
     a.call("jcg_queue_chain_br")
     a.br("jit_finish_block")
 
-    # --- jcg_jal: J_RD, J_IMM=offset -> branches to jit_finish_block! ---
+    # Case 2: Continue compiling fallthrough path into multi-block superblock!
+    a.label("jbr_not_self")
+    a.cmpi(J_INSNS, JIT_MAX_BLOCK_INSNS)
+    a.br_cc(CC_AE, "jbr_term_chain")
+    a.cmp(J_E5, J_PAGE_END)
+    a.br_cc(CC_AE, "jbr_term_chain")
+    a.ld_state(R_TMP, OFF_JIT_FWD_CNT)
+    a.cmpi(R_TMP, JIT_MAX_FWD_FIXUPS)
+    a.br_cc(CC_AE, "jbr_term_chain")
+    a.add(R_TMP2, J_STUB_CNT, R_TMP)
+    a.cmpi(R_TMP2, JIT_STUB_MAX - 4)
+    a.br_cc(CC_AE, "jbr_term_chain")
+    # If taken_pc could be in pc_map (backward branch or after backward JAL), check pc_map!
+    a.cmpi(J_IMM, 0)
+    a.br_cc(CC_LE, "jbr_chk_pcmap")
+    a.ld_state(R_TMP, OFF_JIT_HAS_BACK_JAL)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jbr_record_fwd")
+    a.label("jbr_chk_pcmap")
+    a.mov(J_E0, J_E4)
+    a.call("jit_pcmap_find")
+    a.cmpi(J_E0, 0)
+    a.br_cc(CC_NE, "jbr_term_chain")
+
+    # Record pending forward branch fixup at JIT_FWD_FIXUP_BASE[fwd_cnt++]
+    a.label("jbr_record_fwd")
+    a.ld_state(R_TMP, OFF_JIT_FWD_CNT)
+    a.shli(R_TMP2, R_TMP, 4)          # * 16 (JIT_FWD_FIXUP_STRIDE)
+    a.addl(J_S0, R_TMP2, JIT_FWD_FIXUP_BASE)
+    a.st32_cms(J_S0, J_CUR)           # +0: br_addr
+    a.addi(R_TMP2, J_S0, 4)
+    a.st32_cms(R_TMP2, J_S1)          # +4: br_prefix
+    a.addi(R_TMP2, J_S0, 8)
+    a.st32_cms(R_TMP2, J_E4)          # +8: target_guest_pc
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_FWD_CNT, R_TMP)
+    a.ld_state(R_TMP, OFF_JIT_FWD_ACTIVE)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_FWD_ACTIVE, R_TMP)
+    a.mov(J_E3, J_S1)
+    a.mov(J_E2, 63)
+    a.call("jit_emit_br_time")
+    a.ld_state(R_TMP, OFF_JIT_SUPERBLOCKS)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_SUPERBLOCKS, R_TMP)
+    a.mov(J_PC, J_E5)
+    a.br("jcb_loop")
+
+    a.label("jbr_term_chain")
+    # Patchable { br_cc cc, taken_target | addi R_TIME_LO, R_TIME_LO, seg_insns } (Form 3!)
+    a.mov(J_E3, J_S1)
+    a.mov(J_E2, J_E4)                 # target_guest_pc
+    a.call("jcg_queue_chain_br_time")
+    # Patchable br fallthrough_target
+    a.movl(J_E3, 0x80000000)
+    a.mov(J_E2, J_E5)                 # fall_guest_pc
+    a.call("jcg_queue_chain_br")
+    a.br("jit_finish_block")
+
+    # --- jcg_jal: J_RD, J_IMM=offset ---
+    # 1. If target_pc == block_start_pc: direct native backedge to J_BLK_START!
+    # 2. If target_pc is in same 4 KiB page, not in pc_map, and budget allows: inline JAL (0 branch bundles)!
+    # 3. Else: chainable branch to target_pc.
     a.label("jcg_jal")
-    a.addi(J_INSNS, J_INSNS, 1)
+    a.call("jit_inc_insns")
     # If J_RD != 0: write (J_PC + J_ILEN) directly into pinned host_rd
     a.cmpi(J_RD, 0)
     a.br_cc(CC_E, "jjal_no_link")
@@ -2106,14 +2367,55 @@ def _emit_jit_codegen_helpers(
     a.movl(J_E3, 0x183)               # movl host_rd, link_pc
     a.call("jit_emit_alu0_lit")
     a.label("jjal_no_link")
+    a.add(J_E4, J_PC, J_IMM)          # target_pc
+    a.cmp(J_E4, R_PC)
+    a.br_cc(CC_NE, "jjal_not_self")
     a.movl(J_E3, 0x80000000)
-    a.add(J_E2, J_PC, J_IMM)
+    a.mov(J_E2, J_BLK_START)
+    a.call("jit_emit_br_time")
+    a.ld_state(R_TMP, OFF_JIT_SUPERBLOCKS)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_SUPERBLOCKS, R_TMP)
+    a.br("jit_finish_block")
+
+    a.label("jjal_not_self")
+    a.cmpi(J_INSNS, JIT_MAX_BLOCK_INSNS)
+    a.br_cc(CC_AE, "jjal_chain")
+    a.addl(R_TMP, J_PAGE_END, (-0x1000) & MASK32)
+    a.cmp(J_E4, R_TMP)
+    a.br_cc(CC_B, "jjal_chain")
+    a.cmp(J_E4, J_PAGE_END)
+    a.br_cc(CC_AE, "jjal_chain")
+    a.cmpi(J_IMM, 0)
+    a.br_cc(CC_LE, "jjal_chk_pcmap")
+    a.ld_state(R_TMP, OFF_JIT_HAS_BACK_JAL)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jjal_do_inline")
+    a.label("jjal_chk_pcmap")
+    a.mov(J_E0, J_E4)
+    a.call("jit_pcmap_find")
+    a.cmpi(J_E0, 0)
+    a.br_cc(CC_NE, "jjal_chain")
+    a.cmpi(J_IMM, 0)
+    a.br_cc(CC_GE, "jjal_do_inline")
+    a.addi(R_TMP, 63, 1)
+    a.st_state(OFF_JIT_HAS_BACK_JAL, R_TMP)
+    a.label("jjal_do_inline")
+    a.ld_state(R_TMP, OFF_JIT_SUPERBLOCKS)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_SUPERBLOCKS, R_TMP)
+    a.mov(J_PC, J_E4)
+    a.br("jcb_loop")
+
+    a.label("jjal_chain")
+    a.movl(J_E3, 0x80000000)
+    a.mov(J_E2, J_E4)
     a.call("jcg_queue_chain_br_time")
     a.br("jit_finish_block")
 
     # --- jcg_jalr: J_RD, J_RS1, J_IMM=offset -> branches to jit_finish_block! ---
     a.label("jcg_jalr")
-    a.addi(J_INSNS, J_INSNS, 1)
+    a.call("jit_inc_insns")
     # 1. Map rs1 -> J_E4, compute R_PC = (rs1 + imm) & ~1 FIRST (handles rd == rs1!)
     a.mov(J_E0, J_RS1)
     a.call("jit_rv_to_host")
@@ -2143,7 +2445,7 @@ def _emit_jit_codegen_helpers(
     a.label("jjalr_no_link")
     # 3. Monomorphic-once Inline Cache (IC) for JALR/RET!
     #    cmpl R_PC, 0xFFFFFFFF  (ic_cmp_addr -> patched to first target guest PC)
-    #    { br.e 0 | addi R_TIME_LO, R_TIME_LO, J_INSNS }  (ic_br_addr -> patched to target native PC!)
+    #    { br.e 0 | addi R_TIME_LO, R_TIME_LO, seg_insns }  (ic_br_addr -> patched to target native PC!)
     #    br STUB_IC             (ic_miss_addr -> patched to `br jit_dispatch` after 1st patch!)
     a.call("jcg_alloc_stub")          # J_S0 = stub slot
     a.addi(R_TMP, J_S0, 16)
@@ -2158,7 +2460,7 @@ def _emit_jit_codegen_helpers(
     a.movl(J_E2, 0xFFFFFFFF)
     a.movl(J_E3, 0x1F3)               # cmpl
     a.call("jit_emit_alu0_lit")
-    # Record ic_br_addr (+24) and emit `{ br.e 0 | addi R_TIME_LO, R_TIME_LO, J_INSNS }`
+    # Record ic_br_addr (+24) and emit `{ br.e 0 | addi R_TIME_LO, R_TIME_LO, seg_insns }`
     a.ld32_cms(J_S0, R_SP)
     a.addi(R_TMP, J_S0, 24)
     a.st32_cms(R_TMP, J_CUR)          # +24: arg1 = ic_br_addr
@@ -2175,6 +2477,407 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E2, 63)
     a.call("jit_emit_br")
     a.br("jit_finish_block")
+
+    # =========================================================================
+    # Part 2: Inline ECALL / SRET / Hot CSR Codegen (Zero 31-Reg Sync!)
+    # =========================================================================
+
+    # --- jcg_ecall: U-mode -> jit_ecall_u_fast; S-mode -> jit_ecall_s_fast (SBI SET_TIMER fast path) ---
+    a.label("jcg_ecall")
+    a.call("jit_inc_insns")
+    a.ld_state(R_TMP, OFF_JIT_FAST_ECALLS)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_FAST_ECALLS, R_TMP)
+    # movl R_PC, J_PC
+    a.addi(J_E0, 63, R_PC)
+    a.addi(J_E1, 63, 63)
+    a.mov(J_E2, J_PC)
+    a.movl(J_E3, 0x183)
+    a.call("jit_emit_alu0_lit")
+    a.movl(J_E3, 0x80000000)
+    a.cmpi(R_PRIV, 0)
+    a.br_cc(CC_NE, "jecall_smode")
+    syms.emit_movl_sym(a, J_E2, "jit_ecall_u_fast")
+    a.call("jit_emit_br_time")
+    a.br("jit_finish_block")
+    a.label("jecall_smode")
+    syms.emit_movl_sym(a, J_E2, "jit_ecall_s_fast")
+    a.call("jit_emit_br_time")
+    a.br("jit_finish_block")
+
+    # --- jcg_sret: S-mode only (R_PRIV >= 1 checked by caller) -> jit_sret_fast ---
+    a.label("jcg_sret")
+    a.call("jit_inc_insns")
+    a.ld_state(R_TMP, OFF_JIT_FAST_SRETS)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_FAST_SRETS, R_TMP)
+    a.movl(J_E3, 0x80000000)
+    syms.emit_movl_sym(a, J_E2, "jit_sret_fast")
+    a.call("jit_emit_br_time")
+    a.br("jit_finish_block")
+
+    # --- jcg_csr_term_recheck: terminate block after sstatus/sie write -> jit_csr_recheck_irq ---
+    a.label("jcg_csr_term_recheck")
+    a.call("jit_inc_insns")
+    a.addi(J_E0, 63, R_PC)
+    a.addi(J_E1, 63, 63)
+    a.add(J_E2, J_PC, J_ILEN)
+    a.movl(J_E3, 0x183)
+    a.call("jit_emit_alu0_lit")
+    a.movl(J_E3, 0x80000000)
+    syms.emit_movl_sym(a, J_E2, "jit_csr_recheck_irq")
+    a.call("jit_emit_br_time")
+    a.br("jit_finish_block")
+
+    # --- jcg_csr_cms_ram(J_OP=f3, J_RD, J_RS1=rs1/uimm, J_E4=cms_off) -> J_E0=is_write (0 or 1) ---
+    # Compiles CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI on CMS-RAM CSRs (sscratch, sepc, scause,
+    # stval, stvec, sie, sip) inline with strict Rule-3/4/9 spacing and rd==rs1 safety!
+    a.label("jcg_csr_cms_ram")
+    a.push_lr(J_LR)
+    a.ld_state(R_TMP, OFF_JIT_FAST_CSRS)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_FAST_CSRS, R_TMP)
+    a.andi(J_S1, J_OP, 3)             # op2: 1=RW, 2=RS, 3=RC
+    a.cmpi(J_S1, 1)
+    a.br_cc(CC_E, "jccr_is_wr")
+    a.cmpi(J_RS1, 0)
+    a.br_cc(CC_NE, "jccr_is_wr")
+
+    # Fast Path A: Pure READ (is_write == 0)
+    a.cmpi(J_RD, 0)
+    a.br_cc(CC_E, "jccr_ret_ro")
+    a.addi(J_E0, 63, R_T2)
+    a.addi(J_E1, 63, R_STATE)
+    a.mov(J_E2, J_E4)
+    a.movl(J_E3, 0x183)               # addl R_T2, R_STATE, off
+    a.call("jit_emit_alu0_lit")
+    a.call("jit_emit_2nops")          # lsu_delay=2 & Rule 9 (#p95 st->ld >= 3)!
+    a.mov(J_E0, J_RD)
+    a.call("jit_rv_to_host")          # J_E0 = host_rd
+    a.addi(J_E1, 63, 20)              # #p95 CMS RAM
+    a.addi(J_E2, 63, R_T2)
+    a.addi(J_S0, 63, 3)
+    a.movl(J_E3, 0x50)                # ld32_cms host_rd, R_T2
+    a.call("jit_emit_lsu")
+    a.call("jit_emit_2nops")          # load_delay=2!
+    a.label("jccr_ret_ro")
+    a.mov(J_E0, 63)                   # is_write = 0
+    a.pop(J_LR)
+    a.mtlr(J_LR)
+    a.ret()
+
+    a.label("jccr_is_wr")
+    # Check Fast Path B: Pure WRITE (op2 == 1 && J_RD == 0)
+    a.cmpi(J_S1, 1)
+    a.br_cc(CC_NE, "jccr_rmw")
+    a.cmpi(J_RD, 0)
+    a.br_cc(CC_NE, "jccr_rmw")
+    a.addi(J_E0, 63, R_T2)
+    a.addi(J_E1, 63, R_STATE)
+    a.mov(J_E2, J_E4)
+    a.movl(J_E3, 0x183)               # addl R_T2, R_STATE, off
+    a.call("jit_emit_alu0_lit")
+    a.cmpi(J_OP, 5)
+    a.br_cc(CC_B, "jccr_pw_reg")
+    # CSRRWI x0, csr, uimm
+    a.addi(J_E0, 63, R_T1)
+    a.addi(J_E1, 63, 63)
+    a.mov(J_E2, J_RS1)
+    a.movl(J_E3, 0x103)               # addi R_T1, 63, uimm
+    a.call("jit_emit_alu0_imm")
+    a.call("jit_emit_2nops")          # lsu_delay=2 for R_T1 & R_T2
+    a.addi(J_E0, 63, 12)              # #p95 CMS RAM store
+    a.addi(J_E1, 63, R_T1)
+    a.addi(J_E2, 63, R_T2)
+    a.addi(J_S0, 63, 3)
+    a.movl(J_E3, 0x44)                # st32_cms R_T2, R_T1
+    a.call("jit_emit_lsu")
+    a.br("jccr_ret_wr")
+    a.label("jccr_pw_reg")
+    # CSRRW x0, csr, rs1
+    a.call("jit_emit_2nops")          # lsu_delay=2 for BOTH R_T2 and host_rs1!
+    a.mov(J_E0, J_RS1)
+    a.call("jit_rv_to_host")
+    a.mov(J_E1, J_E0)                 # x = host_rs1
+    a.addi(J_E0, 63, 12)              # d = 12 (#p95 CMS RAM store)
+    a.addi(J_E2, 63, R_T2)            # y = R_T2
+    a.addi(J_S0, 63, 3)
+    a.movl(J_E3, 0x44)                # st32_cms R_T2, host_rs1
+    a.call("jit_emit_lsu")
+    a.br("jccr_ret_wr")
+
+    # General Path C: Read-Modify-Write (CSRRW rd!=0, CSRRS, CSRRC, or immediate variants)
+    a.label("jccr_rmw")
+    a.addi(J_E0, 63, R_T2)
+    a.addi(J_E1, 63, R_STATE)
+    a.mov(J_E2, J_E4)
+    a.movl(J_E3, 0x183)               # addl R_T2, R_STATE, off
+    a.call("jit_emit_alu0_lit")
+    a.call("jit_emit_2nops")          # lsu_delay=2 & Rule 9!
+    a.addi(J_E0, 63, R_T0)            # R_T0 = old CSR value
+    a.addi(J_E1, 63, 20)
+    a.addi(J_E2, 63, R_T2)
+    a.addi(J_S0, 63, 3)
+    a.movl(J_E3, 0x50)                # ld32_cms R_T0, R_T2
+    a.call("jit_emit_lsu")
+    a.call("jit_emit_2nops")          # load_delay=2 for R_T0!
+
+    a.cmpi(J_S1, 1)                   # RW / RWI?
+    a.br_cc(CC_NE, "jccr_rmw_rsrc")
+    a.cmpi(J_OP, 5)
+    a.br_cc(CC_B, "jccr_rmw_rw_reg")
+    # CSRRWI rd, csr, uimm
+    a.addi(J_E0, 63, R_T1)
+    a.addi(J_E1, 63, 63)
+    a.mov(J_E2, J_RS1)
+    a.movl(J_E3, 0x103)
+    a.call("jit_emit_alu0_imm")
+    a.call("jit_emit_2nops")
+    a.br("jccr_rmw_st_t1")
+    a.label("jccr_rmw_rw_reg")
+    # CSRRW rd, csr, rs1 (handles rd == rs1 like `csrrw sp, sscratch, sp`! host_rs1 untouched >= 6 bundles!)
+    a.mov(J_E0, J_RS1)
+    a.call("jit_rv_to_host")
+    a.mov(J_E1, J_E0)
+    a.addi(J_E0, 63, 12)
+    a.addi(J_E2, 63, R_T2)
+    a.addi(J_S0, 63, 3)
+    a.movl(J_E3, 0x44)                # st32_cms R_T2, host_rs1
+    a.call("jit_emit_lsu")
+    a.br("jccr_rmw_wb")
+
+    a.label("jccr_rmw_rsrc")
+    a.cmpi(J_S1, 2)                   # RS / RSI?
+    a.br_cc(CC_NE, "jccr_rmw_rc")
+    a.cmpi(J_OP, 5)
+    a.br_cc(CC_B, "jccr_rmw_rs_reg")
+    # CSRRSI: ori R_T1, R_T0, uimm
+    a.addi(J_E0, 63, R_T1)
+    a.addi(J_E1, 63, R_T0)
+    a.mov(J_E2, J_RS1)
+    a.movl(J_E3, 0x13B)
+    a.call("jit_emit_alu0_imm")
+    a.br("jccr_rmw_wait_st")
+    a.label("jccr_rmw_rs_reg")
+    a.mov(J_E0, J_RS1)
+    a.call("jit_rv_to_host")
+    a.mov(J_E2, J_E0)
+    a.addi(J_E0, 63, R_T1)
+    a.addi(J_E1, 63, R_T0)
+    a.movl(J_E3, 0x138)               # or_ R_T1, R_T0, host_rs1
+    a.call("jit_emit_alu0_rr")
+    a.br("jccr_rmw_wait_st")
+
+    a.label("jccr_rmw_rc")
+    a.cmpi(J_OP, 5)
+    a.br_cc(CC_B, "jccr_rmw_rc_reg")
+    # CSRRCI: andl R_T1, R_T0, ~uimm
+    a.addi(J_E0, 63, R_T1)
+    a.addi(J_E1, 63, R_T0)
+    a.movl(R_TMP, MASK32)
+    a.xor(J_E2, J_RS1, R_TMP)
+    a.movl(J_E3, 0x1A3)               # andl
+    a.call("jit_emit_alu0_lit")
+    a.br("jccr_rmw_wait_st")
+    a.label("jccr_rmw_rc_reg")
+    a.mov(J_E0, J_RS1)
+    a.call("jit_rv_to_host")
+    a.mov(J_E2, J_E0)
+    a.addi(J_E0, 63, R_T1)
+    a.addi(J_E1, 63, R_T0)
+    a.movl(J_E3, 0x110)               # andn R_T1, R_T0, host_rs1
+    a.call("jit_emit_alu0_rr")
+
+    a.label("jccr_rmw_wait_st")
+    a.call("jit_emit_2nops")          # lsu_delay=2 for R_T1!
+    a.label("jccr_rmw_st_t1")
+    a.addi(J_E0, 63, 12)
+    a.addi(J_E1, 63, R_T1)
+    a.addi(J_E2, 63, R_T2)
+    a.addi(J_S0, 63, 3)
+    a.movl(J_E3, 0x44)                # st32_cms R_T2, R_T1
+    a.call("jit_emit_lsu")
+
+    a.label("jccr_rmw_wb")
+    a.cmpi(J_RD, 0)
+    a.br_cc(CC_E, "jccr_ret_wr")
+    a.mov(J_E0, J_RD)
+    a.call("jit_rv_to_host")
+    a.addi(J_E1, 63, R_T0)
+    a.addi(J_E2, 63, 63)
+    a.movl(J_E3, 0x138)               # mov host_rd, R_T0
+    a.call("jit_emit_alu0_rr")
+    a.label("jccr_ret_wr")
+    a.addi(J_E0, 63, 1)               # is_write = 1
+    a.pop(J_LR)
+    a.mtlr(J_LR)
+    a.ret()
+
+    # --- jcg_csr_sstatus(J_OP=f3, J_RD, J_RS1=rs1/uimm) -> J_E0=is_write (0 or 1) ---
+    a.label("jcg_csr_sstatus")
+    a.push_lr(J_LR)
+    a.ld_state(R_TMP, OFF_JIT_FAST_CSRS)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_FAST_CSRS, R_TMP)
+    a.andi(J_S1, J_OP, 3)             # op2: 1=RW, 2=RS, 3=RC
+    a.mov(J_E4, 63)                   # is_write = 0
+    a.cmpi(J_S1, 1)
+    a.br_cc(CC_E, "jcss_mark_wr")
+    a.cmpi(J_RS1, 0)
+    a.br_cc(CC_E, "jcss_chk_nop")
+    a.label("jcss_mark_wr")
+    a.addi(J_E4, 63, 1)
+    a.label("jcss_chk_nop")
+    # If !is_write && J_RD == 0: no-op!
+    a.or_(R_TMP, J_E4, J_RD)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jcss_done")
+
+    # Compute old = R_SSTATUS & SSTATUS_MASK into R_T0 (plus SD if J_RD != 0)
+    a.addi(J_E0, 63, R_T0)
+    a.addi(J_E1, 63, R_SSTATUS)
+    a.movl(J_E2, s2.SSTATUS_MASK)
+    a.movl(J_E3, 0x1A3)               # andl R_T0, R_SSTATUS, SSTATUS_MASK
+    a.call("jit_emit_alu0_lit")
+    a.cmpi(J_RD, 0)
+    a.br_cc(CC_E, "jcss_do_wr")
+    # Set SSTATUS_SD (bit 31) in R_T0 if (R_T0 & SSTATUS_FS) == SSTATUS_FS
+    a.addi(J_E0, 63, R_TMP)
+    a.addi(J_E1, 63, R_T0)
+    a.movl(J_E2, s2.SSTATUS_FS)
+    a.movl(J_E3, 0x1A3)
+    a.call("jit_emit_alu0_lit")
+    a.addi(J_E0, 63, 62)
+    a.addi(J_E1, 63, R_TMP)
+    a.movl(J_E2, s2.SSTATUS_FS)
+    a.movl(J_E3, 0x1F3)               # cmpl
+    a.call("jit_emit_alu0_lit")
+    a.movl(J_E3, (5 << 29) | (CC_NE << 25))
+    a.addi(J_E2, J_CUR, 16)
+    a.call("jit_emit_br")
+    a.addi(J_E0, 63, R_T0)
+    a.addi(J_E1, 63, R_T0)
+    a.movl(J_E2, s2.SSTATUS_SD)
+    a.movl(J_E3, 0x1BB)               # orl R_T0, R_T0, SSTATUS_SD
+    a.call("jit_emit_alu0_lit")
+
+    a.label("jcss_do_wr")
+    a.cmpi(J_E4, 0)
+    a.br_cc(CC_E, "jcss_wb")
+    a.cmpi(J_S1, 1)                   # RW / RWI
+    a.br_cc(CC_NE, "jcss_wr_rsrc")
+    a.cmpi(J_OP, 5)
+    a.br_cc(CC_B, "jcss_rw_reg")
+    a.addi(J_E0, 63, R_SSTATUS)
+    a.addi(J_E1, 63, 63)
+    a.andl(J_E2, J_RS1, s2.SSTATUS_MASK)
+    a.movl(J_E3, 0x183)               # movl R_SSTATUS, uimm & SSTATUS_MASK
+    a.call("jit_emit_alu0_lit")
+    a.br("jcss_wb")
+    a.label("jcss_rw_reg")
+    a.mov(J_E0, J_RS1)
+    a.call("jit_rv_to_host")
+    a.mov(J_E1, J_E0)
+    a.addi(J_E0, 63, R_SSTATUS)
+    a.movl(J_E2, s2.SSTATUS_MASK)
+    a.movl(J_E3, 0x1A3)               # andl R_SSTATUS, host_rs1, SSTATUS_MASK
+    a.call("jit_emit_alu0_lit")
+    a.br("jcss_wb")
+
+    a.label("jcss_wr_rsrc")
+    a.cmpi(J_S1, 2)                   # RS / RSI
+    a.br_cc(CC_NE, "jcss_wr_rc")
+    a.cmpi(J_OP, 5)
+    a.br_cc(CC_B, "jcss_rs_reg")
+    a.addi(J_E0, 63, R_T1)
+    a.addi(J_E1, 63, R_T0)
+    a.mov(J_E2, J_RS1)
+    a.movl(J_E3, 0x13B)               # ori R_T1, R_T0, uimm
+    a.call("jit_emit_alu0_imm")
+    a.br("jcss_mask_sstatus")
+    a.label("jcss_rs_reg")
+    a.mov(J_E0, J_RS1)
+    a.call("jit_rv_to_host")
+    a.mov(J_E2, J_E0)
+    a.addi(J_E0, 63, R_T1)
+    a.addi(J_E1, 63, R_T0)
+    a.movl(J_E3, 0x138)               # or_ R_T1, R_T0, host_rs1
+    a.call("jit_emit_alu0_rr")
+    a.br("jcss_mask_sstatus")
+
+    a.label("jcss_wr_rc")
+    a.cmpi(J_OP, 5)
+    a.br_cc(CC_B, "jcss_rc_reg")
+    a.addi(J_E0, 63, R_T1)
+    a.addi(J_E1, 63, R_T0)
+    a.movl(R_TMP, MASK32)
+    a.xor(J_E2, J_RS1, R_TMP)
+    a.movl(J_E3, 0x1A3)               # andl R_T1, R_T0, ~uimm
+    a.call("jit_emit_alu0_lit")
+    a.br("jcss_mask_sstatus")
+    a.label("jcss_rc_reg")
+    a.mov(J_E0, J_RS1)
+    a.call("jit_rv_to_host")
+    a.mov(J_E2, J_E0)
+    a.addi(J_E0, 63, R_T1)
+    a.addi(J_E1, 63, R_T0)
+    a.movl(J_E3, 0x110)               # andn R_T1, R_T0, host_rs1
+    a.call("jit_emit_alu0_rr")
+
+    a.label("jcss_mask_sstatus")
+    a.addi(J_E0, 63, R_SSTATUS)
+    a.addi(J_E1, 63, R_T1)
+    a.movl(J_E2, s2.SSTATUS_MASK)
+    a.movl(J_E3, 0x1A3)               # andl R_SSTATUS, R_T1, SSTATUS_MASK
+    a.call("jit_emit_alu0_lit")
+
+    a.label("jcss_wb")
+    a.cmpi(J_RD, 0)
+    a.br_cc(CC_E, "jcss_done")
+    a.mov(J_E0, J_RD)
+    a.call("jit_rv_to_host")
+    a.addi(J_E1, 63, R_T0)
+    a.addi(J_E2, 63, 63)
+    a.movl(J_E3, 0x138)               # mov host_rd, R_T0 (after host_rs1 consumed!)
+    a.call("jit_emit_alu0_rr")
+    a.label("jcss_done")
+    a.mov(J_E0, J_E4)
+    a.pop(J_LR)
+    a.mtlr(J_LR)
+    a.ret()
+
+    # --- jcg_csr_time(J_E4 = 0 for low / 1 for high, J_RD) ---
+    a.label("jcg_csr_time")
+    a.push_lr(J_LR)
+    a.ld_state(R_TMP, OFF_JIT_FAST_CSRS)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_FAST_CSRS, R_TMP)
+    a.cmpi(J_RD, 0)
+    a.br_cc(CC_E, "jct_done")
+    a.call("jit_drain_seg_insns")     # flush pending R_TIME_LO delta so rdtime is accurate!
+    a.cmpi(J_E4, 0)
+    a.br_cc(CC_E, "jct_lo")
+    a.movl(J_E3, 0x82000000)          # call jit_sync_time_hi (leaf, preserves all 31 GPRs!)
+    syms.emit_movl_sym(a, J_E2, "jit_sync_time_hi")
+    a.call("jit_emit_br")
+    a.mov(J_E0, J_RD)
+    a.call("jit_rv_to_host")
+    a.addi(J_E1, 63, R_TIME_HI)
+    a.addi(J_E2, 63, 63)
+    a.movl(J_E3, 0x138)
+    a.call("jit_emit_alu0_rr")
+    a.br("jct_done")
+    a.label("jct_lo")
+    a.mov(J_E0, J_RD)
+    a.call("jit_rv_to_host")
+    a.addi(J_E1, 63, R_TIME_LO)
+    a.addi(J_E2, 63, 63)
+    a.movl(J_E3, 0x138)
+    a.call("jit_emit_alu0_rr")
+    a.label("jct_done")
+    a.pop(J_LR)
+    a.mtlr(J_LR)
+    a.ret()
 
 
 # =============================================================================
@@ -2250,6 +2953,10 @@ def _emit_jit_compiler(
     a.mov(J_BLK_START, J_CUR)
     a.mov(J_PC, R_PC)
     a.mov(J_INSNS, 63)
+    a.st_state(OFF_JIT_SEG_INSNS, 63)
+    a.st_state(OFF_JIT_FWD_CNT, 63)
+    a.st_state(OFF_JIT_FWD_ACTIVE, 63)
+    a.st_state(OFF_JIT_HAS_BACK_JAL, 63)
     a.andl(J_PAGE_END, R_PC, 0xFFFFF000)
     a.addl(J_PAGE_END, J_PAGE_END, 0x1000)
     a.movl(J_STUB_PTR, JIT_STUB_QUEUE_BASE)
@@ -2273,14 +2980,75 @@ def _emit_jit_compiler(
     a.st32_cms(R_TMP, R_PC)           # +20: arg0 = blk_start_guest_pc
 
     # =========================================================================
-    # Main Instruction Compile Loop
+    # Main Instruction Compile Loop (Multi-Block Superblock Compiler!)
     # =========================================================================
     a.label("jcb_loop")
-    # Check block insn limit and page boundary
+    # 1. Check block insn limit, page boundary, and stub queue headroom
     a.cmpi(J_INSNS, JIT_MAX_BLOCK_INSNS)
     a.br_cc(CC_AE, "jcb_end_fallthrough")
     a.cmp(J_PC, J_PAGE_END)
     a.br_cc(CC_AE, "jcb_end_fallthrough")
+    a.ld_state(R_TMP, OFF_JIT_FWD_CNT)
+    a.add(R_TMP, R_TMP, J_STUB_CNT)
+    a.cmpi(R_TMP, JIT_STUB_MAX - 4)
+    a.br_cc(CC_AE, "jcb_end_fallthrough")
+
+    # 2. Check if J_PC is already in pc_map (ONLY possible when a backward JAL was inlined!)
+    a.ld_state(R_TMP, OFF_JIT_HAS_BACK_JAL)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jcb_no_cycle")
+    a.cmp(J_PC, R_PC)
+    a.br_cc(CC_NE, "jcb_chk_interior_cycle")
+    a.movl(J_E3, 0x80000000)
+    a.mov(J_E2, J_BLK_START)
+    a.call("jit_emit_br_time")
+    a.br("jit_finish_block")
+    a.label("jcb_chk_interior_cycle")
+    a.mov(J_E0, J_PC)
+    a.call("jit_pcmap_find")
+    a.cmpi(J_E0, 0)
+    a.br_cc(CC_NE, "jcb_end_fallthrough")
+    a.label("jcb_no_cycle")
+
+    # 3. Resolve any active intra-block forward branch fixups targeting J_PC!
+    a.ld_state(R_TMP, OFF_JIT_FWD_ACTIVE)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jcb_fwd_done")
+    a.ld_state(J_E4, OFF_JIT_FWD_CNT)
+    a.movl(J_S0, JIT_FWD_FIXUP_BASE)
+    a.label("jcb_fwd_loop")
+    a.cmpi(J_E4, 0)
+    a.br_cc(CC_E, "jcb_fwd_done")
+    a.addi(R_TMP, J_S0, 8)
+    a.ld32_cms(R_TMP2, R_TMP)         # target_guest_pc
+    a.cmp(R_TMP2, J_PC)
+    a.br_cc(CC_NE, "jcb_fwd_next")
+    # Match! Patch [br_addr] (w0 only; preserves dual-issued w1 R_TIME_LO update!) -> J_CUR
+    a.ld32_cms(R_TMP, J_S0)           # br_addr
+    a.addi(R_TMP2, J_S0, 4)
+    a.ld32_cms(J_E3, R_TMP2)          # br_prefix
+    a.shri(J_W0, J_CUR, 3)
+    a.andl(J_W0, J_W0, 0x7FFFFF)
+    a.or_(J_W0, J_W0, J_E3)
+    a.st32_cms(R_TMP, J_W0, commit=True)
+    # Mark fixup resolved (target_guest_pc = 0) and decrement active count
+    a.addi(R_TMP, J_S0, 8)
+    a.st32_cms(R_TMP, 63)
+    a.ld_state(R_TMP, OFF_JIT_FWD_ACTIVE)
+    a.addi(R_TMP, R_TMP, -1)
+    a.st_state(OFF_JIT_FWD_ACTIVE, R_TMP)
+    a.label("jcb_fwd_next")
+    a.addi(J_S0, J_S0, JIT_FWD_FIXUP_STRIDE)
+    a.addi(J_E4, J_E4, -1)
+    a.br("jcb_fwd_loop")
+    a.label("jcb_fwd_done")
+
+    # 4. Record (J_PC, J_CUR) into pc_map[J_INSNS] (ZERO state loads/stores!)
+    a.shli(R_TMP2, J_INSNS, 3)        # * 8 (JIT_PC_MAP_STRIDE)
+    a.addl(J_S0, R_TMP2, JIT_PC_MAP_BASE)
+    a.st32_cms(J_S0, J_PC)
+    a.addi(R_TMP2, J_S0, 4)
+    a.st32_cms(R_TMP2, J_CUR)
 
     # Fetch low 16 bits via naturally aligned ld16_phys (Rule 6: NEVER unaligned ld32_phys!)
     a.andl(R_TMP, J_PC, 0xFFF)
@@ -2674,7 +3442,9 @@ def _emit_jit_compiler(
     a.br_cc(CC_E, "j32_jal")
     a.cmpi(J_E4, 0x67)
     a.br_cc(CC_E, "j32_jalr")
-    # SYSTEM, AMO, FENCE/FENCE.I, FP, etc. -> end block & run 1 insn in interpreter!
+    a.cmpi(J_E4, 0x73)
+    a.br_cc(CC_E, "j32_system")
+    # AMO, FENCE/FENCE.I, FP, etc. -> end block & run 1 insn in interpreter!
     a.br("jcb_end_interp")
 
     # --- LUI (0x37) & AUIPC (0x17) ---
@@ -2817,10 +3587,112 @@ def _emit_jit_compiler(
     a.srai(J_IMM, J_INSN, 20)
     a.br("jcg_jalr")
 
-    # --- Advance to next instruction in basic block ---
+    # --- SYSTEM (0x73): ECALL, SRET, and hot CSRs inline (zero 31-reg sync!) ---
+    a.label("j32_system")
+    a.cmpi(J_OP, 0)
+    a.br_cc(CC_NE, "j32_sys_csr")
+    # ECALL (0x00000073)
+    a.cmpi(J_INSN, 0x73)
+    a.br_cc(CC_E, "jcg_ecall")
+    # SRET (0x10200073) — legal ONLY in S-mode (R_PRIV >= 1); U-mode traps via interpreter!
+    a.cmpl(J_INSN, 0x10200073)
+    a.br_cc(CC_NE, "jcb_end_interp")
+    a.cmpi(R_PRIV, 0)
+    a.br_cc(CC_E, "jcb_end_interp")
+    a.br("jcg_sret")
+
+    a.label("j32_sys_csr")
+    a.cmpi(J_OP, 4)                   # funct3 == 4 is illegal!
+    a.br_cc(CC_E, "jcb_end_interp")
+    a.shri(J_IMM, J_INSN, 20)         # unsigned 12-bit CSR address (0..0xFFF)
+    # Privilege check: R_PRIV < ((csr >> 8) & 3) -> trap via interpreter!
+    a.shri(R_TMP, J_IMM, 8)
+    a.andi(R_TMP, R_TMP, 3)
+    a.cmp(R_PRIV, R_TMP)
+    a.br_cc(CC_B, "jcb_end_interp")
+    # Read-only CSR write check: if ((op&3)==1 || rs1!=0) && ((csr>>10)&3)==3 -> trap via interpreter!
+    a.andi(R_TMP, J_OP, 3)
+    a.cmpi(R_TMP, 1)
+    a.br_cc(CC_E, "j32_csr_chk_ro")
+    a.cmpi(J_RS1, 0)
+    a.br_cc(CC_E, "j32_csr_dispatch")
+    a.label("j32_csr_chk_ro")
+    a.shri(R_TMP, J_IMM, 10)
+    a.cmpi(R_TMP, 3)
+    a.br_cc(CC_E, "jcb_end_interp")
+
+    a.label("j32_csr_dispatch")
+    # 1. Non-side-effecting CMS-RAM CSRs (stay inside superblock on both read & write!):
+    for csr_num, cms_off in (
+        (0x140, s2.OFF_SSCRATCH),
+        (0x141, s2.OFF_SEPC),
+        (0x142, s2.OFF_SCAUSE),
+        (0x143, s2.OFF_STVAL),
+        (0x105, s2.OFF_STVEC),
+    ):
+        nxt = a.uid("jcsr_c")
+        a.cmpl(J_IMM, csr_num)
+        a.br_cc(CC_NE, nxt)
+        a.movl(J_E4, cms_off)
+        a.call("jcg_csr_cms_ram")
+        a.br("jcb_next")
+        a.label(nxt)
+
+    # 2. sstatus (0x100): inline read stays in superblock; inline write rechecks IRQs & TB tag_flags!
+    a.cmpl(J_IMM, 0x100)
+    a.br_cc(CC_NE, "j32_csr_not_sstatus")
+    a.call("jcg_csr_sstatus")
+    a.cmpi(J_E0, 0)
+    a.br_cc(CC_E, "jcb_next")
+    a.br("jcg_csr_term_recheck")
+
+    # 3. sie (0x104): inline read stays in superblock; inline write rechecks IRQs!
+    a.label("j32_csr_not_sstatus")
+    a.cmpl(J_IMM, 0x104)
+    a.br_cc(CC_NE, "j32_csr_not_sie")
+    a.movl(J_E4, s2.OFF_SIE)
+    a.call("jcg_csr_cms_ram")
+    a.cmpi(J_E0, 0)
+    a.br_cc(CC_E, "jcb_next")
+    a.br("jcg_csr_term_recheck")
+
+    # 4. sip (0x144): inline read stays in superblock; write falls back to interpreter (SSIP mask + IRQ)
+    a.label("j32_csr_not_sie")
+    a.cmpl(J_IMM, 0x144)
+    a.br_cc(CC_NE, "j32_csr_not_sip")
+    a.andi(R_TMP, J_OP, 3)
+    a.cmpi(R_TMP, 1)
+    a.br_cc(CC_E, "jcb_end_interp")
+    a.cmpi(J_RS1, 0)
+    a.br_cc(CC_NE, "jcb_end_interp")
+    a.movl(J_E4, s2.OFF_SIP)
+    a.call("jcg_csr_cms_ram")
+    a.br("jcb_next")
+
+    # 5. Read-only timers/counters: cycle(0xC00)/time(0xC01)/instret(0xC02) and *h(0xC80..0xC82)
+    a.label("j32_csr_not_sip")
+    for csr_lo in (0xC01, 0xC00, 0xC02):
+        a.cmpl(J_IMM, csr_lo)
+        a.br_cc(CC_E, "j32_csr_tlo")
+    for csr_hi in (0xC81, 0xC80, 0xC82):
+        a.cmpl(J_IMM, csr_hi)
+        a.br_cc(CC_E, "j32_csr_thi")
+    # satp (0x180), FP CSRs, rare CSRs -> interpreter (preserves TLB/JIT flush semantics!)
+    a.br("jcb_end_interp")
+
+    a.label("j32_csr_tlo")
+    a.mov(J_E4, 63)
+    a.call("jcg_csr_time")
+    a.br("jcb_next")
+    a.label("j32_csr_thi")
+    a.addi(J_E4, 63, 1)
+    a.call("jcg_csr_time")
+    a.br("jcb_next")
+
+    # --- Advance to next instruction in superblock ---
     a.label("jcb_next")
     a.add(J_PC, J_PC, J_ILEN)
-    a.addi(J_INSNS, J_INSNS, 1)
+    a.call("jit_inc_insns")
     a.br("jcb_loop")
 
     # =========================================================================
@@ -2849,14 +3721,44 @@ def _emit_jit_compiler(
     a.call("jcg_queue_chain_br_time")
 
     # =========================================================================
-    # Finalize Block: Backpatch Prologue, Emit All Cold Stubs, Publish, Register TB
+    # Finalize Block: Flush Unresolved Forward Fixups, Backpatch Prologue, Emit Cold Stubs, Publish, Register TB
     # =========================================================================
     a.label("jit_finish_block")
     if debug_vga:
         a.vga_mark(16, "D", vga_sel=vga_sel, attr=0x2F)
-    # 1. Backpatch bundle 0 at J_BLK_START (dual-issue ALU1+ALU0!):
+
+    # 0. Convert any remaining unresolved forward branch fixups into STUB_CHAIN entries!
+    a.ld_state(J_E4, OFF_JIT_FWD_CNT)
+    a.movl(J_E5, JIT_FWD_FIXUP_BASE)
+    a.label("jfb_fwd_flush")
+    a.cmpi(J_E4, 0)
+    a.br_cc(CC_E, "jfb_fwd_done")
+    a.addi(R_TMP, J_E5, 8)
+    a.ld32_cms(J_E2, R_TMP)           # target_guest_pc (0 if already resolved intra-block!)
+    a.cmpi(J_E2, 0)
+    a.br_cc(CC_E, "jfb_fwd_next")
+    a.call("jcg_alloc_stub")          # J_S0 = new stub slot
+    a.ld32_cms(R_TMP, J_E5)           # br_addr
+    a.st32_cms(J_S0, R_TMP)           # +0: br_addr1
+    a.addi(R_TMP, J_E5, 4)
+    a.ld32_cms(R_TMP2, R_TMP)         # br_prefix
+    a.addi(R_TMP, J_S0, 4)
+    a.st32_cms(R_TMP, R_TMP2)         # +4: br_prefix1
+    a.addi(R_TMP, J_S0, 16)
+    a.addi(R_TMP2, 63, STUB_CHAIN)
+    a.st32_cms(R_TMP, R_TMP2)         # +16: kind = STUB_CHAIN
+    a.addi(R_TMP, J_S0, 20)
+    a.st32_cms(R_TMP, J_E2)           # +20: arg0 = target_guest_pc
+    a.label("jfb_fwd_next")
+    a.addi(J_E5, J_E5, JIT_FWD_FIXUP_STRIDE)
+    a.addi(J_E4, J_E4, -1)
+    a.br("jfb_fwd_flush")
+    a.label("jfb_fwd_done")
+
+    # 1. Write bundle 0 + bundle 1 w1 at J_BLK_START (dual-issue ALU1+ALU0!):
     #    w0 (ALU1): addi R_IRQ_CNT, R_IRQ_CNT, -J_INSNS
     #    w1 (ALU0): commit | form=2 | cmpi R_IRQ_CNT, J_INSNS  (samples OLD R_IRQ_CNT!)
+    #    bundle 1 w1 (+12): W1_BRU_NOP (bundle 1 w0 at +8 is written by STUB_IRQ below!)
     a.sub(R_TMP, 63, J_INSNS)
     a.andl(R_TMP, R_TMP, 0xFF)
     a.movl(J_W0, (0x103 << 20) | (R_IRQ_CNT << 14) | (R_IRQ_CNT << 8))
