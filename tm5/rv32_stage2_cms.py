@@ -4412,7 +4412,22 @@ def _emit_main_loop(
         a.cmpi(R_M1, 0)
         a.br_cc(CC_E, sfence_done)
         a.cmpi(R_T2, 0)
+        a.br_cc(CC_NE, "sfence_va_rs2")
+        # For `sfence.vma va, x0` on a user VA (< 0xC0000000) under a non-zero user ASID
+        # (Linux `handle_page_fault` / `ptep_set_access_flags`), invalidate only the active
+        # ASID instead of wiping the entire 7.5 MiB kernel+desktop JIT cache!
+        a.movl(R_TMP, 0xC0000000)
+        a.cmp(R_T0, R_TMP)
+        a.br_cc(CC_AE, sfence_va_full)
+        a.cmpi(R_SATP, 0)
+        a.br_cc(CC_GE, sfence_va_full)
+        a.shri(R_A0, R_SATP, 22)
+        a.andl(R_A0, R_A0, 0x1FF)
+        a.cmpi(R_A0, 0)
         a.br_cc(CC_E, sfence_va_full)
+        a.call("jit_flush_asid")
+        a.br(sfence_done)
+        a.label("sfence_va_rs2")
         a.ld_xreg(R_A0, R_T2)
         a.call("jit_flush_asid")
         a.br(sfence_done)

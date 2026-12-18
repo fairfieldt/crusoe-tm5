@@ -1840,9 +1840,11 @@ class TestRv32JitVliw(unittest.TestCase):
         self.assertEqual(rx[S2], 0xAAAA1111)
         self.assertEqual(rx[S3], 0xBBBB2222)
         self.assertEqual(rx[S4], 0x222)
-        # jit_init zeroes OFF_JIT_FLUSHES after boot `tlb_flush`; only the 1 code-page
-        # `sfence.vma` should flush! All 12 `csrw satp` switches + data-page `sfence.vma` = 0 flushes!
-        self.assertEqual(c_j.read_jit_stats()["flushes"], 1)
+        # jit_init zeroes OFF_JIT_FLUSHES after boot `tlb_flush`; all 12 `csrw satp`
+        # switches, the data-page `sfence.vma`, AND the user-VA (< 0xC0000000) code-page
+        # `sfence.vma` under ASID 1 all invalidate cleanly via per-ASID TB flush with
+        # ZERO full 7.5 MiB JIT code-cache flushes!
+        self.assertEqual(c_j.read_jit_stats()["flushes"], 0)
 
     def test_07_midblock_trap_precise_sepc_and_timer_irq(self) -> None:
         p = RV32Prog(0x80000000)
