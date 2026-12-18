@@ -1,0 +1,264 @@
+# VAIO PCG-C1MSX RV32 Linux 6.12.20 drm/radeon KMS + A+B+C+D+E JIT
+
+=== DMESG RADEON/DRM/FB ===
+
+dmesg | grep -i -E 'radeon|drm|bios|lvds|fb|ring|ib|wb|gart|vram|crtc|modeset|simple|agp|pci'; printf '__R_%s__\n' DMESG
+
+
+BusyBox v1.37.0 (2026-12-17 13:25:22 PST) built-in shell (ash)
+
+# <4>[    0.000000] OF: fdt: Ignoring memory range 0x80000000 - 0x80400000
+<5>[    0.000000] Kernel command line: console=tty0 earlycon=sbi console=ttyS0,115200n8 rdinit=/init radeon.modeset=1
+<6>[    0.047398] Calibrating delay loop (skipped), value calculated using timer frequency.. 20.00 BogoMIPS (lpj=40000)
+<6>[    0.767386] PCI: CLS 0 bytes, default 64
+<6>[    1.671943] pci-host-generic 30000000.pci: host bridge /soc/pci@30000000 ranges:
+<6>[    1.676257] pci-host-generic 30000000.pci:      MEM 0x00000e0000..0x00000e0fff -> 0x00000e0000
+<6>[    1.680566] pci-host-generic 30000000.pci:      MEM 0x0040000000..0x00402fffff -> 0x00e8000000
+<6>[    1.684560] pci-host-generic 30000000.pci:      MEM 0x0048000000..0x004fffffff -> 0x00f0000000
+<6>[    1.688767] pci-host-generic 30000000.pci:   IB MEM 0x0080000000..0x0086cfffff -> 0x0000100000
+<6>[    1.693428] pci-host-generic 30000000.pci: ECAM at [mem 0x30000000-0x300fffff] for [bus 00]
+<6>[    1.701833] pci-host-generic 30000000.pci: PCI host bridge to bus 0000:00
+<6>[    1.704233] pci_bus 0000:00: root bus resource [bus 00]
+<6>[    1.706746] pci_bus 0000:00: root bus resource [mem 0x000e0000-0x000e0fff]
+<6>[    1.709677] pci_bus 0000:00: root bus resource [mem 0x40000000-0x402fffff] (bus address [0xe8000000-0xe82fffff])
+<6>[    1.713473] pci_bus 0000:00: root bus resource [mem 0x48000000-0x4fffffff pref] (bus address [0xf0000000-0xf7ffffff])
+<6>[    1.717901] pci 0000:00:00.0: [1279:0395] type 00 class 0x060000 conventional PCI endpoint
+<6>[    1.728461] pci 0000:00:00.1: [1279:0396] type 00 class 0x050000 conventional PCI endpoint
+<6>[    1.739135] pci 0000:00:00.2: [1279:0397] type 00 class 0x050000 conventional PCI endpoint
+<6>[    1.751999] pci 0000:00:06.0: [10b9:5451] type 00 class 0x040100 conventional PCI endpoint
+<6>[    1.755716] pci 0000:00:06.0: BAR 0 [io  0x1800-0x18ff]
+<6>[    1.758363] pci 0000:00:06.0: BAR 1 [mem 0x40100000-0x40100fff]
+<6>[    1.761863] pci 0000:00:06.0: supports D1 D2
+<6>[    1.763890] pci 0000:00:06.0: PME# supported from D2 D3hot D3cold
+<6>[    1.773550] pci 0000:00:07.0: [10b9:1533] type 00 class 0x060100 conventional PCI endpoint
+<6>[    1.784561] pci 0000:00:08.0: [10b9:5457] type 00 class 0x070300 conventional PCI endpoint
+<6>[    1.788265] pci 0000:00:08.0: BAR 0 [mem 0x40101000-0x40101fff]
+<6>[    1.791008] pci 0000:00:08.0: BAR 1 [io  0x1c00-0x1cff]
+<6>[    1.794374] pci 0000:00:08.0: PME# supported from D3hot D3cold
+<6>[    1.803646] pci 0000:00:09.0: [104c:8023] type 00 class 0x0c0010 conventional PCI endpoint
+<6>[    1.807364] pci 0000:00:09.0: BAR 0 [mem 0x40102000-0x401027ff]
+<6>[    1.810124] pci 0000:00:09.0: BAR 1 [mem 0x40104000-0x40107fff]
+<6>[    1.813624] pci 0000:00:09.0: supports D1 D2
+<6>[    1.815651] pci 0000:00:09.0: PME# supported from D0 D1 D2 D3hot
+<6>[    1.824887] pci 0000:00:0a.0: [10cf:2011] type 00 class 0x048000 conventional PCI endpoint
+<6>[    1.828589] pci 0000:00:0a.0: BAR 0 [io  0x2000-0x20ff]
+<6>[    1.831222] pci 0000:00:0a.0: BAR 1 [mem 0x40200000-0x402fffff]
+<6>[    1.841748] pci 0000:00:0b.0: [10ec:8139] type 00 class 0x020000 conventional PCI endpoint
+<6>[    1.845513] pci 0000:00:0b.0: BAR 0 [io  0x2400-0x24ff]
+<6>[    1.847900] pci 0000:00:0b.0: BAR 1 [mem 0x40102800-0x401028ff]
+<6>[    1.851400] pci 0000:00:0b.0: supports D1 D2
+<6>[    1.853687] pci 0000:00:0b.0: PME# supported from D1 D2 D3hot D3cold
+<6>[    1.862965] pci 0000:00:0c.0: [1002:4c59] type 00 class 0x030000 conventional PCI endpoint
+<6>[    1.866687] pci 0000:00:0c.0: BAR 0 [mem 0x48000000-0x4fffffff pref]
+<6>[    1.869468] pci 0000:00:0c.0: BAR 1 [io  0x2800-0x28ff]
+<6>[    1.871856] pci 0000:00:0c.0: BAR 2 [mem 0x40110000-0x4011ffff]
+<6>[    1.874821] pci 0000:00:0c.0: ROM [mem 0x00000000-0x0001ffff pref]
+<6>[    1.878114] pci 0000:00:0c.0: supports D1 D2
+<6>[    1.885430] pci 0000:00:0c.0: vgaarb: setting as boot VGA device
+<6>[    1.887602] pci 0000:00:0c.0: vgaarb: bridge control possible
+<6>[    1.889729] pci 0000:00:0c.0: vgaarb: VGA device added: decodes=io+mem,owns=io+mem,locks=none
+<6>[    1.895947] pci 0000:00:0f.0: [10b9:5237] type 00 class 0x0c0310 conventional PCI endpoint
+<6>[    1.899714] pci 0000:00:0f.0: BAR 0 [mem 0x40103000-0x40103fff]
+<6>[    1.910004] pci 0000:00:10.0: [10b9:5229] type 00 class 0x0101a0 conventional PCI endpoint
+<6>[    1.914145] pci 0000:00:10.0: BAR 0 [io  0x01f0-0x01f7]: legacy IDE quirk
+<6>[    1.916585] pci 0000:00:10.0: BAR 1 [io  0x03f6]: legacy IDE quirk
+<6>[    1.919170] pci 0000:00:10.0: BAR 2 [io  0x0170-0x0177]: legacy IDE quirk
+<6>[    1.921869] pci 0000:00:10.0: BAR 3 [io  0x0376]: legacy IDE quirk
+<6>[    1.931544] pci 0000:00:11.0: [10b9:7101] type 00 class 0x000000 conventional PCI endpoint
+<6>[    1.935661] pci 0000:00:11.0: bridge window [io  0x8000-0x803f]: can't claim; no compatible bridge window
+<6>[    1.939302] pci 0000:00:11.0: bridge window [io  0x8040-0x805f]: can't claim; no compatible bridge window
+<6>[    1.949812] pci 0000:00:12.0: [1180:0475] type 02 class 0x060700 CardBus bridge
+<6>[    1.953888] pci 0000:00:12.0: supports D1 D2
+<6>[    1.955915] pci 0000:00:12.0: PME# supported from D0 D1 D2 D3hot D3cold
+<6>[    1.966086] pci 0000:00:14.0: [10b9:5237] type 00 class 0x0c0310 conventional PCI endpoint
+<6>[    1.969801] pci 0000:00:14.0: BAR 0 [mem 0x000e0000-0x000e0fff]
+<6>[    1.984246] pci_bus 0000:01: extended config space not accessible
+<4>[    1.989599] WARNING: CPU: 0 PID: 1 at drivers/pci/probe.c:1181 pci_add_new_bus+0x304/0x31a
+<4>[    1.992325] epc : pci_add_new_bus+0x304/0x31a
+<4>[    1.993581]  ra : pci_add_new_bus+0x296/0x31a
+<4>[    2.000862] [<c0143632>] pci_add_new_bus+0x304/0x31a
+<4>[    2.002245] [<c014b304>] pci_find_bus+0x74/0x90
+<4>[    2.003071] [<c0143740>] pci_scan_bridge_extend+0xf2/0x2c0
+<4>[    2.004527] [<c0144d7e>] pci_scan_child_bus_extend+0x114/0x184
+<4>[    2.005442] [<c014533c>] pci_scan_root_bus_bridge+0x34/0x88
+<4>[    2.006332] [<c014526a>] pci_host_probe+0x1e/0xac
+<4>[    2.007164] [<c015af1a>] pci_host_common_probe+0xea/0x100
+<3>[    2.093889] pci_bus 0000:01: failed to add bus: -22
+<6>[    2.096000] pci_bus 0000:01: busn_res: can not insert [bus 01-00] under [bus 00] (conflicts with (null) [bus 00])
+<6>[    2.100018] pci_bus 0000:01: busn_res: [bus 01-00] end is updated to 04
+<6>[    2.102791] pci_bus 0000:01: busn_res: can not insert [bus 01-04] under [bus 00] (conflicts with (null) [bus 00])
+<6>[    2.106875] pci 0000:00:12.0: PCI bridge to [bus 01-04]
+<6>[    2.109518] pci 0000:00:12.0: CardBus bridge window 1 [io  0x0000-0x0fff]: can't claim; no compatible bridge window
+<6>[    2.112968] pci 0000:00:12.0: CardBus bridge window 0 [mem 0x00000000-0x000fffff]: can't claim; no compatible bridge window
+<6>[    2.116772] pci 0000:00:12.0: CardBus bridge window 1 [mem 0x00000000-0x000fffff pref]: can't claim; no compatible bridge window
+<6>[    2.120574] pci 0000:00:06.0: BAR 0 [io  0x1800-0x18ff]: can't claim; no compatible bridge window
+<6>[    2.124179] pci 0000:00:08.0: BAR 1 [io  0x1c00-0x1cff]: can't claim; no compatible bridge window
+<6>[    2.127786] pci 0000:00:0a.0: BAR 0 [io  0x2000-0x20ff]: can't claim; no compatible bridge window
+<6>[    2.131363] pci 0000:00:0b.0: BAR 0 [io  0x2400-0x24ff]: can't claim; no compatible bridge window
+<6>[    2.134968] pci 0000:00:0c.0: BAR 1 [io  0x2800-0x28ff]: can't claim; no compatible bridge window
+<6>[    2.138545] pci 0000:00:0c.0: ROM [mem 0x00000000-0x0001ffff pref]: can't claim; no compatible bridge window
+<6>[    2.142224] pci 0000:00:10.0: BAR 0 [io  0x01f0-0x01f7]: can't claim; no compatible bridge window
+<6>[    2.145762] pci 0000:00:10.0: BAR 1 [io  0x03f6]: can't claim; no compatible bridge window
+<6>[    2.148926] pci 0000:00:10.0: BAR 2 [io  0x0170-0x0177]: can't claim; no compatible bridge window
+<6>[    2.152464] pci 0000:00:10.0: BAR 3 [io  0x0376]: can't claim; no compatible bridge window
+<6>[    2.157319] pci 0000:00:12.0: CardBus bridge window 1 [mem size 0x04000000 pref]: can't assign; no space
+<6>[    2.160580] pci 0000:00:12.0: CardBus bridge window 1 [mem size 0x04000000 pref]: failed to assign
+<6>[    2.164191] pci 0000:00:12.0: unknown [mem size 0x04000000]: can't assign; no space
+<6>[    2.167556] pci 0000:00:12.0: unknown [mem size 0x04000000]: failed to assign
+<6>[    2.170485] pci 0000:00:0c.0: ROM [mem 0x40000000-0x4001ffff pref]: assigned
+<6>[    2.173306] pci 0000:00:06.0: BAR 0 [io  size 0x0100]: can't assign; no space
+<6>[    2.175790] pci 0000:00:06.0: BAR 0 [io  size 0x0100]: failed to assign
+<6>[    2.178523] pci 0000:00:08.0: BAR 1 [io  size 0x0100]: can't assign; no space
+<6>[    2.181267] pci 0000:00:08.0: BAR 1 [io  size 0x0100]: failed to assign
+<6>[    2.183741] pci 0000:00:0a.0: BAR 0 [io  size 0x0100]: can't assign; no space
+<6>[    2.186485] pci 0000:00:0a.0: BAR 0 [io  size 0x0100]: failed to assign
+<6>[    2.188958] pci 0000:00:0b.0: BAR 0 [io  size 0x0100]: can't assign; no space
+<6>[    2.191702] pci 0000:00:0b.0: BAR 0 [io  size 0x0100]: failed to assign
+<6>[    2.194484] pci 0000:00:0c.0: BAR 1 [io  size 0x0100]: can't assign; no space
+<6>[    2.197331] pci 0000:00:0c.0: BAR 1 [io  size 0x0100]: failed to assign
+<6>[    2.199804] pci 0000:00:12.0: CardBus bridge window 1 [io  size 0x0100]: can't assign; no space
+<6>[    2.203271] pci 0000:00:12.0: CardBus bridge window 1 [io  size 0x0100]: failed to assign
+<6>[    2.206724] pci 0000:00:12.0: CardBus bridge window 0 [io  size 0x0100]: can't assign; no space
+<6>[    2.210191] pci 0000:00:12.0: CardBus bridge window 0 [io  size 0x0100]: failed to assign
+<6>[    2.213961] pci 0000:00:0c.0: ROM [mem 0x40000000-0x4001ffff pref]: assigned
+<6>[    2.216522] pci 0000:00:06.0: BAR 0 [io  size 0x0100]: can't assign; no space
+<6>[    2.219266] pci 0000:00:06.0: BAR 0 [io  size 0x0100]: failed to assign
+<6>[    2.221999] pci 0000:00:08.0: BAR 1 [io  size 0x0100]: can't assign; no space
+<6>[    2.224484] pci 0000:00:08.0: BAR 1 [io  size 0x0100]: failed to assign
+<6>[    2.227217] pci 0000:00:0a.0: BAR 0 [io  size 0x0100]: can't assign; no space
+<6>[    2.229961] pci 0000:00:0a.0: BAR 0 [io  size 0x0100]: failed to assign
+<6>[    2.232434] pci 0000:00:0b.0: BAR 0 [io  size 0x0100]: can't assign; no space
+<6>[    2.235178] pci 0000:00:0b.0: BAR 0 [io  size 0x0100]: failed to assign
+<6>[    2.237911] pci 0000:00:0c.0: BAR 1 [io  size 0x0100]: can't assign; no space
+<6>[    2.240396] pci 0000:00:0c.0: BAR 1 [io  size 0x0100]: failed to assign
+<6>[    2.243169] pci 0000:00:12.0: unknown [mem size 0x04000000]: can't assign; no space
+<6>[    2.246583] pci 0000:00:12.0: unknown [mem size 0x04000000]: failed to assign
+<6>[    2.249528] pci 0000:00:12.0: CardBus bridge window 1 [mem size 0x04000000 pref]: can't assign; no space
+<6>[    2.252789] pci 0000:00:12.0: CardBus bridge window 1 [mem size 0x04000000 pref]: failed to assign
+<6>[    2.256363] pci 0000:00:12.0: CardBus bridge window 0 [io  size 0x0100]: can't assign; no space
+<6>[    2.259830] pci 0000:00:12.0: CardBus bridge window 0 [io  size 0x0100]: failed to assign
+<6>[    2.263282] pci 0000:00:12.0: CardBus bridge window 1 [io  size 0x0100]: can't assign; no space
+<6>[    2.266749] pci 0000:00:12.0: CardBus bridge window 1 [io  size 0x0100]: failed to assign
+<6>[    2.270508] pci 0000:00:12.0: CardBus bridge to [bus 01-04]
+<6>[    2.272822] pci_bus 0000:00: Some PCI device resources are unassigned, try booting with pci=realloc
+<6>[    2.276180] pci_bus 0000:00: resource 4 [mem 0x000e0000-0x000e0fff]
+<6>[    2.278907] pci_bus 0000:00: resource 5 [mem 0x40000000-0x402fffff]
+<6>[    2.281654] pci_bus 0000:00: resource 6 [mem 0x48000000-0x4fffffff pref]
+<6>[    3.634910] pci 0000:00:0f.0: quirk_usb_early_handoff+0x0/0x5ec took 1313471 usecs
+<6>[    3.647512] simple-framebuffer 48040000.framebuffer: framebuffer at 0x48040000, 0x2ee000 bytes
+<6>[    3.650992] simple-framebuffer 48040000.framebuffer: format=x8r8g8b8, mode=1280x600x32, linelength=5120
+<6>[    6.690680] simple-framebuffer 48040000.framebuffer: fb0: simplefb registered!
+<6>[   11.252878] Serial: 8250/16550 driver, 4 ports, IRQ sharing disabled
+<6>[   11.694326] [drm] radeon kernel modesetting enabled.
+<6>[   12.012605] [drm] initializing kernel modesetting (RV100 0x1002:0x4C59 0x104D:0x80EC 0x00).
+<3>[   12.017289] [drm:radeon_device_init] *ERROR* Unable to find PCI I/O BAR
+<6>[   12.037579] radeon 0000:00:0c.0: VRAM: 128M 0x0000000048000000 - 0x000000004FFFFFFF (8M used)
+<6>[   12.041983] radeon 0000:00:0c.0: GTT: 512M 0x0000000050000000 - 0x000000006FFFFFFF
+<6>[   12.046124] [drm] Detected VRAM RAM=128M, BAR=128M
+<6>[   12.048536] [drm] RAM width 32bits DDR
+<6>[   12.057462] [drm] radeon: 8M of VRAM memory ready
+<6>[   12.059813] [drm] radeon: 512M of GTT memory ready.
+<6>[   12.062583] [drm] GART: num cpu pages 131072, num gpu pages 131072
+<6>[   12.255793] [drm] PCI GART of 512M enabled (table at 0x0000000001580000).
+<6>[   12.259500] radeon 0000:00:0c.0: WB disabled
+<6>[   12.262190] radeon 0000:00:0c.0: fence driver on ring 0 use gpu addr 0x0000000050000000
+<6>[   12.271663] [drm] radeon: irq initialized.
+<6>[   12.274046] [drm] Loading R100 Microcode
+<6>[   12.283306] [drm] radeon: ring at 0x0000000050001000
+<6>[   12.286080] [drm] ring test succeeded in 0 usecs
+<6>[   12.291702] [drm] ib test succeeded in 0 usecs
+<6>[   12.313322] [drm] Panel ID String: 1280x600                
+<6>[   12.315804] [drm] Panel Size 1280x600
+<6>[   12.318969] [drm] No TV DAC info found in BIOS
+
+=== DRM_SYSFS ===
+<6>[   12.321860] [drm] Radeon Display Connectors
+<6>[   12.324003] [drm] Connector 0:
+<6>[   12.326222] [drm]   VGA-1
+ls -la /dev/dri /dev/fb* /sys/class/drm/ /sys/class/graphics/fb0/; cat /sys/class/drm/card0-LVDS-1/status /sys/class/drm/card0-LVDS-1/modes /sys/class/graphics/fb0/virtual_size /sys/class/graphics/fb0/name 2>&1; free -m; printf '__R_%s__\n' SYSFS
+<6>[   12.328077] [drm]   DDC: 0x60 0x60 0x60 0x60 0x60 0x60 0x60 0x60
+<6>[   12.331379] [drm]   Encoders:
+<6>[   12.333516] [drm]     CRT1: INTERNAL_DAC1
+<6>[   12.335667] [drm] Connector 1:
+<6>[   12.337886] [drm]   LVDS-1
+<6>[   12.339760] [drm]   Encoders:
+<6>[   12.341898] [drm]     LCD1: INTERNAL_LVDS
+<6>[   12.344045] [drm] Connector 2:
+<6>[   12.346312] [drm]   SVIDEO-1
+<6>[   12.348212] [drm]   Encoders:
+<6>[   12.350352] [drm]     TV1: INTERNAL_DAC2
+<6>[   12.374015] [drm] Initialized radeon 2.50.0 for 0000:00:0c.0 on minor 0
+<4>[   12.481254] radeon 0000:00:0c.0: [drm] format C8   little-endian (0x20203843) not supported
+<4>[   12.485545] radeon 0000:00:0c.0: [drm] format C8   little-endian (0x20203843) not supported
+<4>[   12.489799] radeon 0000:00:0c.0: [drm] No compatible format found
+<6>[   12.582440] [drm] fb mappable at 0x48040000
+<6>[   12.584661] [drm] vram apper at 0x48000000
+<6>[   12.587108] [drm] size 3072000
+<6>[   12.589339] [drm] fb depth is 24
+<6>[   12.591330] [drm]    pitch is 5120
+<6>[   14.158109] radeon 0000:00:0c.0: [drm] fb0: radeondrmfb frame buffer device
+<6>[   15.826070] ohci-pci 0000:00:0f.0: OHCI PCI host controller
+<6>[   16.011873] ohci-pci 0000:00:0f.0: new USB bus registered, assigned bus number 1
+<6>[   16.204098] ohci-pci 0000:00:0f.0: irq 2, io mem 0x40103000
+<6>[   16.884349] ohci-pci 0000:00:14.0: OHCI PCI host controller
+<6>[   17.085662] ohci-pci 0000:00:14.0: new USB bus registered, assigned bus number 2
+<6>[   17.289416] ohci-pci 0000:00:14.0: irq 2, io mem 0x000e0000
+<6>[   18.390164] usb 1-1: new full-speed USB device number 2 using ohci-pci
+<6>[   20.427990] usb 2-1: new full-speed USB device number 2 using ohci-pci
+<6>[   21.757712] usb 1-2: new full-speed USB device number 3 using ohci-pci
+<6>[   23.444162] usb 2-1.2: new full-speed USB device number 3 using ohci-pci
+<6>[   24.302326] usb 2-1.3: new full-speed USB device number 4 using ohci-pci
+<6>[   26.321585] usb 2-1.4: new full-speed USB device number 5 using ohci-pci
+<6>[   27.242195] usb 2-1.5: new full-speed USB device number 6 using ohci-pci
+<6>[   50.352315] TCP: request_sock_TCP: Possible SYN flooding on port 0.0.0.0:2323. Dropping request.
+__R_DMESG__
+# crw-------    1   29,   0 /dev/fb0
+
+/sys/class/graphics/fb0/:
+-rw-r--r--    1      4096 modes
+-r--r--r--    1      4096 name
+-rw-r--r--    1      4096 rotate
+-rw-r--r--    1      4096 uevent
+-rw-r--r--    1      4096 blank
+-rw-r--r--    1      4096 state
+-rw-r--r--    1      4096 pan
+-rw-r--r--    1      4096 bits_per_pixel
+-rw-r--r--    1      4096 virtual_size
+-rw-r--r--    1      4096 cursor
+-r--r--r--    1      4096 dev
+-r--r--r--    1      4096 stride
+-rw-r--r--    1      4096 mode
+lrwxrwxrwx    1         0 subsystem -> ../../../../../../../../class/graphics
+lrwxrwxrwx    1         0 device -> ../../../0000:00:0c.0
+-rw-r--r--    1      4096 console
+drwxr-xr-x    3         0 ..
+drwxr-xr-x    2         0 .
+
+/sys/class/drm/:
+lrwxrwxrwx    1         0 card0 -> ../../devices/platform/soc/30000000.pci/pci0000:00/0000:00:0c.0/drm/card0
+lrwxrwxrwx    1         0 card0-VGA-1 -> ../../devices/platform/soc/30000000.pci/pci0000:00/0000:00:0c.0/drm/card0/card0-VGA-1
+lrwxrwxrwx    1         0 renderD128 -> ../../devices/platform/soc/30000000.pci/pci0000:00/0000:00:0c.0/drm/renderD128
+lrwxrwxrwx    1         0 card0-SVIDEO-1 -> ../../devices/platform/soc/30000000.pci/pci0000:00/0000:00:0c.0/drm/card0/card0-SVIDEO-1
+-r--r--r--    1      4096 version
+lrwxrwxrwx    1         0 card0-LVDS-1 -> ../../devices/platform/soc/30000000.pci/pci0000:00/0000:00:0c.0/drm/card0/card0-LVDS-1
+drwxr-xr-x   22         0 ..
+drwxr-xr-x    2         0 .
+
+/dev/dri:
+crw-------    1  226, 128 renderD128
+crw-------    1  226,   0 card0
+drwxr-xr-x    6     12440 ..
+drwxr-xr-x    2        80 .
+connected
+1280x600
+800x600
+848x480
+720x480
+640x480
+1280,600
+radeondrmfb
+              total        used        free      shared  buff/cache   available
+Mem:         100300        8636       88360        3064        3304       86508
+Swap:             0           0           0
+__R_SYSFS__
+# 
