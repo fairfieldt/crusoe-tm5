@@ -307,13 +307,20 @@ def link_ship_of_theseus(
         fn_placement: dict[str, tuple[int, int, int, int, str]] = {}
         # fname -> (orig_va, orig_size, target_va, start_off, placement)
         for fname, (s_off, e_off) in ov.func_bounds.items():
-            if fname not in func_bounds:
-                raise ValueError(
-                    f"Override function {fname!r} from {ov.name!r} not found in baseline symbols"
-                )
-            orig_va, orig_size = func_bounds[fname]
             fn_len = e_off - s_off
             fn_slice = ov.code[s_off:e_off]
+            if fname not in func_bounds:
+                # Internal/static C helper not present in baseline: place in overflow arena
+                ov_va = _align_up(overflow_cursor, 16)
+                if not _check_16b_alignment_ok(fn_slice, ov_va):
+                    ov_va += 8
+                fn_placement[fname] = (0, 0, ov_va, s_off, "helper")
+                ov_local_syms[fname] = ov_va
+                if fname in ov.global_symbols:
+                    sym_addrs[fname] = ov_va
+                overflow_cursor = _align_up(ov_va + fn_len, 16)
+                continue
+            orig_va, orig_size = func_bounds[fname]
             if fn_len <= orig_size and _check_16b_alignment_ok(fn_slice, orig_va):
                 fn_placement[fname] = (orig_va, orig_size, orig_va, s_off, "in-place")
             else:
@@ -369,9 +376,14 @@ def link_ship_of_theseus(
                     raise ValueError(f"Unresolved symbol {r.symbol!r} in {ov.name}:{fname}")
                 _apply_reloc(fn_buf, r.offset - s_off, r.kind, tgt, r.addend, r.symbol)
 
+            new_bytes = bytes(fn_buf)
+
+            if placement == "helper":
+                overflow_segments.append((tgt_va, new_bytes))
+                continue
+
             orig_off = orig_va - base
             orig_slice = orig_img[orig_off : orig_off + orig_size]
-            new_bytes = bytes(fn_buf)
 
             if placement == "in-place":
                 # Compare new_bytes (plus any trailing pad if orig had ILLEGAL pad) against orig_slice

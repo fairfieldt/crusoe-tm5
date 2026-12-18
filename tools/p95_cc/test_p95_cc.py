@@ -391,6 +391,142 @@ class P95GccIntegrationTests(unittest.TestCase):
         r2, _, _ = _exec_standalone(res.assembled.code, entry=res.assembled.symbols["test_mask"], regs={40: 0x104, 41: 0x3})
         self.assertEqual(r2, 20)
 
+    @unittest.skipUnless(
+        (DEFAULT_EVIDENCE_DIR / "transmeta-flash-bank0-run1-20261213.bin").exists(),
+        "Read-only VAIO flash dumps not present",
+    )
+    def test_ship_of_theseus_libgcc_and_boot_rom_full_image(self) -> None:
+        import tempfile
+        from tools.cms_lift.loader import load_boot_image, load_cms_image
+        from tools.p95_cc.ship_of_theseus import (
+            COverrideSpec,
+            build_ship_of_theseus,
+            generate_baseline_tree,
+        )
+
+        c_dir = REPO_ROOT / "tools" / "p95_cc" / "cms_c"
+        with tempfile.TemporaryDirectory(prefix="p95_sot_libgcc_") as td:
+            cms = load_cms_image()
+            cms_tree = Path(td) / "cms"
+            generate_baseline_tree(cms, cms_tree, allow_any_path=True)
+            linked = build_ship_of_theseus(
+                cms,
+                cms_tree,
+                [
+                    COverrideSpec(
+                        name="libgcc_mem",
+                        c_source=(c_dir / "libgcc_mem.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=True,
+                        iram_trampoline=False,
+                    ),
+                    COverrideSpec(
+                        name="libgcc_arith",
+                        c_source=(c_dir / "libgcc_arith.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=False,
+                        preserve_guest=True,
+                        iram_trampoline=False,
+                    ),
+                ],
+                external_symbols={"cms_version_ptr_global": 0x1A89C8},
+                allow_any_path=True,
+            )
+            by_name = {r.name: r for r in linked.overrides}
+            self.assertEqual(len(by_name), 11)
+            self.assertTrue(by_name["__get_cms_version_ptr"].identical)
+
+            guest_sentinel = {i: 0xAA00 + i for i in range(25)}
+
+            def run_img(img_b: bytes, va: int, regs: dict[int, int], *, segs=None, ram=None, reads=None):
+                r_in = dict(guest_sentinel)
+                r_in.update(regs)
+                ret, out_r, sl = _exec_standalone(
+                    img_b, base=cms.base, entry=va, regs=r_in,
+                    code_segments=segs, ram_init=ram, read_ranges=reads, max_steps=200000,
+                )
+                for g in range(25):
+                    self.assertEqual(out_r[g], 0xAA00 + g)
+                return ret, out_r, sl
+
+            # Differential verification across all 11 replaced 15_libgcc_runtime functions
+            self.assertEqual(
+                run_img(cms.data, 0x175480, {})[0],
+                run_img(linked.image, 0x175480, {}, segs=linked.overflow_segments)[0],
+            )
+            src_b = bytes((i * 37 + 11) & 0xFF for i in range(17))
+            self.assertEqual(
+                run_img(cms.data, 0x1754B0, {40: 0x200100, 41: 0x200000, 42: 17}, ram={0x200000: src_b}, reads=[(0x200100, 17)])[2],
+                run_img(linked.image, 0x1754B0, {40: 0x200100, 41: 0x200000, 42: 17}, segs=linked.overflow_segments, ram={0x200000: src_b}, reads=[(0x200100, 17)])[2],
+            )
+            self.assertEqual(
+                run_img(cms.data, 0x175560, {40: 0x200100, 41: 0xAB, 42: 23}, reads=[(0x200100, 32)])[2],
+                run_img(linked.image, 0x175560, {40: 0x200100, 41: 0xAB, 42: 23}, segs=linked.overflow_segments, reads=[(0x200100, 32)])[2],
+            )
+            for dst, src, n in ((0x200000, 0x200003, 10), (0x200003, 0x200000, 10)):
+                init = b"0123456789abcdefXYZ"
+                self.assertEqual(
+                    run_img(cms.data, 0x175620, {40: dst, 41: src, 42: n}, ram={0x200000: init}, reads=[(0x200000, 20)])[2],
+                    run_img(linked.image, 0x175620, {40: dst, 41: src, 42: n}, segs=linked.overflow_segments, ram={0x200000: init}, reads=[(0x200000, 20)])[2],
+                )
+            self.assertEqual(
+                run_img(linked.image, 0x175740, {40: 0x200000}, segs=linked.overflow_segments, ram={0x200000: b"Transmeta!\x00"})[0],
+                10,
+            )
+            self.assertEqual(run_img(linked.image, 0x174CD0, {40: 100000, 41: 7}, segs=linked.overflow_segments)[0], 14285)
+            self.assertEqual(run_img(linked.image, 0x174B20, {40: 100000, 41: 7}, segs=linked.overflow_segments)[0], 5)
+            self.assertEqual(
+                run_img(cms.data, 0x174928, {40: (-100000) & 0xFFFFFFFF, 41: 7})[0],
+                run_img(linked.image, 0x174928, {40: (-100000) & 0xFFFFFFFF, 41: 7}, segs=linked.overflow_segments)[0],
+            )
+            # Note: CMS 4.3.0#7 0x174e80 computes the 64-bit product in (r27, r28) but its epilogue
+            # only copies low 32 bits to r40 (clobbering r41 with sp+8). Verify exact low32 match
+            # against CMS AND exact full 64-bit product from our C __muldi3!
+            lo0, _, _ = run_img(cms.data, 0x174E80, {40: 0x3456789A, 41: 0x12, 42: 0xFEDCBA98, 43: 0})
+            lo1, rg1, _ = run_img(linked.image, 0x174E80, {40: 0x3456789A, 41: 0x12, 42: 0xFEDCBA98, 43: 0}, segs=linked.overflow_segments)
+            self.assertEqual(lo0, lo1)
+            self.assertEqual(((rg1[41] & 0xFFFFFFFF) << 32) | lo1, (0x123456789A * 0xFEDCBA98) & ((1 << 64) - 1))
+            for va in (0x174F60, 0x175200):
+                lo0, rg0, _ = run_img(cms.data, va, {40: (10**12) & 0xFFFFFFFF, 41: (10**12) >> 32, 42: 1234567, 43: 0})
+                lo1, rg1, _ = run_img(linked.image, va, {40: (10**12) & 0xFFFFFFFF, 41: (10**12) >> 32, 42: 1234567, 43: 0}, segs=linked.overflow_segments)
+                self.assertEqual((lo0, rg0[41]), (lo1, rg1[41]))
+
+            # Boot ROM 3/3 helpers
+            boot = load_boot_image()
+            boot_tree = Path(td) / "boot"
+            generate_baseline_tree(boot, boot_tree, allow_any_path=True)
+            blinked = build_ship_of_theseus(
+                boot,
+                boot_tree,
+                [
+                    COverrideSpec(
+                        name="boot_helpers",
+                        c_source=(c_dir / "boot_helpers.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=False,
+                        preserve_guest=False,
+                        iram_trampoline=False,
+                    ),
+                ],
+                external_symbols={"boot_state_47a00": 0x47A00, "boot_reg_475d0": 0x475D0, "boot_reg_47a04": 0x47A04},
+                allow_any_path=True,
+            )
+            b_by_name = {r.name: r for r in blinked.overrides}
+            self.assertGreaterEqual(b_by_name["boot_zero_state"].byte_match_pct, 93.0)
+            self.assertEqual(
+                _exec_standalone(boot.data, base=boot.base, entry=0x0461C0, ram_init={0x479F8: b"\xFF" * 12}, read_ranges=[(0x479F8, 12)])[2],
+                _exec_standalone(blinked.image, base=boot.base, entry=0x0461C0, code_segments=blinked.overflow_segments, ram_init={0x479F8: b"\xFF" * 12}, read_ranges=[(0x479F8, 12)])[2],
+            )
+            self.assertEqual(
+                _exec_standalone(boot.data, base=boot.base, entry=0x0469C0, read_ranges=[(0x475D0, 4), (0x47A04, 4)])[2],
+                _exec_standalone(blinked.image, base=boot.base, entry=0x0469C0, code_segments=blinked.overflow_segments, read_ranges=[(0x475D0, 4), (0x47A04, 4)])[2],
+            )
+            self.assertEqual(
+                _exec_standalone(boot.data, base=boot.base, entry=0x046030, regs={40: 0x050100, 41: 0x050000, 42: 11}, ram_init={0x050000: b"HELLO WORLD"}, read_ranges=[(0x050100, 11)])[2],
+                _exec_standalone(blinked.image, base=boot.base, entry=0x046030, code_segments=blinked.overflow_segments, regs={40: 0x050100, 41: 0x050000, 42: 11}, ram_init={0x050000: b"HELLO WORLD"}, read_ranges=[(0x050100, 11)])[2],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

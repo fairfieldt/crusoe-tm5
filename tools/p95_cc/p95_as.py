@@ -1152,16 +1152,23 @@ def _rebuild_atom_rw(a: Atom, dst: str | None, srcs: tuple[str, ...]) -> None:
 def _cms_analyze_block_temps(
     atoms: list[Atom],
     *,
+    is_func_entry: bool = False,
     preserve_guest: bool = False,
 ) -> tuple[list[list], list[int], list[tuple[str | None, tuple[str, ...]] | None]] | None:
-    """Identify safe, dead-at-exit intra-block live ranges and free caller-saved regs."""
+    """Identify safe, dead-at-exit intra-block live ranges in single-block leaf functions.
+
+    Soundness: only transforms single-block functions (`is_func_entry` and terminating in
+    unconditional `ret`) where no caller-saved temp can be live-through across basic blocks.
+    """
     n = len(atoms)
-    if n < 2:
+    if n < 2 or not is_func_entry:
         return None
     pool = _CMS_TEMP_POOL_GUEST if preserve_guest else _CMS_TEMP_POOL_FULL
     pool_set = set(pool)
 
     ends_in_uncond_ret = bool(atoms[-1].is_ret and not atoms[-1].is_cond_ret)
+    if not ends_in_uncond_ret:
+        return None
     fields: list[tuple[str | None, tuple[str, ...]] | None] = []
     for a in atoms:
         if a.is_call or a.is_barrier:
@@ -1316,7 +1323,9 @@ def schedule_basic_block(
     # Phase 1: Split intra-block dead-temp redefinitions before scheduling to break false WAR/WAW deps
     temp_info = None
     if cms_regalloc and schedule_reorder:
-        temp_info = _cms_analyze_block_temps(atoms, preserve_guest=preserve_guest)
+        temp_info = _cms_analyze_block_temps(
+            atoms, is_func_entry=is_func_entry, preserve_guest=preserve_guest
+        )
         if temp_info is not None:
             renameable, free_regs, fields = temp_info
             _cms_apply_temp_assignment(atoms, renameable, free_regs[: len(renameable)], fields)

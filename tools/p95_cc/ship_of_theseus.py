@@ -50,8 +50,8 @@ from tools.p95_cc.p95_ld import LinkResult, link_objects, link_ship_of_theseus  
 # Forensically verified Boot ROM leaf/helper symbols
 KNOWN_BOOT_SYMBOLS: dict[int, str] = {
     0x046000: "boot_entry",
-    0x046030: "boot_zero_state",
-    0x0461C0: "boot_memcpy_byte",
+    0x046030: "boot_memcpy_byte",
+    0x0461C0: "boot_zero_state",
     0x046660: "boot_helper_046660",
     0x0469C0: "boot_helper_0469c0",
 }
@@ -64,10 +64,14 @@ def _discover_code_symbols(image: BinaryImage) -> dict[int, str]:
         for va, (name, _desc) in KNOWN_CMS_SYMBOLS.items():
             if image.code_start <= va < image.code_end:
                 sym_map[va] = name
-        # Also include verified non-landmark helpers used in our C benchmarks
+        # Also include verified non-landmark helpers and boundary stubs
         sym_map.setdefault(0x0E97F0, "fn_0e97f0")
+        sym_map.setdefault(0x1754A0, "fn_1754a0")
     elif image.base == BOOT_LOAD_BASE:
         sym_map.update(KNOWN_BOOT_SYMBOLS)
+        sym_map.setdefault(0x046080, "boot_fn_046080")
+        sym_map.setdefault(0x046200, "boot_fn_046200")
+        sym_map.setdefault(0x046A08, "boot_fn_046a08")
 
     # Scan all bundles to discover every direct non-IRAM CALL target
     off = 0
@@ -390,6 +394,7 @@ def build_ship_of_theseus(
     c_overrides: list[COverrideSpec],
     *,
     overflow_base: int | None = None,
+    external_symbols: dict[str, int] | None = None,
     override_va_map: dict[str, tuple[int, int]] | None = None,
     allow_any_path: bool = False,
 ) -> LinkResult:
@@ -412,6 +417,7 @@ def build_ship_of_theseus(
         ov_objs,
         base=image.base,
         overflow_base=overflow_base,
+        external_symbols=external_symbols,
         override_va_map=override_va_map,
         commit_regions=commit_regions,
     )
