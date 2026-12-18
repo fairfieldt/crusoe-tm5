@@ -527,7 +527,7 @@ class Stage2TestCPU(tm5.CPU):
     ) -> None:
         mem = tm5.Memory()
         mem.map(tm5.CODE, s2.STAGE2_CODE_BASE, stage2_code)
-        mem.map(tm5.RAM, 0, bytes(0x00800000))  # 8 MiB CMS private RAM
+        mem.map(tm5.RAM, 0, bytes(0x00F00000))  # 15 MiB CMS private RAM (physical TM5800 has 16 MiB, OEM @ 0xEFF000)
         super().__init__(
             mem,
             s2.STAGE2_CODE_BASE,

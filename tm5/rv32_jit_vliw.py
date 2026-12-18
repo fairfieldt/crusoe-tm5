@@ -143,15 +143,15 @@ from rv32_stage2_cms import (  # noqa: E402
 # JIT Memory Map & Runtime State Offsets
 # =============================================================================
 
-JIT_TB_BASE = 0x00460000
-JIT_TB_ENTRIES = 8192
+JIT_TB_BASE = 0x00C00000
+JIT_TB_ENTRIES = 32768
 JIT_TB_MASK = JIT_TB_ENTRIES - 1
 JIT_TB_ENTRY_BYTES = 16
-JIT_TB_BYTES = JIT_TB_ENTRIES * JIT_TB_ENTRY_BYTES  # 0x20000 (128 KiB)
+JIT_TB_BYTES = JIT_TB_ENTRIES * JIT_TB_ENTRY_BYTES  # 0x80000 (512 KiB)
 
 JIT_CODE_BASE = 0x00480000
-JIT_CODE_END = 0x00800000                           # 3.5 MiB code cache
-JIT_CODE_WATERMARK = 0x007F0000                     # 64 KiB safety margin
+JIT_CODE_END = 0x00C00000                           # 7.5 MiB code cache
+JIT_CODE_WATERMARK = 0x00BF0000                     # 64 KiB safety margin
 
 # Max RV32 instructions per compiled superblock (strictly < IRQ cadence & < 64 stub queue!)
 JIT_MAX_BLOCK_INSNS = 48
@@ -190,13 +190,13 @@ OFF_JIT_FP_CYC = 0x290         # Compile-time: emitted molecule count in current
 # Compile-time FPU register scoreboard (32 x 4B = 128B: +0x300..+0x37F, clear of +0x400 stub queue)
 JIT_FP_SCORE_BASE = STAGE2_STATE_BASE + 0x300
 
-# Hardware-TLB Fault-PC -> Cold-Stub open-addressed table (32 KiB in free gap 0x00458000..0x0045FFFF)
+# Hardware-TLB Fault-PC -> Cold-Stub open-addressed table (256 KiB @ 0x00C80000..0x00CBFFFF)
 # Entry layout (8 B): +0 = faulting lsu_native_pc (0=empty), +4 = stub_native_pc
-JIT_FAULT_MAP_BASE = 0x00458000
-JIT_FAULT_MAP_ENTRIES = 4096
+JIT_FAULT_MAP_BASE = 0x00C80000
+JIT_FAULT_MAP_ENTRIES = 32768
 JIT_FAULT_MAP_MASK = JIT_FAULT_MAP_ENTRIES - 1
-JIT_FAULT_MAP_BYTES = JIT_FAULT_MAP_ENTRIES * 8     # 0x8000 (32 KiB)
-JIT_FAULT_MAP_WATERMARK = 3072                      # 75% max load factor
+JIT_FAULT_MAP_BYTES = JIT_FAULT_MAP_ENTRIES * 8     # 0x40000 (256 KiB)
+JIT_FAULT_MAP_WATERMARK = 24576                     # 75% max load factor
 
 # Verified Sony VAIO CMS 4.3.0#7 TM5800 HW TLB PTE attributes & IRAM vector slots:
 #   local6[0x18] = (guest_phys_page & ~0xFFF) | attr   (0x67^0x38=0x5F RW+A+D; 0x25^0x38=0x1D RO+A)
@@ -234,12 +234,12 @@ JIT_SCHED_SB = STAGE2_STATE_BASE + 0x3000      # 64 x 4 B = 256 B packed scorebo
 JIT_SCHED_HDR = STAGE2_STATE_BASE + 0x3100     # 10 x 4 B scheduler state header
 JIT_SCHED_ARG = STAGE2_STATE_BASE + 0x3140     # 6 x 4 B argument block (OFF_SA_PATCH for branches)
 
-# Compiled-code VA-page presence bitmap (4096 bits = 512 B @ 0x00444000..0x004441FF):
-# Bit `(va >> 12) & 0xFFF` is set whenever a JIT block is compiled on guest VA page `va >> 12`,
-# and cleared on `jit_flush` / `jit_init`. Allows single-page `sfence.vma va` on data/CoW/stack
-# pages to skip flushing the 3.5 MiB JIT code cache while remaining 100% exact on code pages.
+# Compiled-code VA-page presence bitmap (131,072 bits = 16 KiB @ 0x00444000..0x00447FFF):
+# Bit `(va >> 12) & 0x1FFFF` is set whenever a JIT block is compiled on guest VA page `va >> 12`,
+# and cleared on `jit_flush` / `jit_init`. Covers 512 MiB of distinct VA pages so single-page
+# `sfence.vma va` on data/CoW/stack pages almost never false-flushes the 7.5 MiB JIT code cache.
 JIT_CODE_PAGE_BITMAP = STAGE2_STATE_BASE + 0x4000
-JIT_CODE_PAGE_BITMAP_BYTES = 512
+JIT_CODE_PAGE_BITMAP_BYTES = 16384
 
 # Slot 32-byte offsets
 OFF_SL_ALU0 = 0x00
@@ -1070,6 +1070,7 @@ def _emit_jit_runtime(
     vga_sel: int = 25,
     pci_passthru: bool = False,
     enable_hw_tlb: bool = False,
+    hw_tsc_time: bool = False,
 ) -> None:
     """Emit `jit_init`, `jit_flush`, `jit_sync_*`, `jit_stub_*_wrap`,
     `jit_publish_range`, `jit_main_entry`, `jit_enter_interp`, `jit_dispatch`,
@@ -1760,10 +1761,10 @@ def _emit_jit_runtime(
     a.or_(R_M0, R_TMP, R_TMP2)        # UART_THRE | SIP (already loaded!)
     a.st32_cms(R_M2, R_TIME_LO)       # update LAST_TIME_LO (after all 3 loads -> 0 Rule 9 stalls!)
     if i8042_fifo:
-        # Drain hardware PS/2 i8042 every 16th jit_check_irqs (uses R_M1 to preserve R_M0 = UART_THRE|SIP!).
+        # Drain hardware PS/2 i8042 every 64th jit_check_irqs (widened from 16 to cut legacy ISA stalls!)
         a.ld_state(R_M1, s2.OFF_PS2_POLL)
         a.addi(R_M1, R_M1, 1)
-        a.andi(R_M1, R_M1, 15)
+        a.andi(R_M1, R_M1, 63)
         a.st_state(s2.OFF_PS2_POLL, R_M1)
         a.cmpi(R_M1, 0)
         a.br_cc(CC_NE, "jit_irq_nops2")
@@ -1777,10 +1778,10 @@ def _emit_jit_runtime(
         a.or_(R_M0, R_TMP, R_TMP2)
         a.label("jit_irq_nops2")
     if pci_passthru:
-        # Poll hardware PCI IRQ 9 every 4th jit_check_irqs (uses R_M1 to preserve R_M0 = UART_THRE|SIP!).
+        # Poll hardware PCI IRQ 9 every 32nd jit_check_irqs (widened from 4 -> 8x fewer ISA inb(0xA0) stalls!)
         a.ld_state(R_M1, s2.OFF_PCI_POLL)
         a.addi(R_M1, R_M1, 1)
-        a.andi(R_M1, R_M1, 3)
+        a.andi(R_M1, R_M1, 31)
         a.st_state(s2.OFF_PCI_POLL, R_M1)
         a.cmpi(R_M1, 0)
         a.br_cc(CC_NE, "jit_irq_nopci")
@@ -1799,11 +1800,19 @@ def _emit_jit_runtime(
         a.label("jit_irq_nopci")
     a.cmpi(R_M0, 0)
     a.br_cc(CC_NE, "jit_irq_slow")
-    a.cmp(R_TIME_HI, R_STCMP_HI)
-    a.br_cc(CC_A, "jit_irq_slow")
-    a.br_cc(CC_B, "jit_irq_fast_ret")
-    a.cmp(R_TIME_LO, R_STCMP_LO)
-    a.br_cc(CC_AE, "jit_irq_slow")
+    if hw_tsc_time:
+        a.emit_rd_hw_time(R_M0, R_M1, R_M2)
+        a.cmp(R_M1, R_STCMP_HI)
+        a.br_cc(CC_A, "jit_irq_slow")
+        a.br_cc(CC_B, "jit_irq_fast_ret")
+        a.cmp(R_M0, R_STCMP_LO)
+        a.br_cc(CC_AE, "jit_irq_slow")
+    else:
+        a.cmp(R_TIME_HI, R_STCMP_HI)
+        a.br_cc(CC_A, "jit_irq_slow")
+        a.br_cc(CC_B, "jit_irq_fast_ret")
+        a.cmp(R_TIME_LO, R_STCMP_LO)
+        a.br_cc(CC_AE, "jit_irq_slow")
     a.label("jit_irq_fast_ret")
     a.ret()
     a.label("jit_irq_slow")
@@ -1908,11 +1917,19 @@ def _emit_jit_runtime(
     a.addi(R_TIME_HI, R_TIME_HI, 1)
     a.label("jri_no_wrap")
     a.st32_cms(R_M1, R_TIME_LO)
-    a.cmp(R_TIME_HI, R_STCMP_HI)
-    a.br_cc(CC_A, "jri_slow")
-    a.br_cc(CC_B, "jri_chk_sip")
-    a.cmp(R_TIME_LO, R_STCMP_LO)
-    a.br_cc(CC_AE, "jri_slow")
+    if hw_tsc_time:
+        a.emit_rd_hw_time(R_M1, R_M2, R_M3)
+        a.cmp(R_M2, R_STCMP_HI)
+        a.br_cc(CC_A, "jri_slow")
+        a.br_cc(CC_B, "jri_chk_sip")
+        a.cmp(R_M1, R_STCMP_LO)
+        a.br_cc(CC_AE, "jri_slow")
+    else:
+        a.cmp(R_TIME_HI, R_STCMP_HI)
+        a.br_cc(CC_A, "jri_slow")
+        a.br_cc(CC_B, "jri_chk_sip")
+        a.cmp(R_TIME_LO, R_STCMP_LO)
+        a.br_cc(CC_AE, "jri_slow")
     a.label("jri_chk_sip")
     a.or_(R_M4, R_M4, R_M5)
     a.cmpi(R_M4, 0)
@@ -6173,6 +6190,7 @@ def _emit_jit_compiler(
     debug_vga: bool = False,
     vga_sel: int = 25,
     enable_hw_tlb: bool = False,
+    hw_tsc_time: bool = False,
 ) -> None:
     """Emit `jit_compile_block`: translates a basic block starting at `R_PC` into
     native TM5800 VLIW bundles, publishes all touched 64B cache lines, inserts into
@@ -7275,11 +7293,12 @@ def _emit_jit_compiler(
     a.br("jcb_next")
 
     # 5. Read-only timers/counters: cycle(0xC00)/time(0xC01)/instret(0xC02) and *h(0xC80..0xC82)
+    # When hw_tsc_time=True, 0xC01/0xC81 fall through to _emit_csr (which reads TM5800 HW TSC>>6).
     a.label("j32_csr_not_sip")
-    for csr_lo in (0xC01, 0xC00, 0xC02):
+    for csr_lo in ((0xC00, 0xC02) if hw_tsc_time else (0xC01, 0xC00, 0xC02)):
         a.cmpl(J_IMM, csr_lo)
         a.br_cc(CC_E, "j32_csr_tlo")
-    for csr_hi in (0xC81, 0xC80, 0xC82):
+    for csr_hi in ((0xC80, 0xC82) if hw_tsc_time else (0xC81, 0xC80, 0xC82)):
         a.cmpl(J_IMM, csr_hi)
         a.br_cc(CC_E, "j32_csr_thi")
     # satp (0x180), FP CSRs, rare CSRs -> interpreter (preserves TLB/JIT flush semantics!)
@@ -7673,11 +7692,11 @@ def _emit_jit_compiler(
     a.addi(R_TMP2, J_S0, 12)
     a.st32_cms(R_TMP2, R_TMP)
 
-    # Mark guest VA page `(R_PC >> 12) & 0xFFF` in JIT_CODE_PAGE_BITMAP so single-page
+    # Mark guest VA page `(R_PC >> 12) & 0x1FFFF` in JIT_CODE_PAGE_BITMAP so single-page
     # `sfence.vma va` only flushes the JIT cache when a compiled code page is remapped.
     # Hold word address in J_S0 because `a.sll()` uses R_TMP as internal 0x07B scratch!
     a.shri(J_S0, R_PC, 17)
-    a.andl(J_S0, J_S0, 0x7F)
+    a.andl(J_S0, J_S0, 0xFFF)
     a.shli(J_S0, J_S0, 2)
     a.addl(J_S0, J_S0, JIT_CODE_PAGE_BITMAP)
     a.shri(R_TMP2, R_PC, 12)
@@ -8032,6 +8051,7 @@ def emit_rv32_jit(
     vga_sel: int = 25,
     pci_passthru: bool = False,
     enable_hw_tlb: bool = False,
+    hw_tsc_time: bool = False,
 ) -> _JitTargetTable:
     """Emit the complete native TM5800 VLIW RV32IMAC JIT compiler & runtime into `a`.
 
@@ -8048,11 +8068,19 @@ def emit_rv32_jit(
         vga_sel=vga_sel,
         pci_passthru=pci_passthru,
         enable_hw_tlb=enable_hw_tlb,
+        hw_tsc_time=hw_tsc_time,
     )
     _emit_jit_molecule_helpers(pa)
     _emit_jit_vliw_scheduler(pa)
     _emit_jit_codegen_helpers(pa, syms, debug_vga=debug_vga, vga_sel=vga_sel, enable_hw_tlb=enable_hw_tlb)
-    _emit_jit_compiler(pa, syms, debug_vga=debug_vga, vga_sel=vga_sel, enable_hw_tlb=enable_hw_tlb)
+    _emit_jit_compiler(
+        pa,
+        syms,
+        debug_vga=debug_vga,
+        vga_sel=vga_sel,
+        enable_hw_tlb=enable_hw_tlb,
+        hw_tsc_time=hw_tsc_time,
+    )
     pa.flush_all()
     if enable_hw_tlb:
         _emit_hw_tlb_runtime(a, syms)

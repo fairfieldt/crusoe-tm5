@@ -472,6 +472,8 @@ def build_multiboot_elf(
     ram_mb: int = 64,
     fb_shadow: bool = True,
     bootargs_extra: str = "",
+    enable_hw_tlb: bool = False,
+    hw_tsc_time: bool = False,
 ) -> dict[str, object]:
     mode_id = {"probe": 0, "vliw-hello": 1, "rv32": 2, "stage1-install": 5, "rv32-wrmsr": 6}[mode]
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=hop_limit)
@@ -553,6 +555,7 @@ def build_multiboot_elf(
             i8042=enable_fb,
             pci=enable_pci,
             ram_guest_base=ram_guest_base,
+            timebase_hz=13438281 if hw_tsc_time else 10_000_000,
         )
         k_guest_pa = (k_load_pa - ram_off) & MASK32
         initrd_guest_pa = (initrd_pa - ram_off) & MASK32
@@ -573,12 +576,14 @@ def build_multiboot_elf(
             i8042_fifo=enable_fb,
             hw_reboot=enable_fb or enable_pci,
             enable_jit=enable_jit,
+            enable_hw_tlb=enable_hw_tlb,
             ram_guest_base=ram_guest_base,
             ram_size=ram_size,
             fb_shadow=fb_shadow,
             fb_shadow_base=fb_shad_base,
             fb_shadow_size=fb_shad_size,
             pci_passthru=enable_pci,
+            hw_tsc_time=hw_tsc_time,
         )
         stage2_pkg = build_stage2_descriptor(
             stage2_bin,
@@ -700,6 +705,8 @@ def main() -> int:
     parser.add_argument("--no-wdt", action="store_true", help="Disable Stage-2 safety watchdog (interactive demo)")
     parser.add_argument("--wdt-min", type=int, default=0, help="ALi M7101 safety watchdog timeout in minutes (1..63; 0=60s default)")
     parser.add_argument("--jit", action="store_true", help="Enable Phase 2 native RV32->TM5800 VLIW JIT")
+    parser.add_argument("--hw-tlb", action="store_true", help="Enable Track D TM5800 hardware Shadow-TLB for Sv32 loads/stores")
+    parser.add_argument("--hw-tsc", action="store_true", help="Drive RISC-V rdtime & timer IRQs from real TM5800 860.05MHz TSC>>6 (13.438MHz)")
     parser.add_argument("--pci", action="store_true", help="Enable Bus-0 PCI ECAM + #86a MMIO + PCI IRQ 9 -> PLIC 11")
     parser.add_argument("--ram-mb", type=int, default=64, help="RV32 RAM size in MiB (64 default; 106 with FB shadow; 109 direct)")
     parser.add_argument("--no-fb-shadow", action="store_true", help="Disable DRAM FB shadow (direct Radeon VRAM, unlocks 109 MiB)")
@@ -718,6 +725,8 @@ def main() -> int:
         no_wdt=args.no_wdt,
         wdt_min=args.wdt_min,
         enable_jit=args.jit,
+        enable_hw_tlb=args.hw_tlb,
+        hw_tsc_time=args.hw_tsc,
         debug_vga=args.debug_vga,
         enable_pci=args.pci,
         ram_mb=args.ram_mb,

@@ -505,6 +505,32 @@ class RV32Asm(TM5Asm):
         # BRU_IND_04 (0x04800000): return from TLB/exception handler to (CSR 4e0:56 & 0x7FFFFF) << 3
         self._br_raw(0x04800000, commit=commit)
 
+    def rdcsr1_tsc_lo(self, d: int, *, commit: bool | None = None) -> None:
+        # RDCSR1 d, 4e0:62 (exact CMS 4.3.0#7 0x0a5d10 TM5800 64-bit hardware TSC low 32 bits)
+        self.alu1(0x4E003E03 | ((d & 63) << 14), commit=commit)
+
+    def rdcsr1_tsc_hi(self, d: int, *, commit: bool | None = None) -> None:
+        # RDCSR1 d, 4e0:63 (exact CMS 4.3.0#7 0x0a5d08/0x0a5d18 TM5800 64-bit hardware TSC high 32 bits)
+        self.alu1(0x4E003F03 | ((d & 63) << 14), commit=commit)
+
+    def emit_rd_hw_time(self, lo_reg: int, hi_reg: int, tmp_reg: int) -> None:
+        # Tear-free 64-bit TM5800 hardware TSC (860.05 MHz) >> 6 = 13,438,281 Hz.
+        # Exact CMS 4.3.0#7 0x0a5d08..0x0a5d20 wrap-free algorithm:
+        #   hi_before = rdcsr1(63); lo = rdcsr1(62); hi_after = rdcsr1(63)
+        #   if (int32_t)lo < 0: hi = hi_before; else: hi = hi_after
+        self.rdcsr1_tsc_hi(hi_reg)
+        self.rdcsr1_tsc_lo(lo_reg)
+        self.rdcsr1_tsc_hi(tmp_reg)
+        self.cmpi(lo_reg, 0)
+        lbl_neg = self.uid("hwtsc_neg")
+        self.br_cc(CC_S, lbl_neg)
+        self.mov(hi_reg, tmp_reg)
+        self.label(lbl_neg)
+        self.shri(lo_reg, lo_reg, 6)
+        self.shli(tmp_reg, hi_reg, 26)
+        self.or_(lo_reg, lo_reg, tmp_reg)
+        self.shri(hi_reg, hi_reg, 6)
+
     def st8_vga(self, addr_reg: int, val_reg: int, *, vga_sel: int = 25, commit: bool | None = None) -> None:
         self.lsu((0x44 << 20) | ((vga_sel & 63) << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
 
@@ -1328,16 +1354,18 @@ def _emit_mmio(
         a.ret()
 
         # Direct uncached PCI MMIO (#86a, op=0x40 x=17):
-        # First check ACPI/CMOS I/O port bridge [0x10002000, 0x10002028) for zero-0211 S4 reboot:
+        # First check ACPI/CMOS I/O port & JIT telemetry bridge [0x10002000, 0x10002040):
         #   8-bit ISA CMOS:  +0x00=0x70, +0x04=0x71
         #   16-bit ALi ACPI: +0x08=0x8000 (PM1_STS), +0x10=0x8002 (PM1_EN),
         #                    +0x14=0x8004 (real ALi M7101 PM1_CNT; Sony FADT 0x8086 is an SMM trap
         #                                  via 00:11.0:0xA8=0x8085 that floats 0xFFFF when s49=0),
         #                    +0x18=0x8086 (FADT PM1a_CNT, diagnostic)
         #   32-bit x86 diag: +0x1C=0x0001FF0C (pm1_8086 pre<<16|post), +0x20=0x0001FF10 (pm1_8004<<16|pm1_sts)
+        #   32-bit JIT/TSC:  +0x24=BLOCKS, +0x28=FLUSHES, +0x2C=CURSOR, +0x30=HW_TLB_MISSES,
+        #                    +0x34=HW_TLB_DIVERTS, +0x38=HW_TLB_FLUSHES, +0x3C=live HW TSC>>6 lo
         a.label("mmio_r_pci_mmio")
         a.addl(R_M2, R_A0, (-ACPI_IO_BASE) & MASK32)
-        a.cmpl(R_M2, 0x28)
+        a.cmpl(R_M2, 0x40)
         a.br_cc(CC_AE, "mmio_r_pci_mmio_real")
         a.mov(R_M0, 63)
         a.mov(R_M1, 63)
@@ -1372,6 +1400,28 @@ def _emit_mmio(
             a.mov(R_T2, R_M4)
             a.ret()
             a.label(nxt_diag)
+        for off_b, st_off in (
+            (0x24, 0x20C),  # OFF_JIT_BLOCKS
+            (0x28, 0x210),  # OFF_JIT_FLUSHES
+            (0x2C, 0x200),  # OFF_JIT_CURSOR
+            (0x30, 0x248),  # OFF_JIT_HW_TLB_MISSES
+            (0x34, 0x24C),  # OFF_JIT_HW_TLB_DIVERTS
+            (0x38, 0x250),  # OFF_JIT_HW_TLB_FLUSHES
+        ):
+            nxt_st = a.uid("jitstat")
+            a.cmpi(R_M2, off_b)
+            a.br_cc(CC_NE, nxt_st)
+            a.ld_state(R_M1, st_off)
+            a.mov(R_T2, R_M4)
+            a.ret()
+            a.label(nxt_st)
+        nxt_tsc = a.uid("acpitsc")
+        a.cmpi(R_M2, 0x3C)
+        a.br_cc(CC_NE, nxt_tsc)
+        a.emit_rd_hw_time(R_M1, R_M3, R_M5)
+        a.mov(R_T2, R_M4)
+        a.ret()
+        a.label(nxt_tsc)
         a.mov(R_T2, R_M4)
         a.ret()
 
@@ -2044,6 +2094,7 @@ def _emit_traps_irqs_sbi(
     hw_reboot: bool = False,
     pci_passthru: bool = False,
     enable_hw_tlb: bool = False,
+    hw_tsc_time: bool = False,
 ) -> None:
     """Trap entry, interrupt poll, and OpenSBI shim."""
     # --- take_trap_entry: R_T0 = cause, R_T1 = tval ---
@@ -2115,11 +2166,19 @@ def _emit_traps_irqs_sbi(
         a.label("ci_nops2")
     a.ld_state(R_T2, OFF_SIP)
     # Check 64-bit unsigned (TIME_HI:TIME_LO) >= (STCMP_HI:STCMP_LO)
-    a.cmp(R_TIME_HI, R_STCMP_HI)
-    a.br_cc(CC_B, "ci_notimer")
-    a.br_cc(CC_A, "ci_timer_set")
-    a.cmp(R_TIME_LO, R_STCMP_LO)
-    a.br_cc(CC_B, "ci_notimer")
+    if hw_tsc_time:
+        a.emit_rd_hw_time(R_M0, R_M1, R_M2)
+        a.cmp(R_M1, R_STCMP_HI)
+        a.br_cc(CC_B, "ci_notimer")
+        a.br_cc(CC_A, "ci_timer_set")
+        a.cmp(R_M0, R_STCMP_LO)
+        a.br_cc(CC_B, "ci_notimer")
+    else:
+        a.cmp(R_TIME_HI, R_STCMP_HI)
+        a.br_cc(CC_B, "ci_notimer")
+        a.br_cc(CC_A, "ci_timer_set")
+        a.cmp(R_TIME_LO, R_STCMP_LO)
+        a.br_cc(CC_B, "ci_notimer")
     a.label("ci_timer_set")
     a.ori(R_T2, R_T2, IRQ_STIP)
     a.label("ci_notimer")
@@ -2683,7 +2742,13 @@ def _emit_fp(a: RV32Asm) -> None:
     emit_rv32_fp_ops(a)
 
 
-def _emit_csr(a: RV32Asm, *, enable_jit: bool = False, enable_hw_tlb: bool = False) -> None:
+def _emit_csr(
+    a: RV32Asm,
+    *,
+    enable_jit: bool = False,
+    enable_hw_tlb: bool = False,
+    hw_tsc_time: bool = False,
+) -> None:
     """CSR execution handler `exec_csr`:
     Inputs: R_INSN (full 32-bit SYSTEM CSR insn), R_T0 = funct3 (1,2,3,5,6,7), R_RD
     """
@@ -2736,13 +2801,19 @@ def _emit_csr(a: RV32Asm, *, enable_jit: bool = False, enable_hw_tlb: bool = Fal
     a.label("csrr_time")
     a.cmpl(R_T1, 0xC01)
     a.br_cc(CC_NE, "csrr_timeh")
-    a.mov(R_T5, R_TIME_LO)
+    if hw_tsc_time:
+        a.emit_rd_hw_time(R_T5, R_M1, R_M2)
+    else:
+        a.mov(R_T5, R_TIME_LO)
     a.br("csr_read_done")
 
     a.label("csrr_timeh")
     a.cmpl(R_T1, 0xC81)
     a.br_cc(CC_NE, "csrr_cyc")
-    a.mov(R_T5, R_TIME_HI)
+    if hw_tsc_time:
+        a.emit_rd_hw_time(R_M0, R_T5, R_M2)
+    else:
+        a.mov(R_T5, R_TIME_HI)
     a.br("csr_read_done")
 
     a.label("csrr_cyc")
@@ -4223,7 +4294,7 @@ def _emit_main_loop(
     if enable_jit:
         from rv32_jit_vliw import JIT_CODE_PAGE_BITMAP
         a.shri(R_M0, R_T0, 17)
-        a.andl(R_M0, R_M0, 0x7F)
+        a.andl(R_M0, R_M0, 0xFFF)
         a.shli(R_M0, R_M0, 2)
         a.addl(R_M0, R_M0, JIT_CODE_PAGE_BITMAP)
         a.ld32_cms(R_M1, R_M0)
@@ -4298,6 +4369,7 @@ def build_rv32_stage2(
     fb_shadow_base: int = FB_SHADOW_BASE,
     fb_shadow_size: int = FB_SIZE,
     pci_passthru: bool = False,
+    hw_tsc_time: bool = False,
 ) -> tuple[bytes, dict[str, int]]:
     """Assemble the complete native TM5 VLIW Stage-2 RV32GC + Sv32 CMS frontend.
 
@@ -4319,7 +4391,7 @@ def build_rv32_stage2(
         a,
         vga_sel=vga_sel,
         debug_vga=debug_vga,
-        wfi_fast_forward=wfi_fast_forward,
+        wfi_fast_forward=wfi_fast_forward and not hw_tsc_time,
         enable_jit=enable_jit,
         enable_hw_tlb=enable_hw_tlb,
         ram_guest_base=ram_guest_base,
@@ -4351,10 +4423,11 @@ def build_rv32_stage2(
         hw_reboot=hw_reboot,
         pci_passthru=pci_passthru,
         enable_hw_tlb=enable_hw_tlb,
+        hw_tsc_time=hw_tsc_time,
     )
     _emit_muldiv(a)
     _emit_fp(a)
-    _emit_csr(a, enable_jit=enable_jit, enable_hw_tlb=enable_hw_tlb)
+    _emit_csr(a, enable_jit=enable_jit, enable_hw_tlb=enable_hw_tlb, hw_tsc_time=hw_tsc_time)
     syms = None
     if enable_jit:
         from rv32_jit_vliw import emit_rv32_jit
@@ -4366,6 +4439,7 @@ def build_rv32_stage2(
             vga_sel=vga_sel,
             pci_passthru=pci_passthru,
             enable_hw_tlb=enable_hw_tlb,
+            hw_tsc_time=hw_tsc_time,
         )
     code, labels = a.finalize(dest_addr)
     if syms is not None:

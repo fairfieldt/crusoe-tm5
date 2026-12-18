@@ -455,6 +455,28 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
             stage2_pci_code,
             "Stage-2 PCI ACPI bridge must expose x86 acpi_diag[1] (0x0001FF10) at +0x20",
         )
+
+        stage2_pci_hw_code, _ = rv32_stage2_cms.build_rv32_stage2(
+            rv32_stage2_cms.STAGE2_CODE_BASE,
+            i8042_fifo=True,
+            hw_reboot=True,
+            enable_jit=True,
+            enable_hw_tlb=True,
+            ram_guest_base=0x00100000,
+            ram_size=109 << 20,
+            fb_shadow=False,
+            pci_passthru=True,
+            hw_tsc_time=True,
+        )
+        st2ph = audit_tm5_blob(
+            "STAGE2_JIT_PCI_HWTLB_HWTSC",
+            stage2_pci_hw_code,
+            allow_vga_sel=(25,),
+            base=rv32_stage2_cms.STAGE2_CODE_BASE,
+        )
+        self.assertEqual(st2ph["ld_mmio"], 3)
+        self.assertEqual(st2ph["st_vga"], 5, "fb_shadow=False omits 3 shadow-mirror sites, leaving 2 VGA + 3 direct PCI MMIO")
+        self.assertGreater(st2ph["st_local6"], 0)
         self.assertGreaterEqual(st2p["in8"], 6, "Stage-2 PCI passthru must include Slave 8259A IRR in8 polls")
 
     def test_loader_c_pass2_and_reset_invariants(self) -> None:
