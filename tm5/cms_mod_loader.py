@@ -332,10 +332,12 @@ class TM5Asm:
             used: list[int] = []
             if op == 0x024:
                 used = [y]
-            elif op in (0x040, 0x050) or is_fp_ld or is_fp_st:
+            elif op in (0x040, 0x050, 0x058) or is_fp_ld or is_fp_st:
                 used = [y]
             elif op in (0x044, 0x054, 0x05C):
                 used = [x, y]
+            elif op == 0x047:
+                used = [x]
             while any(r != 63 and r in self._recent_writes[-self.lsu_delay:] for r in used):
                 self.nop(commit=commit)
         # Real-silicon Rule 9: native #p95 store-to-load turnaround requires >=2 intervening
@@ -357,8 +359,8 @@ class TM5Asm:
             self._fpcr_ready = max(self._fpcr_ready, cyc + 2)
             self._fpsr_st_ready = max(self._fpsr_st_ready, cyc + 5)
         self._record_write(
-            d if op in (0x040, 0x050) else None,
-            is_load=(op in (0x040, 0x050)),
+            d if op in (0x040, 0x050, 0x053, 0x058) else None,
+            is_load=(op in (0x040, 0x050, 0x058)),
             is_cms_store=((op == 0x044 or is_fp_st) and d in (12, 28)),
         )
 
@@ -547,7 +549,8 @@ class TM5Asm:
     def fbr_cc(self, cc: int, label: str, *, commit: bool | None = None) -> None:
         self._wait_fp_until(self._fcom_br_ready, commit=commit)
         prefix = (6 << 29) | ((cc & 15) << 25)
-        off = self._br_raw(prefix, commit=commit)
+        # Stock CMS 4.3.0#7 audit: 85/85 FBRCC are 64-bit form=3 with CMIT=0
+        off = self._br_raw(prefix, commit=(False if commit is None else commit))
         self._patches.append((off, prefix, label))
 
     # --- BRU / Branch (form=3) ---

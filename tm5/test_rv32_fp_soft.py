@@ -2,7 +2,7 @@
 """Comprehensive offline verification & real-silicon audit suite for `rv32_fp_soft.py`.
 
 Verifies:
-  1. Static `audit_tm5_blob` (0 errors) and compact code size (< 12 KiB).
+  1. Static `audit_tm5_blob` (0 errors) and compact code size (< 16 KiB).
   2. Dynamic real-silicon TM5800 Rules 1-9 via `Stage2TestCPU(enforce_silicon=True)`.
   3. Bit-for-bit IEEE-754 / RISC-V RV32F+D accuracy across all instructions:
      - FMV.X.W, FMV.W.X
