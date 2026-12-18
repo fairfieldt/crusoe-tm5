@@ -181,6 +181,7 @@ OFF_F_BASE = 0x100         # f0..f31 (32 * 8 = 256 bytes, +0x100..+0x1FC)
 # clear of JIT counters at +0x200..+0x254 and JIT_FP_SCORE_BASE at +0x300..+0x37F)
 OFF_HW_FPCR = 0x260        # Cached 16-bit TM5800 FPCR currently loaded via FLDCR
 OFF_FP_SCRATCH = 0x268     # 16B (8B-aligned) HW FPU transfer scratch (+0x268..+0x277)
+OFF_FMA_SCRATCH = 0x2A0    # 32B (8B-aligned) exact FMA operand/FPSR scratch (+0x2A0..+0x2BF)
 OFF_JIT_FP_SYNC = 0x278    # 0 = w0..w29 live as f64 for JIT; 1 = reload from OFF_F_BASE
 OFF_JIT_FP_DIRTY = 0x27C   # Compile-time spill slot for R_FP_DIRTY (r61) around jit_compile_block
 # CMS-side 256-entry PS/2 ring buffer (drains hardware i8042 port 0x64/0x60 during redraws).
@@ -3523,9 +3524,9 @@ def _emit_main_loop(
     a.movl(R_RAM_OFF, ram_off)
     a.movl(R_RAM_SIZE, ram_size)
 
-    # Zero RV32 state struct (0x00440000 .. +0x2A0) plus PS/2 FIFO & PCI poll counters at +0xC00
+    # Zero RV32 state struct (0x00440000 .. +0x2C0) plus PS/2 FIFO & PCI poll counters at +0xC00
     a.mov(R_T0, R_STATE)
-    a.addl(R_T1, R_STATE, 0x2A0)
+    a.addl(R_T1, R_STATE, 0x2C0)
     a.label("init_zero_state")
     a.st32_cms(R_T0, 63, commit=True)
     a.addi(R_T0, R_T0, 4)

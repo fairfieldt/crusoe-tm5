@@ -3601,6 +3601,253 @@ class TestRv32JitVliw(unittest.TestCase):
         self.assertGreater(ops_per_mol, 1.75, f"expected >= 1.75 ops/molecule on ILP loop, got {ops_per_mol:.2f}")
         self.assertGreater(c_ilp.jit_128_bundles, 200)
 
+    def test_15_ieee754_exact_fma_interp_and_jit(self) -> None:
+        """Verify 100% IEEE-754 single-rounded FMA (.D and .S, all 4 opcodes, all 5 RMs,
+        exact fflags, intermediate overflow/underflow avoidance, 106-bit cancellation,
+        .S double-rounding, 0*Inf+qNaN, signed zeros, and dirty w26..w29/x16..x31 preservation)
+        identically across BOTH Interpreter AND JIT with `enforce_silicon=True`."""
+        import test_rv32_fp_soft as tfp
+
+        def enc_fld(rd: int, rs1: int, imm: int) -> int:
+            return ((imm & 0xFFF) << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x07
+
+        def enc_fsd(rs2: int, rs1: int, imm: int) -> int:
+            return (((imm >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | ((imm & 0x1F) << 7) | 0x27
+
+        def enc_flw(rd: int, rs1: int, imm: int) -> int:
+            return ((imm & 0xFFF) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x07
+
+        def enc_fsw(rs2: int, rs1: int, imm: int) -> int:
+            return (((imm >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((imm & 0x1F) << 7) | 0x27
+
+        DBL_MAX = 0x7FEFFFFFFFFFFFFF
+        NEG_DBL_MAX = 0xFFEFFFFFFFFFFFFF
+        POS_ZERO = 0x0000000000000000
+        NEG_ZERO = 0x8000000000000000
+        POS_INF = 0x7FF0000000000000
+        QNAN_D = 0x7FF8000000000000
+        SNAN_D = 0x7FF0000000000001
+        NX, UF, OF, NV = 0x01, 0x02, 0x04, 0x10
+
+        f64_cases: list[tuple[str, int, int, int, int, int, int | None, int | None]] = [
+            # (name, a, b, c, opcode, rm, explicit_bits_or_None, explicit_flags_or_None)
+            (
+                "fma_cancel_54",
+                tfp.f64_bits(1.0 + 2.0**-27),
+                tfp.f64_bits(1.0 + 2.0**-27),
+                tfp.f64_bits(-(1.0 + 2.0**-26)),
+                0x43, 0, 0x3C90000000000000, 0,
+            ),
+            (
+                "fma_cancel_106",
+                tfp.f64_bits(1.0 + 2.0**-52),
+                tfp.f64_bits(1.0 + 2.0**-52),
+                tfp.f64_bits(-(1.0 + 2.0**-51)),
+                0x43, 0, tfp.f64_bits(2.0**-104), 0,
+            ),
+            (
+                "fma_ovf_avoid",
+                DBL_MAX, tfp.f64_bits(2.0), NEG_DBL_MAX,
+                0x43, 0, DBL_MAX, 0,
+            ),
+            (
+                "fma_udf_avoid_rne",
+                tfp.f64_bits(2.0**-600), tfp.f64_bits(2.0**-600), 1,
+                0x43, 0, 1, UF | NX,
+            ),
+            (
+                "fma_udf_avoid_rup",
+                tfp.f64_bits(2.0**-600), tfp.f64_bits(2.0**-600), 1,
+                0x43, 3, 2, UF | NX,
+            ),
+            (
+                "fma_0_inf_qnan",
+                POS_ZERO, POS_INF, QNAN_D,
+                0x43, 0, QNAN_D, NV,
+            ),
+            (
+                "fma_1_2_snan",
+                tfp.f64_bits(1.0), tfp.f64_bits(2.0), SNAN_D,
+                0x43, 0, QNAN_D, NV,
+            ),
+            # Exact |X| >= 2^1024 vs < 2^1024 OF boundary across rounding modes
+            ("fma_dblmax_plus_2e969_rne", DBL_MAX, tfp.f64_bits(1.0), tfp.f64_bits(2.0**969), 0x43, 0, DBL_MAX, NX),
+            ("fma_dblmax_plus_2e969_rup", DBL_MAX, tfp.f64_bits(1.0), tfp.f64_bits(2.0**969), 0x43, 3, POS_INF, OF | NX),
+            ("fma_dblmax_plus_2e970_rne", DBL_MAX, tfp.f64_bits(1.0), tfp.f64_bits(2.0**970), 0x43, 0, POS_INF, OF | NX),
+            ("fma_dblmax_plus_2e970_rtz", DBL_MAX, tfp.f64_bits(1.0), tfp.f64_bits(2.0**970), 0x43, 1, DBL_MAX, NX),
+            ("fma_dblmax_plus_2e970_rdn", DBL_MAX, tfp.f64_bits(1.0), tfp.f64_bits(2.0**970), 0x43, 2, DBL_MAX, NX),
+            ("fma_dblmax_plus_2e971_rtz", DBL_MAX, tfp.f64_bits(1.0), tfp.f64_bits(2.0**971), 0x43, 1, DBL_MAX, OF | NX),
+            ("fma_dblmax_plus_2e971_rdn", DBL_MAX, tfp.f64_bits(1.0), tfp.f64_bits(2.0**971), 0x43, 2, DBL_MAX, OF | NX),
+            # Signed zeros & exact cancellation across opcodes and RDN vs RNE
+            ("fma_exact_cancel_rne", tfp.f64_bits(1.5), tfp.f64_bits(2.0), tfp.f64_bits(-3.0), 0x43, 0, POS_ZERO, 0),
+            ("fma_exact_cancel_rdn", tfp.f64_bits(1.5), tfp.f64_bits(2.0), tfp.f64_bits(-3.0), 0x43, 2, NEG_ZERO, 0),
+            ("fnmadd_z_negz_rne", POS_ZERO, POS_ZERO, NEG_ZERO, 0x4F, 0, POS_ZERO, 0),
+            ("fnmadd_z_negz_rdn", POS_ZERO, POS_ZERO, NEG_ZERO, 0x4F, 2, NEG_ZERO, 0),
+            ("fnmadd_z_posz_rne", POS_ZERO, POS_ZERO, POS_ZERO, 0x4F, 0, NEG_ZERO, 0),
+            ("fnmsub_z_negz_rne", POS_ZERO, POS_ZERO, NEG_ZERO, 0x4B, 0, NEG_ZERO, 0),
+        ]
+        # Add all 4 opcodes x all 5 RMs on a single-rounding-sensitive triple!
+        for op in (0x43, 0x47, 0x4B, 0x4F):
+            for rm in range(5):
+                f64_cases.append((
+                    f"fma64_op{op:02x}_rm{rm}",
+                    tfp.f64_bits(1.0 + 2.0**-52),
+                    tfp.f64_bits(1.0 + 2.0**-52),
+                    tfp.f64_bits(-(1.0 + 2.0**-51) + 2.0**-105),
+                    op, rm, None, None,
+                ))
+
+        # Single-precision (.S) cases including exact double-rounding test & 0*Inf+qNaN & all 4 ops x 5 RMs
+        f32_a = tfp.f32_bits(2.0**-16 - 2.0**-39)
+        f32_b = tfp.f32_bits(1.0 + 2.0**-23)
+        f32_c = tfp.f32_bits(2.0**8 + 2.0**-15)
+        f32_cases: list[tuple[str, int, int, int, int, int]] = [
+            ("fma32_dbl_round_rne", f32_a, f32_b, f32_c, 0x43, 0),
+            ("fma32_dbl_round_rtz", f32_a, f32_b, f32_c, 0x43, 1),
+            ("fma32_dbl_round_rdn", f32_a, f32_b, f32_c, 0x43, 2),
+            ("fma32_dbl_round_rup", f32_a, f32_b, f32_c, 0x43, 3),
+            ("fma32_dbl_round_rmm", f32_a, f32_b, f32_c, 0x43, 4),
+            ("fma32_0_inf_qnan", 0x00000000, 0x7F800000, 0x7FC00000, 0x43, 0),
+            ("fma32_ovf_avoid", 0x7F7FFFFF, tfp.f32_bits(2.0), 0xFF7FFFFF, 0x43, 0),
+            ("fma32_udf_avoid", tfp.f32_bits(2.0**-80), tfp.f32_bits(2.0**-80), 1, 0x43, 3),
+            ("fma32_exact_cancel_rdn", tfp.f32_bits(1.5), tfp.f32_bits(2.0), tfp.f32_bits(-3.0), 0x43, 2),
+        ]
+        for op in (0x43, 0x47, 0x4B, 0x4F):
+            for rm in range(5):
+                f32_cases.append((f"fma32_op{op:02x}_rm{rm}", f32_a, f32_b, f32_c, op, rm))
+
+        data_pa = 0x80010000
+        out64_pa = 0x80014000
+        out32_pa = 0x80016000
+        flag_pa = 0x80018000
+
+        data_buf = bytearray()
+        for _, a, b, c, _, _, _, _ in f64_cases:
+            data_buf.extend(struct.pack("<3Q", a, b, c))
+        f32_data_off = len(data_buf)
+        for _, a, b, c, _, _ in f32_cases:
+            data_buf.extend(struct.pack("<3I", a, b, c))
+        # Extra constants for dirty w26..w29 preservation check
+        extra_off = (len(data_buf) + 7) & ~7
+        data_buf.extend(b"\x00" * (extra_off - len(data_buf)))
+        data_buf.extend(struct.pack("<4d", 11.25, -22.5, 33.75, -44.125))
+
+        p = RV32Prog(0x80000000)
+        # Enable sstatus.FS = Dirty (3 << 13) so JIT compiles inline HW FPU blocks!
+        p.li(T0, 3 << 13)
+        p.csrrs(ZERO, 0x100, T0)
+        # Populate sentinel values in x16..x31 (s2..s11, t3..t6) to verify jit_fp_fma_d preserves ALL 31 GPRs!
+        for r in range(16, 32):
+            p.li(r, 0xA5000000 | (r << 8) | r)
+        # Load & dirty w26..w29 via arithmetic (f26..f29 = 2*const) before running JIT FMAs!
+        p.li(A0, data_pa + extra_off)
+        for i in range(4):
+            p.w32(enc_fld(26 + i, A0, i * 8))
+            p.w32(tfp.enc_fp_r(0x01, 26 + i, 26 + i, 0, 26 + i))  # f[26+i] *= 2 (marks w26..w29 DIRTY!)
+
+        p.li(A0, data_pa)
+        p.li(A1, out64_pa)
+        p.li(A2, flag_pa)
+        for idx, (_, _, _, _, op, rm, _, _) in enumerate(f64_cases):
+            p.w32(enc_fld(1, A0, 0))
+            p.w32(enc_fld(2, A0, 8))
+            p.w32(enc_fld(3, A0, 16))
+            p.csrrwi(ZERO, 0x001, 0)                      # clear fflags
+            p.w32(tfp.enc_fmadd(op, 3, 1, 2, 1, rm, 4))   # f4 = fma.d(f1, f2, f3)
+            p.csrrs(T1, 0x001, ZERO)                      # read fflags
+            p.w32(enc_fsd(4, A1, 0))
+            p.sw(T1, 0, A2)
+            p.addi(A0, A0, 24)
+            p.addi(A1, A1, 8)
+            p.addi(A2, A2, 4)
+
+        # Also run 2 back-to-back RNE FMAs in ONE JIT block (no CSR exit between them!)
+        # with dirty w26..w29 active, verifying zero-sync Option A chaining + dirty w26..w29!
+        p.li(A0, data_pa)
+        p.w32(enc_fld(1, A0, 0))                          # f1 = 1 + 2^-27
+        p.w32(enc_fld(2, A0, 8))                          # f2 = 1 + 2^-27
+        p.w32(enc_fld(3, A0, 16))                         # f3 = -(1 + 2^-26)
+        p.w32(tfp.enc_fmadd(0x43, 3, 1, 2, 1, 0, 5))      # f5 = 2^-54 (dirty w26..w29 live!)
+        p.w32(tfp.enc_fmadd(0x43, 5, 1, 2, 1, 0, 6))      # f6 = f1*f2 + 2^-54 (chained in same block!)
+        p.w32(enc_fsd(5, A1, 32))
+        p.w32(enc_fsd(6, A1, 40))
+
+        # Store w26..w29 after all JIT FMAs to verify dirty w26..w29 survived untouched!
+        for i in range(4):
+            p.w32(enc_fsd(26 + i, A1, i * 8))
+
+        # Run all .S FMA cases
+        p.li(A0, data_pa + f32_data_off)
+        p.li(A1, out32_pa)
+        for idx, (_, _, _, _, op, rm) in enumerate(f32_cases):
+            p.w32(enc_flw(1, A0, 0))
+            p.w32(enc_flw(2, A0, 4))
+            p.w32(enc_flw(3, A0, 8))
+            p.csrrwi(ZERO, 0x001, 0)
+            p.w32(tfp.enc_fmadd(op, 3, 0, 2, 1, rm, 4))   # f4 = fma.s(f1, f2, f3)
+            p.csrrs(T1, 0x001, ZERO)
+            p.w32(enc_fsw(4, A1, 0))
+            p.sw(T1, 0, A2)
+            p.addi(A0, A0, 12)
+            p.addi(A1, A1, 4)
+            p.addi(A2, A2, 4)
+
+        p.sbi_shutdown()
+
+        c_i, c_j = run_compare(
+            p.finalize(),
+            extra_ram_init=[(data_pa, bytes(data_buf))],
+            budget=8_000_000,
+        )
+        # Verify JIT compiled inline FP and live JIT cache passes real-silicon audit!
+        jit_fp_used = struct.unpack_from("<I", c_j.mem.read(tm5.RAM, s2.STAGE2_STATE_BASE + jit.OFF_JIT_FP_USED, 4))[0]
+        self.assertEqual(jit_fp_used, 1, "JIT did not compile inline FMA!")
+        st = c_j.read_jit_stats()
+        code_bytes = c_j.mem.read(tm5.RAM, jit.JIT_CODE_BASE, st["cursor"] - jit.JIT_CODE_BASE)
+        audit.audit_tm5_blob("jit-dyn-fma", code_bytes, allow_vga_sel=(25,), base=jit.JIT_CODE_BASE)
+
+        # Verify ALL upper pinned GPRs x16..x31 (except x17/a7 = 8 from sbi_shutdown) survived untouched!
+        x_j = c_j.read_rv_xregs(is_jit=True)
+        for r in range(16, 32):
+            if r == A7:
+                continue
+            self.assertEqual(x_j[r], 0xA5000000 | (r << 8) | r, f"x{r} clobbered across JIT FMA!")
+
+        # Verify every .D case bit-for-bit + fflags against exact IEEE-754 Fraction oracle
+        out64_off = (out64_pa - s2.RV_RAM_OFF) & 0xFFFFFFFF
+        flag_off = (flag_pa - s2.RV_RAM_OFF) & 0xFFFFFFFF
+        for idx, (name, a, b, c, op, rm, exp_bits_opt, exp_fl_opt) in enumerate(f64_cases):
+            got_bits = struct.unpack_from("<Q", c_j.guest_ram, out64_off + idx * 8)[0]
+            got_fl = struct.unpack_from("<I", c_j.guest_ram, flag_off + idx * 4)[0]
+            neg_p = bool(op & 0x08)
+            neg_c = bool(op & 0x04)
+            exp_bits, exp_fl = tfp.ref_fma_exact(a, b, c, neg_p, neg_c, rm, is_f64=True)
+            if exp_bits_opt is not None:
+                self.assertEqual(exp_bits, exp_bits_opt, f"oracle sanity on {name}")
+            if exp_fl_opt is not None:
+                self.assertEqual(exp_fl, exp_fl_opt, f"oracle flag sanity on {name}")
+            self.assertEqual(got_bits, exp_bits, f"{name}: bits got=0x{got_bits:016x} exp=0x{exp_bits:016x}")
+            self.assertEqual(got_fl, exp_fl, f"{name}: fflags got=0x{got_fl:02x} exp=0x{exp_fl:02x}")
+
+        # Verify dirty w26..w29 survived untouched
+        exp_w = [22.5, -45.0, 67.5, -88.25]
+        for i, v in enumerate(exp_w):
+            got_w = struct.unpack_from("<Q", c_j.guest_ram, out64_off + (len(f64_cases) + i) * 8)[0]
+            self.assertEqual(got_w, tfp.f64_bits(v), f"dirty w{26+i} corrupted across JIT FMA!")
+
+        # Verify every .S case bit-for-bit + fflags against exact IEEE-754 Fraction oracle
+        out32_off = (out32_pa - s2.RV_RAM_OFF) & 0xFFFFFFFF
+        for idx, (name, a, b, c, op, rm) in enumerate(f32_cases):
+            got_bits = struct.unpack_from("<I", c_j.guest_ram, out32_off + idx * 4)[0]
+            got_fl = struct.unpack_from("<I", c_j.guest_ram, flag_off + (len(f64_cases) + idx) * 4)[0]
+            neg_p = bool(op & 0x08)
+            neg_c = bool(op & 0x04)
+            exp_bits, exp_fl = tfp.ref_fma_exact(
+                tfp.box_f32(a), tfp.box_f32(b), tfp.box_f32(c), neg_p, neg_c, rm, is_f64=False
+            )
+            self.assertEqual(got_bits, exp_bits, f"{name}: bits got=0x{got_bits:08x} exp=0x{exp_bits:08x}")
+            self.assertEqual(got_fl, exp_fl, f"{name}: fflags got=0x{got_fl:02x} exp=0x{exp_fl:02x}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
