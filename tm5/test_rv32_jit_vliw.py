@@ -275,8 +275,8 @@ class RV32Prog:
     def fence_i(self) -> None:
         self.w32(0x0000100F)
 
-    def sfence_vma(self) -> None:
-        self.w32(0x12000073)
+    def sfence_vma(self, rs1: int = 0, rs2: int = 0) -> None:
+        self.w32(0x12000073 | ((rs2 & 31) << 20) | ((rs1 & 31) << 15))
 
     def ecall(self) -> None:
         self.w32(0x00000073)
@@ -1744,6 +1744,105 @@ class TestRv32JitVliw(unittest.TestCase):
         self.assertEqual(rx[S1], 77)
         self.assertEqual(rx[S2], 77)
         self.assertGreaterEqual(c_j.read_jit_stats()["flushes"], 2)
+
+    def test_06b_asid_satp_switch_and_single_page_sfence_preserve_jit_cache(self) -> None:
+        """Verify:
+        1. Switching `satp` between two Sv32 ASIDs executes each space's code cleanly
+           with ZERO JIT code-cache flushes (preserves hot TBs across Linux context switches).
+        2. Single-page `sfence.vma va` on a remapped DATA page invalidates DTLB and sees
+           new physical memory with ZERO JIT code-cache flushes.
+        3. Single-page `sfence.vma va` on a remapped CODE page (bit set in
+           JIT_CODE_PAGE_BITMAP) flushes the JIT cache and executes the remapped code.
+        """
+        root_a, l0_a = 0x80030000, 0x80031000
+        root_b, l0_b = 0x80032000, 0x80033000
+        l1_a, l0_a_b = bytearray(4096), bytearray(4096)
+        l1_b, l0_b_b = bytearray(4096), bytearray(4096)
+        struct.pack_into("<I", l1_a, 0x200 * 4, ((l0_a >> 12) << 10) | 1)
+        struct.pack_into("<I", l1_b, 0x200 * 4, ((l0_b >> 12) << 10) | 1)
+        # Shared main page 0x80000000 + page tables 0x80030000..0x80033000 in both ASIDs
+        for l0_buf in (l0_a_b, l0_b_b):
+            struct.pack_into("<I", l0_buf, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+            for pg in (0x30, 0x31, 0x32, 0x33):
+                struct.pack_into("<I", l0_buf, pg * 4, (((0x80000000 + (pg << 12)) >> 12) << 10) | 0xC7)
+        # Code VA 0x80002000 -> PA 0x80004000 in ASID 1, PA 0x80005000 in ASID 2
+        struct.pack_into("<I", l0_a_b, 0x002 * 4, ((0x80004000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", l0_b_b, 0x002 * 4, ((0x80005000 >> 12) << 10) | 0xCF)
+        # Data VA 0x80010000 -> PA 0x80010000 initially in ASID 1
+        struct.pack_into("<I", l0_a_b, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0xC7)
+
+        # Code page PA 0x80004000 (returns 0x111) and PA 0x80005000 (returns 0x222)
+        pa4 = RV32Prog(0x80002000)
+        pa4.addi(A0, ZERO, 0x111)
+        pa4.jalr(ZERO, RA, 0)
+        pa5 = RV32Prog(0x80002000)
+        pa5.addi(A0, ZERO, 0x222)
+        pa5.jalr(ZERO, RA, 0)
+
+        satp_a = 0x80000000 | (1 << 22) | (root_a >> 12)
+        satp_b = 0x80000000 | (2 << 22) | (root_b >> 12)
+
+        p = RV32Prog(0x80000000)
+        p.li(S6, satp_a)
+        p.li(S7, satp_b)
+        p.csrrw(ZERO, 0x180, S6)          # enable Sv32 ASID 1
+        p.li(S0, 0)
+        p.li(S1, 0)
+        # Ping-pong ASID 1 <-> ASID 2 five times without any sfence.vma (mirrors Linux switch_mm!)
+        p.li(S5, 5)
+        p.label("asid_loop")
+        p.csrrw(ZERO, 0x180, S6)          # ASID 1 -> 0x80002000 returns 0x111
+        p.li(T0, 0x80002000)
+        p.jalr(RA, T0, 0)
+        p.add(S0, S0, A0)
+        p.csrrw(ZERO, 0x180, S7)          # ASID 2 -> 0x80002000 returns 0x222
+        p.li(T0, 0x80002000)
+        p.jalr(RA, T0, 0)
+        p.add(S1, S1, A0)
+        p.addi(S5, S5, -1)
+        p.bne(S5, ZERO, "asid_loop")
+
+        # Back to ASID 1: test single-page `sfence.vma va` on a DATA page (must NOT flush JIT!)
+        p.csrrw(ZERO, 0x180, S6)
+        p.li(T0, 0x80010000)
+        p.lw(S2, 0, T0)                   # reads 0xAAAA1111 from PA 0x80010000 (populates DTLB_R)
+        # Remap VA 0x80010000 -> PA 0x80011000 (0xBBBB2222) and run single-page sfence.vma T0
+        p.li(T1, l0_a + 0x010 * 4)
+        p.li(T2, ((0x80011000 >> 12) << 10) | 0xC7)
+        p.sw(T2, 0, T1)
+        p.sfence_vma(T0)
+        p.lw(S3, 0, T0)                   # MUST read 0xBBBB2222!
+
+        # Now remap CODE VA 0x80002000 in ASID 1 -> PA 0x80005000 and run single-page sfence.vma!
+        p.li(T0, 0x80002000)
+        p.li(T1, l0_a + 0x002 * 4)
+        p.li(T2, ((0x80005000 >> 12) << 10) | 0xCF)
+        p.sw(T2, 0, T1)
+        p.sfence_vma(T0)                  # code page bit IS set -> MUST flush JIT!
+        p.jalr(RA, T0, 0)                 # MUST return 0x222 (not stale 0x111)!
+        p.add(S4, ZERO, A0)
+        p.sbi_shutdown()
+
+        init_mem = {
+            root_a: bytes(l1_a),
+            l0_a: bytes(l0_a_b),
+            root_b: bytes(l1_b),
+            l0_b: bytes(l0_b_b),
+            0x80004000: pa4.finalize(),
+            0x80005000: pa5.finalize(),
+            0x80010000: struct.pack("<I", 0xAAAA1111),
+            0x80011000: struct.pack("<I", 0xBBBB2222),
+        }
+        c_i, c_j = run_compare(p.finalize(), extra_ram_init=list(init_mem.items()))
+        rx = c_j.read_rv_xregs()
+        self.assertEqual(rx[S0], 5 * 0x111)
+        self.assertEqual(rx[S1], 5 * 0x222)
+        self.assertEqual(rx[S2], 0xAAAA1111)
+        self.assertEqual(rx[S3], 0xBBBB2222)
+        self.assertEqual(rx[S4], 0x222)
+        # jit_init zeroes OFF_JIT_FLUSHES after boot `tlb_flush`; only the 1 code-page
+        # `sfence.vma` should flush! All 12 `csrw satp` switches + data-page `sfence.vma` = 0 flushes!
+        self.assertEqual(c_j.read_jit_stats()["flushes"], 1)
 
     def test_07_midblock_trap_precise_sepc_and_timer_irq(self) -> None:
         p = RV32Prog(0x80000000)

@@ -707,20 +707,41 @@ class RV32Asm(TM5Asm):
 # =============================================================================
 
 def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False, enable_hw_tlb: bool = False) -> None:
-    """Subroutine `tlb_flush`: zeroes all 1024 valid tags in ITLB, DTLB_R, DTLB_W.
-
-    When `enable_jit=True`, also performs O(1) generation-tagged JIT TB/cache flush
-    (covers SFENCE.VMA, SBI RFNC, and `csrw satp`) while preserving `%link` and r1..r51.
-    When `enable_hw_tlb=True`, also flushes the TM5800 4-way hardware TLB + micro-TLB
-    and clears the JIT fault-PC -> stub divert table.
+    """Subroutines `tlb_flush` and `tlb_flush_sw`:
+      - `tlb_flush`: full TLB + O(1) JIT cache/TB flush (used by boot init, full
+        `SFENCE.VMA x0, *`, and SBI RFNC).
+      - `tlb_flush_sw`: zeroes all 1024 valid tags in ITLB, DTLB_R, DTLB_W (and
+        flushes HW-TLB when enabled) WITHOUT flushing the 3.5 MiB JIT code cache.
+        Used by `csrw satp` (Linux ASID context switches): every JIT TB already
+        embeds & verifies full 32-bit `tag_satp == R_SATP`, so all running
+        processes stay hot in the JIT cache across context switches!
+    Both preserve `%link` and r1..r51.
     """
     a.label("tlb_flush")
-    if enable_hw_tlb:
-        a.push_lr(R_LR_SAVE)
-        a.call("hw_tlb_flush")
-        a.call("jit_zero_fault_map")
     if enable_jit:
-        from rv32_jit_vliw import JIT_CODE_BASE, OFF_JIT_CURSOR, OFF_JIT_FLUSHES, OFF_JIT_GEN
+        from rv32_jit_vliw import (
+            JIT_CODE_BASE,
+            JIT_CODE_PAGE_BITMAP,
+            JIT_CODE_PAGE_BITMAP_BYTES,
+            OFF_JIT_CURSOR,
+            OFF_JIT_FLUSHES,
+            OFF_JIT_GEN,
+        )
+
+        # Zero compiled-code VA-page bitmap (128 x 4 B)
+        a.movl(R_M0, JIT_CODE_PAGE_BITMAP)
+        a.addl(R_M1, R_M0, JIT_CODE_PAGE_BITMAP_BYTES)
+        a.label("tlb_flush_bmp_loop")
+        a.st32_cms(R_M0, 63)
+        a.addi(R_M0, R_M0, 4)
+        a.cmp(R_M0, R_M1)
+        a.br_cc(CC_B, "tlb_flush_bmp_loop")
+
+        if enable_hw_tlb:
+            a.push_lr(R_LR_SAVE)
+            a.call("jit_zero_fault_map")
+            a.pop(R_LR_SAVE)
+            a.mtlr(R_LR_SAVE)
 
         a.movl(R_M0, JIT_CODE_BASE)
         a.st_state(OFF_JIT_CURSOR, R_M0)
@@ -729,26 +750,30 @@ def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False, enable_hw_tlb: bool
         a.st_state(OFF_JIT_FLUSHES, R_M0)
         a.ld_state(R_M0, OFF_JIT_GEN)
         a.addi(R_M0, R_M0, 1)
-        a.shli(R_TMP, R_M0, 3)
+        a.shli(R_TMP, R_M0, 4)
         no_wrap = a.uid("tlb_jgen_ok")
         a.cmpi(R_TMP, 0)
         a.br_cc(CC_NE, no_wrap)
-        if not enable_hw_tlb:
-            a.push_lr(R_LR_SAVE)
+        a.push_lr(R_LR_SAVE)
         a.call("jit_zero_tb_table")
-        if not enable_hw_tlb:
-            a.pop(R_LR_SAVE)
-            a.mtlr(R_LR_SAVE)
+        a.pop(R_LR_SAVE)
+        a.mtlr(R_LR_SAVE)
         a.addi(R_M0, 63, 1)
         a.label(no_wrap)
         a.st_state(OFF_JIT_GEN, R_M0)
+
+    a.label("tlb_flush_sw")
+    if enable_hw_tlb:
+        a.push_lr(R_LR_SAVE)
+        a.call("hw_tlb_flush")
     a.mov(R_M0, R_ITLB)
     a.addl(R_M1, R_ITLB, TLB_ENTRIES * 8 * 3)  # ITLB + DTLB_R + DTLB_W are contiguous!
     a.label("tlb_flush_loop")
-    a.st32_cms(R_M0, 63, commit=True)
+    a.st32_cms(R_M0, 63)
     a.addi(R_M0, R_M0, 8)
     a.cmp(R_M0, R_M1)
     a.br_cc(CC_B, "tlb_flush_loop")
+    a.nop(commit=True)
     if enable_hw_tlb:
         a.pop(R_LR_SAVE)
         a.mtlr(R_LR_SAVE)
@@ -2820,7 +2845,8 @@ def _emit_csr(a: RV32Asm, *, enable_jit: bool = False, enable_hw_tlb: bool = Fal
     a.cmp(R_SATP, R_T6)
     a.br_cc(CC_E, "csr_finish")
     a.mov(R_SATP, R_T6)
-    a.call("tlb_flush")
+    # Preserve JIT code cache across satp/ASID switches (TBs check full 32-bit tag_satp).
+    a.call("tlb_flush_sw")
     a.br("csr_finish")
 
     a.label("csrw_sip")
@@ -4165,7 +4191,46 @@ def _emit_main_loop(
     a.br_cc(CC_NE, "illegal_insn")
     a.cmpi(R_PRIV, 0)
     a.br_cc(CC_E, "illegal_insn")
+    # Fast single-page path when rs1 != 0 (`sfence.vma va, rs2`):
+    # Invalidate only that 1 slot in ITLB/DTLB_R/DTLB_W, and only flush the 3.5 MiB
+    # JIT cache if that guest VA page actually has compiled TBs in JIT_CODE_PAGE_BITMAP!
+    a.shri(R_T0, R_INSN, 15)
+    a.andi(R_T0, R_T0, 31)
+    sfence_va = a.uid("sfence_va")
+    sfence_done = a.uid("sfence_done")
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, sfence_va)
     a.call("tlb_flush")
+    a.br(sfence_done)
+    a.label(sfence_va)
+    a.ld_xreg(R_T0, R_T0)
+    a.shri(R_M0, R_T0, 12)
+    a.andl(R_M0, R_M0, TLB_ENTRIES - 1)
+    a.shli(R_M0, R_M0, 3)
+    a.add(R_M1, R_ITLB, R_M0)
+    a.st32_cms(R_M1, 63)
+    a.add(R_M1, R_DTLB_R, R_M0)
+    a.st32_cms(R_M1, 63)
+    a.add(R_M1, R_DTLB_W, R_M0)
+    a.st32_cms(R_M1, 63, commit=True)
+    if enable_hw_tlb:
+        a.call("hw_tlb_flush")
+    if enable_jit:
+        from rv32_jit_vliw import JIT_CODE_PAGE_BITMAP
+        a.shri(R_M0, R_T0, 17)
+        a.andl(R_M0, R_M0, 0x7F)
+        a.shli(R_M0, R_M0, 2)
+        a.addl(R_M0, R_M0, JIT_CODE_PAGE_BITMAP)
+        a.ld32_cms(R_M1, R_M0)
+        a.shri(R_M0, R_T0, 12)
+        a.andi(R_M0, R_M0, 31)
+        a.addi(R_TMP, 63, 1)
+        a.sll(R_TMP, R_TMP, R_M0)
+        a.and_(R_M1, R_M1, R_TMP)
+        a.cmpi(R_M1, 0)
+        a.br_cc(CC_E, sfence_done)
+        a.call("jit_flush")
+    a.label(sfence_done)
     a.br("retire")
 
     # --- Illegal instruction trap ---

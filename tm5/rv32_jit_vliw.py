@@ -234,6 +234,13 @@ JIT_SCHED_SB = STAGE2_STATE_BASE + 0x3000      # 64 x 4 B = 256 B packed scorebo
 JIT_SCHED_HDR = STAGE2_STATE_BASE + 0x3100     # 10 x 4 B scheduler state header
 JIT_SCHED_ARG = STAGE2_STATE_BASE + 0x3140     # 6 x 4 B argument block (OFF_SA_PATCH for branches)
 
+# Compiled-code VA-page presence bitmap (4096 bits = 512 B @ 0x00444000..0x004441FF):
+# Bit `(va >> 12) & 0xFFF` is set whenever a JIT block is compiled on guest VA page `va >> 12`,
+# and cleared on `jit_flush` / `jit_init`. Allows single-page `sfence.vma va` on data/CoW/stack
+# pages to skip flushing the 3.5 MiB JIT code cache while remaining 100% exact on code pages.
+JIT_CODE_PAGE_BITMAP = STAGE2_STATE_BASE + 0x4000
+JIT_CODE_PAGE_BITMAP_BYTES = 512
+
 # Slot 32-byte offsets
 OFF_SL_ALU0 = 0x00
 OFF_SL_ALU1 = 0x04
@@ -1323,6 +1330,14 @@ def _emit_jit_runtime(
     if enable_hw_tlb:
         a.push_lr(J_LR)
         a.call("jit_zero_fault_map")
+    # Zero 512 B compiled-code VA-page bitmap (128 x 4 B)
+    a.movl(R_M0, JIT_CODE_PAGE_BITMAP)
+    a.addl(R_M1, R_M0, JIT_CODE_PAGE_BITMAP_BYTES)
+    a.label("jit_flush_bmp_loop")
+    a.st32_cms(R_M0, 63)
+    a.addi(R_M0, R_M0, 4)
+    a.cmp(R_M0, R_M1)
+    a.br_cc(CC_B, "jit_flush_bmp_loop")
     a.movl(R_M0, JIT_CODE_BASE)
     a.st_state(OFF_JIT_CURSOR, R_M0)
     a.ld_state(R_M0, OFF_JIT_FLUSHES)
@@ -1388,7 +1403,14 @@ def _emit_jit_runtime(
     a.st_state(OFF_JIT_FAST_SRETS, 63)
     a.st_state(OFF_JIT_FAST_CSRS, 63)
     a.movl(R_IRQ_CNT, JIT_IRQ_RELOAD)
-    # Zero TB table once at boot (hardware CMS RAM may hold non-zero data across warm reset)
+    # Zero TB table & code-page bitmap once at boot (CMS RAM may hold stale data across warm reset)
+    a.movl(R_M0, JIT_CODE_PAGE_BITMAP)
+    a.addl(R_M1, R_M0, JIT_CODE_PAGE_BITMAP_BYTES)
+    a.label("jit_init_bmp_loop")
+    a.st32_cms(R_M0, 63)
+    a.addi(R_M0, R_M0, 4)
+    a.cmp(R_M0, R_M1)
+    a.br_cc(CC_B, "jit_init_bmp_loop")
     a.call("jit_zero_tb_table")
     a.call("jit_sched_reset")         # Initialize 4-wide VLIW scheduler scoreboard once at boot!
     if enable_hw_tlb:
@@ -1467,6 +1489,8 @@ def _emit_jit_runtime(
     a.shri(R_T1, R_PC, 14)
     a.xor(R_T0, R_T0, R_T1)
     a.ld32_cms(R_M5, R_M5)            # 3 bundles after addl -> 0 lsu_delay NOPs!
+    a.shri(R_T1, R_SATP, 18)          # spread ASID/PPN across TB slots to avoid cross-process collisions
+    a.xor(R_T0, R_T0, R_T1)
     a.andl(R_T0, R_T0, JIT_TB_MASK)
     a.shli(R_T0, R_T0, 4)
     a.addl(R_T0, R_T0, JIT_TB_BASE)   # 3 bundles after ld R_M5 -> R_M5 ready!
@@ -1528,6 +1552,8 @@ def _emit_jit_runtime(
     a.br_cc(CC_NE, "jit_chain_to_interp")
     a.shri(R_T0, R_PC, 1)
     a.shri(R_T1, R_PC, 14)
+    a.xor(R_T0, R_T0, R_T1)
+    a.shri(R_T1, R_SATP, 18)
     a.xor(R_T0, R_T0, R_T1)
     a.andl(R_T0, R_T0, JIT_TB_MASK)
     a.shli(R_T0, R_T0, 4)
@@ -1614,6 +1640,8 @@ def _emit_jit_runtime(
     a.br_cc(CC_NE, "jit_chain_to_interp")
     a.shri(R_T0, R_PC, 1)
     a.shri(R_T1, R_PC, 14)
+    a.xor(R_T0, R_T0, R_T1)
+    a.shri(R_T1, R_SATP, 18)
     a.xor(R_T0, R_T0, R_T1)
     a.andl(R_T0, R_T0, JIT_TB_MASK)
     a.shli(R_T0, R_T0, 4)
@@ -7616,9 +7644,11 @@ def _emit_jit_compiler(
     if debug_vga:
         a.vga_mark(18, "E", vga_sel=vga_sel, attr=0x4F)
 
-    # 4. Register block in direct-mapped TB table at hash(R_PC)
+    # 4. Register block in direct-mapped TB table at hash(R_PC, R_SATP)
     a.shri(R_TMP, R_PC, 1)
     a.shri(R_TMP2, R_PC, 14)
+    a.xor(R_TMP, R_TMP, R_TMP2)
+    a.shri(R_TMP2, R_SATP, 18)
     a.xor(R_TMP, R_TMP, R_TMP2)
     a.andl(R_TMP, R_TMP, JIT_TB_MASK)
     a.shli(R_TMP, R_TMP, 4)
@@ -7642,6 +7672,21 @@ def _emit_jit_compiler(
     a.or_(R_TMP, R_TMP, R_TMP2)       # tag_flags = (gen << 4) | FS_DIRTY | priv | SUM | MXR
     a.addi(R_TMP2, J_S0, 12)
     a.st32_cms(R_TMP2, R_TMP)
+
+    # Mark guest VA page `(R_PC >> 12) & 0xFFF` in JIT_CODE_PAGE_BITMAP so single-page
+    # `sfence.vma va` only flushes the JIT cache when a compiled code page is remapped.
+    # Hold word address in J_S0 because `a.sll()` uses R_TMP as internal 0x07B scratch!
+    a.shri(J_S0, R_PC, 17)
+    a.andl(J_S0, J_S0, 0x7F)
+    a.shli(J_S0, J_S0, 2)
+    a.addl(J_S0, J_S0, JIT_CODE_PAGE_BITMAP)
+    a.shri(R_TMP2, R_PC, 12)
+    a.andi(R_TMP2, R_TMP2, 31)
+    a.addi(J_E0, 63, 1)
+    a.sll(J_E0, J_E0, R_TMP2)
+    a.ld32_cms(R_TMP2, J_S0)
+    a.or_(R_TMP2, R_TMP2, J_E0)
+    a.st32_cms(J_S0, R_TMP2)
 
     # Restore live runtime R_FP_DIRTY (r61) & return J_E0 = J_BLK_START
     a.ld_state(R_FP_DIRTY, s2.OFF_JIT_FP_DIRTY)
