@@ -1090,7 +1090,10 @@ def _infer_atom_gpr_fields(a: Atom) -> tuple[str | None, tuple[str, ...]] | None
     y_reg = (w >> 2) & 63
 
     if a.is_ram_load:
-        dst = a.gpr_dst
+        if (w & 3) != 3:
+            # Partial-width load (ldr.8/ldr.16) read-modifies d; keep pinned
+            return None
+        dst = "d"
         srcs: tuple[str, ...] = ("y",)
     elif a.is_ram_store:
         dst = None
@@ -1116,16 +1119,27 @@ def _infer_atom_gpr_fields(a: Atom) -> tuple[str | None, tuple[str, ...]] | None
     else:
         return None
 
-    # Cross-check against Atom.reads / Atom.writes so no non-GPR selector can ever be touched
-    if dst == "d":
-        if d_reg not in (REG_SINK, REG_ZERO) and f"r{d_reg}" not in a.writes:
-            return None
+    # Strict cross-check against Atom.reads / Atom.writes so no GPR can ever be dropped
+    # and no non-GPR selector can ever be touched by _rebuild_atom_rw.
+    expected_w: set[str] = set()
+    if dst is not None:
+        r_dst = (w >> _FIELD_SHIFT[dst]) & 63
+        if r_dst not in (REG_SINK, REG_ZERO):
+            expected_w.add(f"r{r_dst}")
+    actual_w = {x for x in a.writes if x.startswith("r") and x[1:].isdigit()}
+    if expected_w != actual_w:
+        return None
+
+    expected_r: set[str] = set()
     for sf in srcs:
-        r = x_reg if sf == "x" else y_reg
-        if r != REG_ZERO and f"r{r}" not in a.reads:
-            # Special case: xor rD, rX, rX has empty reads
-            if not (a.mnemonic == "xor" and x_reg == y_reg):
-                return None
+        r = (w >> _FIELD_SHIFT[sf]) & 63
+        if r != REG_ZERO:
+            expected_r.add(f"r{r}")
+    actual_r = {x for x in a.reads if x.startswith("r") and x[1:].isdigit()}
+    if expected_r != actual_r:
+        # Special case: xor rD, rX, rX has empty reads
+        if not (a.mnemonic == "xor" and x_reg == y_reg and not actual_r):
+            return None
     return (dst, srcs)
 
 

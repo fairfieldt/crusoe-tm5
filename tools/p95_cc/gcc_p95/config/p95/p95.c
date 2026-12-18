@@ -286,6 +286,16 @@ p95_simm8_operand (op, mode)
 }
 
 int
+p95_add_operand (op, mode)
+     rtx op;
+     enum machine_mode mode;
+{
+  if (register_operand (op, mode))
+    return 1;
+  return immediate_operand (op, mode);
+}
+
+int
 p95_arith_operand (op, mode)
      rtx op;
      enum machine_mode mode;

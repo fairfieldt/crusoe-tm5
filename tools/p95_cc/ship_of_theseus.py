@@ -539,6 +539,10 @@ def main(argv: list[str] | None = None) -> int:
                 COverrideSpec(name="libgcc_arith", c_source=(c_dir / "libgcc_arith.c").read_text(encoding="utf-8"), opt_level="-O2", commit=False, preserve_guest=True, iram_trampoline=False),
                 COverrideSpec(name="sha1", c_source=(c_dir / "sha1.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, x86_flags=True, iram_trampoline=True),
                 COverrideSpec(name="bignum", c_source=(c_dir / "bignum.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, x86_flags=True, iram_trampoline=True),
+                COverrideSpec(name="hal_cpuid", c_source=(c_dir / "hal_cpuid.c").read_text(encoding="utf-8"), opt_level="-O2", commit=False, preserve_guest=True, x86_flags=False, iram_trampoline=True),
+                COverrideSpec(name="cms_leaf_exact_p1", c_source=(c_dir / "cms_leaf_exact_p1.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, x86_flags=True, iram_trampoline=True),
+                COverrideSpec(name="cms_leaf_exact_p2", c_source=(c_dir / "cms_leaf_exact_p2.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=True, x86_flags=False, iram_trampoline=False),
+                COverrideSpec(name="tcache_helpers", c_source=(c_dir / "tcache_helpers.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=True, x86_flags=False, iram_trampoline=False),
             ],
             external_symbols={
                 "cms_version_ptr_global": 0x1A89C8,
@@ -548,9 +552,26 @@ def main(argv: list[str] | None = None) -> int:
                 "cms_dsa_q": 0x179EE0,
                 "cms_dsa_g": 0x179EF0,
                 "cms_dsa_y": 0x179F00,
+                "cpuid_std_table": 0x00183980,
+                "cpuid_ext_table": 0x001839C0,
+                "cpuid_tm_table": 0x00183A30,
+                "g_opt_flag_1c81f8": 0x1C81F8,
+                "g_opt_1c81f0": 0x1C81F0,
+                "g_sched_1cca00": 0x1CCA00,
+                "fn_0e5920": 0x0E5920,
+                "g_tcache_256418": 0x256418,
+                "g_tcache_242a9c": 0x242A9C,
+                "g_tcache_0f4a30": 0x0F4A30,
+                "g_tcache_2563f0": 0x2563F0,
+                "fn_0eb750": 0x0EB750,
+            },
+            override_va_map={
+                "cpuid_handler": (0x0A6820, 0x0A6950 - 0x0A6820),
+                "fn_0ef230": (0x0EF230, 32),
             },
         )
-        print(f"\n[OK] CMS 4.3.0#7 Ship-of-Theseus C overrides ({len(cms_linked.overrides)} functions, audited):")
+        n_exact_cms = sum(1 for r in cms_linked.overrides if r.identical)
+        print(f"\n[OK] CMS 4.3.0#7 Ship-of-Theseus C overrides ({len(cms_linked.overrides)} functions across 8 subsystems, {n_exact_cms} 100%-EXACT, audited):")
         for r in cms_linked.overrides:
             print(
                 f"  {r.name:24s} @ 0x{r.va:06x} | {r.placement:10s} | "
@@ -565,9 +586,15 @@ def main(argv: list[str] | None = None) -> int:
             [
                 COverrideSpec(name="boot_helpers", c_source=(c_dir / "boot_helpers.c").read_text(encoding="utf-8"), opt_level="-O2", commit=False, preserve_guest=False, iram_trampoline=False),
             ],
-            external_symbols={"boot_state_47a00": 0x47A00, "boot_reg_475d0": 0x475D0, "boot_reg_47a04": 0x47A04},
+            external_symbols={
+                "boot_state_47a00": 0x47A00,
+                "boot_reg_475d0": 0x475D0,
+                "boot_reg_47a04": 0x47A04,
+                "boot_buf_data_47a18": 0x47A18,
+            },
         )
-        print(f"\n[OK] Boot ROM Ship-of-Theseus C overrides ({len(boot_linked.overrides)} functions, audited):")
+        n_exact_boot = sum(1 for r in boot_linked.overrides if r.identical)
+        print(f"\n[OK] Boot ROM Ship-of-Theseus C overrides ({len(boot_linked.overrides)} functions, {n_exact_boot} 100%-EXACT, audited):")
         for r in boot_linked.overrides:
             print(
                 f"  {r.name:24s} @ 0x{r.va:06x} | {r.placement:10s} | "

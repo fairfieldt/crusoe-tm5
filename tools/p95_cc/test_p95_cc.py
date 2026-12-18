@@ -509,11 +509,17 @@ class P95GccIntegrationTests(unittest.TestCase):
                         iram_trampoline=False,
                     ),
                 ],
-                external_symbols={"boot_state_47a00": 0x47A00, "boot_reg_475d0": 0x475D0, "boot_reg_47a04": 0x47A04},
+                external_symbols={
+                    "boot_state_47a00": 0x47A00,
+                    "boot_reg_475d0": 0x475D0,
+                    "boot_reg_47a04": 0x47A04,
+                    "boot_buf_data_47a18": 0x47A18,
+                },
                 allow_any_path=True,
             )
             b_by_name = {r.name: r for r in blinked.overrides}
-            self.assertGreaterEqual(b_by_name["boot_zero_state"].byte_match_pct, 93.0)
+            self.assertEqual(len(b_by_name), 6)
+            self.assertTrue(b_by_name["boot_zero_state"].identical)
             self.assertEqual(
                 _exec_standalone(boot.data, base=boot.base, entry=0x0461C0, ram_init={0x479F8: b"\xFF" * 12}, read_ranges=[(0x479F8, 12)])[2],
                 _exec_standalone(blinked.image, base=boot.base, entry=0x0461C0, code_segments=blinked.overflow_segments, ram_init={0x479F8: b"\xFF" * 12}, read_ranges=[(0x479F8, 12)])[2],
@@ -526,6 +532,19 @@ class P95GccIntegrationTests(unittest.TestCase):
                 _exec_standalone(boot.data, base=boot.base, entry=0x046030, regs={40: 0x050100, 41: 0x050000, 42: 11}, ram_init={0x050000: b"HELLO WORLD"}, read_ranges=[(0x050100, 11)])[2],
                 _exec_standalone(blinked.image, base=boot.base, entry=0x046030, code_segments=blinked.overflow_segments, regs={40: 0x050100, 41: 0x050000, 42: 11}, ram_init={0x050000: b"HELLO WORLD"}, read_ranges=[(0x050100, 11)])[2],
             )
+            self.assertEqual(
+                _exec_standalone(boot.data, base=boot.base, entry=0x046200, regs={40: 0x5A}, ram_init={0x47A00: struct.pack("<I", 7), 0x47A18: bytes(32)}, read_ranges=[(0x47A00, 4), (0x47A18, 16)])[2],
+                _exec_standalone(blinked.image, base=boot.base, entry=0x046200, code_segments=blinked.overflow_segments, regs={40: 0x5A}, ram_init={0x47A00: struct.pack("<I", 7), 0x47A18: bytes(32)}, read_ranges=[(0x47A00, 4), (0x47A18, 16)])[2],
+            )
+            for n in (0, 1, 2, 3, 4):
+                self.assertEqual(
+                    _exec_standalone(boot.data, base=boot.base, entry=0x04A7B0, regs={40: 0x050000, 41: n}, ram_init={0x050000: bytes([0x12, 0x34, 0x56, 0x78])})[0],
+                    _exec_standalone(blinked.image, base=boot.base, entry=0x04A7B0, code_segments=blinked.overflow_segments, regs={40: 0x050000, 41: n}, ram_init={0x050000: bytes([0x12, 0x34, 0x56, 0x78])})[0],
+                )
+                self.assertEqual(
+                    _exec_standalone(boot.data, base=boot.base, entry=0x04AF58, regs={40: 0x050000, 41: n, 42: 0x12345678}, ram_init={0x050000: b"\xFF" * 8}, read_ranges=[(0x050000, 8)])[2],
+                    _exec_standalone(blinked.image, base=boot.base, entry=0x04AF58, code_segments=blinked.overflow_segments, regs={40: 0x050000, 41: n, 42: 0x12345678}, ram_init={0x050000: b"\xFF" * 8}, read_ranges=[(0x050000, 8)])[2],
+                )
 
     @unittest.skipUnless(
         (DEFAULT_EVIDENCE_DIR / "transmeta-flash-bank0-run1-20261213.bin").exists(),
@@ -871,6 +890,7 @@ class P95GccIntegrationTests(unittest.TestCase):
                     "boot_state_47a00": 0x47A00,
                     "boot_reg_475d0": 0x475D0,
                     "boot_reg_47a04": 0x47A04,
+                    "boot_buf_data_47a18": 0x47A18,
                 },
                 allow_any_path=True,
             )
@@ -999,6 +1019,7 @@ class P95GccIntegrationTests(unittest.TestCase):
             )
             by_name = {r.name: r for r in linked.overrides}
             self.assertEqual(len(by_name), 2)
+            self.assertEqual(by_name["cpuid_handler"].placement, "in-place")
             self.assertTrue(by_name["fn_0a7c10"].identical)
 
             def exec_sot(pc: int, regs: dict[int, int], ram_patches: dict[int, bytes]):

@@ -20,6 +20,7 @@ extern void p95_output_function_prologue PARAMS ((FILE *, int));
 extern void p95_output_function_epilogue PARAMS ((FILE *, int));
 
 #ifdef RTX_CODE
+extern int p95_add_operand PARAMS ((rtx, enum machine_mode));
 extern int p95_arith_operand PARAMS ((rtx, enum machine_mode));
 extern int p95_simm8_operand PARAMS ((rtx, enum machine_mode));
 extern int p95_reg_or_0_operand PARAMS ((rtx, enum machine_mode));

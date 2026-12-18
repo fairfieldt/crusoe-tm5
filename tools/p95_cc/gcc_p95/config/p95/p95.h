@@ -420,6 +420,7 @@ typedef int CUMULATIVE_ARGS;
 #define FUNCTION_PROFILER(FILE, LABELNO) do {} while (0)
 
 #define PREDICATE_CODES \
+  { "p95_add_operand",         { REG, SUBREG, CONST_INT, SYMBOL_REF, LABEL_REF, CONST } }, \
   { "p95_arith_operand",       { REG, SUBREG, CONST_INT } }, \
   { "p95_simm8_operand",       { CONST_INT } }, \
   { "p95_reg_or_0_operand",    { REG, SUBREG, CONST_INT } }, \
