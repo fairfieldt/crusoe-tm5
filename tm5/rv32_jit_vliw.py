@@ -179,6 +179,11 @@ OFF_JIT_FAULT_CNT = 0x244      # Active entries in JIT_FAULT_MAP_BASE (HW-TLB mo
 OFF_JIT_HW_TLB_MISSES = 0x248  # Total TM5800 HW-TLB Sv32 miss refills (diagnostic)
 OFF_JIT_HW_TLB_DIVERTS = 0x24C # Total HW-TLB diverts to cold stub (MMIO/fault/prot)
 OFF_JIT_HW_TLB_FLUSHES = 0x250 # Total TM5800 HW-TLB flushes (diagnostic)
+OFF_JIT_FL_FENCEI = 0x254      # Flush reason: FENCE.I
+OFF_JIT_FL_SFENCE = 0x258      # Flush reason: SFENCE.VMA (all or VA-hit)
+OFF_JIT_FL_FCSR = 0x25C        # Flush reason: CSRW fcsr/frm rounding-mode change
+OFF_JIT_FL_FULL = 0x260        # Flush reason: code cache / fault map full
+OFF_JIT_FL_RFNC = 0x264        # Flush reason: SBI RFNC
 
 # Track E inline HW FPU compile/runtime state (+0x280..+0x293; +0x260..+0x27F owned by Stage-2 FPU state)
 OFF_JIT_FP_USED = 0x280        # 1 once any JIT block has compiled inline HW FP ops
@@ -1427,6 +1432,11 @@ def _emit_jit_runtime(
     a.st_state(OFF_JIT_FAST_ECALLS, 63)
     a.st_state(OFF_JIT_FAST_SRETS, 63)
     a.st_state(OFF_JIT_FAST_CSRS, 63)
+    a.st_state(OFF_JIT_FL_FENCEI, 63)
+    a.st_state(OFF_JIT_FL_SFENCE, 63)
+    a.st_state(OFF_JIT_FL_FCSR, 63)
+    a.st_state(OFF_JIT_FL_FULL, 63)
+    a.st_state(OFF_JIT_FL_RFNC, 63)
     a.movl(R_IRQ_CNT, JIT_IRQ_RELOAD)
     # Zero TB table & code-page bitmap once at boot (CMS RAM may hold stale data across warm reset)
     a.movl(R_M0, JIT_CODE_PAGE_BITMAP)
@@ -6250,6 +6260,9 @@ def _emit_jit_compiler(
     else:
         a.br("jcb_space_ok")
     a.label("jcb_need_flush")
+    a.ld_state(R_TMP, OFF_JIT_FL_FULL)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(OFF_JIT_FL_FULL, R_TMP)
     a.call("jit_flush")
     a.movl(J_CUR, JIT_CODE_BASE)
     a.label("jcb_space_ok")

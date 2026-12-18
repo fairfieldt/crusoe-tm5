@@ -1392,7 +1392,7 @@ def _emit_mmio(
         #                    +0x34=HW_TLB_DIVERTS, +0x38=HW_TLB_FLUSHES, +0x3C=live HW TSC>>6 lo
         a.label("mmio_r_pci_mmio")
         a.addl(R_M2, R_A0, (-ACPI_IO_BASE) & MASK32)
-        a.cmpl(R_M2, 0x40)
+        a.cmpl(R_M2, 0x60)
         a.br_cc(CC_AE, "mmio_r_pci_mmio_real")
         a.mov(R_M0, 63)
         a.mov(R_M1, 63)
@@ -1434,6 +1434,11 @@ def _emit_mmio(
             (0x30, 0x248),  # OFF_JIT_HW_TLB_MISSES
             (0x34, 0x24C),  # OFF_JIT_HW_TLB_DIVERTS
             (0x38, 0x250),  # OFF_JIT_HW_TLB_FLUSHES
+            (0x40, 0x254),  # OFF_JIT_FL_FENCEI
+            (0x44, 0x258),  # OFF_JIT_FL_SFENCE
+            (0x48, 0x25C),  # OFF_JIT_FL_FCSR
+            (0x4C, 0x260),  # OFF_JIT_FL_FULL
+            (0x50, 0x264),  # OFF_JIT_FL_RFNC
         ):
             nxt_st = a.uid("jitstat")
             a.cmpi(R_M2, off_b)
@@ -2370,6 +2375,9 @@ def _emit_traps_irqs_sbi(
     a.cmpi(R_T0, 7)
     a.br_cc(CC_A, "sbi_not_rfnc")
     a.label("sbi_rfnc")
+    a.ld_state(R_TMP, 0x264)
+    a.addi(R_TMP, R_TMP, 1)
+    a.st_state(0x264, R_TMP)
     a.call("tlb_flush")
     a.br("sbi_done")
 
@@ -3019,6 +3027,9 @@ def _emit_csr(
         a.xor(R_TMP, R_T5, R_T6)
         a.testl(R_TMP, 0xE0)
         a.br_cc(CC_E, "csr_finish")
+        a.ld_state(R_TMP, 0x25C)
+        a.addi(R_TMP, R_TMP, 1)
+        a.st_state(0x25C, R_TMP)
         a.call("jit_flush")
     a.br("csr_finish")
     a.label("csrw_fflags")
@@ -3041,6 +3052,9 @@ def _emit_csr(
     if enable_jit:
         a.cmp(R_T5, R_T6)
         a.br_cc(CC_E, "csr_finish")
+        a.ld_state(R_TMP, 0x25C)
+        a.addi(R_TMP, R_TMP, 1)
+        a.st_state(0x25C, R_TMP)
         a.call("jit_flush")
 
     a.label("csr_finish")
@@ -4195,6 +4209,9 @@ def _emit_main_loop(
         a.andi(R_TMP, R_TMP, 7)
         a.cmpi(R_TMP, 1)
         a.br_cc(CC_NE, skip_fi)
+        a.ld_state(R_TMP, 0x254)
+        a.addi(R_TMP, R_TMP, 1)
+        a.st_state(0x254, R_TMP)
         a.call("jit_flush")
         a.label(skip_fi)
     a.br("retire")
@@ -4337,6 +4354,9 @@ def _emit_main_loop(
     if enable_jit:
         a.cmpi(R_T2, 0)
         a.br_cc(CC_NE, sfence_asid)
+        a.ld_state(R_TMP, 0x258)
+        a.addi(R_TMP, R_TMP, 1)
+        a.st_state(0x258, R_TMP)
     a.call("tlb_flush")
     a.br(sfence_done)
     if enable_jit:
@@ -4379,6 +4399,9 @@ def _emit_main_loop(
         a.call("jit_flush_asid")
         a.br(sfence_done)
         a.label(sfence_va_full)
+        a.ld_state(R_TMP, 0x258)
+        a.addi(R_TMP, R_TMP, 1)
+        a.st_state(0x258, R_TMP)
         a.call("jit_flush")
     a.label(sfence_done)
     a.br("retire")
