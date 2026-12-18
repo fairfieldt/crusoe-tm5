@@ -536,6 +536,19 @@ class Stage2TestCPU(tm5.CPU):
         self._just_called: bool = False            # Rule 8: CALL -> MFLR hazard
         self._steps_since_st_cms: int = 100        # Rule 9: st32_cms -> ld32_cms turnaround >= 3
 
+        # Real-silicon FPU pipeline hazard trackers (empirically verified in CMS 4.3.0#7):
+        #   Rule 10: FLD/FILD/FLDCR -> FPU consumer >= 2 bundles
+        #   Rule 11: FPU ALU1 op -> FPU ALU1 consumer >= 4 bundles
+        #   Rule 12: FPU ALU1 op / FP load -> LSU FP store (FST/FIST/FSTSR) >= 5 bundles
+        #   Rule 13: FCOM/FUCOM -> FBRCC >= 2 bundles
+        self._fp_cycle: int = 0
+        self._w_fpu_ready: list[int] = [0] * 32
+        self._w_fst_ready: list[int] = [0] * 32
+        self._w_fmt: list[str] = ["none"] * 32     # "ext80", "f32", "f64", "i32", "i64", "raw"
+        self._fpcr_ready: int = 0
+        self._fcom_br_ready: int = 0
+        self._fpsr_st_ready: int = 0
+
         # Rule 7: strict FLUSHC + INVAL + FENCE tracking for [JIT_CODE_BASE, JIT_CODE_END)
         self._flushed32: set[int] = set()
         self._inval64: set[int] = set()
@@ -556,6 +569,8 @@ class Stage2TestCPU(tm5.CPU):
         is_fence = False
         is_call = False
         is_st_cms = False
+        fp_updates: list[tuple] = []
+        cyc = self._fp_cycle
         in_jit_cache = self.pool_base <= self.pc < self.pool_end
 
         if in_jit_cache:
@@ -575,7 +590,7 @@ class Stage2TestCPU(tm5.CPU):
             self.static_bundles += 1
 
         if not self.enforce_silicon:
-            return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms
+            return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms, fp_updates
 
         load_haz = set().union(*self._recent_loads[-2:]) if self._recent_loads else set()
         write_haz = set().union(*self._recent_writes[-2:]) if self._recent_writes else set()
@@ -630,6 +645,49 @@ class Stage2TestCPU(tm5.CPU):
                         )
                     if d not in (62, 63):
                         written.add(d)
+                elif 0x308 <= op <= 0x3EF:  # ALU1 Hardware FPU op
+                    base_fp = op & ~4
+                    if op != 0x30B:
+                        if cyc < self._fpcr_ready:
+                            raise SiliconViolation(
+                                f"Rule 10 (FLDCR->FPU): PC=0x{self.pc:08x} FPU op=0x{op:03x} "
+                                f"only {cyc - (self._fpcr_ready - 2)} bundles after FLDCR (need >= 2)"
+                            )
+                        def chk_w_in(wreg: int, expect_fmt: str) -> None:
+                            if cyc < self._w_fpu_ready[wreg]:
+                                raise SiliconViolation(
+                                    f"Rule 10/11 (FPU latency): PC=0x{self.pc:08x} op=0x{op:03x} reads w{wreg} "
+                                    f"before ready (cyc={cyc} < ready={self._w_fpu_ready[wreg]})"
+                                )
+                            got_fmt = self._w_fmt[wreg]
+                            if got_fmt != expect_fmt and not (expect_fmt == "raw" and got_fmt in ("raw", "i32", "i64")):
+                                raise SiliconViolation(
+                                    f"FPU format mismatch: PC=0x{self.pc:08x} op=0x{op:03x} reads w{wreg} "
+                                    f"with fmt={got_fmt!r}, expected {expect_fmt!r}"
+                                )
+                        if base_fp in (0x340, 0x348, 0x320, 0x328):  # FADD, FSUB, FMUL, FDIV
+                            chk_w_in(x, "ext80")
+                            chk_w_in(y, "ext80")
+                            fp_updates.append(("w", d, cyc + 4, cyc + 5, "ext80"))
+                            if op & 4:
+                                fp_updates.append(("fpsr_st", cyc + 5))
+                        elif base_fp in (0x358, 0x368):  # FCOM, FUCOM
+                            chk_w_in(x, "ext80")
+                            chk_w_in(y, "ext80")
+                            fp_updates.append(("fcom", cyc + 2, cyc + 5))
+                        elif base_fp in (0x360, 0x350, 0x3E8):  # FCHS, FMOVF, FSQRT
+                            chk_w_in(y, "ext80")
+                            fp_updates.append(("w", d, cyc + 4, cyc + 5, "ext80"))
+                        elif base_fp in (0x398, 0x3B8):  # FE2S, FE2D
+                            chk_w_in(y, "ext80")
+                            fp_updates.append(("w", d, cyc + 4, cyc + 5, "f32" if base_fp == 0x398 else "f64"))
+                        elif base_fp in (0x3A0, 0x3A8, 0x3B0):  # FI2E, FL2E, FX2E
+                            chk_w_in(y, "raw")
+                            fp_updates.append(("w", d, cyc + 4, cyc + 5, "ext80"))
+                        elif base_fp in (0x3C0, 0x3C8, 0x3D0, 0x380, 0x388, 0x390):  # FE2I/L/X, FTNC*
+                            chk_w_in(y, "ext80")
+                            out_fmt = "i64" if base_fp in (0x3D0, 0x390) else "i32"
+                            fp_updates.append(("w", d, cyc + 4, cyc + 5, out_fmt))
                 elif (atom >> 29) == 0:
                     chk_load(x, f"ALU1 op=0x{op:03x} x")
                     if (op & 3) == 0:
@@ -661,6 +719,41 @@ class Stage2TestCPU(tm5.CPU):
                 if addr & 31:
                     raise SiliconViolation(f"Rule 7: unaligned FLUSHC 0x{addr:08x}")
                 self._flushed32.add(addr)
+            elif op in (0x080, 0x088, 0x0B0, 0x0B8):  # FP LSU loads (FLD, FILD, FLDSR, FLDCR)
+                chk_lsu(y, f"FP LD op=0x{op:03x} addr")
+                if x in (4, 20) and self._steps_since_st_cms < 3:
+                    raise SiliconViolation(
+                        f"Rule 9 (#p95 st->ld): PC=0x{self.pc:08x} FP ld op=0x{op:03x} only "
+                        f"{self._steps_since_st_cms} molecules after st_cms (need >= 3)"
+                    )
+                if op == 0x080:
+                    fp_updates.append(("w", d, cyc + 2, cyc + 5, "ext80"))
+                elif op == 0x088:
+                    fp_updates.append(("w", d, cyc + 2, cyc + 5, "raw"))
+                elif op == 0x0B8:
+                    fp_updates.append(("fpcr", cyc + 2))
+            elif op in (0x084, 0x08C, 0x0B4, 0x0BC):  # FP LSU stores (FST, FIST, FSTSR, FSTCR)
+                chk_lsu(y, f"FP ST op=0x{op:03x} addr")
+                if op in (0x084, 0x08C):
+                    if cyc < self._w_fst_ready[x]:
+                        raise SiliconViolation(
+                            f"Rule 12 (FPU->FST latency): PC=0x{self.pc:08x} op=0x{op:03x} stores w{x} "
+                            f"before ready (cyc={cyc} < ready={self._w_fst_ready[x]})"
+                        )
+                    if op == 0x084:
+                        want = "f64" if k == 3 else "f32"
+                        if self._w_fmt[x] != want:
+                            raise SiliconViolation(
+                                f"FST format mismatch: PC=0x{self.pc:08x} FST(k={k}) stores w{x} "
+                                f"with fmt={self._w_fmt[x]!r}, expected {want!r} (must run FE2D/FE2S first!)"
+                            )
+                elif op == 0x0B4 and cyc < self._fpsr_st_ready:
+                    raise SiliconViolation(
+                        f"Rule 12 (FPU->FSTSR): PC=0x{self.pc:08x} FSTSR before ready "
+                        f"(cyc={cyc} < ready={self._fpsr_st_ready})"
+                    )
+                if d in (12, 28):
+                    is_st_cms = True
             elif op in (0x040, 0x050):  # Load
                 chk_lsu(y, f"LD op=0x{op:03x} addr")
                 if x == 20 and self._steps_since_st_cms < 3:
@@ -685,6 +778,12 @@ class Stage2TestCPU(tm5.CPU):
 
         if b.branch is not None:
             w = b.branch
+            if (w >> 29) == 6:  # FBRCC
+                if cyc < self._fcom_br_ready:
+                    raise SiliconViolation(
+                        f"Rule 13 (FCOM->FBRCC): PC=0x{self.pc:08x} FBRCC before ready "
+                        f"(cyc={cyc} < ready={self._fcom_br_ready})"
+                    )
             if w == 0x02000000 or (w & 0xFE000000) == 0x82000000:
                 is_call = True
             if w in (0, 0x02000000):  # RET or CALL_LINK
@@ -694,7 +793,7 @@ class Stage2TestCPU(tm5.CPU):
                         f"(steps={self._steps_since_mtlr}, fence={self._fence_since_mtlr})"
                     )
 
-        return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms
+        return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms, fp_updates
 
     def _update_silicon_after_exec(
         self,
@@ -705,7 +804,23 @@ class Stage2TestCPU(tm5.CPU):
         is_fence: bool,
         is_call: bool,
         is_st_cms: bool,
+        fp_updates: list[tuple],
     ) -> None:
+        self._fp_cycle += 1
+        for upd in fp_updates:
+            kind = upd[0]
+            if kind == "w":
+                _, wreg, fpu_rdy, fst_rdy, fmt = upd
+                self._w_fpu_ready[wreg] = fpu_rdy
+                self._w_fst_ready[wreg] = fst_rdy
+                self._w_fmt[wreg] = fmt
+            elif kind == "fpcr":
+                self._fpcr_ready = upd[1]
+            elif kind == "fcom":
+                self._fcom_br_ready = upd[1]
+                self._fpsr_st_ready = upd[2]
+            elif kind == "fpsr_st":
+                self._fpsr_st_ready = upd[1]
         for r in written:
             self._shift_ctrl_mode.pop(r, None)
         self._shift_ctrl_mode.update(new_shift_modes)
@@ -804,10 +919,10 @@ class Stage2TestCPU(tm5.CPU):
             b = tm5.decode((v & tm5.MASK, v >> 32))
         else:
             b = self.mem.fetch(self.pc)
-        w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms = self._check_silicon_before_exec(b)
+        w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms, fp_upd = self._check_silicon_before_exec(b)
         if not self._exec_stage2_lsu(b):
             self.execute(b)
-        self._update_silicon_after_exec(w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms)
+        self._update_silicon_after_exec(w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms, fp_upd)
 
     def run_until_halt(self, budget: int = 2_000_000) -> int:
         for _ in range(budget):

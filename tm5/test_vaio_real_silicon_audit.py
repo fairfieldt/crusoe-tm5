@@ -59,11 +59,15 @@ def audit_tm5_blob(
                 tgt = (w0 & 0x7FFFFF) << 3
                 if base <= tgt < base + len(blob):
                     call_targets.add(tgt)
-        if t in (0, 2, 4, 6):  # ALU0 in w1 (real TM5800 has NO barrel shifter or shladd in ALU0)
+        if t in (0, 2, 4, 6):  # ALU0 in w1 (real TM5800 has NO barrel shifter, shladd, or FPU in ALU0)
             op0 = (w1 >> 20) & 0x1FF
             assert op0 not in ALU1_ONLY_OPS, (
                 f"{name}+0x{off:x}: ALU1-only op 0x{op0:03x} emitted in ALU0 slot (w1=0x{w1:08x}); "
                 "real TM5800 barrel shifter and shladd exist strictly in ALU1 (w0)"
+            )
+            assert not (0x200 <= op0 < 0x400), (
+                f"{name}+0x{off:x}: FPU op 0x{op0:03x} emitted in ALU0 slot (w1=0x{w1:08x}); "
+                "real TM5800 FPU exists strictly in ALU1 (w0)"
             )
         if t in (1, 5):  # alu0 + lsu (TM5Asm.lsu, commit=False -> t=1, commit=True -> t=5)
             atom = w1 & 0x1FFFFFFF
@@ -82,6 +86,24 @@ def audit_tm5_blob(
                 stats["fence"] += 1
                 flush_pending = False
                 st_cms_dist = 999
+            elif op in (0x080, 0x088, 0x0B0, 0x0B8):  # FP LSU loads: FLD, FILD, FLDSR, FLDCR
+                assert x in (4, 20), (
+                    f"{name}+0x{off:x}: non-silicon FP load op=0x{op:03x} x={x} k={k} (w1=0x{w1:08x}); "
+                    "real CMS 4.3.0#7 uses x=4/20 for #p95 CMS RAM FP loads"
+                )
+                if base is not None and name.startswith("STAGE2"):
+                    assert st_cms_dist >= 3, (
+                        f"{name}+0x{off:x}: native #p95 FP load op=0x{op:03x} only {st_cms_dist} molecule(s) "
+                        "after CMS store (Rule 9: real TM5800 requires >=2 intervening molecules)"
+                    )
+                stats["ld_cms"] += 1
+            elif op in (0x084, 0x08C, 0x0B4, 0x0BC):  # FP LSU stores: FST, FIST, FSTSR, FSTCR
+                assert d in (12, 28), (
+                    f"{name}+0x{off:x}: non-silicon FP store op=0x{op:03x} d={d} k={k} (w1=0x{w1:08x}); "
+                    "real CMS 4.3.0#7 uses d=12/28 for #p95 CMS RAM FP stores"
+                )
+                stats["st_cms"] += 1
+                st_cms_dist = 0
             elif op in (0x040, 0x050, 0x058):
                 if op == 0x050 and x == 20:
                     if base is not None and name.startswith("STAGE2"):

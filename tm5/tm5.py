@@ -13,6 +13,8 @@ import hashlib
 import json
 import struct
 
+import tm5_fpu
+
 MASK = 0xFFFFFFFF
 SIGN = 1 << 31
 LINK = (0x460, 58)  # Separate special-register file, distinct from integer r58.
@@ -751,6 +753,78 @@ class CPU:
                 csr_writes[WIDE, d] = self.csrs[WIDE, x]
                 ops.append("mov.wide")
                 continue
+            if self.sony and slot == "alu1" and 0x308 <= op <= 0x3EF:
+                if op == 0x30B:
+                    ops.append("fp-sync")
+                    continue
+                if atom & 3 == 0 and d < 32 and x < 32 and y < 32:
+                    fpcr = self.csrs.get((FP, 1), tm5_fpu.DEFAULT_FPCR)
+                    base_fp = op & ~4
+                    if base_fp in (0x340, 0x348, 0x320, 0x328):  # FADD, FSUB, FMUL, FDIV
+                        if (WIDE, x) not in self.csrs or (WIDE, y) not in self.csrs:
+                            raise Stop("wide-input", x, y)
+                        va, vb = self.csrs[WIDE, x], self.csrs[WIDE, y]
+                        if base_fp == 0x340:
+                            csr_writes[WIDE, d] = tm5_fpu.fadd_ext80(va, vb, fpcr)
+                            ops.append("fadd")
+                        elif base_fp == 0x348:
+                            csr_writes[WIDE, d] = tm5_fpu.fsub_ext80(va, vb, fpcr)
+                            ops.append("fsub")
+                        elif base_fp == 0x320:
+                            csr_writes[WIDE, d] = tm5_fpu.fmul_ext80(va, vb, fpcr)
+                            ops.append("fmul")
+                        else:
+                            csr_writes[WIDE, d] = tm5_fpu.fdiv_ext80(va, vb, fpcr)
+                            ops.append("fdiv")
+                        continue
+                    if base_fp in (0x358, 0x368):  # FCOM, FUCOM
+                        if (WIDE, x) not in self.csrs or (WIDE, y) not in self.csrs:
+                            raise Stop("wide-input", x, y)
+                        cc_bits = tm5_fpu.fcom_ext80(self.csrs[WIDE, x], self.csrs[WIDE, y])
+                        old_sr = self.csrs.get((FP, 2), 0)
+                        csr_writes[FP, 2] = (old_sr & ~tm5_fpu.FPSR_CC_MASK) | cc_bits
+                        ops.append("fcom" if base_fp == 0x358 else "fucom")
+                        continue
+                    if base_fp in (0x360, 0x350, 0x3E8, 0x398, 0x3B8,
+                                   0x3A0, 0x3A8, 0x3B0, 0x3C0, 0x3C8, 0x3D0,
+                                   0x380, 0x388, 0x390):
+                        if (WIDE, y) not in self.csrs:
+                            raise Stop("wide-input", y)
+                        vy = self.csrs[WIDE, y]
+                        if base_fp == 0x360:  # FCHS
+                            csr_writes[WIDE, d] = vy ^ tm5_fpu.EXT_SIGN_BIT
+                            ops.append("fchs")
+                        elif base_fp == 0x350:  # FMOVF
+                            csr_writes[WIDE, d] = vy
+                            ops.append("fmovf")
+                        elif base_fp == 0x3E8:  # FSQRT
+                            csr_writes[WIDE, d] = tm5_fpu.fsqrt_ext80(vy, fpcr)
+                            ops.append("fsqrt")
+                        elif base_fp == 0x398:  # FE2S
+                            csr_writes[WIDE, d] = tm5_fpu.ext80_to_f32(vy, fpcr)
+                            ops.append("fe2s")
+                        elif base_fp == 0x3B8:  # FE2D
+                            csr_writes[WIDE, d] = tm5_fpu.ext80_to_f64(vy, fpcr)
+                            ops.append("fe2d")
+                        elif base_fp == 0x3A0:  # FI2E (int16 -> ext80)
+                            csr_writes[WIDE, d] = tm5_fpu.int_to_ext80(vy, 16)
+                            ops.append("fi2e")
+                        elif base_fp == 0x3A8:  # FL2E (int32 -> ext80)
+                            csr_writes[WIDE, d] = tm5_fpu.int_to_ext80(vy, 32)
+                            ops.append("fl2e")
+                        elif base_fp == 0x3B0:  # FX2E (int64 -> ext80)
+                            csr_writes[WIDE, d] = tm5_fpu.int_to_ext80(vy, 64)
+                            ops.append("fx2e")
+                        elif base_fp in (0x3C0, 0x3C8, 0x3D0):  # FE2I / FE2L / FE2X
+                            _, rc = tm5_fpu.fpcr_prec_rc(fpcr)
+                            bits = 16 if base_fp == 0x3C0 else (32 if base_fp == 0x3C8 else 64)
+                            csr_writes[WIDE, d] = tm5_fpu.ext80_to_int(vy, bits, rc)
+                            ops.append(f"fe2i{bits}")
+                        else:  # FTNC16 / FTNC32 / FTNC64
+                            bits = 16 if base_fp == 0x380 else (32 if base_fp == 0x388 else 64)
+                            csr_writes[WIDE, d] = tm5_fpu.ext80_to_int(vy, bits, tm5_fpu.RC_RTZ)
+                            ops.append(f"ftnc{bits}")
+                        continue
             if self.sony and slot == "alu1" and (self.pc, atom) == (0x96DF8, 0xAB041248):
                 csr_writes[WIDE, d] = 0
                 ops.append("wide-clear")
@@ -2995,6 +3069,67 @@ class CPU:
                     ops.append("ld." + space)
                 else:
                     raise Stop("memory-space", op, d, x)
+            elif self.sony and op in (0x080, 0x088) and x in (4, 20) and d < 32 and atom & 3 in (2, 3):
+                # General TM5800 #p95 CMS RAM FLD.32/64 (0x080) and FILD.32/64 (0x088)
+                addr = self.read_reg(y)
+                is64 = (atom & 3) == 3
+                if addr & (7 if is64 else 3):
+                    raise Stop("alignment", addr)
+                lo = self.pending.get(addr, int.from_bytes(self.mem.read(RAM, addr, 4), "little"))
+                if is64:
+                    hi = self.pending.get(addr + 4, int.from_bytes(self.mem.read(RAM, addr + 4, 4), "little"))
+                    raw_val = lo | (hi << 32)
+                    csr_writes[WIDE, d] = tm5_fpu.f64_to_ext80(raw_val) if op == 0x080 else raw_val
+                    reads.append((RAM, addr, raw_val))
+                    ops.append("fld.64" if op == 0x080 else "fild.64")
+                else:
+                    csr_writes[WIDE, d] = tm5_fpu.f32_to_ext80(lo) if op == 0x080 else lo
+                    reads.append((RAM, addr, lo))
+                    ops.append("fld.32" if op == 0x080 else "fild.32")
+            elif self.sony and op in (0x084, 0x08C) and d in (12, 28) and x < 32 and atom & 3 in (2, 3):
+                # General TM5800 #p95 CMS RAM FST.32/64 (0x084) and FIST.32/64 (0x08C)
+                addr = self.read_reg(y)
+                is64 = (atom & 3) == 3
+                if addr & (7 if is64 else 3):
+                    raise Stop("alignment", addr)
+                if (WIDE, x) not in self.csrs:
+                    raise Stop("wide-input", x)
+                val = self.csrs[WIDE, x]
+                if is64:
+                    self.mem.locate(RAM, addr, 8)
+                    stores[addr] = val & MASK
+                    stores[addr + 4] = (val >> 32) & MASK
+                    ops.append("fst.64" if op == 0x084 else "fist.64")
+                else:
+                    self.mem.locate(RAM, addr, 4)
+                    stores[addr] = val & MASK
+                    ops.append("fst.32" if op == 0x084 else "fist.32")
+            elif self.sony and op in (0x0B8, 0x0B0) and x in (4, 20) and atom & 3 in (1, 2):
+                # General TM5800 #p95 CMS RAM FLDCR (0x0B8, k=1) / FLDSR (0x0B0, k=1,2)
+                addr = self.read_reg(y)
+                if addr & (3 if (atom & 3) == 2 else 1):
+                    raise Stop("alignment", addr)
+                base_w, shift = addr & ~3, (addr & 3) * 8
+                word = self.pending.get(base_w, int.from_bytes(self.mem.read(RAM, base_w, 4), "little"))
+                val = (word >> shift) & (MASK if (atom & 3) == 2 else 0xFFFF)
+                csr_writes[FP, 1 if op == 0x0B8 else 2] = val
+                reads.append((RAM, addr, val))
+                ops.append("fldcr" if op == 0x0B8 else "fldsr")
+            elif self.sony and op in (0x0BC, 0x0B4) and d in (12, 28) and atom & 3 in (1, 2):
+                # General TM5800 #p95 CMS RAM FSTCR (0x0BC, k=1) / FSTSR (0x0B4, k=1,2)
+                addr = self.read_reg(y)
+                if addr & (3 if (atom & 3) == 2 else 1):
+                    raise Stop("alignment", addr)
+                k_fp = 1 if op == 0x0BC else 2
+                val = self.csrs.get((FP, k_fp), tm5_fpu.DEFAULT_FPCR if k_fp == 1 else 0)
+                base_w, shift = addr & ~3, (addr & 3) * 8
+                self.mem.locate(RAM, base_w, 4)
+                if (atom & 3) == 2:
+                    stores[base_w] = val & MASK
+                else:
+                    old = self.pending.get(base_w, int.from_bytes(self.mem.read(RAM, base_w, 4), "little"))
+                    stores[base_w] = (old & ~(0xFFFF << shift)) | ((val & 0xFFFF) << shift)
+                ops.append("fstcr" if op == 0x0BC else "fstsr")
             else:
                 raise Stop("unknown-lsu", hex(op), hex(atom))
 
@@ -3128,6 +3263,13 @@ class CPU:
                 if self.flags.condition(cc):
                     next_pc = target
                 ops.append("br.cc")
+            elif self.sony and (w >> 29) == 6 and not (w & 0x01800000):
+                # TM5800 FBRCC: FP-flags conditional branch (CMS 4.3.0#7: cc in 2..7)
+                fpsr = self.csrs.get((FP, 2), 0)
+                cc = (w >> 25) & 15
+                if tm5_fpu.fbrcc_taken(fpsr, cc):
+                    next_pc = target
+                ops.append("fbr.cc")
             else:
                 raise Stop("unknown-branch", hex(w))
 

@@ -143,6 +143,7 @@ R_M5 = 57
 R_LR_SAVE = 58
 R_TMP = 59
 R_TMP2 = 60
+R_FP_DIRTY = 61            # Dedicated live 32-bit bitmask of dirty JIT w0..w29 FP regs
 
 # Offsets inside STAGE2_STATE_BASE (0x00440000)
 # +0x000..+0x07C: x0..x31
@@ -175,6 +176,11 @@ OFF_VGA_POS = 0x0E4        # 80x25 VGA text console cursor (0..1999)
 OFF_PLIC_PRIO_PCI = 0x0E8  # PCI IRQ 11 priority (bridged to Slave 8259A IRR bit 1 = IRQ 9)
 OFF_PCI_SIZING_ADDR = 0x0EC  # Active PCI BAR sizing snapshot offset (0xFFFFFFFF = inactive)
 OFF_F_BASE = 0x100         # f0..f31 (32 * 8 = 256 bytes, +0x100..+0x1FC)
+# Hardware TM5800 FPU control cache & scratch (+0x228..+0x247, 8-byte aligned)
+OFF_HW_FPCR = 0x228        # Cached 16-bit TM5800 FPCR currently loaded via FLDCR
+OFF_FP_SCRATCH = 0x230     # 16B (8B-aligned) HW FPU transfer scratch (+0x230..+0x23F)
+OFF_JIT_FP_SYNC = 0x240    # 0 = w0..w29 live as f64 for JIT; 1 = reload from OFF_F_BASE
+OFF_JIT_FP_DIRTY = 0x244   # 32-bit bitmask of dirty w0..w29 written by JIT f64 ops
 # CMS-side 256-entry PS/2 ring buffer (drains hardware i8042 port 0x64/0x60 during redraws).
 # Placed at +0xC00..+0x10FF to leave +0x200..+0xBFF clear for Phase 2 JIT state & stub queue.
 OFF_PS2_HEAD = 0xC00       # read index (0..255)
@@ -231,15 +237,21 @@ class RV32Asm(TM5Asm):
     def _br_raw(self, word: int, *, commit: bool | None = None) -> int:
         # Real TM5800 silicon load latency (load_delay=2) crosses branches/calls/rets,
         # and ALU->LSU delay (lsu_delay=2) can cross unconditional br/call/ret.
-        # Never insert between cmp/test and conditional br_cc unless a load is still in flight.
+        # Never insert between cmp/test/fcom and conditional br_cc/fbr_cc unless a load is still in flight.
+        top3 = (word >> 29) & 7
         while self.load_delay > 0 and any(r is not None for r in self._recent_loads[-self.load_delay:]):
             self.nop(commit=commit)
-        if ((word >> 29) & 7) != 5 and self.lsu_delay > 0:
+        if top3 not in (5, 6) and self.lsu_delay > 0:
             while any(r is not None for r in self._recent_writes[-self.lsu_delay:]):
                 self.nop(commit=commit)
-        if ((word >> 29) & 7) != 5 and self.st_cms_delay > 0:
+        if top3 not in (5, 6) and self.st_cms_delay > 0:
             while any(self._recent_cms_stores[-self.st_cms_delay:]):
                 self.nop(commit=commit)
+        if top3 not in (5, 6) and self.load_delay > 0:
+            # Drain in-flight FPU control/ALU latencies across unconditional branches/calls/rets
+            # (Rule 12 FST/FIST latency is enforced directly at the FST/FIST site in TM5Asm.lsu).
+            max_fp = max(self._fpcr_ready, max(self._w_fpu_ready))
+            self._wait_fp_until(max_fp, commit=commit)
         return super()._br_raw(word, commit=commit)
 
     def vga_mark(self, col: int, ch: str, *, vga_sel: int = 25, attr: int = 0x2F) -> None:
@@ -2317,6 +2329,8 @@ def _emit_fp(a: RV32Asm) -> None:
     """
     # --- Floating-point loads: R_RS1=base, R_IMM=offset, R_RD=f_rd, R_T0=width (4 or 8) ---
     a.label("exec_fload")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.add(R_T2, R_RS1, R_IMM)          # va
     a.cmpi(R_T0, 8)
     a.br_cc(CC_NE, "flw_exec")
@@ -2334,6 +2348,7 @@ def _emit_fp(a: RV32Asm) -> None:
     a.addi(R_A0, R_T2, 4)
     a.addi(R_A1, 63, 4)
     a.call("mem_load")                 # hi in R_M1
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
     a.st_freg(R_RD, R_T3, R_M1)
     a.br("retire")
 
@@ -2342,11 +2357,14 @@ def _emit_fp(a: RV32Asm) -> None:
     a.addi(R_A1, 63, 4)
     a.call("mem_load")
     a.movl(R_T3, MASK32)               # NaN-box high 32 bits
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
     a.st_freg(R_RD, R_M1, R_T3)
     a.br("retire")
 
     # --- Floating-point stores: R_RS1=base, R_IMM=offset, R_RS2=f_rs2_idx, R_T0=width (4 or 8) ---
     a.label("exec_fstore")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.add(R_T2, R_RS1, R_IMM)
     a.ld_freg(R_T3, R_T4, R_RS2)       # lo=R_T3, hi=R_T4
     a.cmpi(R_T0, 8)
@@ -2379,7 +2397,7 @@ def _emit_fp(a: RV32Asm) -> None:
     emit_rv32_fp_ops(a)
 
 
-def _emit_csr(a: RV32Asm) -> None:
+def _emit_csr(a: RV32Asm, *, enable_jit: bool = False) -> None:
     """CSR execution handler `exec_csr`:
     Inputs: R_INSN (full 32-bit SYSTEM CSR insn), R_T0 = funct3 (1,2,3,5,6,7), R_RD
     """
@@ -2478,21 +2496,27 @@ def _emit_csr(a: RV32Asm) -> None:
         a.br("csr_read_done")
         a.label(nxt)
 
-    # FP CSRs: fflags (0x001), frm (0x002), fcsr (0x003)
+    # FP CSRs: fflags (0x001), frm (0x002), fcsr (0x003) — trap illegal if sstatus.FS == 0 (Off)
     a.cmpi(R_T1, 3)
     a.br_cc(CC_NE, "csrr_fflags")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.ld_state(R_T5, OFF_FCSR)
     a.andl(R_T5, R_T5, 0xFF)
     a.br("csr_read_done")
     a.label("csrr_fflags")
     a.cmpi(R_T1, 1)
     a.br_cc(CC_NE, "csrr_frm")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.ld_state(R_T5, OFF_FCSR)
     a.andi(R_T5, R_T5, 0x1F)
     a.br("csr_read_done")
     a.label("csrr_frm")
     a.cmpi(R_T1, 2)
     a.br_cc(CC_NE, "illegal_insn")
+    a.testl(R_SSTATUS, SSTATUS_FS)
+    a.br_cc(CC_E, "illegal_insn")
     a.ld_state(R_T5, OFF_FCSR)
     a.shri(R_T5, R_T5, 5)
     a.andi(R_T5, R_T5, 7)
@@ -2564,11 +2588,18 @@ def _emit_csr(a: RV32Asm) -> None:
             a.br("csr_finish")
         a.label(nxt)
 
-    # FP CSRs write
+    # FP CSRs write (mark sstatus.FS = Dirty per RISC-V spec for Linux lazy FPU context switch!)
+    a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_FS)
     a.cmpi(R_T1, 3)
     a.br_cc(CC_NE, "csrw_fflags")
     a.andl(R_T6, R_T6, 0xFF)
     a.st_state(OFF_FCSR, R_T6)
+    if enable_jit:
+        # Invalidate JIT blocks compiled for RM_DYN whenever frm (bits 7:5) changes
+        a.xor(R_TMP, R_T5, R_T6)
+        a.testl(R_TMP, 0xE0)
+        a.br_cc(CC_E, "csr_finish")
+        a.call("jit_flush")
     a.br("csr_finish")
     a.label("csrw_fflags")
     a.cmpi(R_T1, 1)
@@ -2583,9 +2614,13 @@ def _emit_csr(a: RV32Asm) -> None:
     a.ld_state(R_TMP, OFF_FCSR)
     a.andi(R_TMP, R_TMP, 0x1F)
     a.andi(R_T6, R_T6, 7)
-    a.shli(R_T6, R_T6, 5)
-    a.or_(R_TMP, R_TMP, R_T6)
+    a.shli(R_M1, R_T6, 5)
+    a.or_(R_TMP, R_TMP, R_M1)
     a.st_state(OFF_FCSR, R_TMP)
+    if enable_jit:
+        a.cmp(R_T5, R_T6)
+        a.br_cc(CC_E, "csr_finish")
+        a.call("jit_flush")
 
     a.label("csr_finish")
     a.mov(R_T1, R_T5)
@@ -3052,9 +3087,9 @@ def _emit_main_loop(
     a.movl(R_RAM_OFF, ram_off)
     a.movl(R_RAM_SIZE, ram_size)
 
-    # Zero RV32 state struct (0x00440000 .. +0x220) plus PS/2 FIFO & PCI poll counters at +0xC00
+    # Zero RV32 state struct (0x00440000 .. +0x260) plus PS/2 FIFO & PCI poll counters at +0xC00
     a.mov(R_T0, R_STATE)
-    a.addl(R_T1, R_STATE, 0x220)
+    a.addl(R_T1, R_STATE, 0x260)
     a.label("init_zero_state")
     a.st32_cms(R_T0, 63, commit=True)
     a.addi(R_T0, R_T0, 4)
@@ -3064,6 +3099,14 @@ def _emit_main_loop(
     a.st_state(OFF_PS2_TAIL, 63, commit=True)
     a.st_state(OFF_PS2_POLL, 63, commit=True)
     a.st_state(OFF_PCI_POLL, 63, commit=True)
+    # Initialize TM5800 hardware FPU control word (0x027F = 53-bit double, RNE, all exceptions masked)
+    a.mov(R_FP_DIRTY, 63)
+    a.movl(R_TMP, 0x027F)
+    a.st_state(OFF_HW_FPCR, R_TMP, commit=True)
+    a.addl(R_TMP2, R_STATE, OFF_HW_FPCR)
+    a.fldcr_cms(R_TMP2, commit=True)
+    a.addi(R_TMP, 63, 1)
+    a.st_state(OFF_JIT_FP_SYNC, R_TMP, commit=True)
     if debug_vga:
         a.vga_mark(1, "1", vga_sel=vga_sel)
 
@@ -3957,7 +4000,7 @@ def build_rv32_stage2(
     )
     _emit_muldiv(a)
     _emit_fp(a)
-    _emit_csr(a)
+    _emit_csr(a, enable_jit=enable_jit)
     syms = None
     if enable_jit:
         from rv32_jit_vliw import emit_rv32_jit
