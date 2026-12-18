@@ -658,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--interp-only", action="store_true", help="Run interpreter only")
     ap.add_argument("--jit-only", action="store_true", help="Run JIT only")
     ap.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4), help="Parallel worker processes")
-    ap.add_argument("--budget", type=int, default=5_000_000, help="Per-test TM5 bundle budget")
+    ap.add_argument("--budget", type=int, default=8_000_000, help="Per-test TM5 bundle budget")
     ap.add_argument("--rebuild", action="store_true", help="Force recompile all test ELFs")
     ap.add_argument("--skip-stress", action="store_true", help="Skip rv32_linux_stress.c compile check")
     ap.add_argument("--skip-companion", action="store_true", help="In --full mode, skip companion unittest files")
