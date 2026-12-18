@@ -509,8 +509,8 @@ def main(argv: list[str] | None = None) -> int:
             [
                 COverrideSpec(name="libgcc_mem", c_source=(c_dir / "libgcc_mem.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=True, iram_trampoline=False),
                 COverrideSpec(name="libgcc_arith", c_source=(c_dir / "libgcc_arith.c").read_text(encoding="utf-8"), opt_level="-O2", commit=False, preserve_guest=True, iram_trampoline=False),
-                COverrideSpec(name="sha1", c_source=(c_dir / "sha1.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, iram_trampoline=True),
-                COverrideSpec(name="bignum", c_source=(c_dir / "bignum.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, iram_trampoline=True),
+                COverrideSpec(name="sha1", c_source=(c_dir / "sha1.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, x86_flags=True, iram_trampoline=True),
+                COverrideSpec(name="bignum", c_source=(c_dir / "bignum.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, x86_flags=True, iram_trampoline=True),
             ],
             external_symbols={
                 "cms_version_ptr_global": 0x1A89C8,

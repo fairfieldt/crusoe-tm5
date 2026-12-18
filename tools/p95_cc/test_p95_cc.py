@@ -556,6 +556,7 @@ class P95GccIntegrationTests(unittest.TestCase):
                         opt_level="-O2",
                         commit=True,
                         preserve_guest=False,
+                        x86_flags=True,
                         iram_trampoline=True,
                     ),
                     COverrideSpec(
@@ -564,6 +565,7 @@ class P95GccIntegrationTests(unittest.TestCase):
                         opt_level="-O2",
                         commit=True,
                         preserve_guest=False,
+                        x86_flags=True,
                         iram_trampoline=True,
                     ),
                 ],
@@ -578,7 +580,7 @@ class P95GccIntegrationTests(unittest.TestCase):
                 allow_any_path=True,
             )
             by_name = {r.name: r for r in linked.overrides}
-            self.assertEqual(len(by_name), 21)
+            self.assertEqual(len(by_name), 25)
             self.assertTrue(by_name["sha1_init"].identical)
 
             def exec_sot(pc: int, regs: dict[int, int], *, ram_patches=None, read_ranges=None, max_steps=2000000):
@@ -682,6 +684,46 @@ class P95GccIntegrationTests(unittest.TestCase):
             p_inv[bn_a], p_inv[l_a], p_inv[bn_b], p_inv[l_b] = da_i, la_i, dm_i, lm_i
             _, sl = exec_sot(0x0B1398, {40: bn_dst, 41: bn_a, 42: bn_b}, ram_patches=p_inv, read_ranges=[(bn_dst, 16), (l_dst, 64)])
             self.assertEqual(read_bn(sl[(bn_dst, 16)], sl[(l_dst, 64)]), pow(17, -1, 0xFFFFFFFB))
+
+            # 2b. Remaining bignum primitives (times_step, less_shifted, minus_scaled, gcd)
+            d_ts, l_ts = pack_bn(l_dst, [0x11111111, 0x22222222, 0x33333333, 0, 0], 8)
+            d_ts = struct.pack("<IIiI", 8, 5, 1, l_dst)
+            d_s, l_s = pack_bn(l_a, [0xDEADBEEF, 0xCAFEBABE, 0x80000001], 8)
+            p_ts = {0x1BC974: arena_hdr, bn_dst: d_ts, l_dst: l_ts, bn_a: d_s, l_a: l_s}
+            _, sl_ts = exec_sot(0x0AF160, {40: bn_dst, 41: 0xFEDCBA98, 42: bn_a, 43: 1}, ram_patches=p_ts, read_ranges=[(bn_dst, 16), (l_dst, 32)])
+            exp_ts = (0x11111111 + (0x22222222 << 32) + (0x33333333 << 64)) + (((0xDEADBEEF + (0xCAFEBABE << 32) + (0x80000001 << 64)) * 0xFEDCBA98) << 32)
+            self.assertEqual(read_bn(sl_ts[(bn_dst, 16)], sl_ts[(l_dst, 32)]), exp_ts)
+
+            for av, bv, sh in (([1, 2, 3], [2, 3], 1), ([1, 2, 3], [2, 4], 1), ([1, 2], [1, 2, 3], 0)):
+                da_ls, la_ls = pack_bn(l_a, av, 8)
+                db_ls, lb_ls = pack_bn(l_b, bv, 8)
+                p_ls = {bn_a: da_ls, l_a: la_ls, bn_b: db_ls, l_b: lb_ls}
+                ref_ls = run_tm5_function(cms, 0x0AFE90, {40: bn_a, 41: bn_b, 42: sh}, ram_patches=p_ls)
+                ret_ls, _ = exec_sot(0x0AFE90, {40: bn_a, 41: bn_b, 42: sh}, ram_patches=p_ls)
+                self.assertEqual(ret_ls, ref_ls.ret)
+
+            da_ms, la_ms = pack_bn(l_a, [0x55555555, 0x10000000, 0x00000000, 0x00000005], 8)
+            db_ms, lb_ms = pack_bn(l_b, [0x20000000, 0x00000001], 8)
+            p_ms = {0x1BC974: arena_hdr, bn_a: da_ms, l_a: la_ms, bn_b: db_ms, l_b: lb_ms}
+            ref_ms = run_tm5_function(cms, 0x0AFF60, {40: bn_a, 41: bn_b, 42: 1}, ram_patches=p_ms, read_ranges=[(bn_a, 16), (l_a, 32)])
+            _, got_ms = exec_sot(0x0AFF60, {40: bn_a, 41: bn_b, 42: 1}, ram_patches=p_ms, read_ranges=[(bn_a, 16), (l_a, 32)])
+            self.assertEqual(got_ms[(bn_a, 16)], ref_ms.mem_slices[(bn_a, 16)])
+            self.assertEqual(got_ms[(l_a, 32)], ref_ms.mem_slices[(l_a, 32)])
+
+            a_g, b_g = 0x123456789ABCDEF12345, 0x0FEDCBA987654321
+            dg, lg = pack_bn(l_dst, [0], 16)
+            du, lu = pack_bn(l_a, [0], 16)
+            dv, lv = pack_bn(l_b, [0], 16)
+            da_g, la_g = pack_bn(l_c, int_to_limbs(a_g), 16)
+            db_g, lb_g = pack_bn(l_rem, int_to_limbs(b_g), 16)
+            p_g = {0x1BC974: arena_hdr, bn_dst: dg, l_dst: lg, bn_a: du, l_a: lu, bn_b: dv, l_b: lv, bn_c: da_g, l_c: la_g, bn_rem: db_g, l_rem: lb_g}
+            rr_g = [(bn_dst, 16), (l_dst, 64), (bn_a, 16), (l_a, 64), (bn_b, 16), (l_b, 64)]
+            _, sl_g = exec_sot(0x0B0F60, {40: bn_dst, 41: bn_a, 42: bn_b, 43: bn_c, 44: bn_rem}, ram_patches=p_g, read_ranges=rr_g)
+            gv = read_bn(sl_g[(bn_dst, 16)], sl_g[(l_dst, 64)])
+            uv = read_bn(sl_g[(bn_a, 16)], sl_g[(l_a, 64)])
+            vv = read_bn(sl_g[(bn_b, 16)], sl_g[(l_b, 64)])
+            self.assertEqual(gv, 15)
+            self.assertEqual(uv * a_g + vv * b_g, gv)
 
             # 3. End-to-end 1024-bit DSA signature verification over the real CMS (p, q, g) group
             def read_ro_bn(va: int) -> int:

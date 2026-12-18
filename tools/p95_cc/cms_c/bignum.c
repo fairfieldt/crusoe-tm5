@@ -1,9 +1,12 @@
 /* Clean-room C arbitrary-precision bignum library & FIPS 186-1 DSA-1024
- * signature verifier for CMS 4.3.0#7 `03_updater_crypto`.
+ * signature verifier for CMS 4.3.0#7 `03_updater_crypto` (all 22 bignum + DSA
+ * functions at 0x0aaeb0..0x0ab010 and 0x0ae840..0x0b14f0).
  *
- * Uses the exact CMS bignum_t descriptor ABI:
+ * Uses the exact CMS 4.3.0#7 bignum_t descriptor & LIFO arena ABI:
  *   struct bignum_t { uint32_t capacity, length; int32_t sign; uint32_t *limbs; }
  *   (little-endian base-2^32 limbs, sign in {+1, -1}, zero normalized to length=0, sign=+1).
+ *   bignum_alloc(cap) allocates a 16-byte header + cap*4 bytes of limbs from cms_bn_arena.
+ *   bignum_free(bn) pops bn from cms_bn_arena in strict LIFO order.
  */
 
 typedef struct
@@ -16,9 +19,9 @@ typedef struct
 
 typedef struct
 {
-  unsigned int *base;
-  unsigned int *cur;
-  unsigned int *end;
+  unsigned char *base;
+  unsigned char *cur;
+  unsigned char *end;
 } bn_arena_t;
 
 extern void cms_abort (int code);
@@ -35,30 +38,33 @@ bignum_assert (int cond)
     cms_abort (1);
 }
 
-void
-bignum_alloc (bignum_t *bn, unsigned int cap)
+bignum_t *
+bignum_alloc (unsigned int cap)
 {
-  unsigned int *p = cms_bn_arena.cur;
-  unsigned int *next = p + cap;
+  unsigned char *p = cms_bn_arena.cur;
+  unsigned char *next = p + 16u + (cap << 2);
+  bignum_t *bn = (bignum_t *) p;
   bignum_assert (next <= cms_bn_arena.end);
   cms_bn_arena.cur = next;
   bn->capacity = cap;
-  bn->length = 0;
+  bn->length = 0u;
   bn->sign = 1;
-  bn->limbs = p;
+  bn->limbs = (unsigned int *) (p + 16u);
+  return bn;
 }
 
 void
 bignum_free (bignum_t *bn)
 {
-  bignum_assert (bn->limbs >= cms_bn_arena.base && bn->limbs <= cms_bn_arena.cur);
-  cms_bn_arena.cur = bn->limbs;
+  unsigned char *p = (unsigned char *) bn;
+  unsigned char *expected_end = p + 16u + (bn->capacity << 2);
+  bignum_assert (expected_end == cms_bn_arena.cur && p >= cms_bn_arena.base);
+  cms_bn_arena.cur = p;
 }
 
 void
-bignum_trim (bignum_t *x)
+bignum_trim (bignum_t *x, unsigned int len)
 {
-  unsigned int len = x->length;
   while (len > 0u && x->limbs[len - 1u] == 0u)
     len--;
   x->length = len;
@@ -130,17 +136,14 @@ bignum_shift_left (bignum_t *x, unsigned int bits)
   else
     {
       unsigned int rshift = 32u - bit_shift;
-      unsigned int carry = 0u;
       x->limbs[n + word_shift] = x->limbs[n - 1u] >> rshift;
       for (i = (int) n - 1; i > 0; i--)
         x->limbs[i + (int) word_shift] = (x->limbs[i] << bit_shift) | (x->limbs[i - 1] >> rshift);
       x->limbs[word_shift] = x->limbs[0] << bit_shift;
-      (void) carry;
     }
   for (i = 0; i < (int) word_shift; i++)
     x->limbs[i] = 0u;
-  x->length = new_len;
-  bignum_trim (x);
+  bignum_trim (x, new_len);
 }
 
 void
@@ -174,8 +177,32 @@ bignum_shift_right (bignum_t *x, unsigned int bits)
                       | (x->limbs[i + word_shift + 1u] << lshift);
       x->limbs[new_len - 1u] = x->limbs[n - 1u] >> bit_shift;
     }
-  x->length = new_len;
-  bignum_trim (x);
+  bignum_trim (x, new_len);
+}
+
+/* Accumulate dst += (src * scalar) << (32 * shift_words).
+ * Matches CMS 0x0af160 ABI: asserts shift_words + src->length < dst->length
+ * and dst->limbs[shift_words + src->length] == 0, then writes the final carry.
+ */
+void
+bignum_times_step (bignum_t *dst, unsigned int scalar, const bignum_t *src, unsigned int shift_words)
+{
+  unsigned int ls = src->length;
+  unsigned int i;
+  unsigned int carry = 0u;
+
+  for (i = 0u; i < ls; i++)
+    {
+      unsigned long long prod = (unsigned long long) scalar * (unsigned long long) src->limbs[i];
+      unsigned long long sum = prod + (unsigned long long) dst->limbs[shift_words + i]
+                               + (unsigned long long) carry;
+      dst->limbs[shift_words + i] = (unsigned int) sum;
+      carry = (unsigned int) (sum >> 32);
+    }
+
+  bignum_assert (shift_words + ls < dst->length);
+  bignum_assert (dst->limbs[shift_words + ls] == 0u);
+  dst->limbs[shift_words + ls] = carry;
 }
 
 void
@@ -199,13 +226,12 @@ bignum_plus_absolute (bignum_t *dst, const bignum_t *a, const bignum_t *b)
     {
       bignum_assert (n + 1u <= dst->capacity);
       dst->limbs[n] = (unsigned int) carry;
-      dst->length = n + 1u;
+      bignum_trim (dst, n + 1u);
     }
   else
     {
-      dst->length = n;
+      bignum_trim (dst, n);
     }
-  bignum_trim (dst);
 }
 
 void
@@ -228,8 +254,7 @@ bignum_minus_absolute (bignum_t *dst, const bignum_t *a, const bignum_t *b)
       dst->limbs[i] = sub2;
       borrow = b1 | b2;
     }
-  dst->length = la;
-  bignum_trim (dst);
+  bignum_trim (dst, la);
 }
 
 void
@@ -273,7 +298,7 @@ bignum_times (bignum_t *dst, const bignum_t *a, const bignum_t *b)
   unsigned int la = a->length;
   unsigned int lb = b->length;
   unsigned int out_len = la + lb;
-  unsigned int i, j;
+  unsigned int i;
 
   if (la == 0u || lb == 0u)
     {
@@ -285,24 +310,74 @@ bignum_times (bignum_t *dst, const bignum_t *a, const bignum_t *b)
   bignum_assert (out_len <= dst->capacity);
   for (i = 0u; i < out_len; i++)
     dst->limbs[i] = 0u;
+  dst->length = out_len;
 
   for (i = 0u; i < la; i++)
+    bignum_times_step (dst, a->limbs[i], b, i);
+
+  dst->sign = (a->sign == b->sign) ? 1 : -1;
+  bignum_trim (dst, out_len);
+}
+
+/* Return 1 if |a| < |b| * 2^(32 * shift_words), else 0. (Matches CMS 0x0afe90.) */
+int
+bignum_less_shifted (const bignum_t *a, const bignum_t *b, unsigned int shift_words)
+{
+  unsigned int la = a->length;
+  unsigned int shifted = b->length + shift_words;
+  unsigned int i;
+
+  if (la != shifted)
+    return (la < shifted) ? 1 : 0;
+  if (la == shift_words)
+    return 0;
+
+  i = la;
+  while (i > shift_words)
     {
-      unsigned int ai = a->limbs[i];
-      unsigned int carry = 0u;
-      for (j = 0u; j < lb; j++)
-        {
-          unsigned long long prod = (unsigned long long) ai * (unsigned long long) b->limbs[j];
-          unsigned long long sum = prod + (unsigned long long) dst->limbs[i + j] + (unsigned long long) carry;
-          dst->limbs[i + j] = (unsigned int) sum;
-          carry = (unsigned int) (sum >> 32);
-        }
-      dst->limbs[i + lb] = carry;
+      unsigned int va, vb;
+      i--;
+      va = a->limbs[i];
+      vb = b->limbs[i - shift_words];
+      if (va != vb)
+        return (va < vb) ? 1 : 0;
+    }
+  return 0;
+}
+
+/* In-place shifted subtraction: a -= |b| * 2^(32 * shift_words). (Matches CMS 0x0aff60.) */
+void
+bignum_minus_scaled (bignum_t *a, const bignum_t *b, unsigned int shift_words)
+{
+  unsigned int la = a->length;
+  unsigned int end = b->length + shift_words;
+  unsigned int i;
+  unsigned int borrow = 0u;
+
+  bignum_assert (end <= la);
+
+  for (i = shift_words; i < end; i++)
+    {
+      unsigned int va = a->limbs[i];
+      unsigned int vb = b->limbs[i - shift_words];
+      unsigned int sub1 = va - vb;
+      unsigned int b1 = (va < vb) ? 1u : 0u;
+      unsigned int sub2 = sub1 - borrow;
+      unsigned int b2 = (sub1 < borrow) ? 1u : 0u;
+      a->limbs[i] = sub2;
+      borrow = b1 | b2;
     }
 
-  dst->length = out_len;
-  dst->sign = (a->sign == b->sign) ? 1 : -1;
-  bignum_trim (dst);
+  while (borrow && i < la)
+    {
+      unsigned int va = a->limbs[i];
+      a->limbs[i] = va - 1u;
+      borrow = (va == 0u) ? 1u : 0u;
+      i++;
+    }
+
+  bignum_assert (borrow == 0u);
+  bignum_trim (a, la);
 }
 
 /* 64-by-32 unsigned division returning floor(((hi << 32) | lo) / d) for hi < d. */
@@ -346,7 +421,7 @@ bignum_divide (bignum_t *q, bignum_t *r, const bignum_t *a, const bignum_t *b)
 {
   unsigned int m, n, s, i;
   int j;
-  bignum_t u, v;
+  bignum_t *u, *v;
   unsigned int q_sign = (a->sign == b->sign) ? 1u : 0u;
 
   bignum_assert (b->length > 0u);
@@ -359,9 +434,7 @@ bignum_divide (bignum_t *q, bignum_t *r, const bignum_t *a, const bignum_t *b)
           q->sign = 1;
         }
       if (r)
-        {
-          bignum_copy (r, a);
-        }
+        bignum_copy (r, a);
       return;
     }
 
@@ -385,9 +458,8 @@ bignum_divide (bignum_t *q, bignum_t *r, const bignum_t *a, const bignum_t *b)
         }
       if (q)
         {
-          q->length = la;
           q->sign = q_sign ? 1 : -1;
-          bignum_trim (q);
+          bignum_trim (q, la);
         }
       if (r)
         {
@@ -402,20 +474,20 @@ bignum_divide (bignum_t *q, bignum_t *r, const bignum_t *a, const bignum_t *b)
   m = a->length - n;
   s = clz32 (b->limbs[n - 1u]);
 
-  bignum_alloc (&u, a->length + 2u);
-  bignum_alloc (&v, n + 1u);
+  u = bignum_alloc (a->length + 2u);
+  v = bignum_alloc (n + 1u);
 
-  bignum_copy (&u, a);
-  bignum_copy (&v, b);
-  u.sign = 1;
-  v.sign = 1;
+  bignum_copy (u, a);
+  bignum_copy (v, b);
+  u->sign = 1;
+  v->sign = 1;
   if (s > 0u)
     {
-      bignum_shift_left (&u, s);
-      bignum_shift_left (&v, s);
+      bignum_shift_left (u, s);
+      bignum_shift_left (v, s);
     }
-  while (u.length <= m + n)
-    u.limbs[u.length++] = 0u;
+  while (u->length <= m + n)
+    u->limbs[u->length++] = 0u;
 
   if (q)
     {
@@ -426,11 +498,11 @@ bignum_divide (bignum_t *q, bignum_t *r, const bignum_t *a, const bignum_t *b)
 
   for (j = (int) m; j >= 0; j--)
     {
-      unsigned int u_hi = u.limbs[j + (int) n];
-      unsigned int u_lo = u.limbs[j + (int) n - 1];
-      unsigned int u_lo2 = u.limbs[j + (int) n - 2];
-      unsigned int v1 = v.limbs[n - 1u];
-      unsigned int v2 = v.limbs[n - 2u];
+      unsigned int u_hi = u->limbs[j + (int) n];
+      unsigned int u_lo = u->limbs[j + (int) n - 1];
+      unsigned int u_lo2 = u->limbs[j + (int) n - 2];
+      unsigned int v1 = v->limbs[n - 1u];
+      unsigned int v2 = v->limbs[n - 2u];
       unsigned int qhat;
       unsigned long long rhat;
 
@@ -463,25 +535,25 @@ bignum_divide (bignum_t *q, bignum_t *r, const bignum_t *a, const bignum_t *b)
         unsigned int borrow = 0u;
         for (i = 0u; i < n; i++)
           {
-            unsigned long long prod = (unsigned long long) qhat * (unsigned long long) v.limbs[i]
+            unsigned long long prod = (unsigned long long) qhat * (unsigned long long) v->limbs[i]
                                       + (unsigned long long) k;
             unsigned int p_lo = (unsigned int) prod;
-            unsigned int ul = u.limbs[j + (int) i];
+            unsigned int ul = u->limbs[j + (int) i];
             unsigned int s1 = ul - p_lo;
             unsigned int b1 = (ul < p_lo) ? 1u : 0u;
             unsigned int s2 = s1 - borrow;
             unsigned int b2 = (s1 < borrow) ? 1u : 0u;
-            u.limbs[j + (int) i] = s2;
+            u->limbs[j + (int) i] = s2;
             k = (unsigned int) (prod >> 32);
             borrow = b1 | b2;
           }
         {
-          unsigned int ul = u.limbs[j + (int) n];
+          unsigned int ul = u->limbs[j + (int) n];
           unsigned int s1 = ul - k;
           unsigned int b1 = (ul < k) ? 1u : 0u;
           unsigned int s2 = s1 - borrow;
           unsigned int b2 = (s1 < borrow) ? 1u : 0u;
-          u.limbs[j + (int) n] = s2;
+          u->limbs[j + (int) n] = s2;
           borrow = b1 | b2;
         }
 
@@ -492,12 +564,12 @@ bignum_divide (bignum_t *q, bignum_t *r, const bignum_t *a, const bignum_t *b)
             qhat--;
             for (i = 0u; i < n; i++)
               {
-                unsigned long long sum = (unsigned long long) u.limbs[j + (int) i]
-                                         + (unsigned long long) v.limbs[i] + c;
-                u.limbs[j + (int) i] = (unsigned int) sum;
+                unsigned long long sum = (unsigned long long) u->limbs[j + (int) i]
+                                         + (unsigned long long) v->limbs[i] + c;
+                u->limbs[j + (int) i] = (unsigned int) sum;
                 c = sum >> 32;
               }
-            u.limbs[j + (int) n] += (unsigned int) c;
+            u->limbs[j + (int) n] += (unsigned int) c;
           }
       }
 
@@ -506,39 +578,38 @@ bignum_divide (bignum_t *q, bignum_t *r, const bignum_t *a, const bignum_t *b)
     }
 
   if (q)
-    bignum_trim (q);
+    bignum_trim (q, m + 1u);
 
   if (r)
     {
-      u.length = n;
-      bignum_trim (&u);
+      bignum_trim (u, n);
       if (s > 0u)
-        bignum_shift_right (&u, s);
-      bignum_copy (r, &u);
+        bignum_shift_right (u, s);
+      bignum_copy (r, u);
       if (r->length > 0u)
         r->sign = a->sign;
     }
 
-  bignum_free (&v);
-  bignum_free (&u);
+  bignum_free (v);
+  bignum_free (u);
 }
 
 void
 bignum_exp_rem (bignum_t *dst, const bignum_t *base, const bignum_t *exp, const bignum_t *mod)
 {
   unsigned int cap = mod->length * 2u + 2u;
-  bignum_t res, bcur, prod;
+  bignum_t *res, *bcur, *prod;
   int i, bit;
 
-  bignum_alloc (&res, cap);
-  bignum_alloc (&bcur, cap);
-  bignum_alloc (&prod, cap);
+  res = bignum_alloc (cap);
+  bcur = bignum_alloc (cap);
+  prod = bignum_alloc (cap);
 
-  res.limbs[0] = 1u;
-  res.length = 1u;
-  res.sign = 1;
+  res->limbs[0] = 1u;
+  res->length = 1u;
+  res->sign = 1;
 
-  bignum_divide ((bignum_t *) 0, &bcur, base, mod);
+  bignum_divide ((bignum_t *) 0, bcur, base, mod);
 
   for (i = 0; i < (int) exp->length; i++)
     {
@@ -548,73 +619,115 @@ bignum_exp_rem (bignum_t *dst, const bignum_t *base, const bignum_t *exp, const 
         {
           if ((w >> bit) & 1u)
             {
-              bignum_times (&prod, &res, &bcur);
-              bignum_divide ((bignum_t *) 0, &res, &prod, mod);
+              bignum_times (prod, res, bcur);
+              bignum_divide ((bignum_t *) 0, res, prod, mod);
             }
           if (i < (int) exp->length - 1 || bit < max_bit)
             {
-              bignum_times (&prod, &bcur, &bcur);
-              bignum_divide ((bignum_t *) 0, &bcur, &prod, mod);
+              bignum_times (prod, bcur, bcur);
+              bignum_divide ((bignum_t *) 0, bcur, prod, mod);
             }
         }
     }
 
-  bignum_copy (dst, &res);
+  bignum_copy (dst, res);
 
-  bignum_free (&prod);
-  bignum_free (&bcur);
-  bignum_free (&res);
+  bignum_free (prod);
+  bignum_free (bcur);
+  bignum_free (res);
+}
+
+/* Extended Euclidean algorithm: asserts a >= b and computes g = gcd(a, b)
+ * together with Bezout coefficients u, v satisfying u*a + v*b = g.
+ * Matches CMS 0x0b0f60 ABI.
+ */
+void
+bignum_gcd (bignum_t *g, bignum_t *u, bignum_t *v, const bignum_t *a, const bignum_t *b)
+{
+  unsigned int cap;
+  bignum_t *r0, *r1, *r2, *u0, *u1, *u2, *v0, *v1, *v2, *q, *prod;
+
+  bignum_assert (bignum_one (a, b) >= 0);
+
+  cap = a->length + 3u;
+  r0 = bignum_alloc (cap);
+  r1 = bignum_alloc (cap);
+  r2 = bignum_alloc (cap);
+  u0 = bignum_alloc (cap);
+  u1 = bignum_alloc (cap);
+  u2 = bignum_alloc (cap);
+  v0 = bignum_alloc (cap);
+  v1 = bignum_alloc (cap);
+  v2 = bignum_alloc (cap);
+  q = bignum_alloc (cap);
+  prod = bignum_alloc (cap * 2u);
+
+  bignum_copy (r0, a);
+  bignum_copy (r1, b);
+
+  u0->limbs[0] = 1u;
+  u0->length = 1u;
+  u0->sign = 1;
+  u1->length = 0u;
+  u1->sign = 1;
+
+  v0->length = 0u;
+  v0->sign = 1;
+  v1->limbs[0] = 1u;
+  v1->length = 1u;
+  v1->sign = 1;
+
+  while (r1->length > 0u)
+    {
+      bignum_divide (q, r2, r0, r1);
+
+      bignum_times (prod, q, u1);
+      bignum_minus (u2, u0, prod);
+
+      bignum_times (prod, q, v1);
+      bignum_minus (v2, v0, prod);
+
+      bignum_copy (r0, r1);
+      bignum_copy (r1, r2);
+      bignum_copy (u0, u1);
+      bignum_copy (u1, u2);
+      bignum_copy (v0, v1);
+      bignum_copy (v1, v2);
+    }
+
+  bignum_copy (g, r0);
+  bignum_copy (u, u0);
+  bignum_copy (v, v0);
+
+  bignum_free (prod);
+  bignum_free (q);
+  bignum_free (v2);
+  bignum_free (v1);
+  bignum_free (v0);
+  bignum_free (u2);
+  bignum_free (u1);
+  bignum_free (u0);
+  bignum_free (r2);
+  bignum_free (r1);
+  bignum_free (r0);
 }
 
 void
 bignum_inverse_rem (bignum_t *dst, const bignum_t *a, const bignum_t *m)
 {
-  /* Extended Euclidean algorithm: computes dst = a^-1 mod m (for gcd(a, m) == 1). */
-  unsigned int cap = ((a->length > m->length) ? a->length : m->length) * 2u + 4u;
-  bignum_t r0, r1, t0, t1, q, r2, qt, t2;
+  bignum_t *g, *u;
 
-  bignum_alloc (&r0, cap);
-  bignum_alloc (&r1, cap);
-  bignum_alloc (&t0, cap);
-  bignum_alloc (&t1, cap);
-  bignum_alloc (&q, cap);
-  bignum_alloc (&r2, cap);
-  bignum_alloc (&qt, cap);
-  bignum_alloc (&t2, cap);
-
-  bignum_copy (&r0, m);
-  bignum_divide ((bignum_t *) 0, &r1, a, m);
-  t0.length = 0u;
-  t0.sign = 1;
-  t1.limbs[0] = 1u;
-  t1.length = 1u;
-  t1.sign = 1;
-
-  while (r1.length > 0u)
+  g = bignum_alloc (m->length + 1u);
+  u = bignum_alloc (m->length + 1u);
+  bignum_assert (bignum_one (m, a) > 0);
+  bignum_gcd (g, u, dst, m, a);
+  if (dst->sign == -1)
     {
-      bignum_divide (&q, &r2, &r0, &r1);
-      bignum_times (&qt, &q, &t1);
-      bignum_minus (&t2, &t0, &qt);
-
-      bignum_copy (&r0, &r1);
-      bignum_copy (&r1, &r2);
-      bignum_copy (&t0, &t1);
-      bignum_copy (&t1, &t2);
+      bignum_plus (u, m, dst);
+      bignum_copy (dst, u);
     }
-
-  if (t0.sign < 0)
-    bignum_plus (dst, &t0, m);
-  else
-    bignum_copy (dst, &t0);
-
-  bignum_free (&t2);
-  bignum_free (&qt);
-  bignum_free (&r2);
-  bignum_free (&q);
-  bignum_free (&t1);
-  bignum_free (&t0);
-  bignum_free (&r1);
-  bignum_free (&r0);
+  bignum_free (u);
+  bignum_free (g);
 }
 
 int
@@ -622,7 +735,7 @@ dsa_verify (const bignum_t *hash, const bignum_t *r, const bignum_t *s)
 {
   unsigned int p_cap = cms_dsa_p.length * 2u + 4u;
   unsigned int q_cap = cms_dsa_q.length * 2u + 4u;
-  bignum_t w, u1, u2, t1, t2, prod, v;
+  bignum_t *w, *u1, *u2, *t1, *t2, *prod, *v;
   int ok;
 
   /* Require 0 < r < q and 0 < s < q */
@@ -631,38 +744,38 @@ dsa_verify (const bignum_t *hash, const bignum_t *r, const bignum_t *s)
   if (s->length == 0u || s->sign < 0 || bignum_one (s, &cms_dsa_q) >= 0)
     return 0;
 
-  bignum_alloc (&w, q_cap);
-  bignum_alloc (&u1, q_cap);
-  bignum_alloc (&u2, q_cap);
-  bignum_alloc (&t1, p_cap);
-  bignum_alloc (&t2, p_cap);
-  bignum_alloc (&prod, p_cap);
-  bignum_alloc (&v, p_cap);
+  w = bignum_alloc (q_cap);
+  u1 = bignum_alloc (q_cap);
+  u2 = bignum_alloc (q_cap);
+  t1 = bignum_alloc (p_cap);
+  t2 = bignum_alloc (p_cap);
+  prod = bignum_alloc (p_cap);
+  v = bignum_alloc (p_cap);
 
-  bignum_inverse_rem (&w, s, &cms_dsa_q);
+  bignum_inverse_rem (w, s, &cms_dsa_q);
 
-  bignum_times (&prod, hash, &w);
-  bignum_divide ((bignum_t *) 0, &u1, &prod, &cms_dsa_q);
+  bignum_times (prod, hash, w);
+  bignum_divide ((bignum_t *) 0, u1, prod, &cms_dsa_q);
 
-  bignum_times (&prod, r, &w);
-  bignum_divide ((bignum_t *) 0, &u2, &prod, &cms_dsa_q);
+  bignum_times (prod, r, w);
+  bignum_divide ((bignum_t *) 0, u2, prod, &cms_dsa_q);
 
-  bignum_exp_rem (&t1, &cms_dsa_g, &u1, &cms_dsa_p);
-  bignum_exp_rem (&t2, &cms_dsa_y, &u2, &cms_dsa_p);
+  bignum_exp_rem (t1, &cms_dsa_g, u1, &cms_dsa_p);
+  bignum_exp_rem (t2, &cms_dsa_y, u2, &cms_dsa_p);
 
-  bignum_times (&prod, &t1, &t2);
-  bignum_divide ((bignum_t *) 0, &v, &prod, &cms_dsa_p);
-  bignum_divide ((bignum_t *) 0, &u1, &v, &cms_dsa_q);
+  bignum_times (prod, t1, t2);
+  bignum_divide ((bignum_t *) 0, v, prod, &cms_dsa_p);
+  bignum_divide ((bignum_t *) 0, u1, v, &cms_dsa_q);
 
-  ok = (bignum_one (&u1, r) == 0) ? 1 : 0;
+  ok = (bignum_one (u1, r) == 0) ? 1 : 0;
 
-  bignum_free (&v);
-  bignum_free (&prod);
-  bignum_free (&t2);
-  bignum_free (&t1);
-  bignum_free (&u2);
-  bignum_free (&u1);
-  bignum_free (&w);
+  bignum_free (v);
+  bignum_free (prod);
+  bignum_free (t2);
+  bignum_free (t1);
+  bignum_free (u2);
+  bignum_free (u1);
+  bignum_free (w);
 
   return ok;
 }
