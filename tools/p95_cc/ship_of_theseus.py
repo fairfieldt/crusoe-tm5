@@ -381,9 +381,15 @@ class COverrideSpec:
     extra_flags: list[str] | None = None
     # Optional scheduler tuning flags passed through to p95_as.assemble_object
     as_kwargs: dict | None = None
+    # Optional subset of function names from this TU to swap into the image
+    only_functions: set[str] | None = None
 
 
-def compile_c_override(spec: COverrideSpec) -> tuple[P95Object, str]:
+def compile_c_override(
+    spec: COverrideSpec,
+    *,
+    func_mod16: dict[str, int] | None = None,
+) -> tuple[P95Object, str]:
     """Compile a clean-room C override unit via GCC 3.0.4 p95 cc1 + p95_as."""
     asm, _ = compile_c_to_asm(
         spec.c_source,
@@ -395,6 +401,8 @@ def compile_c_override(spec: COverrideSpec) -> tuple[P95Object, str]:
         extra_flags=spec.extra_flags,
     )
     extra_as = dict(spec.as_kwargs or {})
+    if func_mod16 is not None and "func_mod16" not in extra_as:
+        extra_as["func_mod16"] = func_mod16
     obj = assemble_object(
         asm,
         name=spec.name,
@@ -424,9 +432,29 @@ def build_ship_of_theseus(
         generate_baseline_tree(image, tree_dir, allow_any_path=allow_any_path)
     base_objs, _ = assemble_baseline_tree(tree_dir)
 
+    # Extract exact mod-16 function entry alignment parities from baseline units
+    func_mod16: dict[str, int] = {}
+    for bo in base_objs:
+        if bo.pinned_base is not None:
+            for fname, (s_off, _e_off) in bo.func_bounds.items():
+                func_mod16[fname] = (bo.pinned_base + s_off) & 15
+    if override_va_map:
+        for fname, (va, _sz) in override_va_map.items():
+            func_mod16[fname] = va & 15
+
     ov_objs: list[P95Object] = []
     for spec in c_overrides:
-        obj, _ = compile_c_override(spec)
+        obj, _ = compile_c_override(spec, func_mod16=func_mod16)
+        if spec.only_functions is not None:
+            kept_bounds = {
+                k: v for k, v in obj.func_bounds.items() if k in spec.only_functions
+            }
+            obj.func_bounds = kept_bounds
+            obj.local_symbols = {
+                k: v
+                for k, v in obj.local_symbols.items()
+                if v[0] != "text" or any(s <= v[1] <= e for s, e in kept_bounds.values())
+            }
         ov_objs.append(obj)
 
     if overflow_base is None:

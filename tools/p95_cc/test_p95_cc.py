@@ -755,6 +755,195 @@ class P95GccIntegrationTests(unittest.TestCase):
             ret_bad, _ = exec_sot(0x0AE840, {40: bn_a, 41: bn_b, 42: bn_c}, ram_patches=p_t)
             self.assertEqual(ret_bad, 0)
 
+    def test_exact_sha256_preserved_with_all_100pct_c_functions(self):
+        """Swapping 11 CMS + 1 Boot ROM 100%-exact pure-C functions compiled by real
+        GNU GCC 3.0.4 into the symbolic baseline tree preserves the EXACT SHA-256
+        of both full images (0 bytes changed out of 1,165,345 B + 29,472 B)!
+        """
+        if not DEFAULT_CC1.exists():
+            self.skipTest("GCC 3.0.4 p95 cc1 not built")
+        try:
+            from tools.cms_lift.loader import (
+                BOOT_EXPECTED_SHA256,
+                CMS_EXPECTED_SHA256,
+                load_boot_image,
+                load_cms_image,
+            )
+            cms = load_cms_image()
+            boot = load_boot_image()
+        except FileNotFoundError:
+            self.skipTest("VAIO flash dumps not present")
+
+        import tempfile
+        from tools.p95_cc.ship_of_theseus import COverrideSpec, build_ship_of_theseus
+
+        c_dir = Path(__file__).resolve().parent / "cms_c"
+        with tempfile.TemporaryDirectory() as td:
+            cms_tree = Path(td) / "cms_tree"
+            boot_tree = Path(td) / "boot_tree"
+            cms_linked = build_ship_of_theseus(
+                cms,
+                cms_tree,
+                [
+                    COverrideSpec(
+                        name="cms_leaf_exact_p1",
+                        c_source=(c_dir / "cms_leaf_exact_p1.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=False,
+                        x86_flags=True,
+                        iram_trampoline=True,
+                    ),
+                    COverrideSpec(
+                        name="cms_leaf_exact_p2",
+                        c_source=(c_dir / "cms_leaf_exact_p2.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=True,
+                        x86_flags=False,
+                        iram_trampoline=False,
+                    ),
+                    COverrideSpec(
+                        name="sha1_exact",
+                        c_source=(c_dir / "sha1.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=False,
+                        x86_flags=True,
+                        iram_trampoline=True,
+                        only_functions={"sha1_init"},
+                    ),
+                    COverrideSpec(
+                        name="libgcc_exact",
+                        c_source=(c_dir / "libgcc_mem.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=True,
+                        x86_flags=False,
+                        iram_trampoline=False,
+                        only_functions={"__get_cms_version_ptr"},
+                    ),
+                ],
+                external_symbols={
+                    "cms_version_ptr_global": 0x1A89C8,
+                    "g_opt_flag_1c81f8": 0x1C81F8,
+                    "g_opt_1c81f0": 0x1C81F0,
+                    "g_sched_1cca00": 0x1CCA00,
+                    "fn_0e5920": 0x0E5920,
+                    "g_tcache_256418": 0x256418,
+                },
+                allow_any_path=True,
+            )
+            self.assertEqual(len(cms_linked.overrides), 10)
+            for rep in cms_linked.overrides:
+                self.assertTrue(rep.identical, f"{rep.name} not 100% byte-exact: {rep.exact_bytes}/{rep.total_bytes}")
+            self.assertEqual(cms_linked.sha256, CMS_EXPECTED_SHA256)
+            self.assertEqual(cms_linked.image, cms.data)
+
+            boot_linked = build_ship_of_theseus(
+                boot,
+                boot_tree,
+                [
+                    COverrideSpec(
+                        name="boot_exact",
+                        c_source=(c_dir / "boot_helpers.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=False,
+                        preserve_guest=False,
+                        iram_trampoline=False,
+                        only_functions={"boot_zero_state"},
+                    ),
+                ],
+                external_symbols={
+                    "boot_state_47a00": 0x47A00,
+                    "boot_reg_475d0": 0x475D0,
+                    "boot_reg_47a04": 0x47A04,
+                },
+                allow_any_path=True,
+            )
+            self.assertEqual(len(boot_linked.overrides), 1)
+            self.assertTrue(boot_linked.overrides[0].identical)
+            self.assertEqual(boot_linked.sha256, BOOT_EXPECTED_SHA256)
+            self.assertEqual(boot_linked.image, boot.data)
+
+    def test_ship_of_theseus_tcache_helpers_in_tm5(self):
+        """Differentially verify clean-room C 07_tcache_gc helpers in tm5/tm5.py."""
+        if not DEFAULT_CC1.exists():
+            self.skipTest("GCC 3.0.4 p95 cc1 not built")
+        try:
+            from tools.cms_lift.loader import load_cms_image
+            cms = load_cms_image()
+        except FileNotFoundError:
+            self.skipTest("VAIO flash dumps not present")
+
+        from tools.cms_lift.verify import run_tm5_function
+        import tempfile
+        from tools.p95_cc.ship_of_theseus import COverrideSpec, build_ship_of_theseus
+
+        c_dir = Path(__file__).resolve().parent / "cms_c"
+        with tempfile.TemporaryDirectory() as td:
+            linked = build_ship_of_theseus(
+                cms,
+                Path(td) / "cms_tree",
+                [
+                    COverrideSpec(
+                        name="cms_leaf_exact_p2",
+                        c_source=(c_dir / "cms_leaf_exact_p2.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=True,
+                        x86_flags=False,
+                        iram_trampoline=False,
+                    ),
+                    COverrideSpec(
+                        name="tcache_helpers",
+                        c_source=(c_dir / "tcache_helpers.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=True,
+                        x86_flags=False,
+                        iram_trampoline=False,
+                    ),
+                ],
+                external_symbols={
+                    "g_tcache_256418": 0x256418,
+                    "g_tcache_242a9c": 0x242A9C,
+                    "g_tcache_0f4a30": 0x0F4A30,
+                    "g_tcache_2563f0": 0x2563F0,
+                    "fn_0eb750": 0x0EB750,
+                },
+                override_va_map={"fn_0ef230": (0x0EF230, 32)},
+                allow_any_path=True,
+            )
+            by_name = {r.name: r for r in linked.overrides}
+            self.assertEqual(len(by_name), 5)
+            for rep in linked.overrides:
+                self.assertEqual(rep.placement, "in-place", f"{rep.name} should fit in-place")
+            self.assertTrue(by_name["fn_0f11f0"].identical)
+            self.assertGreaterEqual(by_name["fn_0ef230"].byte_match_pct, 90.0)
+
+            sot_img = type(cms)(
+                name=cms.name,
+                base=cms.base,
+                code_start=cms.code_start,
+                code_end=cms.code_end,
+                data=linked.image,
+                sha256=linked.sha256,
+            )
+            # Differential verify fn_0ef230 (low-24-bit test) and fn_0ef250 (5-slot struct clear)
+            for word in (0x00000000, 0xFF000000, 0x00000001, 0x00ABCDEF, 0xFFFFFFFF):
+                p = {0x2E0000: struct.pack("<I", word)}
+                ref = run_tm5_function(cms, 0x0EF230, {40: 0x2E0000}, ram_patches=p)
+                got = run_tm5_function(sot_img, 0x0EF230, {40: 0x2E0000}, ram_patches=p)
+                self.assertEqual(got.ret, ref.ret)
+            init_slots = b"\xAA" * 40
+            ref2 = run_tm5_function(cms, 0x0EF250, {}, ram_patches={0x2563F0: init_slots}, read_ranges=[(0x2563F0, 40)])
+            got2 = run_tm5_function(sot_img, 0x0EF250, {}, ram_patches={0x2563F0: init_slots}, read_ranges=[(0x2563F0, 40)])
+            self.assertEqual(got2.mem_slices[(0x2563F0, 40)], ref2.mem_slices[(0x2563F0, 40)])
+            ref3 = run_tm5_function(cms, 0x0F3650, {}, ram_patches={0x242A9C: b"\x55" * 0x1308}, read_ranges=[(0x242A9C, 0x1308)])
+            got3 = run_tm5_function(sot_img, 0x0F3650, {}, ram_patches={0x242A9C: b"\x55" * 0x1308}, read_ranges=[(0x242A9C, 0x1308)])
+            self.assertEqual(got3.mem_slices[(0x242A9C, 0x1308)], ref3.mem_slices[(0x242A9C, 0x1308)])
+
 
 if __name__ == "__main__":
     unittest.main()

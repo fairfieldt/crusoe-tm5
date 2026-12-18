@@ -396,7 +396,11 @@ def link_ship_of_theseus(
                         cbit = lw1 & 0x80000000
                         a0 = lw1 & 0x1FFFFFFF
                         del padded[-8:]
-                        padded.extend(struct.pack("<4I", lw0, 0x80000000 | a0, NOP_ATOM, cbit | LSU_NOP_ATOM))
+                        # TM5800 128-bit Form-0 with BRU + 1 non-literal ALU op places the ALU op in alu1
+                        if a0 != NOP_ATOM:
+                            padded.extend(struct.pack("<4I", lw0, 0x80000000 | NOP_ATOM, a0, cbit | LSU_NOP_ATOM))
+                        else:
+                            padded.extend(struct.pack("<4I", lw0, 0x80000000 | NOP_ATOM, NOP_ATOM, cbit | LSU_NOP_ATOM))
                 while len(padded) < orig_size:
                     padded.extend(struct.pack("<2I", *ILLEGAL_PAD_WORDS))
                 padded_bytes = bytes(padded[:orig_size])

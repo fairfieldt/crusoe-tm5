@@ -1620,6 +1620,68 @@ def schedule_basic_block(
         edges[u].append((v, lat))
         preds[v].append((u, lat))
 
+    # Lightweight sound constant-offset memory disambiguator for same-base RAM ops:
+    # maps each atom index -> (base_id, byte_offset) if it is a RAM load/store whose
+    # address is provably `base_id + const_offset` within this basic block.
+    mem_loc: list[tuple[str, int] | None] = [None] * n
+    reg_sym: dict[str, tuple[str, int]] = {f"r{r}": (f"in_r{r}", 0) for r in range(62)}
+    reg_sym["r63"] = ("zero", 0)
+    for idx, a in enumerate(atoms):
+        if a.is_ram_load or a.is_ram_store:
+            addr_r = f"r{(a.word >> 2) & 0x3F}"
+            if addr_r in reg_sym:
+                mem_loc[idx] = reg_sym[addr_r]
+        # Update symbolic base+offset for GPR defs (TM5800 atom layout: op[28:20] d[19:14] x[13:8] y[7:2] sz[1:0])
+        if a.kind in ("alu_any", "alu0_only", "alu1_only", "alu0_lit") and a.mnemonic in ("addi", "add", "or"):
+            op_code = (a.word >> 20) & 0x1FF
+            rd = (a.word >> 14) & 0x3F
+            rs1 = (a.word >> 8) & 0x3F
+            if rd < 62:
+                rd_name = f"r{rd}"
+                if a.kind == "alu0_lit" and op_code == 0x183 and rs1 == 63 and a.literal_sym:
+                    reg_sym[rd_name] = (f"sym:{a.literal_sym}", a.literal_addend)
+                elif a.kind != "alu0_lit" and op_code == 0x103:
+                    imm8 = a.word & 0xFF
+                    simm = imm8 - 256 if imm8 >= 128 else imm8
+                    base_info = reg_sym.get(f"r{rs1}")
+                    if base_info is not None:
+                        reg_sym[rd_name] = (base_info[0], base_info[1] + simm)
+                    else:
+                        reg_sym[rd_name] = (f"def_{idx}_{rd}", 0)
+                elif a.kind != "alu0_lit" and op_code == 0x138 and ((a.word >> 2) & 0x3F) == 63:
+                    base_info = reg_sym.get(f"r{rs1}")
+                    if base_info is not None:
+                        reg_sym[rd_name] = base_info
+                    else:
+                        reg_sym[rd_name] = (f"def_{idx}_{rd}", 0)
+                else:
+                    reg_sym[rd_name] = (f"def_{idx}_{rd}", 0)
+        else:
+            for w in a.writes:
+                if w.startswith("r") and w[1:].isdigit():
+                    reg_sym[w] = (f"def_{idx}_{w}", 0)
+
+    def _mem_disjoint(i: int, j: int) -> bool:
+        li, lj = mem_loc[i], mem_loc[j]
+        return li is not None and lj is not None and li[0] == lj[0] and abs(li[1] - lj[1]) >= 4
+
+    # Precompute pure register/barrier ASAP lower bounds (ignoring store-store order)
+    # so disjoint stores only overtake an earlier store when strictly ready earlier
+    # (filling an idle LSU slot without perturbing already-ordered store chains).
+    reg_asap = [0] * n
+    for i in range(n):
+        ai = atoms[i]
+        for j in range(i + 1, n):
+            aj = atoms[j]
+            rlat = -1
+            if ai.is_barrier or aj.is_barrier or ai.is_call or ai.is_branch:
+                rlat = max(rlat, 1)
+            rraw = (ai.writes & aj.reads) - {"mem_ram"}
+            if rraw:
+                rlat = max(rlat, _raw_latency(ai, aj, load_delay=load_delay, st_cms_delay=st_cms_delay, commit=commit))
+            if rlat >= 0 and reg_asap[i] + rlat > reg_asap[j]:
+                reg_asap[j] = reg_asap[i] + rlat
+
     for i in range(n):
         ai = atoms[i]
         for j in range(i + 1, n):
@@ -1655,9 +1717,16 @@ def schedule_basic_block(
                     lat = max(lat, 0)  # Can pack into the branch bundle (cycle <= branch), NEVER after!
 
             # Register / flag / memory dependencies
+            disjoint = _mem_disjoint(i, j)
+            allow_store_overtake = disjoint and (reg_asap[j] < reg_asap[i])
             raw_regs = ai.writes & aj.reads
             waw_regs = ai.writes & aj.writes
             war_regs = ai.reads & aj.writes
+            if disjoint:
+                raw_regs = raw_regs - {"mem_ram"}
+                war_regs = war_regs - {"mem_ram"}
+                if allow_store_overtake:
+                    waw_regs = waw_regs - {"mem_ram"}
 
             if raw_regs:
                 # Distinguish pure mem_ram RAW vs GPR RAW
@@ -1675,8 +1744,8 @@ def schedule_basic_block(
                 else:
                     lat = max(lat, 0)
 
-            # Preserve relative store order for safety
-            if ai.is_store and aj.is_store:
+            # Preserve relative store order unless a provably disjoint store is ready strictly earlier
+            if ai.is_store and aj.is_store and not allow_store_overtake:
                 lat = max(lat, 1)
             # In-order mode: preserve program order (still allows 0-cycle VLIW bundling!)
             if not schedule_reorder and j == i + 1:
@@ -2223,6 +2292,7 @@ def _parse_and_layout(
     expand_16b_align: bool = True,
     alap_lsu: bool = True,
     cms_regalloc: bool = True,
+    func_mod16: dict[str, int] | None = None,
 ) -> tuple[
     list[SectionItem],
     list[SectionItem],
@@ -2494,6 +2564,13 @@ def _parse_and_layout(
                 i += 1
                 continue
             if it.kind == "label":
+                if it.is_func_start and func_mod16 is not None and it.label in func_mod16:
+                    want = func_mod16[it.label] & 15
+                    if (pc & 15) != want:
+                        pad = BundleIR(is_pad_illegal=True)
+                        text_items.insert(i, SectionItem(kind="bundle", bundle=pad))
+                        changed = True
+                        break
                 i += 1
                 continue
             if it.kind == "bundle":
@@ -2519,7 +2596,14 @@ def _parse_and_layout(
                         text_items[k].kind == "label" and text_items[k].is_func_start
                         for k in range(lbl_idx + 1, i)
                     )
-                    if is_fn_entry:
+                    fn_pinned_odd = any(
+                        text_items[k].kind == "label"
+                        and text_items[k].is_func_start
+                        and func_mod16 is not None
+                        and (func_mod16.get(text_items[k].label, 0) & 15) == 8
+                        for k in range(lbl_idx + 1, i)
+                    )
+                    if is_fn_entry and not fn_pinned_odd:
                         # Exact Boot ROM / CMS zero-cycle rule: if immediately preceded by an
                         # expandable 8B RET/BR bundle from the previous function, expand it to 16B!
                         if (
@@ -2566,6 +2650,7 @@ def assemble_object(
     expand_16b_align: bool = True,
     alap_lsu: bool = True,
     cms_regalloc: bool = True,
+    func_mod16: dict[str, int] | None = None,
 ) -> P95Object:
     """Assemble P95 assembly into a relocatable .p95o object for multi-TU linking."""
     text_items, rodata_items, data_items, bss_items, global_syms, _func_syms, pinned_base = _parse_and_layout(
@@ -2579,6 +2664,7 @@ def assemble_object(
         expand_16b_align=expand_16b_align,
         alap_lsu=alap_lsu,
         cms_regalloc=cms_regalloc,
+        func_mod16=func_mod16,
     )
 
     symbols: dict[str, tuple[str, int]] = {}
@@ -2607,10 +2693,15 @@ def assemble_object(
             for r_off, r_kind, r_sym, r_add in b_relocs:
                 relocs.append(P95Reloc("text", r_off, r_kind, r_sym, r_add))
 
-    # Compute function bounds in .text
+    # Compute function bounds in .text (for non-pinned compiled units, trim
+    # inter-function ILLEGAL_PAD_WORDS alignment padding before the next function)
+    pad_bytes = struct.pack("<2I", *ILLEGAL_PAD_WORDS)
     func_bounds: dict[str, tuple[int, int]] = {}
     for idx, (fname, start_off) in enumerate(func_starts):
         end_off = func_starts[idx + 1][1] if idx + 1 < len(func_starts) else len(code_buf)
+        if pinned_base is None:
+            while end_off - start_off > 8 and code_buf[end_off - 8 : end_off] == pad_bytes:
+                end_off -= 8
         func_bounds[fname] = (start_off, end_off)
 
     def _encode_data_section(sec_name: str, items: list[SectionItem]) -> bytes:
