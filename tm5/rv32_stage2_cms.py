@@ -428,6 +428,58 @@ class RV32Asm(TM5Asm):
         self.lsu((0x54 << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port_reg & 63) << 2) | 2, commit=commit)
         self.lsu((0x5C << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port4_reg & 63) << 2) | 2, commit=commit)
 
+    # --- Hardware MMX 32x32->64 Multiply & Coupled SHLD|CATNE20 Divide-Step (verified in CMS 4.3.0#7) ---
+
+    def st32_local5(self, idx: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 on-chip local5 scratchpad store (e.g. 0x0af270: op=0x047, d=29, x=val, imm=idx)
+        assert idx in (8, 9)
+        self.lsu((0x047 << 20) | (29 << 14) | ((val_reg & 63) << 8) | (idx & 0xFF), commit=commit)
+
+    def ld32_local5(self, d: int, idx: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 on-chip local5 scratchpad load (e.g. 0x0af328: op=0x053, d=dst, x=21, imm=idx)
+        assert idx in (8, 9)
+        self.lsu((0x053 << 20) | ((d & 63) << 14) | (21 << 8) | (idx & 0xFF), commit=commit)
+
+    def fild_local5(self, w_d: int, idx: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 FILD.local.64 wD, [local5+idx] (e.g. 0x0af278: op=0x08A, d=wD, x=21, imm=idx)
+        assert 0 <= w_d < 32 and idx in (8, 9)
+        self.lsu((0x08A << 20) | ((w_d & 63) << 14) | (21 << 8) | (idx & 0xFF), commit=commit)
+
+    def fist_local5(self, idx: int, w_x: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 FIST.local.64 [local5+idx], wX (e.g. 0x0af388: op=0x08F, d=29, x=wX, imm=idx)
+        assert 0 <= w_x < 32 and idx == 8
+        self.lsu((0x08F << 20) | (29 << 14) | ((w_x & 63) << 8) | (idx & 0xFF), commit=commit)
+
+    def imuls(self, w_d: int, w_x: int, w_y: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 MMX IMULS 32x32->64 signed (e.g. 0x0af360: ALU1 op=0x860, k=3; 110 hits, 100 CMIT=1)
+        assert 0 <= w_d < 32 and 0 <= w_x < 32 and 0 <= w_y < 32
+        self.alu1((0x860 << 20) | ((w_d & 63) << 14) | ((w_x & 63) << 8) | ((w_y & 63) << 2) | 3, commit=commit)
+
+    def imulus(self, w_d: int, w_x: int, w_y: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 MMX IMULUS 32x32->64 unsigned (e.g. 0x097028: ALU1 op=0x868, k=3)
+        assert 0 <= w_d < 32 and 0 <= w_x < 32 and 0 <= w_y < 32
+        self.alu1((0x868 << 20) | ((w_d & 63) << 14) | ((w_x & 63) << 8) | ((w_y & 63) << 2) | 3, commit=commit)
+
+    def div_start(self, q_reg: int, sh: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 __udivsi3/__divsi3 shift-into-CF setup (ALU1 op=0x097, sh in {1, 25})
+        assert sh in (1, 25)
+        self.alu1(_imm(0x097, q_reg, q_reg, sh), commit=commit)
+
+    def div_step(self, rem_d: int, rem_x: int, den_y: int, q_reg: int, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 coupled restoring divide-step pair (Form 2):
+        #   w0 (ALU1): CATNE20 rem_d, rem_x, den_y (op=0x068, k=3)
+        #   w1 (ALU0): SHLD    q_reg, q_reg, 1     (op=0x0D7, imm=1)
+        if self.load_delay > 0:
+            self._wait_loads([rem_x, den_y, q_reg], commit=commit)
+        w0 = (0x068 << 20) | ((rem_d & 63) << 14) | ((rem_x & 63) << 8) | ((den_y & 63) << 2) | 3
+        w1 = self._cbit(commit) | 0x40000000 | _imm(0x0D7, q_reg, q_reg, 1)
+        self.code.extend(struct.pack("<II", w0, w1))
+        self._record_write(q_reg)
+
+    def fbarr(self, *, commit: bool | None = None) -> None:
+        # Stock CMS 4.3.0#7 divide-end barrier (ALU1 0x30B0000E, e.g. 0x174df8 / 0x174e68)
+        self.alu1(0x30B0000E, commit=commit)
+
     # --- Call direct label (writes return PC to link) ---
 
     def call(self, label: str, *, commit: bool | None = None) -> None:
@@ -2181,146 +2233,200 @@ def _emit_traps_irqs_sbi(
 
 
 def _emit_muldiv(a: RV32Asm) -> None:
-    """RV32M handler `exec_muldiv`:
-    Inputs: R_RS1 (a), R_RS2 (b), R_RD, R_T0 = funct3 (0..7)
-    Computes result into R_T1 and writes R_RD, then branches to `retire`.
+    """Hardware-accelerated RV32M subroutines (`hw_divu`, `hw_remu`, `hw_div`, `hw_rem`)
+    and Stage-2 interpreter handler `exec_muldiv`.
+
+    Uses TM5800 native hardware primitives verified in stock CMS 4.3.0#7:
+      - MMX `IMULS` (0x860) / `IMULUS` (0x868) via `local5[8..9]` + `w16..w18`
+        with exact stock CMS spacing (`FILD->IMUL >= 2`, `IMUL->FIST == 5`).
+      - Coupled `CATNE20 | SHLD` (0x068 | 0x0D7) hardware restoring divide-step
+        (matching stock CMS `__udivsi3`/`__divsi3`/`__umodsi3`, including 7-bit
+        8-step fast path + full 32-step path + `FBARR` 0x30B0000E).
+
+    Leaf Divide ABI (shared by BOTH Stage-2 interpreter AND native VLIW JIT!):
+      Inputs:   R_T0 (r38) = dividend a, R_T1 (r39) = divisor b
+      Output:   R_T0 (r38) = quotient or remainder (RISC-V exact edge cases)
+      Clobbers: R_T0, R_T1, R_T2, R_M0, R_M1, R_TMP, native flags, csr(0x460, 0)
+      Preserves: ALL 31 pinned RV32 GPRs (r1..r15, r32..r37, r41..r46, r48..r51),
+                 ALL pinned VM state (r16..r31), and R_SP (r47)! Zero stack/MTLR!
     """
+    # =========================================================================
+    # Leaf Hardware Divide/Remainder Subroutines (`hw_divu`, `hw_remu`, `hw_div`, `hw_rem`)
+    # R_T2 mode bits: bit 0 = return remainder (1) vs quotient (0); bit 1 = negate result (2).
+    # =========================================================================
+
+    # --- hw_remu(R_T0=a, R_T1=b) -> R_T0 = a %u b ---
+    a.label("hw_remu")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_E, "hw_div_ret")       # b == 0 -> a
+    a.addi(R_T2, 63, 1)               # mode = 1 (rem, positive)
+    a.br("hw_udiv_body")
+
+    # --- hw_div(R_T0=a, R_T1=b) -> R_T0 = a /s b ---
+    a.label("hw_div")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_E, "hw_div_by_zero_q")  # b == 0 -> -1
+    a.cmpi(R_T1, -1)
+    a.br_cc(CC_NE, "hw_div_no_ovf")
+    a.cmpl(R_T0, 0x80000000)
+    a.br_cc(CC_E, "hw_div_ret")       # INT32_MIN / -1 -> INT32_MIN (already in R_T0!)
+    a.label("hw_div_no_ovf")
+    a.mov(R_T2, 63)                   # mode = 0 (quot, positive)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_GE, "hw_div_apos")
+    a.sub(R_T0, 63, R_T0)
+    a.addi(R_T2, 63, 2)               # negate quot
+    a.label("hw_div_apos")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_GE, "hw_udiv_body")
+    a.sub(R_T1, 63, R_T1)
+    a.addi(R_TMP, 63, 2)
+    a.xor(R_T2, R_T2, R_TMP)          # flip negate bit
+    a.br("hw_udiv_body")
+
+    # --- hw_rem(R_T0=a, R_T1=b) -> R_T0 = a %s b ---
+    a.label("hw_rem")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_E, "hw_div_ret")       # b == 0 -> a
+    a.cmpi(R_T1, -1)
+    a.br_cc(CC_NE, "hw_rem_no_ovf")
+    a.cmpl(R_T0, 0x80000000)
+    a.br_cc(CC_NE, "hw_rem_no_ovf")
+    a.mov(R_T0, 63)                   # INT32_MIN % -1 -> 0
+    a.ret()
+    a.label("hw_rem_no_ovf")
+    a.addi(R_T2, 63, 1)               # mode = 1 (rem, positive)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_GE, "hw_rem_apos")
+    a.sub(R_T0, 63, R_T0)
+    a.addi(R_T2, 63, 3)               # mode = 3 (rem, negate — sign follows dividend!)
+    a.label("hw_rem_apos")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_GE, "hw_udiv_body")
+    a.sub(R_T1, 63, R_T1)
+    a.br("hw_udiv_body")
+
+    a.label("hw_div_by_zero_q")
+    a.addi(R_T0, 63, -1)
+    a.ret()
+
+    # --- hw_divu(R_T0=a, R_T1=b) -> R_T0 = a /u b (falls straight into hw_udiv_body!) ---
+    a.label("hw_divu")
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_E, "hw_div_by_zero_q")
+    a.mov(R_T2, 63)                   # mode = 0 (quot, positive)
+
+    # --- Shared Unsigned Core: R_T0=num, R_T1=den (>= 1), R_T2=mode ---
+    a.label("hw_udiv_body")
+    # Guard den >= 0x80000000: q is 0 or 1 in 4 bundles, and guarantees den <= 0x7FFFFFFF for CATNE20!
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_L, "hw_udiv_large_den")
+    # Fast 7-bit path: (num | den) < 128 -> 8 hardware SHLD|CATNE20 steps (matches stock CMS __udivsi3!)
+    a.or_(R_M1, R_T0, R_T1)
+    a.testi(R_M1, -128)
+    a.br_cc(CC_E, "hw_udiv_fast7")
+    # Full 32-bit hardware restoring divide: 1 div_start + 32 coupled CATNE20|SHLD + FBARR
+    a.div_start(R_T0, 1)
+    a.div_step(R_M0, 63, R_T1, R_T0)
+    for _ in range(31):
+        a.div_step(R_M0, R_M0, R_T1, R_T0)
+    a.fbarr()
+    a.br("hw_udiv_finish")
+
+    a.label("hw_udiv_fast7")
+    a.div_start(R_T0, 25)
+    a.div_step(R_M0, 63, R_T1, R_T0)
+    for _ in range(7):
+        a.div_step(R_M0, R_M0, R_T1, R_T0)
+    a.fbarr()
+    a.br("hw_udiv_finish")
+
+    a.label("hw_udiv_large_den")
+    a.mov(R_M0, R_T0)                 # r = num
+    a.mov(R_T0, 63)                   # q = 0
+    a.cmp(R_M0, R_T1)
+    a.br_cc(CC_B, "hw_udiv_finish")
+    a.sub(R_M0, R_M0, R_T1)           # r = num - den
+    a.addi(R_T0, 63, 1)               # q = 1
+
+    a.label("hw_udiv_finish")
+    a.testi(R_T2, 1)
+    a.br_cc(CC_E, "hw_udiv_chk_neg")
+    a.mov(R_T0, R_M0)                 # select remainder
+    a.label("hw_udiv_chk_neg")
+    a.testi(R_T2, 2)
+    a.br_cc(CC_E, "hw_div_ret")
+    a.sub(R_T0, 63, R_T0)             # apply sign
+    a.label("hw_div_ret")
+    a.ret()
+
+    # =========================================================================
+    # Stage-2 Interpreter RV32M Handler `exec_muldiv`:
+    # Inputs: R_RS1 (a), R_RS2 (b), R_RD, R_T0 = funct3 (0..7)
+    # =========================================================================
     a.label("exec_muldiv")
     a.cmpi(R_T0, 4)
     a.br_cc(CC_AE, "md_divrem")
 
-    # --- Unsigned 32x32 -> 64 multiply: (R_M1:R_M0) = R_RS1 * R_RS2 ---
-    # R_M0 = lo, R_M1 = hi, R_M2 = a_lo, R_M3 = a_hi, R_M4 = b_cur, R_M5 = tmp
-    a.mov(R_M0, 63)
-    a.mov(R_M1, 63)
-    a.mov(R_M2, R_RS1)
-    a.mov(R_M3, 63)
-    a.mov(R_M4, R_RS2)
-    a.label("md_mul_loop")
-    a.cmpi(R_M4, 0)
-    a.br_cc(CC_E, "md_mul_done")
-    a.testi(R_M4, 1)
-    a.br_cc(CC_E, "md_mul_skip")
-    a.add(R_M5, R_M0, R_M2)
-    a.cmp(R_M5, R_M0)
-    a.mov(R_M0, R_M5)
-    a.add(R_M1, R_M1, R_M3)
-    a.br_cc(CC_AE, "md_mul_skip")
-    a.addi(R_M1, R_M1, 1)
-    a.label("md_mul_skip")
-    a.shri(R_M5, R_M2, 31)
-    a.shli(R_M3, R_M3, 1)
-    a.or_(R_M3, R_M3, R_M5)
-    a.shli(R_M2, R_M2, 1)
-    a.shri(R_M4, R_M4, 1)
-    a.br("md_mul_loop")
-
-    a.label("md_mul_done")
-    # funct3: 0=mul, 1=mulh, 2=mulhsu, 3=mulhu
-    a.cmpi(R_T0, 0)
-    a.br_cc(CC_NE, "md_mulh_family")
-    a.mov(R_T1, R_M0)
+    # Hardware 32x32->64 Multiply via local5[8..9] + w16..w18 (IMULS / IMULUS)
+    a.st32_local5(8, R_RS1)
+    a.st32_local5(9, R_RS2)
+    a.fild_local5(17, 8)
+    a.fild_local5(18, 9)
+    a.cmpi(R_T0, 2)                   # fills FILD -> IMUL gap (dist = 3 >= 2)
+    a.br_cc(CC_AE, "md_mul_u")
+    # MUL (0) / MULH (1): signed 32x32->64 via IMULS
+    a.imuls(16, 17, 18)
+    a.nop()
+    a.nop()
+    a.nop()
+    a.cmpi(R_T0, 0)                   # slot +4
+    a.fist_local5(8, 16)              # slot +5 (exact 117/117 stock CMS dist=5!)
+    a.br_cc(CC_NE, "md_mul_hi")
+    a.ld32_local5(R_T1, 8)
+    a.br("wb_retire")
+    a.label("md_mul_hi")
+    a.ld32_local5(R_T1, 9)
     a.br("wb_retire")
 
-    a.label("md_mulh_family")
-    a.cmpi(R_T0, 3)
-    a.br_cc(CC_E, "md_mul_ret_hi")
-    # mulh (1) or mulhsu (2): if a < 0 -> hi -= b
-    a.cmpi(R_RS1, 0)
-    a.br_cc(CC_GE, "md_mulh_apos")
-    a.sub(R_M1, R_M1, R_RS2)
-    a.label("md_mulh_apos")
-    a.cmpi(R_T0, 1)
-    a.br_cc(CC_NE, "md_mul_ret_hi")
-    # mulh (1): if b < 0 -> hi -= a
-    a.cmpi(R_RS2, 0)
-    a.br_cc(CC_GE, "md_mul_ret_hi")
-    a.sub(R_M1, R_M1, R_RS1)
-    a.label("md_mul_ret_hi")
-    a.mov(R_T1, R_M1)
+    # MULHSU (2) / MULHU (3): unsigned 32x32->64 via IMULUS + sign correction in latency slots
+    a.label("md_mul_u")
+    a.imulus(16, 17, 18)
+    a.srai(R_TMP, R_RS1, 31)          # slot +1: sign mask of rs1
+    a.and_(R_TMP, R_TMP, R_RS2)       # slot +2: (rs1 < 0) ? rs2 : 0
+    a.nop()                           # slot +3
+    a.cmpi(R_T0, 2)                   # slot +4: MULHSU (2) vs MULHU (3)
+    a.fist_local5(8, 16)              # slot +5 (exact dist=5!)
+    a.ld32_local5(R_T1, 9)
+    a.br_cc(CC_NE, "wb_retire")       # MULHU done!
+    a.sub(R_T1, R_T1, R_TMP)          # MULHSU: hi32 - ((rs1 >>s 31) & rs2)
     a.br("wb_retire")
 
     # --- DIV / DIVU / REM / REMU (funct3 = 4, 5, 6, 7) ---
     a.label("md_divrem")
-    # Div by 0?
-    a.cmpi(R_RS2, 0)
-    a.br_cc(CC_NE, "md_div_nz")
-    # div/divu (4,5) -> -1; rem/remu (6,7) -> a
-    a.testi(R_T0, 2)
-    a.br_cc(CC_NE, "md_rem_zero")
-    a.addi(R_T1, 63, -1)
+    a.mov(R_T2, R_T0)
+    a.mov(R_T0, R_RS1)
+    a.mov(R_T1, R_RS2)
+    a.cmpi(R_T2, 4)
+    a.br_cc(CC_NE, "md_not_div")
+    a.call("hw_div")
+    a.mov(R_T1, R_T0)
     a.br("wb_retire")
-    a.label("md_rem_zero")
-    a.mov(R_T1, R_RS1)
+    a.label("md_not_div")
+    a.cmpi(R_T2, 5)
+    a.br_cc(CC_NE, "md_not_divu")
+    a.call("hw_divu")
+    a.mov(R_T1, R_T0)
     a.br("wb_retire")
-
-    a.label("md_div_nz")
-    # Signed ops have bit 0 == 0 (4=div, 6=rem)
-    a.mov(R_M2, R_RS1)                 # num
-    a.mov(R_M3, R_RS2)                 # den
-    a.mov(R_T2, 63)                    # sign_n = 0
-    a.mov(R_T3, 63)                    # sign_d = 0
-    a.testi(R_T0, 1)
-    a.br_cc(CC_NE, "md_udiv")
-    # Signed overflow: a == 0x80000000 && b == -1
-    a.cmpl(R_RS1, 0x80000000)
-    a.br_cc(CC_NE, "md_s_abs")
-    a.cmpi(R_RS2, -1)
-    a.br_cc(CC_NE, "md_s_abs")
-    a.testi(R_T0, 2)
-    a.br_cc(CC_NE, "md_ovf_rem")
-    a.movl(R_T1, 0x80000000)
+    a.label("md_not_divu")
+    a.cmpi(R_T2, 6)
+    a.br_cc(CC_NE, "md_remu")
+    a.call("hw_rem")
+    a.mov(R_T1, R_T0)
     a.br("wb_retire")
-    a.label("md_ovf_rem")
-    a.mov(R_T1, 63)
-    a.br("wb_retire")
-
-    a.label("md_s_abs")
-    a.cmpi(R_M2, 0)
-    a.br_cc(CC_GE, "md_s_npos")
-    a.sub(R_M2, 63, R_M2)
-    a.addi(R_T2, 63, 1)
-    a.label("md_s_npos")
-    a.cmpi(R_M3, 0)
-    a.br_cc(CC_GE, "md_udiv")
-    a.sub(R_M3, 63, R_M3)
-    a.addi(R_T3, 63, 1)
-
-    a.label("md_udiv")
-    # Unsigned restoring division: R_M2 / R_M3 -> q in R_M0, r in R_M1
-    a.mov(R_M0, 63)                    # q = 0
-    a.mov(R_M1, 63)                    # r = 0
-    a.addi(R_M4, 63, 32)               # cnt = 32
-    a.label("md_div_loop")
-    a.shri(R_M5, R_M2, 31)             # top bit of num
-    a.shli(R_M2, R_M2, 1)
-    a.shli(R_M1, R_M1, 1)
-    a.or_(R_M1, R_M1, R_M5)
-    a.shli(R_M0, R_M0, 1)
-    a.cmp(R_M1, R_M3)
-    a.br_cc(CC_B, "md_div_next")
-    a.sub(R_M1, R_M1, R_M3)
-    a.ori(R_M0, R_M0, 1)
-    a.label("md_div_next")
-    a.addi(R_M4, R_M4, -1)
-    a.cmpi(R_M4, 0)
-    a.br_cc(CC_NE, "md_div_loop")
-
-    # Select q or r, and apply signs for signed ops
-    a.testi(R_T0, 2)
-    a.br_cc(CC_NE, "md_sel_rem")
-    a.mov(R_T1, R_M0)
-    a.xor(R_TMP, R_T2, R_T3)
-    a.cmpi(R_TMP, 0)
-    a.br_cc(CC_E, "wb_retire")
-    a.sub(R_T1, 63, R_T1)
-    a.br("wb_retire")
-
-    a.label("md_sel_rem")
-    a.mov(R_T1, R_M1)
-    a.cmpi(R_T2, 0)
-    a.br_cc(CC_E, "wb_retire")
-    a.sub(R_T1, 63, R_T1)
+    a.label("md_remu")
+    a.call("hw_remu")
+    a.mov(R_T1, R_T0)
     a.br("wb_retire")
 
 

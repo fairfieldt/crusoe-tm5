@@ -44,7 +44,12 @@ def audit_tm5_blob(
 ) -> dict[str, int]:
     """Audit every 8-byte TM5800 molecule emitted by TM5Asm against real CMS 4.3.0#7 encodings."""
     assert len(blob) % 8 == 0, f"{name}: length {len(blob)} not 8-byte aligned"
-    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "ld_mmio": 0, "in8": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0, "calls": 0}
+    stats = {
+        "molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "ld_mmio": 0,
+        "in8": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0, "calls": 0,
+        "imuls": 0, "imulus": 0, "fild": 0, "fist": 0, "local_st": 0, "local_ld": 0,
+        "div_step": 0, "fbarr": 0,
+    }
     flush_pending = False
     call_targets: set[int] = set()
     st_cms_dist = 999
@@ -61,10 +66,28 @@ def audit_tm5_blob(
                     call_targets.add(tgt)
         if t in (0, 2, 4, 6):  # ALU0 in w1 (real TM5800 has NO barrel shifter or shladd in ALU0)
             op0 = (w1 >> 20) & 0x1FF
-            assert op0 not in ALU1_ONLY_OPS, (
+            assert op0 not in ALU1_ONLY_OPS and op0 != 0x097, (
                 f"{name}+0x{off:x}: ALU1-only op 0x{op0:03x} emitted in ALU0 slot (w1=0x{w1:08x}); "
                 "real TM5800 barrel shifter and shladd exist strictly in ALU1 (w0)"
             )
+            if t in (2, 6):
+                # Check ALU1 (w0) MMX/FPU/div-step atoms (when w1 is not a 32-bit literal ALU0 op)
+                is_lit = ((op0 & 0x183) == 0x183) or (op0 in (0x182, 0x186, 0x19E, 0x1A2, 0x1A6, 0x1B2, 0x1B6, 0x1BA, 0x1BE, 0x1E2, 0x1F2))
+                if not is_lit:
+                    op1 = (w0 >> 20) & 0xFFF
+                    if op1 in (0x860, 0x868):
+                        wd, wx, wy, wk = (w0 >> 14) & 63, (w0 >> 8) & 63, (w0 >> 2) & 63, w0 & 3
+                        assert wk == 3 and wd < 32 and wx < 32 and wy < 32, (
+                            f"{name}+0x{off:x}: invalid MMX IMUL (op=0x{op1:03x} d={wd} x={wx} y={wy} k={wk})"
+                        )
+                        stats["imuls" if op1 == 0x860 else "imulus"] += 1
+                    elif w0 == 0x30B0000E:
+                        stats["fbarr"] += 1
+                if op0 == 0x0D7:
+                    assert (w0 >> 20) == 0x068 and (w0 & 3) == 3 and (w1 & 0xFF) == 1, (
+                        f"{name}+0x{off:x}: malformed SHLD|CATNE20 divide-step pair (w0=0x{w0:08x}, w1=0x{w1:08x})"
+                    )
+                    stats["div_step"] += 1
         if t in (1, 5):  # alu0 + lsu (TM5Asm.lsu, commit=False -> t=1, commit=True -> t=5)
             atom = w1 & 0x1FFFFFFF
             op = (atom >> 20) & 0x1FF
@@ -103,6 +126,28 @@ def audit_tm5_blob(
                         f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (w1=0x{w1:08x}); "
                         "real CMS 4.3.0#7 uses (0x50, x=20) for #p95, (0x40, x=16) for #x86 phys, and (0x40, x=17) for #86a MMIO"
                     )
+            elif op == 0x047:
+                assert d == 29 and (atom & 0xFF) in (8, 9), (
+                    f"{name}+0x{off:x}: invalid ST.local (d={d}, slot={atom & 0xFF}, w1=0x{w1:08x}); "
+                    "stock CMS 4.3.0#7 uses d=29, local5[8..9]"
+                )
+                stats["local_st"] += 1
+            elif op == 0x053:
+                assert x == 21 and (atom & 0xFF) in (8, 9), (
+                    f"{name}+0x{off:x}: invalid LDR.local (x={x}, slot={atom & 0xFF}, w1=0x{w1:08x}); "
+                    "stock CMS 4.3.0#7 uses x=21, local5[8..9]"
+                )
+                stats["local_ld"] += 1
+            elif op == 0x08A:
+                assert x == 21 and d < 32 and (atom & 0xFF) in (8, 9), (
+                    f"{name}+0x{off:x}: invalid FILD.local.64 (d={d}, x={x}, slot={atom & 0xFF}, w1=0x{w1:08x})"
+                )
+                stats["fild"] += 1
+            elif op == 0x08F:
+                assert d == 29 and x < 32 and (atom & 0xFF) == 8, (
+                    f"{name}+0x{off:x}: invalid FIST.local.64 (d={d}, x={x}, slot={atom & 0xFF}, w1=0x{w1:08x})"
+                )
+                stats["fist"] += 1
             elif op in (0x044, 0x054, 0x05C):
                 if d in (12, 28):
                     stats["st_cms"] += 1
@@ -175,6 +220,10 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         st2 = audit_tm5_blob("STAGE2", stage2_code, allow_vga_sel=(25,), base=rv32_stage2_cms.STAGE2_CODE_BASE)
         self.assertGreater(st2["ld_phys"], 0)
         self.assertGreater(st2["st_phys"], 0)
+        self.assertGreaterEqual(st2["imuls"], 1)
+        self.assertGreaterEqual(st2["imulus"], 1)
+        self.assertEqual(st2["div_step"], 40, "Stage-2 hw_div must emit 32-step + 8-step SHLD|CATNE20 chains")
+        self.assertEqual(st2["fbarr"], 2)
         self.assertEqual(
             st2["st_vga"],
             5,

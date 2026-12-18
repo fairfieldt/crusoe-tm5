@@ -656,9 +656,7 @@ class CPU:
                 put(d, self.csrs[op, 0x7F8])
                 ops.append("read-selector")
                 continue
-            if self.sony and slot == "alu1" and atom == 0x30B0000E and self.pc in (
-                    0x9A930, 0x174988, 0x174AD8, 0x174DF8, 0x174E68,
-                    0x4CDC8, 0x4CF18, 0x4D088, 0x4D0F8, 0x4D238, 0x4D2A8):
+            if self.sony and slot == "alu1" and atom == 0x30B0000E:
                 ops.append("fp-sync" if self.pc == 0x9A930 else "divide-end")
                 continue
             if self.sony and slot == "alu1" and (self.pc, atom) in (
@@ -1299,7 +1297,8 @@ class CPU:
                 name, value = "div.quotient", (a << 1 & mask) | int(rem >= divisor)
                 value |= self.read_reg(0) & (0xFFFFFF00 if self.pc in (0x8E4A8, 0x96C10) else top)
             elif self.sony and op == 0x0D7 and x == d and imm == 1 and slot == "alu0" and (
-                    0x174928 <= self.pc < 0x174E80 or 0x4CD88 <= self.pc < 0x4D2A8):
+                    (b.words[0] >> 20 == 0x068 and b.words[0] & 3 == 3)
+                    or 0x174928 <= self.pc < 0x174E80 or 0x4CD88 <= self.pc < 0x4D2A8):
                 step = b.words[0]
                 if step >> 20 != 0x068 or step & 3 != 3 or (0x460, 0) not in self.csrs:
                     raise Stop("divide-pair")
