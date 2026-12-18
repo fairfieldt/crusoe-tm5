@@ -489,6 +489,11 @@ def build_multiboot_elf(
     entry_pc = 0
     fdt_pa = 0
 
+    vbios_in_vram = bool(enable_pci and "radeon.modeset=1" in (bootargs_extra or ""))
+    if vbios_in_vram:
+        fb_shadow = False
+    fb_offset = 0x00040000 if vbios_in_vram else 0
+
     use_low_ram = ram_mb > 64
     ram_guest_base = 0x00100000 if use_low_ram else RV_GUEST_BASE
     ram_size = ram_mb << 20
@@ -536,7 +541,7 @@ def build_multiboot_elf(
         )
         if bootargs and bootargs_extra:
             bootargs = f"{bootargs} {bootargs_extra}"
-        fb_base_pa = 0x48000000 if enable_pci else 0xF0000000
+        fb_base_pa = (0x48000000 if enable_pci else 0xF0000000) + fb_offset
         fb_spec = (fb_base_pa, 1280, 600, 1280 * 4, "x8r8g8b8") if enable_fb else None
         fdt_blob = build_fdt(
             ram_base=RAM_BASE,
@@ -606,6 +611,8 @@ def build_multiboot_elf(
         f"#define RV32_FDT_GUEST_PA 0x{fdt_guest_pa:08X}U",
         f"#define RV32_FB_WIDTH {1280 if enable_fb else 0}U",
         f"#define RV32_FB_HEIGHT {600 if enable_fb else 0}U",
+        f"#define RV32_FB_OFFSET 0x{fb_offset:08X}U",
+        f"#define RV32_VBIOS_IN_VRAM {1 if vbios_in_vram else 0}U",
         f"#define RV32_FB_SHADOW_BASE 0x{fb_shad_base:08X}U",
         f"#define RV32_PCI_PASSTHRU {1 if enable_pci else 0}U",
         f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",

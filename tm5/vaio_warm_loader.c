@@ -500,7 +500,7 @@ static void radeon_m6_set_1280x600_xrgb8888(void) {
     WREG(0x204, h_sync_strt_wid);
     WREG(0x208, v_total_disp);
     WREG(0x20C, v_sync_strt_wid);
-    WREG(0x224, 0);         /* CRTC_OFFSET = 0 */
+    WREG(0x224, RV32_FB_OFFSET); /* CRTC_OFFSET (0x40000 when VBIOS placed at VRAM+0) */
     WREG(0x22C, pitch_reg); /* CRTC_PITCH = 1280 px */
 
     /* Flat-panel unscaled native 1280x600 registers */
@@ -556,7 +556,7 @@ static void radeon_m6_set_1280x600_xrgb8888(void) {
     }
 
     /* Clear 1280x600x32 VRAM (+ optional DRAM shadow) to dark slate before unblanking */
-    volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)fb_pa;
+    volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)(fb_pa + RV32_FB_OFFSET);
     volatile uint32_t *shad = (volatile uint32_t *)(uintptr_t)RV32_FB_SHADOW_BASE;
     for (uint32_t i = 0; i < 1280U * 600U; i++) {
         fb[i] = 0x000D1117U;
@@ -570,6 +570,35 @@ static void radeon_m6_set_1280x600_xrgb8888(void) {
     WREG(0x54, ext);
     #undef RREG
     #undef WREG
+}
+
+/* Copy the shadowed x86 ATI Mobility Radeon M6 VBIOS (0xC0000..0xCFFFF) to VRAM offset 0
+ * so Linux drm/radeon's igp_read_bios_from_vram() reads the real Sony 1280x600 LVDS COMBIOS! */
+static void radeon_m6_copy_vbios_to_vram(void) {
+    if (*(const volatile uint16_t *)(uintptr_t)0x000C0000U != 0xAA55U) {
+        return;
+    }
+    uint8_t rdev = 0xFFU;
+    for (uint8_t d = 0; d < 32; d++) {
+        if ((pci_read32(0, d, 0, 0x00) & 0xFFFFU) == 0x1002U) {
+            rdev = d;
+            break;
+        }
+    }
+    if (rdev == 0xFFU) {
+        return;
+    }
+    uint16_t cmd = pci_read16(0, rdev, 0, 0x04);
+    pci_write16(0, rdev, 0, 0x04, (uint16_t)(cmd | 0x0002U));
+    uint32_t fb_pa = pci_read32(0, rdev, 0, 0x10) & ~0x0FU;
+    if (fb_pa == 0U) {
+        return;
+    }
+    volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)fb_pa;
+    const volatile uint8_t *src = (const volatile uint8_t *)(uintptr_t)0x000C0000U;
+    for (uint32_t i = 0; i < 65536U; i++) {
+        dst[i] = src[i];
+    }
 }
 
 static void arm_ali_m7101_watchdog(uint8_t val_low) {
@@ -731,11 +760,14 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
                 arm_ali_m7101_watchdog(0x7CU);
             }
             if (RV32_FB_WIDTH > 0) {
-                /* Native 1280x600x32 Radeon M6 linear framebuffer at 0xF0000000 */
+                /* Native 1280x600x32 Radeon M6 linear framebuffer at 0xF0000000 + RV32_FB_OFFSET */
                 radeon_m6_set_1280x600_xrgb8888();
             } else {
                 /* Clear ATI 80x25 VGA text screen to crisp blue for Stage-2 output */
                 for (uint32_t i = 0; i < 80 * 25; i++) VGA[i] = 0x1720;
+            }
+            if (RV32_VBIOS_IN_VRAM) {
+                radeon_m6_copy_vbios_to_vram();
             }
             __asm__ volatile("cli");
             wbinvd();
