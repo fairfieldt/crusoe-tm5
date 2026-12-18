@@ -543,6 +543,8 @@ def main(argv: list[str] | None = None) -> int:
                 COverrideSpec(name="cms_leaf_exact_p1", c_source=(c_dir / "cms_leaf_exact_p1.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, x86_flags=True, iram_trampoline=True),
                 COverrideSpec(name="cms_leaf_exact_p2", c_source=(c_dir / "cms_leaf_exact_p2.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=True, x86_flags=False, iram_trampoline=False),
                 COverrideSpec(name="tcache_helpers", c_source=(c_dir / "tcache_helpers.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=True, x86_flags=False, iram_trampoline=False),
+                COverrideSpec(name="cms_utils_p1", c_source=(c_dir / "cms_utils.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=False, x86_flags=True, iram_trampoline=True),
+                COverrideSpec(name="cms_utils_p2", c_source="#define P95_PARTITION2 1\n" + (c_dir / "cms_utils.c").read_text(encoding="utf-8"), opt_level="-O2", commit=True, preserve_guest=True, x86_flags=False, iram_trampoline=False),
             ],
             external_symbols={
                 "cms_version_ptr_global": 0x1A89C8,
@@ -555,9 +557,15 @@ def main(argv: list[str] | None = None) -> int:
                 "cpuid_std_table": 0x00183980,
                 "cpuid_ext_table": 0x001839C0,
                 "cpuid_tm_table": 0x00183A30,
+                "fn_0a0730": 0x0A0730,
                 "g_opt_flag_1c81f8": 0x1C81F8,
                 "g_opt_1c81f0": 0x1C81F0,
                 "g_sched_1cca00": 0x1CCA00,
+                "g_sched_1a91a0": 0x1A91A0,
+                "g_sched_1a9900": 0x1A9900,
+                "g_sched_1aa0c0": 0x1AA0C0,
+                "g_bitset_1f9eb0": 0x1F9EB0,
+                "g_bitset_1f9eb8": 0x1F9EB8,
                 "fn_0e5920": 0x0E5920,
                 "g_tcache_256418": 0x256418,
                 "g_tcache_242a9c": 0x242A9C,
@@ -571,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
         n_exact_cms = sum(1 for r in cms_linked.overrides if r.identical)
-        print(f"\n[OK] CMS 4.3.0#7 Ship-of-Theseus C overrides ({len(cms_linked.overrides)} functions across 8 subsystems, {n_exact_cms} 100%-EXACT, audited):")
+        print(f"\n[OK] CMS 4.3.0#7 Ship-of-Theseus C overrides ({len(cms_linked.overrides)} functions across 10 subsystems, {n_exact_cms} 100%-EXACT, audited):")
         for r in cms_linked.overrides:
             print(
                 f"  {r.name:24s} @ 0x{r.va:06x} | {r.placement:10s} | "

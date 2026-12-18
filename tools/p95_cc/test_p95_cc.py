@@ -855,9 +855,13 @@ class P95GccIntegrationTests(unittest.TestCase):
                 ],
                 external_symbols={
                     "cms_version_ptr_global": 0x1A89C8,
+                    "fn_0a0730": 0x0A0730,
                     "g_opt_flag_1c81f8": 0x1C81F8,
                     "g_opt_1c81f0": 0x1C81F0,
                     "g_sched_1cca00": 0x1CCA00,
+                    "g_sched_1a91a0": 0x1A91A0,
+                    "g_sched_1a9900": 0x1A9900,
+                    "g_sched_1aa0c0": 0x1AA0C0,
                     "fn_0e5920": 0x0E5920,
                     "g_tcache_256418": 0x256418,
                     "cpuid_std_table": 0x00183980,
@@ -866,7 +870,7 @@ class P95GccIntegrationTests(unittest.TestCase):
                 },
                 allow_any_path=True,
             )
-            self.assertEqual(len(cms_linked.overrides), 11)
+            self.assertEqual(len(cms_linked.overrides), 15)
             for rep in cms_linked.overrides:
                 self.assertTrue(rep.identical, f"{rep.name} not 100% byte-exact: {rep.exact_bytes}/{rep.total_bytes}")
             self.assertEqual(cms_linked.sha256, CMS_EXPECTED_SHA256)
@@ -949,10 +953,11 @@ class P95GccIntegrationTests(unittest.TestCase):
                 allow_any_path=True,
             )
             by_name = {r.name: r for r in linked.overrides}
-            self.assertEqual(len(by_name), 5)
+            self.assertEqual(len(by_name), 6)
             for rep in linked.overrides:
                 self.assertEqual(rep.placement, "in-place", f"{rep.name} should fit in-place")
             self.assertTrue(by_name["fn_0f11f0"].identical)
+            self.assertTrue(by_name["fn_0f5190"].identical)
             self.assertGreaterEqual(by_name["fn_0ef230"].byte_match_pct, 90.0)
 
             sot_img = type(cms)(
@@ -1076,6 +1081,147 @@ class P95GccIntegrationTests(unittest.TestCase):
                 )
                 for gr in list(range(4, 25)) + [25, 26]:
                     self.assertEqual(got_r[gr], init_r[gr], f"CPUID leaf 0x{leaf:08x} clobbered r{gr}")
+
+    def test_ship_of_theseus_cms_utils_in_tm5(self):
+        """Differentially verify clean-room C utility functions (ceil_log2, bitset
+        set/clear, big-endian N-byte read/write) across 06/11/13 subsystems in tm5.py."""
+        if not DEFAULT_CC1.exists():
+            self.skipTest("GCC 3.0.4 p95 cc1 not built")
+        try:
+            from tools.cms_lift.loader import load_cms_image
+            cms = load_cms_image()
+        except FileNotFoundError:
+            self.skipTest("VAIO flash dumps not present")
+
+        import tempfile
+        from tools.cms_lift.symbols import IRAM_OVERLAYS
+        from tools.cms_lift.verify import run_tm5_function
+        from tools.p95_cc.ship_of_theseus import COverrideSpec, build_ship_of_theseus
+
+        c_dir = Path(__file__).resolve().parent / "cms_c"
+        with tempfile.TemporaryDirectory() as td:
+            linked = build_ship_of_theseus(
+                cms,
+                Path(td) / "cms_tree",
+                [
+                    COverrideSpec(
+                        name="cms_utils_p1",
+                        c_source=(c_dir / "cms_utils.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=False,
+                        x86_flags=True,
+                        iram_trampoline=True,
+                    ),
+                    COverrideSpec(
+                        name="cms_utils_p2",
+                        c_source="#define P95_PARTITION2 1\n" + (c_dir / "cms_utils.c").read_text(encoding="utf-8"),
+                        opt_level="-O2",
+                        commit=True,
+                        preserve_guest=True,
+                        x86_flags=False,
+                        iram_trampoline=False,
+                    ),
+                ],
+                external_symbols={
+                    "g_bitset_1f9eb0": 0x1F9EB0,
+                    "g_bitset_1f9eb8": 0x1F9EB8,
+                },
+                allow_any_path=True,
+            )
+            self.assertEqual(len(linked.overrides), 6)
+
+            def exec_sot(pc: int, regs: dict[int, int], ram_patches=None, read_ranges=None):
+                sentinel = 0x002F8000
+                mem = tm5.Memory()
+                ram = bytearray(0x00300000 - cms.base)
+                ram[: len(linked.image)] = linked.image
+                for addr, data in (ram_patches or {}).items():
+                    ram[addr - cms.base : addr - cms.base + len(data)] = data
+                iram0_lo, iram0_hi, _ = IRAM_OVERLAYS[0]
+                iram0_bytes = linked.image[iram0_lo - cms.base : iram0_hi - cms.base]
+                mem.map(tm5.CODE, cms.base, linked.image)
+                mem.map(tm5.CODE, tm5.IRAM_BASE, iram0_bytes)
+                for seg_va, seg_bytes in linked.overflow_segments:
+                    mem.map(tm5.CODE, seg_va, seg_bytes)
+                    mem.map(tm5.RAM, seg_va, seg_bytes)
+                mem.map(tm5.RAM, 0, bytes(0x1000))
+                mem.map(tm5.RAM, cms.base, bytes(ram))
+                init_r = {i: 0 for i in range(62)}
+                init_r[47] = 0x002F0000
+                init_r.update(regs)
+                init_csrs: dict[object, int] = {tm5.LINK: sentinel, (0x460, 0): 0x202, tm5.IRAM_IMAGE: 0}
+                for idx, (qw,) in enumerate(struct.iter_unpack("<Q", iram0_bytes)):
+                    init_csrs[(tm5.IRAM, idx)] = qw
+                cpu = tm5.CPU(mem, pc, regs=init_r, csrs=init_csrs, sony=True)
+                for _ in range(50000):
+                    if cpu.pc == sentinel:
+                        break
+                    cpu.step()
+                self.assertEqual(cpu.pc, sentinel)
+                return cpu.regs[40], {rng: mem.read(tm5.RAM, rng[0], rng[1]) for rng in (read_ranges or [])}
+
+            # 1. fn_0ddd60 (ceil_log2)
+            for x in (0, 1, 2, 3, 4, 5, 16, 17, 1024, 1025):
+                ref = run_tm5_function(cms, 0x0DDD60, {40: x})
+                got_v, _ = exec_sot(0x0DDD60, {40: x})
+                self.assertEqual(got_v, ref.ret, f"ceil_log2({x}) mismatch")
+
+            # 2. fn_1376c8, fn_13ac10, fn_13ac70 (bitset set / bounded set / bounded clear)
+            for idx in (0, 7, 31, 32, 63):
+                ref = run_tm5_function(cms, 0x1376C8, {40: idx}, ram_patches={0x1F9EB0: bytes(8)}, read_ranges=[(0x1F9EB0, 8)])
+                _, sl = exec_sot(0x1376C8, {40: idx}, ram_patches={0x1F9EB0: bytes(8)}, read_ranges=[(0x1F9EB0, 8)])
+                self.assertEqual(sl[(0x1F9EB0, 8)], ref.mem_slices[(0x1F9EB0, 8)])
+            for idx in (0, 31, 32, 63, 64, 100):
+                ref_s = run_tm5_function(cms, 0x13AC10, {40: idx}, ram_patches={0x1F9EB8: bytes(8)}, read_ranges=[(0x1F9EB8, 8)])
+                _, sl_s = exec_sot(0x13AC10, {40: idx}, ram_patches={0x1F9EB8: bytes(8)}, read_ranges=[(0x1F9EB8, 8)])
+                self.assertEqual(sl_s[(0x1F9EB8, 8)], ref_s.mem_slices[(0x1F9EB8, 8)])
+                ref_c = run_tm5_function(cms, 0x13AC70, {40: idx}, ram_patches={0x1F9EB8: b"\xFF" * 8}, read_ranges=[(0x1F9EB8, 8)])
+                _, sl_c = exec_sot(0x13AC70, {40: idx}, ram_patches={0x1F9EB8: b"\xFF" * 8}, read_ranges=[(0x1F9EB8, 8)])
+                self.assertEqual(sl_c[(0x1F9EB8, 8)], ref_c.mem_slices[(0x1F9EB8, 8)])
+
+            # 3. fn_1616d0 & fn_161e78 (big-endian N-byte read/write)
+            for n in (0, 1, 2, 3, 4):
+                buf = bytes([0x12, 0x34, 0x56, 0x78])
+                ref_r = run_tm5_function(cms, 0x1616D0, {40: 0x2E0000, 41: n}, ram_patches={0x2E0000: buf})
+                got_r, _ = exec_sot(0x1616D0, {40: 0x2E0000, 41: n}, ram_patches={0x2E0000: buf})
+                self.assertEqual(got_r, ref_r.ret)
+                ref_w = run_tm5_function(cms, 0x161E78, {40: 0x2E0000, 41: n, 42: 0x12345678}, ram_patches={0x2E0000: b"\xFF" * 8}, read_ranges=[(0x2E0000, 8)])
+                _, sl_w = exec_sot(0x161E78, {40: 0x2E0000, 41: n, 42: 0x12345678}, ram_patches={0x2E0000: b"\xFF" * 8}, read_ranges=[(0x2E0000, 8)])
+                self.assertEqual(sl_w[(0x2E0000, 8)], ref_w.mem_slices[(0x2E0000, 8)])
+
+    def test_automated_c_reconstructor_exact_sha256_tree(self):
+        """Automated P95-to-C reconstructor sweeps all 1,101 CMS + 40 Boot ROM functions,
+        auto-lifts >= 16 100%-exact zero-asm C functions, builds a standalone Makefile tree,
+        and verifies 100.000000% exact SHA-256 rebuild of both images via GNU GCC 3.0.4."""
+        if not DEFAULT_CC1.exists():
+            self.skipTest("GCC 3.0.4 p95 cc1 not built")
+        try:
+            from tools.cms_lift.loader import (
+                BOOT_EXPECTED_SHA256,
+                CMS_EXPECTED_SHA256,
+                load_boot_image,
+                load_cms_image,
+            )
+            cms = load_cms_image()
+            boot = load_boot_image()
+        except FileNotFoundError:
+            self.skipTest("VAIO flash dumps not present")
+
+        import tempfile
+        from tools.p95_cc.cms_c_reconstruct import build_reconstructed_tree, verify_reconstructed_tree
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "reconstructed"
+            rep = build_reconstructed_tree(cms, boot, out_dir, allow_any_path=True)
+            self.assertTrue(rep["cms"]["exact_sha256_match"])
+            self.assertTrue(rep["boot"]["exact_sha256_match"])
+            self.assertGreaterEqual(rep["cms"]["exact_c_functions_count"], 15)
+            self.assertGreaterEqual(rep["boot"]["exact_c_functions_count"], 1)
+            self.assertTrue((out_dir / "Makefile").exists())
+            cms_sha, boot_sha = verify_reconstructed_tree(out_dir)
+            self.assertEqual(cms_sha, CMS_EXPECTED_SHA256)
+            self.assertEqual(boot_sha, BOOT_EXPECTED_SHA256)
 
 
 if __name__ == "__main__":

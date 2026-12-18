@@ -1,6 +1,6 @@
 # Transmeta Crusoe P95 (TM5800) Ship-of-Theseus CMS Rebuild
 
-This document describes the end-to-end **Ship-of-Theseus** source tree, toolchain (`cc1` + `p95_as` + `p95_symbolic` + `p95_ld`), and incremental C-replacement workflow for rebuilding Sony VAIO PCG-C1MSX **CMS 4.3.0#7** (`1,165,345 B`) and **Boot ROM** (`29,472 B`) with **100.000000% baseline SHA-256 identity** (from 100% lossless 249-mnemonic symbolic VLIW assembly) and **56 verified clean-room C functions** across **8 CMS subsystems + Boot ROM** — including **12 functions** (11 CMS + 1 Boot ROM) that compile from pure C via GNU GCC 3.0.4 to **100.000% byte-for-byte identical machine code** preserving the exact full-image SHA-256 (`0` bytes changed out of `1,165,345 B + 29,472 B`).
+This document describes the end-to-end **Ship-of-Theseus** source tree, toolchain (`cc1` + `p95_as` + `p95_symbolic` + `p95_ld` + `cms_c_reconstruct`), and incremental C-replacement workflow for rebuilding Sony VAIO PCG-C1MSX **CMS 4.3.0#7** (`1,165,345 B`) and **Boot ROM** (`29,472 B`) with **100.000000% baseline SHA-256 identity** (from 100% lossless 249-mnemonic symbolic VLIW assembly) and **66 verified clean-room C functions** across **10 CMS subsystems + Boot ROM** — including **16 functions** (15 CMS + 1 Boot ROM) that auto-lift to zero-asm ANSI C and compile via GNU GCC 3.0.4 to **100.000% byte-for-byte identical machine code** preserving the exact full-image SHA-256 (`0` bytes changed out of `1,165,345 B + 29,472 B`).
 
 ---
 
@@ -50,30 +50,34 @@ Nine general compiler/scheduler rules (zero function-specific special cases, zer
 
 ---
 
-## 4. Exact-SHA-256 C-Swap Gate (12 Pure-C Functions, 0 Bytes Changed)
+## 4. Exact-SHA-256 C-Swap Gate & Automated P95-to-C Reconstructor (16 Pure-C Functions, 0 Bytes Changed)
 
-`test_exact_sha256_preserved_with_all_100pct_c_functions` compiles **11 CMS 4.3.0#7 functions** across **7 subsystems** plus **1 Boot ROM function** from pure unmodified C via real GNU GCC 3.0.4, links them simultaneously into the full symbolic baseline trees, and proves **exact SHA-256 preservation (0 bytes changed out of 1,165,345 B + 29,472 B)**:
+Both `test_exact_sha256_preserved_with_all_100pct_c_functions` (hand-authored clean-room C) and `tools/p95_cc/cms_c_reconstruct.py` (automated straight-line symbolic lifter + standalone `Makefile` generator sweeping all 1,101 CMS + 40 Boot ROM functions) produce **15 CMS 4.3.0#7 functions across 10 subsystems (`448 B`) + 1 Boot ROM function (`64 B`)** that compile via real GNU GCC 3.0.4 to **100.000% byte-for-byte identical TM5800 machine code** preserving the exact SHA-256 of both full images (`0` bytes changed out of `1,165,345 B + 29,472 B`):
 
 | Function | Image / Subsystem | VA | C Source | Exact Match |
 |---|---|---:|---|---:|
-| `fn_0a7c10` | CMS `02_hal_cpuid_msr` | `0x0a7c10` | `hal_cpuid.c` | **16 / 16 B (100.0%)** |
-| `sha1_init` | CMS `03_updater_crypto` | `0x0ae690` | `sha1.c` | **112 / 112 B (100.0%)** |
-| `fn_0bca00` | CMS `05_x86_frontend` | `0x0bca00` | `cms_leaf_exact_p1.c` | **16 / 16 B (100.0%)** |
-| `fn_0d8d20` | CMS `06_ir_optimizer` | `0x0d8d20` | `cms_leaf_exact_p1.c` | **16 / 16 B (100.0%)** |
-| `fn_0dedb0` | CMS `06_ir_optimizer` | `0x0dedb0` | `cms_leaf_exact_p1.c` | **32 / 32 B (100.0%)** |
-| `fn_0e0350` | CMS `06_ir_optimizer` | `0x0e0350` | `cms_leaf_exact_p1.c` | **48 / 48 B (100.0%)** |
-| `fn_0e70d0` | CMS `06_ir_optimizer` | `0x0e70d0` | `cms_leaf_exact_p1.c` | **16 / 16 B (100.0%)** |
-| `fn_0f11f0` | CMS `07_tcache_gc` | `0x0f11f0` | `cms_leaf_exact_p2.c` | **32 / 32 B (100.0%)** |
-| `fn_128988` | CMS `11_scheduler_regalloc` | `0x128988` | `cms_leaf_exact_p1.c` | **16 / 16 B (100.0%)** |
-| `fn_154700` | CMS `12_ir_emit_ice` | `0x154700` | `cms_leaf_exact_p1.c` | **16 / 16 B (100.0%)** |
-| `__get_cms_version_ptr` | CMS `15_libgcc_runtime` | `0x175480` | `libgcc_mem.c` | **32 / 32 B (100.0%)** |
-| `boot_zero_state` | Boot ROM | `0x0461c0` | `boot_helpers.c` | **64 / 64 B (100.0%)** |
+| `fn_090be8` | CMS `01_x86_runtime` | `0x090be8` | `cms_leaf_exact_p1.c` / auto-lifted | **8 / 8 B (100.0%)** |
+| `fn_0a7c10` | CMS `02_hal_cpuid_msr` | `0x0a7c10` | `hal_cpuid.c` / auto-lifted | **16 / 16 B (100.0%)** |
+| `sha1_init` | CMS `03_updater_crypto` | `0x0ae690` | `sha1.c` / auto-lifted | **112 / 112 B (100.0%)** |
+| `fn_0bca00` | CMS `05_x86_frontend` | `0x0bca00` | `cms_leaf_exact_p1.c` / auto-lifted | **16 / 16 B (100.0%)** |
+| `fn_0d8d20` | CMS `06_ir_optimizer` | `0x0d8d20` | `cms_leaf_exact_p1.c` / auto-lifted | **16 / 16 B (100.0%)** |
+| `fn_0dedb0` | CMS `06_ir_optimizer` | `0x0dedb0` | `cms_leaf_exact_p1.c` / auto-lifted | **32 / 32 B (100.0%)** |
+| `fn_0e0350` | CMS `06_ir_optimizer` | `0x0e0350` | `cms_leaf_exact_p1.c` / auto-lifted | **48 / 48 B (100.0%)** |
+| `fn_0e70d0` | CMS `06_ir_optimizer` | `0x0e70d0` | `cms_leaf_exact_p1.c` / auto-lifted | **16 / 16 B (100.0%)** |
+| `fn_0e7370` | CMS `06_ir_optimizer` | `0x0e7370` | `cms_leaf_exact_p1.c` / auto-lifted | **8 / 8 B (100.0%)** |
+| `fn_0f11f0` | CMS `07_tcache_gc` | `0x0f11f0` | `cms_leaf_exact_p2.c` / auto-lifted | **32 / 32 B (100.0%)** |
+| `fn_0f5190` | CMS `08_x86_interp` | `0x0f5190` | `cms_leaf_exact_p2.c` / auto-lifted | **48 / 48 B (100.0%)** |
+| `fn_128988` | CMS `11_scheduler_regalloc` | `0x128988` | `cms_leaf_exact_p1.c` / auto-lifted | **16 / 16 B (100.0%)** |
+| `fn_129db0` | CMS `11_scheduler_regalloc` | `0x129db0` | `cms_leaf_exact_p1.c` / auto-lifted | **32 / 32 B (100.0%)** |
+| `fn_154700` | CMS `12_ir_emit_ice` | `0x154700` | `cms_leaf_exact_p1.c` / auto-lifted | **16 / 16 B (100.0%)** |
+| `__get_cms_version_ptr` | CMS `15_libgcc_runtime` | `0x175480` | `libgcc_mem.c` / auto-lifted | **32 / 32 B (100.0%)** |
+| `boot_zero_state` | Boot ROM | `0x0461c0` | `boot_helpers.c` / auto-lifted | **64 / 64 B (100.0%)** |
 
 ---
 
-## 5. Clean-Room C Subsystems Replaced & Verified in `tm5/tm5.py` (56 Functions Total)
+## 5. Clean-Room C Subsystems Replaced & Verified in `tm5/tm5.py` (66 Functions Total)
 
-All **56 functions** (50 CMS across 8 subsystems + 6 Boot ROM) compile from clean-room C in `tools/p95_cc/cms_c/` via real **GNU GCC 3.0.4 `p95-transmeta-elf` `cc1` + `p95_as.py`**, link via `p95_ld.py`, pass `audit_p95_blob`, and pass differential verification in `tm5/tm5.py`:
+All **66 functions** (60 CMS across 10 subsystems + 6 Boot ROM) compile from clean-room C in `tools/p95_cc/cms_c/` via real **GNU GCC 3.0.4 `p95-transmeta-elf` `cc1` + `p95_as.py`**, link via `p95_ld.py`, pass `audit_p95_blob`, and pass differential verification in `tm5/tm5.py`:
 
 | Subsystem | C Modules | Functions | In-Place | 100%-Exact | `tm5.py` Differential Verification |
 |---|---|---:|---:|---:|---|
@@ -81,9 +85,10 @@ All **56 functions** (50 CMS across 8 subsystems + 6 Boot ROM) compile from clea
 | **`03_updater_crypto`** | `sha1.c`, `bignum.c` | **25 / 25** (SHA-1 + Bignum + DSA) | 8 / 25 | 1 (`sha1_init`) | **PASS** (SHA-1, exact LIFO arena ABI, `times_step`, `less_shifted`, `minus_scaled`, `gcd` Bezout, Knuth D `divide`, **end-to-end 1024-bit DSA** over CMS `(p,q,g)`) |
 | **`02_hal_cpuid_msr`** | `hal_cpuid.c` | **2** (`cpuid_handler`, `fn_0a7c10`) | **2 / 2** | 1 (`fn_0a7c10`) | **PASS** (all **23/23 CPUID leaves** via GCC global register vars `r0..r3`; `r4..r26` preserved) |
 | **`07_tcache_gc`** | `cms_leaf_exact_p2.c`, `tcache_helpers.c` | **5** | **5 / 5** | 1 (`fn_0f11f0`) | PASS (`fn_0ef230` 90.6%, `fn_0ef250`, `fn_0f3650`, `fn_0f4aa0`, `fn_0f11f0`) |
-| **`05_x86_frontend`, `06_ir_optimizer`, `11_scheduler_regalloc`, `12_ir_emit_ice`** | `cms_leaf_exact_p1.c` | **7** | **7 / 7** | **7 / 7** | PASS (100% exact SHA-256 preserved across all 7 functions) |
+| **`01_x86_runtime`, `05_x86_frontend`, `06_ir_optimizer`, `08_x86_interp`, `11_scheduler_regalloc`, `12_ir_emit_ice`** | `cms_leaf_exact_p1.c`, `cms_leaf_exact_p2.c` | **11** | **11 / 11** | **11 / 11** | PASS (100% exact SHA-256 preserved across all 11 functions) |
+| **`06_ir_optimizer`, `11_scheduler_regalloc`, `13_mode_switch` utils** | `cms_utils.c` | **6** | 4 / 6 | — | PASS (`ceil_log2`, 3 bitset set/clear ops, big-endian N-byte read/write) |
 | **Boot ROM** (`0x046000..0x04d320`) | `boot_helpers.c` | **6** | 5 / 6 | 1 (`boot_zero_state`) | PASS (`boot_memcpy_byte`, `boot_zero_state`, `boot_fn_046200`, `boot_helper_0469c0` 73.6%, `fn_04a7b0`, `fn_04af58`) |
-| **Total** | **9 clean-room `.c` files** | **56** | **36 / 56** | **12 / 56** | **100% audited & `tm5.py`-verified** |
+| **Total** | **10 clean-room `.c` files** | **66** | **44 / 66** | **16 / 66** | **100% audited & `tm5.py`-verified** |
 
 > **Forensic quirks uncovered by differential verification**:
 > - CMS 4.3.0#7 `__moddi3` (`0x175200`) negates the remainder whenever `(n < 0) ^ (d < 0)` rather than standard C99 `(n < 0)`.
@@ -101,9 +106,13 @@ bash tools/p95_cc/build_gcc_p95.sh
 # 2. Prove 100.000000% byte-for-byte symbolic VLIW rebuild of CMS 4.3.0#7 + Boot ROM
 python3 tools/p95_cc/ship_of_theseus.py --verify-baseline
 
-# 3. Compile, link & audit all 56 clean-room C overrides across 8 CMS subsystems + Boot ROM
+# 3. Auto-lift & build standalone Makefile-reconstructible exact-SHA-256 C + symbolic VLIW tree
+python3 tools/p95_cc/cms_c_reconstruct.py --build-dir build/cms_reconstructed
+make -C build/cms_reconstructed verify
+
+# 4. Compile, link & audit all 66 clean-room C overrides across 10 CMS subsystems + Boot ROM
 python3 tools/p95_cc/ship_of_theseus.py --verify-c-subsystems
 
-# 4. Run full 18-test unit + exact-SHA-256 C-swap + 1024-bit DSA + 23-leaf CPUID tm5.py suite
+# 5. Run full 20-test unit + exact-SHA-256 C-swap + 1024-bit DSA + 23-leaf CPUID + reconstructor suite
 python3 -m pytest tools/p95_cc/test_p95_cc.py -v
 ```

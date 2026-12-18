@@ -1507,7 +1507,7 @@ def _cms_analyze_block_temps(
                     if r in active_def:
                         ranges[active_def[r]][3] = True
                         del active_def[r]
-                    if r in pool_set:
+                    if r in pool_set or r in _CALL_ARG_GPRS:
                         ridx = len(ranges)
                         ranges.append([i, r, [], False, True])
                         active_def[r] = ridx
@@ -1530,7 +1530,7 @@ def _cms_analyze_block_temps(
                 pinned_regs.add(r)
 
     renameable = [rg for rg in ranges if rg[3] and rg[4] and rg[2]]
-    if len(renameable) < 2:
+    if len(renameable) < 2 and not (len(renameable) == 1 and renameable[0][1] not in pool_set):
         return None
     free_regs = [r for r in pool if r not in pinned_regs]
     if len(renameable) > len(free_regs):
