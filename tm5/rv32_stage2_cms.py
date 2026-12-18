@@ -219,6 +219,27 @@ class RV32Asm(TM5Asm):
         super().__init__(commit_default=True, lsu_delay=2, load_delay=2, st_cms_delay=2)
         self._uid = 0
 
+    def alu1(self, slot1_word: int, *, commit: bool | None = None) -> None:
+        w = slot1_word & MASK32
+        if self.load_delay > 0 and (w & 0xFFF00000) in (0x46800000, 0x4E800000):
+            # WRCSR (468) / WRCSR1 (4e8) reads source register y = (w >> 2) & 63
+            self._wait_loads([(w >> 2) & 63], commit=commit)
+        super().alu1(slot1_word, commit=commit)
+
+    def lsu(self, atom: int, *, commit: bool | None = None) -> None:
+        op = (atom >> 20) & 0x1FF
+        d = (atom >> 14) & 63
+        x = (atom >> 8) & 63
+        if op == 0x047 and self.lsu_delay > 0:
+            # ST local6[imm8], x_reg (op=0x047, d=14): wait for x_reg lsu_delay
+            while x != 63 and x in self._recent_writes[-self.lsu_delay:]:
+                self.nop(commit=commit)
+        super().lsu(atom, commit=commit)
+        if op == 0x043:
+            # LD local6[imm8], d (op=0x043, x=6): patch _record_write to mark d as an in-flight load
+            self._recent_writes[-1] = None if d in (62, 63) else d
+            self._recent_loads[-1] = None if d in (62, 63) else d
+
     def mtlr(self, y: int, *, commit: bool | None = None) -> None:
         # Real TM5800 silicon requires Bank-0 Stage-4 0x052658..0x052680 spacing
         # (3 NOPs + FENCE) between MTLR and RET/CALL_LINK.
@@ -380,6 +401,74 @@ class RV32Asm(TM5Asm):
 
     def st32_guest(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
         self.lsu((0x44 << 20) | (24 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    # --- TM5800 Hardware-TLB Translated Guest Virtual Loads/Stores & Control Registers ---
+    # All encodings verified directly against Sony VAIO CMS 4.3.0#7 (IRAM+0x080/+0x090,
+    # 0x127cd0..0x127dc8, 0x1775a0..0x177690, 0x11a800..0x11a880).
+
+    def ld8_guest_va(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        # Guest virtual 8-bit load through TM5800 HW TLB (user space x=32, enforces W=0 protection)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (32 << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+
+    def ld16_guest_va(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (32 << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+
+    def ld32_guest_va(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (32 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    def st8_guest_va(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # Guest virtual 8-bit store through TM5800 HW TLB (user space d=40, traps IRAM+0x080 if W=0)
+        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+
+    def st16_guest_va(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+
+    def st32_guest_va(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    def ld_local6(self, d: int, imm8: int, *, commit: bool | None = None) -> None:
+        # Read TM5800 Local Bank 6 MMU/TLB control reg (op=0x43, x=6, imm8; e.g. 0x08=fault VA)
+        self.lsu((0x43 << 20) | ((d & 63) << 14) | (6 << 8) | (imm8 & 0xFF), commit=commit)
+
+    def st_local6(self, imm8: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # Write TM5800 Local Bank 6 MMU/TLB control reg (op=0x47, d=14, x=val_reg, imm8;
+        # e.g. 0x10=TLB VA, 0x18=TLB PTE commit, 0x20=TLB way, 0x40/0x48=uTLB, 0x59=IRAM unlock)
+        self.lsu((0x47 << 20) | (14 << 14) | ((val_reg & 63) << 8) | (imm8 & 0xFF), commit=commit)
+
+    def rdcsr_flags(self, d: int, *, commit: bool | None = None) -> None:
+        # RDCSR d, 460:1 (exact CMS 4.3.0#7 0x175860/0x175870 saved flags)
+        self.alu1(0x46000103 | ((d & 63) << 14), commit=commit)
+
+    def wrcsr_flags(self, y: int, *, commit: bool | None = None) -> None:
+        # WRCSR 460:1, y (exact CMS 4.3.0#7 0x177688/0x11a878 restore flags before RFE)
+        self.alu1(0x46800103 | ((y & 63) << 2), commit=commit)
+
+    def rdcsr_epc(self, d: int, *, commit: bool | None = None) -> None:
+        # RDCSR1 d, 4e0:56 (exact CMS 4.3.0#7 0x112d58 exception PC: (top8 << 24) | (pc >> 3))
+        self.alu1(0x4E003803 | ((d & 63) << 14), commit=commit)
+
+    def wrcsr_epc(self, y: int, *, commit: bool | None = None) -> None:
+        # WRCSR1 4e0:56, y + 3 NOPs (exact CMS 4.3.0#7 0x11a858..0x11a878 spacing before RFE)
+        self.alu1(0x4E803803 | ((y & 63) << 2), commit=commit)
+        self.nop(commit=commit)
+        self.nop(commit=commit)
+        self.nop(commit=commit)
+
+    def wrcsr_iram_lo(self, y: int, *, commit: bool | None = None) -> None:
+        # WRCSR1 4e0:60, y (IRAM patch w0; CMS 4.3.0#7 0x127cd0)
+        self.alu1(0x4E803C03 | ((y & 63) << 2), commit=commit)
+
+    def wrcsr_iram_hi(self, y: int, *, commit: bool | None = None) -> None:
+        # WRCSR1 4e0:61, y (IRAM patch w1; CMS 4.3.0#7 0x127ce0)
+        self.alu1(0x4E803D03 | ((y & 63) << 2), commit=commit)
+
+    def wrcsr_iram_commit(self, y: int, *, commit: bool | None = None) -> None:
+        # WRCSR1 4e0:51, y (commit w0/w1 into IRAM slot = 0x11000 + offset//8; CMS 4.3.0#7 0x127cf0)
+        self.alu1(0x4E803303 | ((y & 63) << 2), commit=commit)
+
+    def rfe(self, *, commit: bool | None = None) -> None:
+        # BRU_IND_04 (0x04800000): return from TLB/exception handler to (CSR 4e0:56 & 0x7FFFFF) << 3
+        self._br_raw(0x04800000, commit=commit)
 
     def st8_vga(self, addr_reg: int, val_reg: int, *, vga_sel: int = 25, commit: bool | None = None) -> None:
         self.lsu((0x44 << 20) | ((vga_sel & 63) << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
@@ -582,13 +671,19 @@ class RV32Asm(TM5Asm):
 # Helper subroutines: TLB flush, Sv32 MMU, MMIO, Traps, SBI, MULDIV, FP, CSR
 # =============================================================================
 
-def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False) -> None:
-    """Leaf subroutine `tlb_flush`: zeroes all 1024 valid tags in ITLB, DTLB_R, DTLB_W.
+def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False, enable_hw_tlb: bool = False) -> None:
+    """Subroutine `tlb_flush`: zeroes all 1024 valid tags in ITLB, DTLB_R, DTLB_W.
 
     When `enable_jit=True`, also performs O(1) generation-tagged JIT TB/cache flush
-    (covers SFENCE.VMA, SBI RFNC, and `csrw satp`) while preserving `%link` and r1..r15.
+    (covers SFENCE.VMA, SBI RFNC, and `csrw satp`) while preserving `%link` and r1..r51.
+    When `enable_hw_tlb=True`, also flushes the TM5800 4-way hardware TLB + micro-TLB
+    and clears the JIT fault-PC -> stub divert table.
     """
     a.label("tlb_flush")
+    if enable_hw_tlb:
+        a.push_lr(R_LR_SAVE)
+        a.call("hw_tlb_flush")
+        a.call("jit_zero_fault_map")
     if enable_jit:
         from rv32_jit_vliw import JIT_CODE_BASE, OFF_JIT_CURSOR, OFF_JIT_FLUSHES, OFF_JIT_GEN
 
@@ -603,10 +698,12 @@ def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False) -> None:
         no_wrap = a.uid("tlb_jgen_ok")
         a.cmpi(R_TMP, 0)
         a.br_cc(CC_NE, no_wrap)
-        a.push_lr(R_LR_SAVE)
+        if not enable_hw_tlb:
+            a.push_lr(R_LR_SAVE)
         a.call("jit_zero_tb_table")
-        a.pop(R_LR_SAVE)
-        a.mtlr(R_LR_SAVE)
+        if not enable_hw_tlb:
+            a.pop(R_LR_SAVE)
+            a.mtlr(R_LR_SAVE)
         a.addi(R_M0, 63, 1)
         a.label(no_wrap)
         a.st_state(OFF_JIT_GEN, R_M0)
@@ -617,6 +714,9 @@ def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False) -> None:
     a.addi(R_M0, R_M0, 8)
     a.cmp(R_M0, R_M1)
     a.br_cc(CC_B, "tlb_flush_loop")
+    if enable_hw_tlb:
+        a.pop(R_LR_SAVE)
+        a.mtlr(R_LR_SAVE)
     a.ret()
 
 
@@ -1878,6 +1978,7 @@ def _emit_traps_irqs_sbi(
     i8042_fifo: bool = False,
     hw_reboot: bool = False,
     pci_passthru: bool = False,
+    enable_hw_tlb: bool = False,
 ) -> None:
     """Trap entry, interrupt poll, and OpenSBI shim."""
     # --- take_trap_entry: R_T0 = cause, R_T1 = tval ---
@@ -1909,7 +2010,13 @@ def _emit_traps_irqs_sbi(
     a.cmpi(R_PRIV, 0)
     a.br_cc(CC_E, "tt_wasu")
     a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_SPP)
+    if enable_hw_tlb:
+        a.br("tt_priv_done")
     a.label("tt_wasu")
+    if enable_hw_tlb:
+        # Transitioning U -> S: flush TM5800 HW TLB so user-mode entries cannot leak into S-mode!
+        a.call("hw_tlb_flush")
+        a.label("tt_priv_done")
     a.st_state(OFF_SEPC, R_PC)
     a.st_state(OFF_SCAUSE, R_T0)
     a.st_state(OFF_STVAL, R_T1)
@@ -2503,7 +2610,7 @@ def _emit_fp(a: RV32Asm) -> None:
     emit_rv32_fp_ops(a)
 
 
-def _emit_csr(a: RV32Asm) -> None:
+def _emit_csr(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None:
     """CSR execution handler `exec_csr`:
     Inputs: R_INSN (full 32-bit SYSTEM CSR insn), R_T0 = funct3 (1,2,3,5,6,7), R_RD
     """
@@ -2649,7 +2756,17 @@ def _emit_csr(a: RV32Asm) -> None:
     a.label("csr_do_write")
     a.cmpl(R_T1, 0x100)
     a.br_cc(CC_NE, "csrw_satp")
-    a.andl(R_SSTATUS, R_T6, SSTATUS_MASK)
+    if enable_hw_tlb:
+        a.andl(R_M0, R_T6, SSTATUS_MASK)
+        a.xor(R_TMP, R_SSTATUS, R_M0)
+        a.mov(R_SSTATUS, R_M0)
+        skip_sstat_hwf = a.uid("sstat_hwf_skip")
+        a.testl(R_TMP, SSTATUS_SUM | SSTATUS_MXR)
+        a.br_cc(CC_E, skip_sstat_hwf)
+        a.call("hw_tlb_flush")
+        a.label(skip_sstat_hwf)
+    else:
+        a.andl(R_SSTATUS, R_T6, SSTATUS_MASK)
     a.st_xreg(R_RD, R_T5)
     a.add(R_PC, R_PC, R_ILEN)
     a.br("retire_and_check_irq")
@@ -3162,6 +3279,7 @@ def _emit_main_loop(
     debug_vga: bool = False,
     wfi_fast_forward: bool = True,
     enable_jit: bool = False,
+    enable_hw_tlb: bool = False,
     ram_guest_base: int = RV_GUEST_BASE,
     ram_size: int = RV_RAM_SIZE,
 ) -> None:
@@ -3185,9 +3303,9 @@ def _emit_main_loop(
     a.movl(R_RAM_OFF, ram_off)
     a.movl(R_RAM_SIZE, ram_size)
 
-    # Zero RV32 state struct (0x00440000 .. +0x220) plus PS/2 FIFO & PCI poll counters at +0xC00
+    # Zero RV32 state struct (0x00440000 .. +0x240) plus PS/2 FIFO & PCI poll counters at +0xC00
     a.mov(R_T0, R_STATE)
-    a.addl(R_T1, R_STATE, 0x220)
+    a.addl(R_T1, R_STATE, 0x240)
     a.label("init_zero_state")
     a.st32_cms(R_T0, 63, commit=True)
     a.addi(R_T0, R_T0, 4)
@@ -3937,6 +4055,13 @@ def _emit_main_loop(
     a.br_cc(CC_E, "illegal_insn")
     a.shri(R_PRIV, R_SSTATUS, 8)
     a.andi(R_PRIV, R_PRIV, 1)          # PRIV = SPP
+    if enable_hw_tlb:
+        # Transitioning S -> U (R_PRIV became 0): flush TM5800 HW TLB so S-mode entries cannot leak!
+        skip_sret_hwf = a.uid("sret_hwf_skip")
+        a.cmpi(R_PRIV, 0)
+        a.br_cc(CC_NE, skip_sret_hwf)
+        a.call("hw_tlb_flush")
+        a.label(skip_sret_hwf)
     a.andl(R_T1, R_SSTATUS, SSTATUS_SPIE)
     a.andl(R_SSTATUS, R_SSTATUS, (~(SSTATUS_SIE | SSTATUS_SPIE | SSTATUS_SPP)) & MASK32)
     a.cmpi(R_T1, 0)
@@ -4036,6 +4161,7 @@ def build_rv32_stage2(
     i8042_fifo: bool = False,
     hw_reboot: bool = False,
     enable_jit: bool = False,
+    enable_hw_tlb: bool = False,
     ram_guest_base: int = RV_GUEST_BASE,
     ram_size: int = RV_RAM_SIZE,
     fb_shadow: bool = True,
@@ -4048,10 +4174,16 @@ def build_rv32_stage2(
     vga_sel=25 emits real TM5800 CMS 4.3.0#7 #86a MMIO stores (e.g. 0x000AAB38).
     When `enable_jit=True`, appends the Phase 2 native RV32IMAC -> TM5800 VLIW
     dynamic binary translator (JIT) and translation cache runtime.
+    When `enable_hw_tlb=True` (requires `enable_jit=True`), replaces inline
+    software Sv32 DTLB probes in compiled JIT blocks with single-molecule TM5800
+    hardware-TLB guest-virtual loads/stores (`op=0x40 x=32` / `op=0x44 d=40`)
+    backed by patched `IRAM+0x080/+0x090` Sv32 refill/divert handlers.
     When `pci_passthru=True`, exposes Bus-0 PCI ECAM (0x30000000), uncached #86a
     PCI MMIO (0xE8000000..0xE8300000, 0x000C0000..0x000E1000, 0xF0000000..0xF8000000),
     and bridges hardware PCI IRQ 9 (Slave 8259A IRR bit 1) to PLIC IRQ 11.
     """
+    if enable_hw_tlb and not enable_jit:
+        raise ValueError("enable_hw_tlb=True requires enable_jit=True")
     a = RV32Asm()
     _emit_main_loop(
         a,
@@ -4059,11 +4191,12 @@ def build_rv32_stage2(
         debug_vga=debug_vga,
         wfi_fast_forward=wfi_fast_forward,
         enable_jit=enable_jit,
+        enable_hw_tlb=enable_hw_tlb,
         ram_guest_base=ram_guest_base,
         ram_size=ram_size,
     )
     _emit_compressed(a)
-    _emit_tlb_flush(a, enable_jit=enable_jit)
+    _emit_tlb_flush(a, enable_jit=enable_jit, enable_hw_tlb=enable_hw_tlb)
     _emit_sv32_walk(a)
     _emit_mmio(
         a,
@@ -4087,10 +4220,11 @@ def build_rv32_stage2(
         i8042_fifo=i8042_fifo,
         hw_reboot=hw_reboot,
         pci_passthru=pci_passthru,
+        enable_hw_tlb=enable_hw_tlb,
     )
     _emit_muldiv(a)
     _emit_fp(a)
-    _emit_csr(a)
+    _emit_csr(a, enable_hw_tlb=enable_hw_tlb)
     syms = None
     if enable_jit:
         from rv32_jit_vliw import emit_rv32_jit
@@ -4101,6 +4235,7 @@ def build_rv32_stage2(
             debug_vga=debug_vga,
             vga_sel=vga_sel,
             pci_passthru=pci_passthru,
+            enable_hw_tlb=enable_hw_tlb,
         )
     code, labels = a.finalize(dest_addr)
     if syms is not None:
