@@ -2085,12 +2085,11 @@ def _emit_jit_compiler(
     a.movl(J_STUB_PTR, JIT_STUB_QUEUE_BASE)
     a.mov(J_STUB_CNT, 63)
 
-    # Reserve 2 bundles (16 bytes) at J_BLK_START for IRQ prologue;
-    # bundle 0 = NOP (backpatched at finalize), bundle 1 = br.le placeholder (w1 = W1_BRU_NOP)!
-    a.call("jit_emit_nop")
-    a.movl(J_W0, (5 << 29) | (CC_LE << 25))
-    a.movl(J_W1, W1_BRU_NOP)
-    a.call("jit_emit_pair")
+    # Reserve 2 bundles (16 bytes) at J_BLK_START for IRQ prologue WITHOUT writing
+    # to the code cache yet! Writing before decoding instruction #0 would dirty the
+    # preceding live block's 64B L1 I-cache line if compilation bails via `jcb_bail_zero`
+    # (Rule 7 real-silicon violation). `jit_finish_block` populates both prologue bundles.
+    a.addi(J_CUR, J_CUR, 16)
     a.call("jcg_alloc_stub")          # J_S0 = stub 0 (STUB_IRQ)
     a.addi(R_TMP, J_BLK_START, 8)
     a.st32_cms(J_S0, R_TMP)           # +0: br_addr = J_BLK_START + 8
@@ -2692,6 +2691,10 @@ def _emit_jit_compiler(
     a.or_(J_W1, J_W1, R_TMP)
     a.st32_cms(J_BLK_START, J_W0, commit=True)
     a.addi(R_TMP, J_BLK_START, 4)
+    a.st32_cms(R_TMP, J_W1, commit=True)
+    # Bundle 1 w1 = W1_BRU_NOP (w0 = br.le stub0 is written by stub 0 below)
+    a.addi(R_TMP, J_BLK_START, 12)
+    a.movl(J_W1, W1_BRU_NOP)
     a.st32_cms(R_TMP, J_W1, commit=True)
 
     # 2. Walk stub queue and emit each cold stub, patching br_addr1 (and br_addr2 if != 0)!
