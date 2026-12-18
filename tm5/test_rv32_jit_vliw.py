@@ -1171,8 +1171,10 @@ class Stage2TestCPU(tm5.CPU):
         kind: str | None = None
         addr = val = width = 0
 
-        # 0c. HW-TLB translated guest VA loads (op=0x40, x=32, k=1,2,3)
-        if op == 0x040 and x == 32 and k in (1, 2, 3):
+        # 0c. HW-TLB translated guest VA loads (op=0x40, x=48 non-speculative for CMIT=1, k=1,2,3)
+        if op == 0x040 and x in (32, 48) and k in (1, 2, 3):
+            if x == 32 and b.commit:
+                raise SiliconViolation(f"Real-silicon violation: speculative ld_guest_va (x=32) with CMIT=1 at PC=0x{self.pc:08x}!")
             va = self.read_reg(y)
             width = 1 << (k - 1)
             if va & (width - 1):
@@ -1188,12 +1190,14 @@ class Stage2TestCPU(tm5.CPU):
                 raise tm5.Stop("guest-phys-oob", addr, width)
             val = int.from_bytes(self.guest_ram[addr : addr + width], "little")
             kind = "ld_phys"
-        # 0d. HW-TLB translated guest VA stores (op=0x44, d=40, k=1,2,3)
+        # 0d. HW-TLB translated guest VA stores (op=0x44, d=56 non-speculative for CMIT=1, k=1,2,3)
         # Faithful real TM5800 silicon model:
         #   - main TLB miss -> IRAM+0x0A0 with local6[0x22] = 0
         #   - W=0 fault (enforced ONLY when local6[0x02] & 0x09 != 0!) -> IRAM+0x0A0 with local6[0x22] = 4
         #   - uTLB (SMC cache) miss on main-TLB hit -> IRAM+0x0B0
-        elif op == 0x044 and d == 40 and k in (1, 2, 3):
+        elif op == 0x044 and d in (40, 56) and k in (1, 2, 3):
+            if d == 40 and b.commit:
+                raise SiliconViolation(f"Real-silicon violation: speculative st_guest_va (d=40) with CMIT=1 at PC=0x{self.pc:08x}!")
             va = self.read_reg(y)
             width = 1 << (k - 1)
             if va & (width - 1):

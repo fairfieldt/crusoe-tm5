@@ -450,24 +450,24 @@ class RV32Asm(TM5Asm):
     # 0x127cd0..0x127dc8, 0x1775a0..0x177690, 0x11a800..0x11a880).
 
     def ld8_guest_va(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
-        # Guest virtual 8-bit load through TM5800 HW TLB (user space x=32, enforces W=0 protection)
-        self.lsu((0x40 << 20) | ((d & 63) << 14) | (32 << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+        # Non-speculative guest virtual 8-bit load through TM5800 HW TLB (x=48; stock CMS 4.3.0#7 CMIT=1 encoding)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (48 << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
 
     def ld16_guest_va(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x40 << 20) | ((d & 63) << 14) | (32 << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (48 << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
 
     def ld32_guest_va(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x40 << 20) | ((d & 63) << 14) | (32 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+        self.lsu((0x40 << 20) | ((d & 63) << 14) | (48 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
     def st8_guest_va(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
-        # Guest virtual 8-bit store through TM5800 HW TLB (user space d=40, traps IRAM+0x080 if W=0)
-        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+        # Non-speculative guest virtual 8-bit store through TM5800 HW TLB (d=56; stock CMS 4.3.0#7 CMIT=1 encoding)
+        self.lsu((0x44 << 20) | (56 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
 
     def st16_guest_va(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+        self.lsu((0x44 << 20) | (56 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
 
     def st32_guest_va(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
-        self.lsu((0x44 << 20) | (40 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+        self.lsu((0x44 << 20) | (56 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
     def ld_local6(self, d: int, imm8: int, *, commit: bool | None = None) -> None:
         # Read TM5800 Local Bank 6 MMU/TLB control reg (op=0x43, x=6, imm8; e.g. 0x08=fault VA)

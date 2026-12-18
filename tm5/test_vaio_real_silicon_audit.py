@@ -123,8 +123,11 @@ def audit_tm5_blob(
                 stats["ld_cms"] += 1
             elif op == 0x040 and x == 16 and k in (1, 2, 3):
                 stats["ld_phys"] += 1
-            elif op == 0x040 and x == 32 and k in (1, 2, 3):
-                stats["ld_guest_va"] += 1  # TM5800 HW-TLB user-space guest VA load (CMS 4.3.0#7)
+            elif op == 0x040 and x in (32, 48) and k in (1, 2, 3):
+                assert x == 48 or (lsu_word & 0x80000000) == 0, (
+                    f"{name}+0x{off:x}: speculative ld_guest_va (x=32) with CMIT=1 (0/37 in stock CMS 4.3.0#7; use x=48!)"
+                )
+                stats["ld_guest_va"] += 1  # TM5800 HW-TLB guest VA load (CMS 4.3.0#7: x=48 for CMIT=1)
             elif op == 0x040 and x == 17 and k in (1, 2, 3):
                 stats["ld_mmio"] += 1
             elif op == 0x040 and x == 18 and k == 1:
@@ -201,8 +204,12 @@ def audit_tm5_blob(
                 stats["st_vga"] += 1
             elif d == 10 and k in (1, 2, 3):
                 stats["out8"] += 1
-            elif d == 40:
-                stats["st_guest_va"] += 1  # guest linear store (Stage-1 mailbox / HW-TLB VA)
+            elif d in (40, 56):
+                if name.startswith("STAGE2") or name.startswith("JIT"):
+                    assert d == 56 or (lsu_word & 0x80000000) == 0, (
+                        f"{name}+0x{off:x}: speculative st_guest_va (d=40) with CMIT=1 (0/73 in stock CMS 4.3.0#7; use d=56!)"
+                    )
+                stats["st_guest_va"] += 1  # guest linear store (Stage-1 mailbox / HW-TLB VA d=56 for CMIT=1)
             else:
                 raise AssertionError(
                     f"{name}+0x{off:x}: non-silicon store op=0x{op:03x} d={d} k={k} (lsu=0x{lsu_word:08x}); "

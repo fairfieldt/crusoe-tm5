@@ -4419,7 +4419,7 @@ def _emit_jit_codegen_helpers(
         a.mov(J_E5, J_E0)
         a.label("jld_hwt_dst_ok")
         a.mov(J_E0, J_E5)                 # d = dst_host
-        a.addi(J_E1, 63, 32)              # x = 32 (TM5800 HW-TLB user-space guest VA load!)
+        a.addi(J_E1, 63, 48)              # x = 48 (non-speculative TM5800 HW-TLB guest VA load; 24/24 CMIT=1 in stock CMS!)
         a.mov(J_E2, J_E4)                 # y = va_reg
         a.mov(J_S0, J_S1)                 # k = 1, 2, or 3
         a.movl(J_E3, 0x40)                # ld*_guest_va
@@ -4734,7 +4734,7 @@ def _emit_jit_codegen_helpers(
         a.ld32_cms(J_S0, R_SP)
         a.addi(R_TMP, J_S0, 12)
         a.st32_cms(R_TMP, J_CUR)
-        a.addi(J_E0, 63, 40)              # d = 40 (TM5800 HW-TLB user-space guest VA store!)
+        a.addi(J_E0, 63, 56)              # d = 56 (non-speculative TM5800 HW-TLB guest VA store; 110/110 CMIT=1 in stock CMS!)
         a.mov(J_E1, J_E5)                 # x = val_reg
         a.mov(J_E2, J_E4)                 # y = va_reg
         a.mov(J_S0, J_S1)                 # k = 1, 2, or 3
@@ -7996,7 +7996,7 @@ def _emit_hw_tlb_runtime(a: RV32Asm, syms: _JitTargetTable) -> None:
         a.label("hw_tlb_init")
         a.ld_local6(R_M5, 0x59)               # bundle 0: read current local6[0x59] (hides CALL->MFLR!)
         a.mflr(R_M4)                          # bundle 1: save %link in R_M4 (preserved by hw_tlb_flush)
-        a.andl(R_TMP, R_M5, 0xBF)             # unlocked local6[0x59] = orig & ~0x40 (waits R_M5 load)
+        a.andl(R_TMP, R_M5, 0xFFFFFFBF)       # unlocked local6[0x59] = orig & ~0x40 (exact stock 0x11b788!)
 
         def _emit_patch_iram_slot(w0_reg: int, w1_reg: int, slot: int) -> None:
             a.wrcsr_iram_lo(w0_reg)
@@ -8060,7 +8060,7 @@ def _emit_hw_tlb_runtime(a: RV32Asm, syms: _JitTargetTable) -> None:
         # preserving all other hardware bits in local6[0x02] (stock CMS 0x093b10/0x175960).
         a.ld_local6(R_M0, 0x02)
         a.ori(R_M0, R_M0, 0x09)
-        a.andl(R_M0, R_M0, 0xFB)
+        a.andl(R_M0, R_M0, 0xFFFFFFFB)
         a.st_local6(0x02, R_M0)
 
         a.fence()
