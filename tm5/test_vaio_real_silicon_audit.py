@@ -33,6 +33,18 @@ EXPECTED_BANK0_SHA256 = "e4c31dba69a994446e15495e503b8632f9101c77fa0d4fd23aed2ad
 
 
 ALU1_ONLY_OPS = frozenset((0x048, 0x050, 0x058, 0x088, 0x08B, 0x090, 0x093, 0x098, 0x09B))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tools.cms_lift import isa as cms_isa  # noqa: E402
+_CACHED_ISA_TABLE = None
+
+
+def _get_isa_table():
+    global _CACHED_ISA_TABLE
+    if _CACHED_ISA_TABLE is None:
+        _CACHED_ISA_TABLE = cms_isa.load_isa_table()
+    return _CACHED_ISA_TABLE
 
 
 def audit_tm5_blob(
@@ -41,85 +53,161 @@ def audit_tm5_blob(
     *,
     allow_vga_sel: tuple[int, ...] = (25,),
     base: int | None = None,
+    verify_isa_128: bool = True,
 ) -> dict[str, int]:
-    """Audit every 8-byte TM5800 molecule emitted by TM5Asm against real CMS 4.3.0#7 encodings."""
+    """Audit every 64-bit and 128-bit TM5800 molecule against real CMS 4.3.0#7 encodings."""
     assert len(blob) % 8 == 0, f"{name}: length {len(blob)} not 8-byte aligned"
-    stats = {"molecules": 0, "flushc": 0, "fence": 0, "ld_cms": 0, "ld_phys": 0, "ld_mmio": 0, "in8": 0, "st_cms": 0, "st_phys": 0, "st_vga": 0, "out8": 0, "calls": 0}
+    stats = {
+        "molecules": 0,
+        "molecules_64": 0,
+        "molecules_128": 0,
+        "atoms": 0,
+        "flushc": 0,
+        "fence": 0,
+        "ld_cms": 0,
+        "ld_phys": 0,
+        "ld_mmio": 0,
+        "in8": 0,
+        "st_cms": 0,
+        "st_phys": 0,
+        "st_vga": 0,
+        "out8": 0,
+        "calls": 0,
+    }
     flush_pending = False
     call_targets: set[int] = set()
     st_cms_dist = 999
-    for off in range(0, len(blob), 8):
-        w0, w1 = struct.unpack_from("<II", blob, off)
-        t = (w1 >> 29) & 7
-        stats["molecules"] += 1
-        st_cms_dist += 1
-        if t in (3, 7) and (w0 & 0xFE000000) == 0x82000000:
+    isa_table = _get_isa_table() if verify_isa_128 else None
+
+    def _audit_lsu(off: int, lsu_word: int) -> None:
+        nonlocal flush_pending, st_cms_dist
+        atom = lsu_word & 0x1FFFFFFF
+        if atom == tm5.LSU_NOP:
+            return
+        stats["atoms"] += 1
+        op = (atom >> 20) & 0x1FF
+        d = (atom >> 14) & 63
+        x = (atom >> 8) & 63
+        k = atom & 3
+        if op == 0x024:
+            assert (d, x, k) == (12, 0, 3), (
+                f"{name}+0x{off:x}: invalid FLUSHC (d={d}, x={x}, k={k}, lsu=0x{lsu_word:08x}); "
+                "real TM5800 requires d=12, x=0, k=3"
+            )
+            stats["flushc"] += 1
+            flush_pending = True
+        elif atom == 0x02C00003:
+            stats["fence"] += 1
+            flush_pending = False
+            st_cms_dist = 999
+        elif op in (0x040, 0x050, 0x058):
+            if op == 0x050 and x == 20:
+                if base is not None and name.startswith("STAGE2"):
+                    assert st_cms_dist >= 3, (
+                        f"{name}+0x{off:x}: native #p95 ld32_cms only {st_cms_dist} molecule(s) "
+                        "after st32_cms (Rule 9: real TM5800 requires >=2 intervening molecules)"
+                    )
+                stats["ld_cms"] += 1
+            elif op == 0x040 and x == 16 and k in (1, 2, 3):
+                stats["ld_phys"] += 1
+            elif op == 0x040 and x == 17 and k in (1, 2, 3):
+                stats["ld_mmio"] += 1
+            elif op == 0x040 and x == 18 and k == 1:
+                stats["in8"] += 1
+            elif op in (0x050, 0x058) and x == 18 and k in (2, 3):
+                stats["in8"] += 1  # stock CMS 4.3.0#7 paired 16/32-bit #io IN (0x097960/68, 0x15db08/10)
+            else:
+                raise AssertionError(
+                    f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (lsu=0x{lsu_word:08x}); "
+                    "real CMS 4.3.0#7 uses (0x50, x=20) for #p95, (0x40, x=16) for #x86 phys, and (0x40, x=17) for #86a MMIO"
+                )
+        elif op in (0x044, 0x054, 0x05C):
+            if d in (12, 28):
+                stats["st_cms"] += 1
+                st_cms_dist = 0
+            elif d == 24:
+                stats["st_phys"] += 1
+            elif d in allow_vga_sel:
+                stats["st_vga"] += 1
+            elif d == 10 and k in (1, 2, 3):
+                stats["out8"] += 1
+            elif d == 40:
+                pass  # guest linear store (Stage-1 mailbox)
+            else:
+                raise AssertionError(
+                    f"{name}+0x{off:x}: non-silicon store op=0x{op:03x} d={d} k={k} (lsu=0x{lsu_word:08x}); "
+                    "real CMS 4.3.0#7 forbids d=8 alias and uses d=12 (#p95), d=24 (#x86), d=25 (#86a VGA)"
+                )
+
+    def _audit_alu0(off: int, w1: int) -> None:
+        atom0 = w1 & 0x1FFFFFFF
+        if atom0 == tm5.NOP:
+            return
+        stats["atoms"] += 1
+        op0 = (atom0 >> 20) & 0x1FF
+        assert op0 not in ALU1_ONLY_OPS, (
+            f"{name}+0x{off:x}: ALU1-only op 0x{op0:03x} emitted in ALU0 slot (w1=0x{w1:08x}); "
+            "real TM5800 barrel shifter and shladd exist strictly in ALU1 (w0/w2)"
+        )
+
+    def _audit_bru(bru_word: int) -> None:
+        stats["atoms"] += 1
+        if (bru_word & 0xFE000000) == 0x82000000:
             stats["calls"] += 1
             if base is not None:
-                tgt = (w0 & 0x7FFFFF) << 3
+                tgt = (bru_word & 0x7FFFFF) << 3
                 if base <= tgt < base + len(blob):
                     call_targets.add(tgt)
-        if t in (0, 2, 4, 6):  # ALU0 in w1 (real TM5800 has NO barrel shifter or shladd in ALU0)
-            op0 = (w1 >> 20) & 0x1FF
-            assert op0 not in ALU1_ONLY_OPS, (
-                f"{name}+0x{off:x}: ALU1-only op 0x{op0:03x} emitted in ALU0 slot (w1=0x{w1:08x}); "
-                "real TM5800 barrel shifter and shladd exist strictly in ALU1 (w0)"
+
+    off = 0
+    while off < len(blob):
+        w0, w1 = struct.unpack_from("<II", blob, off)
+        form = (w1 >> 29) & 3
+        stats["molecules"] += 1
+        st_cms_dist += 1
+        if form == 0:
+            # 128-bit 4-wide molecule (stock CMS 4.3.0#7: 100% 16-byte aligned, w3[30:29]==00)
+            addr = (base + off) if base is not None else off
+            assert (addr & 15) == 0, (
+                f"{name}+0x{off:x} (0x{addr:08x}): 128-bit form=0 molecule must be 16-byte aligned "
+                f"(w0=0x{w0:08x}, w1=0x{w1:08x})"
             )
-        if t in (1, 5):  # alu0 + lsu (TM5Asm.lsu, commit=False -> t=1, commit=True -> t=5)
-            atom = w1 & 0x1FFFFFFF
-            op = (atom >> 20) & 0x1FF
-            d = (atom >> 14) & 63
-            x = (atom >> 8) & 63
-            k = atom & 3
-            if op == 0x024:
-                assert (d, x, k) == (12, 0, 3), (
-                    f"{name}+0x{off:x}: invalid FLUSHC (d={d}, x={x}, k={k}, w1=0x{w1:08x}); "
-                    "real TM5800 requires d=12, x=0, k=3"
-                )
-                stats["flushc"] += 1
-                flush_pending = True
-            elif atom == 0x02C00003:
-                stats["fence"] += 1
-                flush_pending = False
-                st_cms_dist = 999
-            elif op in (0x040, 0x050, 0x058):
-                if op == 0x050 and x == 20:
-                    if base is not None and name.startswith("STAGE2"):
-                        assert st_cms_dist >= 3, (
-                            f"{name}+0x{off:x}: native #p95 ld32_cms only {st_cms_dist} molecule(s) "
-                            "after st32_cms (Rule 9: real TM5800 requires >=2 intervening molecules)"
-                        )
-                    stats["ld_cms"] += 1
-                elif op == 0x040 and x == 16 and k in (1, 2, 3):
-                    stats["ld_phys"] += 1
-                elif op == 0x040 and x == 17 and k in (1, 2, 3):
-                    stats["ld_mmio"] += 1
-                elif op == 0x040 and x == 18 and k == 1:
-                    stats["in8"] += 1
-                elif op in (0x050, 0x058) and x == 18 and k in (2, 3):
-                    stats["in8"] += 1  # stock CMS 4.3.0#7 paired 16/32-bit #io IN (0x097960/68, 0x15db08/10)
-                else:
-                    raise AssertionError(
-                        f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (w1=0x{w1:08x}); "
-                        "real CMS 4.3.0#7 uses (0x50, x=20) for #p95, (0x40, x=16) for #x86 phys, and (0x40, x=17) for #86a MMIO"
-                    )
-            elif op in (0x044, 0x054, 0x05C):
-                if d in (12, 28):
-                    stats["st_cms"] += 1
-                    st_cms_dist = 0
-                elif d == 24:
-                    stats["st_phys"] += 1
-                elif d in allow_vga_sel:
-                    stats["st_vga"] += 1
-                elif d == 10 and k in (1, 2, 3):
-                    stats["out8"] += 1
-                elif d == 40:
-                    pass  # guest linear store (Stage-1 mailbox)
-                else:
-                    raise AssertionError(
-                        f"{name}+0x{off:x}: non-silicon store op=0x{op:03x} d={d} k={k} (w1=0x{w1:08x}); "
-                        "real CMS 4.3.0#7 forbids d=8 alias and uses d=12 (#p95), d=24 (#x86), d=25 (#86a VGA)"
-                    )
+            assert off + 16 <= len(blob), f"{name}+0x{off:x}: truncated 128-bit molecule"
+            w2, w3 = struct.unpack_from("<II", blob, off + 8)
+            assert (w3 & 0x60000000) == 0, (
+                f"{name}+0x{off:x}: 128-bit form=0 molecule has non-zero w3[30:29] (w3=0x{w3:08x})"
+            )
+            stats["molecules_128"] += 1
+            if w1 & 0x80000000:
+                _audit_bru(w0)
+            _audit_alu0(off, w1)
+            if w2 != tm5.NOP:
+                stats["atoms"] += 1
+            _audit_lsu(off, w3)
+            # Cross-verify clean decode in BOTH tm5.py and tools/cms_lift/isa.py!
+            words4 = (w0, w1, w2, w3)
+            dec_tm5 = tm5.decode(words4)
+            assert len(dec_tm5.words) == 4
+            if isa_table is not None:
+                dec_isa = cms_isa.decode_bundle(words4, pc=addr, isa=isa_table)
+                assert dec_isa.size == 16 and dec_isa.form == 0
+            off += 16
+        else:
+            stats["molecules_64"] += 1
+            if form == 1:  # ALU1 + LSU
+                if w0 != tm5.NOP:
+                    stats["atoms"] += 1
+                _audit_lsu(off, w1)
+            elif form == 2:  # ALU1/LIT + ALU0
+                _audit_alu0(off, w1)
+                b2 = tm5.decode((w0, w1))
+                if b2.literal is None and w0 != tm5.NOP:
+                    stats["atoms"] += 1
+            else:  # form == 3: BRU + ALU0
+                _audit_bru(w0)
+                _audit_alu0(off, w1)
+            off += 8
+
     assert not flush_pending, f"{name}: emitted FLUSHC without a following FENCE (0x02C00003)"
     if base is not None:
         # Real-silicon Rule 8: never execute MFLR at molecule 0 of a direct CALL target
@@ -128,9 +216,16 @@ def audit_tm5_blob(
             toff = tgt - base
             tw0, tw1 = struct.unpack_from("<II", blob, toff)
             tform = (tw1 >> 29) & 3
-            assert not (tform == 2 and (tw0 & 0xFFC0FFFF) == 0x46003A03), (
+            if tform == 0:
+                tw2, _ = struct.unpack_from("<II", blob, toff + 8)
+                alu1_w = tw2
+            elif tform in (1, 2):
+                alu1_w = tw0
+            else:
+                alu1_w = tm5.NOP
+            assert (alu1_w & 0xFFC0FFFF) != 0x46003A03, (
                 f"{name}+0x{toff:x} (0x{tgt:08x}): CALL target begins immediately with MFLR "
-                f"(w0=0x{tw0:08x}, w1=0x{tw1:08x}); TM5800 requires >=1 molecule after CALL before MFLR"
+                f"(alu1=0x{alu1_w:08x}); TM5800 requires >=1 molecule after CALL before MFLR"
             )
     return stats
 

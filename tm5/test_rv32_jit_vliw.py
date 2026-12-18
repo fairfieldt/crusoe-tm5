@@ -542,6 +542,8 @@ class Stage2TestCPU(tm5.CPU):
         self._published64: set[int] = set()
         self.jit_executed_pcs: set[int] = set()
         self.jit_bundles = 0
+        self.jit_128_bundles = 0
+        self.jit_atoms = 0
         self.static_bundles = 0
 
     def _check_silicon_before_exec(
@@ -560,6 +562,16 @@ class Stage2TestCPU(tm5.CPU):
 
         if in_jit_cache:
             self.jit_bundles += 1
+            if len(b.words) == 4:
+                self.jit_128_bundles += 1
+            for slot, raw in b.alu:
+                atom = raw if slot == "alu1" else (raw & 0x1FFFFFFF)
+                if atom != tm5.NOP:
+                    self.jit_atoms += 1
+            if b.memory is not None and (b.memory & 0x1FFFFFFF) != tm5.LSU_NOP:
+                self.jit_atoms += 1
+            if b.branch is not None:
+                self.jit_atoms += 1
             self.jit_executed_pcs.add(self.pc)
             if self.enforce_silicon:
                 if not b.commit:
@@ -576,6 +588,16 @@ class Stage2TestCPU(tm5.CPU):
 
         if not self.enforce_silicon:
             return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms
+
+        if len(b.words) == 4:
+            if self.pc & 15:
+                raise SiliconViolation(
+                    f"Rule 6: unaligned 128-bit form=0 molecule at PC=0x{self.pc:08x} (must be 16B aligned)"
+                )
+            if b.memory is not None and (b.memory & 0x60000000) != 0:
+                raise SiliconViolation(
+                    f"Rule 6: 128-bit form=0 molecule at PC=0x{self.pc:08x} has non-zero w3[30:29]=0x{b.memory:08x}"
+                )
 
         load_haz = set().union(*self._recent_loads[-2:]) if self._recent_loads else set()
         write_haz = set().union(*self._recent_writes[-2:]) if self._recent_writes else set()
@@ -733,13 +755,19 @@ class Stage2TestCPU(tm5.CPU):
                     self._published64.add(line64)
 
     def _exec_stage2_lsu(self, b: tm5.Bundle) -> bool:
-        """Handle Stage-2 x86 physical DRAM/VGA/port LSU ops not built into base tm5.CPU."""
+        """Handle Stage-2 x86 physical DRAM/VGA/port LSU ops (including parallel ALU/BRU slots!)."""
         if b.memory is None:
             return False
         atom = b.memory & 0x1FFFFFFF
+        if atom == tm5.LSU_NOP:
+            return False
         op, d, x, y, k = atom >> 20, (atom >> 14) & 63, (atom >> 8) & 63, (atom >> 2) & 63, atom & 3
 
-        # 1. ld{8,16,32}_phys (op=0x40, x=16, k=1,2,3)
+        # Detect Stage-2-specific LSU op and sample ALL its inputs BEFORE running ALU/BRU slots
+        # (true VLIW parallel-read semantics!).
+        kind: str | None = None
+        addr = val = width = 0
+
         if op == 0x040 and x == 16 and k in (1, 2, 3):
             addr = self.read_reg(y)
             width = 1 << (k - 1)
@@ -748,60 +776,90 @@ class Stage2TestCPU(tm5.CPU):
             if addr + width > len(self.guest_ram):
                 raise tm5.Stop("guest-phys-oob", addr, width)
             val = int.from_bytes(self.guest_ram[addr : addr + width], "little")
-            if d not in (62, 63):
-                self.regs[d] = val
-            self.pc += len(b.words) * 4
-            self.steps += 1
-            return True
-
-        # 2. st{8,16,32}_guest (op=0x44, d=24, k=1,2,3)
-        if op == 0x044 and d == 24 and k in (1, 2, 3):
+            kind = "ld_phys"
+        elif op == 0x044 and d == 24 and k in (1, 2, 3):
             addr = self.read_reg(y)
             width = 1 << (k - 1)
             val = self.read_reg(x) & ((1 << (width * 8)) - 1)
             if addr + width > len(self.guest_ram):
                 raise tm5.Stop("guest-phys-oob", addr, width)
-            self.guest_ram[addr : addr + width] = val.to_bytes(width, "little")
-            self.pc += len(b.words) * 4
-            self.steps += 1
-            return True
-
-        # 3. st{8,16,32}_vga / VRAM (op=0x44, d=25, k=1,2,3)
-        if op == 0x044 and d == 25 and k in (1, 2, 3):
+            kind = "st_guest"
+        elif op == 0x044 and d == 25 and k in (1, 2, 3):
             addr = self.read_reg(y)
             width = 1 << (k - 1)
             val = self.read_reg(x) & ((1 << (width * 8)) - 1)
-            self.vram_writes.append((addr, width, val))
+            kind = "st_vga"
+        elif op == 0x044 and d == 10 and k == 1:
+            addr = self.read_reg(y)
+            val = self.read_reg(x) & 0xFF
+            if addr == 0x03F8:
+                kind = "out_com1"
+            elif addr == 0x00F4:
+                kind = "out_halt"
+
+        if kind is None:
+            return False
+
+        # Check if any ALU/BRU slot is active alongside this Stage-2 LSU op.
+        has_other = b.branch is not None or any(
+            (raw if slot == "alu1" else (raw & 0x1FFFFFFF)) != tm5.NOP for slot, raw in b.alu
+        )
+        if has_other:
+            # Verify no ALU destination collides with ld_phys destination d!
+            if kind == "ld_phys" and d not in (62, 63):
+                for slot, raw in b.alu:
+                    a_w = raw if slot == "alu1" else (raw & 0x1FFFFFFF)
+                    if a_w == tm5.NOP:
+                        continue
+                    a_d = (a_w >> 14) & 63
+                    if a_d == d:
+                        raise tm5.Stop("destination", d)
+            # Execute ALU + BRU + commit + PC advance with LSU stubbed out (parallel-read!).
+            b_no_lsu = tm5.Bundle(b.words, b.alu, None, b.branch, b.literal)
+            self.execute(b_no_lsu)
+        else:
             self.pc += len(b.words) * 4
             self.steps += 1
-            return True
 
-        # 4. out8 to COM1 (0x3F8) or isa-debug-exit (0xF4)
-        if op == 0x044 and d == 10 and k == 1:
-            port = self.read_reg(y)
-            val = self.read_reg(x) & 0xFF
-            if port == 0x03F8:
-                self.serial_out.append(val)
-                self.pc += len(b.words) * 4
-                self.steps += 1
-                return True
-            if port == 0x00F4:
-                self.halted = True
-                self.pc += len(b.words) * 4
-                self.steps += 1
-                return True
+        # Apply the Stage-2 LSU side effect atomically with the bundle!
+        if kind == "ld_phys":
+            if d not in (62, 63):
+                self.regs[d] = val
+                if b.commit:
+                    self.saved = (self.pc, self.regs.copy(), self.flags, self.csrs.copy())
+        elif kind == "st_guest":
+            self.guest_ram[addr : addr + width] = val.to_bytes(width, "little")
+        elif kind == "st_vga":
+            self.vram_writes.append((addr, width, val))
+        elif kind == "out_com1":
+            self.serial_out.append(val)
+        elif kind == "out_halt":
+            self.halted = True
 
-        return False
+        return True
 
     def step(self) -> None:
         if self.pool_base <= self.pc < self.pool_end:
             if self.pc & 7:
                 raise tm5.Stop("pc-alignment", self.pc)
-            key = (tm5.PUBLISHED, self.pc)
-            if key not in self.csrs:
+            key0 = (tm5.PUBLISHED, self.pc)
+            if key0 not in self.csrs:
                 raise SiliconViolation(f"Rule 7: PC 0x{self.pc:08x} not published via FLUSHC")
-            v = self.csrs[key]
-            b = tm5.decode((v & tm5.MASK, v >> 32))
+            v0 = self.csrs[key0]
+            w0, w1 = v0 & tm5.MASK, v0 >> 32
+            if ((w1 >> 29) & 3) == 0:
+                if self.enforce_silicon and (self.pc & 15):
+                    raise SiliconViolation(
+                        f"Rule 6: unaligned 128-bit form=0 molecule at PC=0x{self.pc:08x} (must be 16B aligned)"
+                    )
+                key1 = (tm5.PUBLISHED, self.pc + 8)
+                if key1 not in self.csrs:
+                    raise SiliconViolation(f"Rule 7: 128-bit high half PC+8=0x{self.pc+8:08x} not published via FLUSHC")
+                v1 = self.csrs[key1]
+                w2, w3 = v1 & tm5.MASK, v1 >> 32
+                b = tm5.decode((w0, w1, w2, w3))
+            else:
+                b = tm5.decode((w0, w1))
         else:
             b = self.mem.fetch(self.pc)
         w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms = self._check_silicon_before_exec(b)
@@ -837,6 +895,8 @@ class Stage2TestCPU(tm5.CPU):
             "flushes": rd(jit.OFF_JIT_FLUSHES),
             "chain_patches": rd(jit.OFF_JIT_CHAIN_PATCHES),
             "jit_bundles": self.jit_bundles,
+            "jit_128_bundles": self.jit_128_bundles,
+            "jit_atoms": self.jit_atoms,
             "static_bundles": self.static_bundles,
             "total_bundles": self.steps,
         }
@@ -1577,6 +1637,121 @@ class TestRv32JitVliw(unittest.TestCase):
             p.jalr(ZERO, RA, 0)
             return p.finalize()
 
+        def make_sha256_rounds(rounds: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            # Full FIPS 180-4 SHA-256 compression round loop (rotates, shifts, XOR/AND/OR, K[]/W[] loads)
+            A, B, C, D, E, F, G, H = S0, S1, S2, S3, S4, S5, S6, S7
+            p = RV32Prog(0x80000000)
+            p.li(A, 0x6A09E667)
+            p.li(B, 0xBB67AE85)
+            p.li(C, 0x3C6EF372)
+            p.li(D, 0xA54FF53A)
+            p.li(E, 0x510E527F)
+            p.li(F, 0x9B05688C)
+            p.li(G, 0x1F83D9AB)
+            p.li(H, 0x5BE0CD19)
+            p.li(A0, 0x80010000)
+            p.li(A1, 0x80010400)
+            p.li(A2, rounds)
+            p.label("sha_loop")
+            p.lw(T4, 0, A0)
+            p.lw(T5, 0, A1)
+            # S1 = rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25)
+            p.srli(T0, E, 6)
+            p.slli(T1, E, 26)
+            p.or_(T0, T0, T1)
+            p.srli(T1, E, 11)
+            p.slli(T2, E, 21)
+            p.or_(T1, T1, T2)
+            p.xor(T0, T0, T1)
+            p.srli(T1, E, 25)
+            p.slli(T2, E, 7)
+            p.or_(T1, T1, T2)
+            p.xor(T0, T0, T1)
+            # ch = (E & F) ^ (~E & G)
+            p.and_(T1, E, F)
+            p.xori(T2, E, -1)
+            p.and_(T2, T2, G)
+            p.xor(T1, T1, T2)
+            # temp1 = H + S1 + ch + K[i] + W[i]
+            p.add(T6, H, T0)
+            p.add(T6, T6, T1)
+            p.add(T6, T6, T4)
+            p.add(T6, T6, T5)
+            # S0 = rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22)
+            p.srli(T0, A, 2)
+            p.slli(T1, A, 30)
+            p.or_(T0, T0, T1)
+            p.srli(T1, A, 13)
+            p.slli(T2, A, 19)
+            p.or_(T1, T1, T2)
+            p.xor(T0, T0, T1)
+            p.srli(T1, A, 22)
+            p.slli(T2, A, 10)
+            p.or_(T1, T1, T2)
+            p.xor(T0, T0, T1)
+            # maj = (A & B) ^ (A & C) ^ (B & C)
+            p.and_(T1, A, B)
+            p.and_(T2, A, C)
+            p.and_(T3, B, C)
+            p.xor(T1, T1, T2)
+            p.xor(T1, T1, T3)
+            p.add(T2, T0, T1)
+            # Rotate state words
+            p.addi(H, G, 0)
+            p.addi(G, F, 0)
+            p.addi(F, E, 0)
+            p.add(E, D, T6)
+            p.addi(D, C, 0)
+            p.addi(C, B, 0)
+            p.addi(B, A, 0)
+            p.add(A, T6, T2)
+            p.addi(A0, A0, 4)
+            p.addi(A1, A1, 4)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "sha_loop")
+            p.sbi_shutdown()
+            kdata = bytearray(1024)
+            wdata = bytearray(1024)
+            for i in range(256):
+                struct.pack_into("<I", kdata, i * 4, (0x428A2F98 + i * 0x9E3779B9) & 0xFFFFFFFF)
+                struct.pack_into("<I", wdata, i * 4, (0x61626380 ^ (i * 0x01020304)) & 0xFFFFFFFF)
+            return p.finalize(), [(0x80010000, bytes(kdata)), (0x80010400, bytes(wdata))]
+
+        def make_coremark_mix(iters: int) -> tuple[bytes, list[tuple[int, bytes]]]:
+            # CoreMark-style integer mix: CRC-16 bit-shift, array loads/stores, ALU shifts & internal branch
+            p = RV32Prog(0x80000000)
+            p.li(A0, 0x80010000)
+            p.li(A1, 0x80020000)
+            p.li(A2, iters)
+            p.li(S0, 0xA001)
+            p.li(S1, 0xFFFF)
+            p.li(S2, 0x12345678)
+            p.label("cm_loop")
+            p.lw(T0, 0, A0)
+            p.lw(T1, 4, A0)
+            p.xor(S1, S1, T0)
+            p.andi(T2, S1, 1)
+            p.srli(S1, S1, 1)
+            p.add(T3, T0, T1)
+            p.slli(T4, T3, 3)
+            p.xor(S2, S2, T4)
+            p.srli(T5, S2, 5)
+            p.add(S2, S2, T5)
+            p.beq(T2, ZERO, "cm_skip")
+            p.xor(S1, S1, S0)
+            p.label("cm_skip")
+            p.xor(T6, S1, S2)
+            p.sw(T6, 0, A1)
+            p.addi(A0, A0, 4)
+            p.addi(A1, A1, 4)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "cm_loop")
+            p.sbi_shutdown()
+            arr = bytearray(2048)
+            for i in range(512):
+                struct.pack_into("<I", arr, i * 4, (i * 2654435761) & 0xFFFFFFFF)
+            return p.finalize(), [(0x80010000, bytes(arr))]
+
         workloads = [
             ("RV32I compute (1000 iters)", lambda n: (make_compute(n), []), 1000, 15.0),
             ("RV32I memcpy (512 words)", lambda n: (make_memcpy(n), []), 512, 12.0),
@@ -1586,9 +1761,11 @@ class TestRv32JitVliw(unittest.TestCase):
             ("RV32I call/ret (400 iters)", lambda n: (make_call_ret(n), []), 400, 15.0),
             ("RV32I poly call/ret (200 iters)", lambda n: (make_poly_call_ret(n), []), 200, 8.0),
             ("Sv32 high-reg blit (400 words)", make_sv32_highreg_blit, 400, 10.0),
+            ("SHA-256 rounds (128 rounds)", make_sha256_rounds, 128, 12.0),
+            ("CoreMark-mix (256 iters)", make_coremark_mix, 256, 12.0),
         ]
 
-        print("\n=== Phase 2 TM5800 VLIW JIT Benchmark (Exact tm5.py Bundle Counts) ===")
+        print("\n=== Phase 2 TM5800 4-Wide VLIW JIT Benchmark (Exact tm5.py Molecule Counts) ===")
         for name, builder, n, min_steady in workloads:
             b1, x1 = builder(1)
             bn, xn = builder(n)
@@ -1598,11 +1775,16 @@ class TestRv32JitVliw(unittest.TestCase):
             steady_j = cjn.steps - cj1.steps
             steady_spd = steady_i / steady_j
             total_spd = cin.steps / cjn.steps
+            dj = cjn.jit_bundles - cj1.jit_bundles
+            dj128 = cjn.jit_128_bundles - cj1.jit_128_bundles
+            da = cjn.jit_atoms - cj1.jit_atoms
+            ops_mol = da / max(dj, 1)
             st = cjn.read_jit_stats()
             print(
                 f"  {name:30s}: "
                 f"steady interp={steady_i:7d} jit={steady_j:6d} ({steady_spd:5.2f}x) | "
                 f"total interp={cin.steps:7d} jit={cjn.steps:6d} ({total_spd:5.2f}x) | "
+                f"jit_body={dj:6d} (128b={dj128:4d} {ops_mol:4.2f}op/m) | "
                 f"blocks={st['blocks']} chains={st['chain_patches']} code={st['cursor']-jit.JIT_CODE_BASE}B"
             )
             self.assertGreater(
@@ -1610,6 +1792,73 @@ class TestRv32JitVliw(unittest.TestCase):
                 min_steady,
                 f"{name}: steady-state speedup {steady_spd:.2f}x < {min_steady:.1f}x",
             )
+
+    def test_10_vliw_128bit_packer_and_overflow_stress(self) -> None:
+        """Verify 128-bit 4-wide molecules in BOTH static runtime and dynamic JIT cache,
+        dual-decoder parity (`tm5.py` + `tools/cms_lift/isa.py`), high ops/molecule on ILP code,
+        and mid-block scheduler window auto-flush (`MAX_CYC >= 120`) correctness."""
+        # 1. Static binary must emit verified 128-bit form=0 molecules
+        jit_bin, labels = jit.build_rv32_stage2_with_jit(vga_text_mirror=False)
+        static_res = audit.audit_tm5_blob("jit-static-128", jit_bin, allow_vga_sel=(25,))
+        self.assertGreater(static_res["molecules_128"], 400, f"expected >400 128-bit molecules in static JIT: {static_res}")
+        jit_off = labels["jit_sync_lo_to_mem"] - s2.STAGE2_CODE_BASE
+        jit_only_res = audit.audit_tm5_blob("jit-only-128", jit_bin[jit_off:], allow_vga_sel=(25,))
+        self.assertGreater(jit_only_res["atoms"] / jit_only_res["molecules"], 0.85)
+
+        # 2. Mid-block scheduler overflow stress (>104 cycles in ONE basic block via 22 sequential loads/stores/ALU)
+        p = RV32Prog(0x80000000)
+        p.li(A0, 0x80010000)
+        p.li(A1, 0x80020000)
+        p.li(T0, 0x13579BDF)
+        p.li(S0, 0)
+        # 22 back-to-back loads/stores/ALU in a single basic block (>120 scheduled cycles -> triggers jsp_overflow_flush!)
+        for i in range(22):
+            p.lw(T1, i * 4, A0)
+            p.add(T0, T0, T1)
+            p.slli(T2, T0, (i % 7) + 1)
+            p.xor(T0, T0, T2)
+            p.sw(T0, i * 4, A1)
+            p.add(S0, S0, T0)
+        p.sbi_shutdown()
+        init_arr = bytearray(256)
+        for i in range(64):
+            struct.pack_into("<I", init_arr, i * 4, (0x10203040 + i * 0x01010101) & 0xFFFFFFFF)
+        c_i, c_j = run_compare(p.finalize(), extra_ram_init=[(0x80010000, bytes(init_arr))])
+        self.assertEqual(
+            c_i.guest_ram[0x00020000:0x00020060],
+            c_j.guest_ram[0x00020000:0x00020060],
+            "Overflow-flushed basic block output RAM mismatch!",
+        )
+        # Verify emitted dynamic JIT cache contains valid 128-bit molecules decoded by BOTH tm5 & cms_lift!
+        st = c_j.read_jit_stats()
+        code_len = st["cursor"] - jit.JIT_CODE_BASE
+        code_bytes = c_j.mem.read(tm5.RAM, jit.JIT_CODE_BASE, code_len)
+        dyn_res = audit.audit_tm5_blob("jit-dyn-overflow-128", code_bytes, allow_vga_sel=(25,))
+        self.assertGreater(dyn_res["molecules_128"], 0, f"expected dynamic 128-bit molecules: {dyn_res}")
+        self.assertGreater(c_j.jit_128_bundles, 0)
+
+        # 3. High-ILP independent ALU+shift+literal loop must pack >= 1.75 ops/mol and emit 128-bit molecules!
+        p2 = RV32Prog(0x80000000)
+        p2.li(A0, 1)
+        p2.li(A1, 2)
+        p2.li(A2, 3)
+        p2.li(A3, 4)
+        p2.li(S0, 200)
+        p2.label("ilp")
+        p2.slli(T0, A0, 3)
+        p2.addi(A1, A1, 0x234)            # ALU0 literal packs with ALU1 slli -> 128-bit form=0!
+        p2.srli(T1, A2, 1)
+        p2.xori(A3, A3, 0x5A5)            # ALU0 xorl literal packs with ALU1 srli -> 128-bit form=0!
+        p2.slli(T2, A1, 2)
+        p2.add(A0, T0, T1)
+        p2.xor(A2, T2, A3)
+        p2.addi(S0, S0, -1)
+        p2.bne(S0, ZERO, "ilp")
+        p2.sbi_shutdown()
+        _, c_ilp = run_compare(p2.finalize())
+        ops_per_mol = c_ilp.jit_atoms / max(c_ilp.jit_bundles, 1)
+        self.assertGreater(ops_per_mol, 1.75, f"expected >= 1.75 ops/molecule on ILP loop, got {ops_per_mol:.2f}")
+        self.assertGreater(c_ilp.jit_128_bundles, 200)
 
 
 if __name__ == "__main__":
