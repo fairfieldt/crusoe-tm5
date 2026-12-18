@@ -353,6 +353,9 @@ class TM5Asm:
             self._w_fst_ready[wd] = cyc + 5
         elif op == 0x0B8:
             self._fpcr_ready = cyc + 2
+        elif op == 0x0B0:
+            self._fpcr_ready = max(self._fpcr_ready, cyc + 2)
+            self._fpsr_st_ready = max(self._fpsr_st_ready, cyc + 5)
         self._record_write(
             d if op in (0x040, 0x050) else None,
             is_load=(op in (0x040, 0x050)),
@@ -421,7 +424,8 @@ class TM5Asm:
     # --- Hardware IEEE-754 FPU (ALU1/FPU + LSU FP + FBRCC; verified in CMS 4.3.0#7) ---
 
     def _fpu_alu1(self, op: int, wd: int, wx: int, wy: int, *, reads_x: bool, reads_y: bool,
-                  writes_d: bool = True, is_fcom: bool = False, commit: bool | None = None) -> None:
+                  writes_d: bool = True, is_fcom: bool = False, update_sr: bool = False,
+                  commit: bool | None = None) -> None:
         need = self._fpcr_ready
         if reads_x:
             need = max(need, self._w_fpu_ready[wx & 31])
@@ -429,13 +433,16 @@ class TM5Asm:
             need = max(need, self._w_fpu_ready[wy & 31])
         self._wait_fp_until(need, commit=commit)
         cyc = self._fp_cycle
-        atom = ((op & 0x3FF) << 20) | ((wd & 31) << 14) | ((wx & 31) << 8) | ((wy & 31) << 2)
+        enc_op = (op | 4) if update_sr else op
+        atom = ((enc_op & 0x3FF) << 20) | ((wd & 31) << 14) | ((wx & 31) << 8) | ((wy & 31) << 2)
         self.alu1(atom, commit=commit)
         if writes_d:
             self._w_fpu_ready[wd & 31] = cyc + 4
             self._w_fst_ready[wd & 31] = cyc + 5
         if is_fcom:
             self._fcom_br_ready = cyc + 2
+            self._fpsr_st_ready = cyc + 5
+        elif update_sr:
             self._fpsr_st_ready = cyc + 5
 
     def fld32_cms(self, wd: int, addr_reg: int, *, commit: bool | None = None) -> None:
@@ -478,24 +485,28 @@ class TM5Asm:
         # CMS 4.3.0#7 (0x11c310): FSTCR 16-bit FPCR (op=0x0BC, d=12, x=0, k=1)
         self.lsu((0x0BC << 20) | (12 << 14) | ((addr_reg & 63) << 2) | 1, commit=commit)
 
+    def fldsr_cms(self, addr_reg: int, *, commit: bool | None = None) -> None:
+        # CMS 4.3.0#7 (0x0a0998, 0x122cc8): FLDSR 32-bit FPSR (op=0x0B0, d=0, x=20, k=2)
+        self.lsu((0x0B0 << 20) | (20 << 8) | ((addr_reg & 63) << 2) | 2, commit=commit)
+
     def fstsr16_cms(self, addr_reg: int, *, commit: bool | None = None) -> None:
         # CMS 4.3.0#7 (0x163cd8): FSTSR 16-bit FPSR (op=0x0B4, d=12, x=0, k=1)
         self.lsu((0x0B4 << 20) | (12 << 14) | ((addr_reg & 63) << 2) | 1, commit=commit)
 
-    def fadd(self, wd: int, wx: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x340, wd, wx, wy, reads_x=True, reads_y=True, commit=commit)
+    def fadd(self, wd: int, wx: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x340, wd, wx, wy, reads_x=True, reads_y=True, update_sr=update_sr, commit=commit)
 
-    def fsub(self, wd: int, wx: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x348, wd, wx, wy, reads_x=True, reads_y=True, commit=commit)
+    def fsub(self, wd: int, wx: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x348, wd, wx, wy, reads_x=True, reads_y=True, update_sr=update_sr, commit=commit)
 
-    def fmul(self, wd: int, wx: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x320, wd, wx, wy, reads_x=True, reads_y=True, commit=commit)
+    def fmul(self, wd: int, wx: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x320, wd, wx, wy, reads_x=True, reads_y=True, update_sr=update_sr, commit=commit)
 
-    def fdiv(self, wd: int, wx: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x328, wd, wx, wy, reads_x=True, reads_y=True, commit=commit)
+    def fdiv(self, wd: int, wx: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x328, wd, wx, wy, reads_x=True, reads_y=True, update_sr=update_sr, commit=commit)
 
-    def fsqrt(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x3E8, wd, 0, wy, reads_x=False, reads_y=True, commit=commit)
+    def fsqrt(self, wd: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x3E8, wd, 0, wy, reads_x=False, reads_y=True, update_sr=update_sr, commit=commit)
 
     def fchs(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
         self._fpu_alu1(0x360, wd, wy, wy, reads_x=False, reads_y=True, commit=commit)
@@ -503,17 +514,17 @@ class TM5Asm:
     def fmovf(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
         self._fpu_alu1(0x350, wd, wy, wy, reads_x=False, reads_y=True, commit=commit)
 
-    def fcom(self, wx: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x358, 0, wx, wy, reads_x=True, reads_y=True, writes_d=False, is_fcom=True, commit=commit)
+    def fcom(self, wx: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x358, 0, wx, wy, reads_x=True, reads_y=True, writes_d=False, is_fcom=True, update_sr=update_sr, commit=commit)
 
-    def fucom(self, wx: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x368, 0, wx, wy, reads_x=True, reads_y=True, writes_d=False, is_fcom=True, commit=commit)
+    def fucom(self, wx: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x368, 0, wx, wy, reads_x=True, reads_y=True, writes_d=False, is_fcom=True, update_sr=update_sr, commit=commit)
 
-    def fe2s(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x398, wd, 0, wy, reads_x=False, reads_y=True, commit=commit)
+    def fe2s(self, wd: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x398, wd, 0, wy, reads_x=False, reads_y=True, update_sr=update_sr, commit=commit)
 
-    def fe2d(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x3B8, wd, 0, wy, reads_x=False, reads_y=True, commit=commit)
+    def fe2d(self, wd: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x3B8, wd, 0, wy, reads_x=False, reads_y=True, update_sr=update_sr, commit=commit)
 
     def fl2e(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
         self._fpu_alu1(0x3A8, wd, 0, wy, reads_x=False, reads_y=True, commit=commit)
@@ -521,17 +532,17 @@ class TM5Asm:
     def fx2e(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
         self._fpu_alu1(0x3B0, wd, 0, wy, reads_x=False, reads_y=True, commit=commit)
 
-    def fe2l(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x3C8, wd, 0, wy, reads_x=False, reads_y=True, commit=commit)
+    def fe2l(self, wd: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x3C8, wd, 0, wy, reads_x=False, reads_y=True, update_sr=update_sr, commit=commit)
 
-    def fe2x(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x3D0, wd, 0, wy, reads_x=False, reads_y=True, commit=commit)
+    def fe2x(self, wd: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x3D0, wd, 0, wy, reads_x=False, reads_y=True, update_sr=update_sr, commit=commit)
 
-    def ftnc32(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x388, wd, 0, wy, reads_x=False, reads_y=True, commit=commit)
+    def ftnc32(self, wd: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x388, wd, 0, wy, reads_x=False, reads_y=True, update_sr=update_sr, commit=commit)
 
-    def ftnc64(self, wd: int, wy: int, *, commit: bool | None = None) -> None:
-        self._fpu_alu1(0x390, wd, 0, wy, reads_x=False, reads_y=True, commit=commit)
+    def ftnc64(self, wd: int, wy: int, *, update_sr: bool = False, commit: bool | None = None) -> None:
+        self._fpu_alu1(0x390, wd, 0, wy, reads_x=False, reads_y=True, update_sr=update_sr, commit=commit)
 
     def fbr_cc(self, cc: int, label: str, *, commit: bool | None = None) -> None:
         self._wait_fp_until(self._fcom_br_ready, commit=commit)

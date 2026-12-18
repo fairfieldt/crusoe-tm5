@@ -31,7 +31,14 @@ RC_RTZ = 3
 # Default x87 FPCR (all 6 exceptions masked, 64-bit extended, RNE)
 DEFAULT_FPCR = 0x037F
 
-# FPSR condition code bits
+# FPSR condition code & sticky exception bits (x87 / TM5800 compatible)
+FPSR_IE = 0x0001   # Invalid operation
+FPSR_DE = 0x0002   # Denormal operand
+FPSR_ZE = 0x0004   # Zero divide
+FPSR_OE = 0x0008   # Overflow
+FPSR_UE = 0x0010   # Underflow
+FPSR_PE = 0x0020   # Precision / Inexact
+FPSR_EXC_MASK = 0x003F
 FPSR_C0 = 0x0100
 FPSR_C1 = 0x0200
 FPSR_C2 = 0x0400
@@ -47,10 +54,11 @@ def fpcr_prec_rc(fpcr: int) -> tuple[int, int]:
     return prec, rc
 
 
-def _round_shift_right(sig: int, shift: int, sign: int, rc: int, sticky: bool = False) -> int:
-    """Right-shift positive integer `sig` by `shift >= 0` with exact IEEE-754 rounding."""
+def _round_shift_right_ex(sig: int, shift: int, sign: int, rc: int, sticky: bool = False) -> tuple[int, bool]:
+    """Right-shift positive integer `sig` by `shift >= 0` with exact IEEE-754 rounding.
+    Returns `(rounded_quotient, inexact)`."""
     if shift <= 0:
-        return sig << (-shift)
+        return sig << (-shift), sticky
     if shift > sig.bit_length() + 1:
         q = 0
         rem_nonzero = sticky or (sig != 0)
@@ -72,17 +80,21 @@ def _round_shift_right(sig: int, shift: int, sign: int, rc: int, sticky: bool = 
             above_half = False
             half = False
     if not rem_nonzero:
-        return q
+        return q, False
     if rc == RC_RTZ:
-        return q
+        return q, True
     if rc == RC_RDN:
-        return q + 1 if sign else q
+        return (q + 1 if sign else q), True
     if rc == RC_RUP:
-        return q if sign else q + 1
+        return (q if sign else q + 1), True
     # RC_RNE
     if above_half or (half and (q & 1)):
-        return q + 1
-    return q
+        return q + 1, True
+    return q, True
+
+
+def _round_shift_right(sig: int, shift: int, sign: int, rc: int, sticky: bool = False) -> int:
+    return _round_shift_right_ex(sig, shift, sign, rc, sticky)[0]
 
 
 def _unpack_ext80(ext: int) -> tuple[int, int, int, str]:
@@ -114,34 +126,37 @@ def _unpack_ext80(ext: int) -> tuple[int, int, int, str]:
     return sign, exp, sig, "finite"
 
 
+def _is_snan(kind: str, sig: int) -> bool:
+    return kind == "nan" and (sig & EXT_QNAN_BIT) == 0
+
+
 def _quieten_nan(sign: int, sig: int) -> int:
     return (sign << 79) | (0x7FFF << 64) | EXT_INT_BIT | EXT_QNAN_BIT | (sig & EXT_SIG_MASK)
 
 
-def _pack_ext80(sign: int, exp: int, sig: int, sig_bits: int, prec: int, rc: int, sticky: bool = False) -> int:
+def _pack_ext80_ex(sign: int, exp: int, sig: int, sig_bits: int, prec: int, rc: int, sticky: bool = False) -> tuple[int, int]:
     """Normalize and round positive `sig` (with value sig * 2^(exp - (sig_bits - 1)))
-    to `prec` bits (24, 53, or 64) and pack as 80-bit extended."""
+    to `prec` bits (24, 53, or 64) and pack as 80-bit extended. Returns `(ext80, fpsr_exc)`."""
     if sig == 0:
-        return sign << 79
+        return sign << 79, 0
     bl = sig.bit_length()
     exp += bl - sig_bits
-    # Round `sig` (currently `bl` bits) to `prec` bits
     if exp < -16382:
-        # 80-bit subnormal: ULP is at 2^(-16382 - (prec - 1))
         sub_shift = (bl - prec) + (-16382 - exp)
-        m = _round_shift_right(sig, sub_shift, sign, rc, sticky)
+        m, inexact = _round_shift_right_ex(sig, sub_shift, sign, rc, sticky)
+        exc = (FPSR_UE | FPSR_PE) if inexact else 0
         if m == 0:
-            return sign << 79
+            return sign << 79, exc
         if m >= (1 << prec):
-            # Rounded up to smallest ext80 normal
-            return (sign << 79) | (1 << 64) | (m << (64 - prec - 1) if m > (1 << prec) else EXT_INT_BIT)
-        return (sign << 79) | (m << (64 - prec))
+            return (sign << 79) | (1 << 64) | (m << (64 - prec - 1) if m > (1 << prec) else EXT_INT_BIT), exc
+        return (sign << 79) | (m << (64 - prec)), exc
 
     rshift = bl - prec
     if rshift > 0:
-        m = _round_shift_right(sig, rshift, sign, rc, sticky)
+        m, inexact = _round_shift_right_ex(sig, rshift, sign, rc, sticky)
     else:
         m = sig << (-rshift)
+        inexact = sticky
         if sticky:
             if (rc == RC_RDN and sign) or (rc == RC_RUP and not sign):
                 m += 1
@@ -149,12 +164,16 @@ def _pack_ext80(sign: int, exp: int, sig: int, sig_bits: int, prec: int, rc: int
         m >>= 1
         exp += 1
     if exp > 16383:
-        # Ext80 overflow
+        exc = FPSR_OE | FPSR_PE
         if rc == RC_RNE or (rc == RC_RDN and sign) or (rc == RC_RUP and not sign):
-            return (sign << 79) | (0x7FFF << 64) | EXT_INT_BIT
+            return (sign << 79) | (0x7FFF << 64) | EXT_INT_BIT, exc
         max_sig = ((1 << prec) - 1) << (64 - prec)
-        return (sign << 79) | (0x7FFE << 64) | max_sig
-    return (sign << 79) | ((exp + 16383) << 64) | (m << (64 - prec))
+        return (sign << 79) | (0x7FFE << 64) | max_sig, exc
+    return (sign << 79) | ((exp + 16383) << 64) | (m << (64 - prec)), (FPSR_PE if inexact else 0)
+
+
+def _pack_ext80(sign: int, exp: int, sig: int, sig_bits: int, prec: int, rc: int, sticky: bool = False) -> int:
+    return _pack_ext80_ex(sign, exp, sig, sig_bits, prec, rc, sticky)[0]
 
 
 def f32_to_ext80(u32: int) -> int:
@@ -173,7 +192,8 @@ def f32_to_ext80(u32: int) -> int:
     if exp == 0xFF:
         if frac == 0:
             return (sign << 79) | (0x7FFF << 64) | EXT_INT_BIT
-        return (sign << 79) | (0x7FFF << 64) | EXT_INT_BIT | EXT_QNAN_BIT | (frac << 40)
+        # Preserve bit 22 (sNaN vs qNaN) in ext80 bit 62 (EXT_QNAN_BIT)
+        return (sign << 79) | (0x7FFF << 64) | EXT_INT_BIT | (frac << 40)
     e80 = exp - 127 + 16383
     return (sign << 79) | (e80 << 64) | EXT_INT_BIT | (frac << 40)
 
@@ -194,12 +214,13 @@ def f64_to_ext80(u64: int) -> int:
     if exp == 0x7FF:
         if frac == 0:
             return (sign << 79) | (0x7FFF << 64) | EXT_INT_BIT
-        return (sign << 79) | (0x7FFF << 64) | EXT_INT_BIT | EXT_QNAN_BIT | (frac << 11)
+        # Preserve bit 51 (sNaN vs qNaN) in ext80 bit 62 (EXT_QNAN_BIT)
+        return (sign << 79) | (0x7FFF << 64) | EXT_INT_BIT | (frac << 11)
     e80 = exp - 1023 + 16383
     return (sign << 79) | (e80 << 64) | EXT_INT_BIT | (frac << 11)
 
 
-def _ext80_to_ieee(ext: int, rc: int, exp_bits: int, frac_bits: int) -> int:
+def _ext80_to_ieee_ex(ext: int, rc: int, exp_bits: int, frac_bits: int) -> tuple[int, int]:
     bias = (1 << (exp_bits - 1)) - 1
     max_e = (1 << exp_bits) - 1
     min_norm_e = 1 - bias
@@ -208,45 +229,57 @@ def _ext80_to_ieee(ext: int, rc: int, exp_bits: int, frac_bits: int) -> int:
 
     sign, exp, sig, kind = _unpack_ext80(ext)
     if kind == "zero":
-        return sign << sign_shift
+        return sign << sign_shift, 0
     if kind == "inf":
-        return (sign << sign_shift) | (max_e << frac_bits)
+        return (sign << sign_shift) | (max_e << frac_bits), 0
     if kind == "nan":
+        exc = FPSR_IE if _is_snan(kind, sig) else 0
         qbit = 1 << (frac_bits - 1)
         payload = (sig >> (63 - frac_bits)) & frac_mask
-        return (sign << sign_shift) | (max_e << frac_bits) | qbit | payload
+        return (sign << sign_shift) | (max_e << frac_bits) | qbit | payload, exc
 
     # Finite non-zero: |val| = sig * 2^(exp - 63), with 2^63 <= sig < 2^64
     if exp < min_norm_e:
         rshift = (63 - frac_bits) + (min_norm_e - exp)
-        m = _round_shift_right(sig, rshift, sign, rc)
+        m, inexact = _round_shift_right_ex(sig, rshift, sign, rc)
+        # x87 sets UE on tininess before rounding when inexact (masked exceptions)
+        exc = (FPSR_UE | FPSR_PE) if inexact else 0
         if m == (1 << frac_bits):
-            return (sign << sign_shift) | (1 << frac_bits)
-        return (sign << sign_shift) | (m & frac_mask)
+            return (sign << sign_shift) | (1 << frac_bits), exc
+        return (sign << sign_shift) | (m & frac_mask), exc
 
     rshift = 63 - frac_bits
-    m = _round_shift_right(sig, rshift, sign, rc)
+    m, inexact = _round_shift_right_ex(sig, rshift, sign, rc)
     if m == (1 << (frac_bits + 1)):
         m >>= 1
         exp += 1
     biased = exp + bias
     if biased >= max_e:
+        exc = FPSR_OE | FPSR_PE
         if rc == RC_RNE or (rc == RC_RDN and sign) or (rc == RC_RUP and not sign):
-            return (sign << sign_shift) | (max_e << frac_bits)
-        return (sign << sign_shift) | ((max_e - 1) << frac_bits) | frac_mask
-    return (sign << sign_shift) | (biased << frac_bits) | (m & frac_mask)
+            return (sign << sign_shift) | (max_e << frac_bits), exc
+        return (sign << sign_shift) | ((max_e - 1) << frac_bits) | frac_mask, exc
+    return (sign << sign_shift) | (biased << frac_bits) | (m & frac_mask), (FPSR_PE if inexact else 0)
+
+
+def ext80_to_f32_ex(ext: int, fpcr: int) -> tuple[int, int]:
+    """TM5800 FE2S (0x398/0x39C): 80-bit extended -> (IEEE-754 binary32 bits, fpsr_exc)."""
+    _, rc = fpcr_prec_rc(fpcr)
+    return _ext80_to_ieee_ex(ext, rc, 8, 23)
+
+
+def ext80_to_f64_ex(ext: int, fpcr: int) -> tuple[int, int]:
+    """TM5800 FE2D (0x3B8/0x3BC): 80-bit extended -> (IEEE-754 binary64 bits, fpsr_exc)."""
+    _, rc = fpcr_prec_rc(fpcr)
+    return _ext80_to_ieee_ex(ext, rc, 11, 52)
 
 
 def ext80_to_f32(ext: int, fpcr: int) -> int:
-    """TM5800 FE2S: 80-bit extended -> IEEE-754 binary32 bits."""
-    _, rc = fpcr_prec_rc(fpcr)
-    return _ext80_to_ieee(ext, rc, 8, 23)
+    return ext80_to_f32_ex(ext, fpcr)[0]
 
 
 def ext80_to_f64(ext: int, fpcr: int) -> int:
-    """TM5800 FE2D: 80-bit extended -> IEEE-754 binary64 bits."""
-    _, rc = fpcr_prec_rc(fpcr)
-    return _ext80_to_ieee(ext, rc, 11, 52)
+    return ext80_to_f64_ex(ext, fpcr)[0]
 
 
 def int_to_ext80(val: int, bits: int) -> int:
@@ -268,160 +301,159 @@ def int_to_ext80(val: int, bits: int) -> int:
     return (sign << 79) | (exp << 64) | sig
 
 
-def ext80_to_int(ext: int, bits: int, rc: int) -> int:
+def ext80_to_int_ex(ext: int, bits: int, rc: int) -> tuple[int, int]:
     """TM5800 FE2I/FE2L/FE2X (per FPCR rc) and FTNC16/32/64 (rc=RC_RTZ):
-    80-bit extended -> signed `bits`-bit two's complement integer.
-    Returns x87 indefinite integer (1 << (bits - 1)) on NaN/Inf/overflow.
+    80-bit extended -> (signed `bits`-bit two's complement integer, fpsr_exc).
+    Returns x87 indefinite integer (1 << (bits - 1)) + FPSR_IE on NaN/Inf/overflow.
     """
     indef = 1 << (bits - 1)
     sign, exp, sig, kind = _unpack_ext80(ext)
     if kind == "zero":
-        return 0
+        return 0, 0
     if kind in ("inf", "nan"):
-        return indef
+        return indef, FPSR_IE
     if exp >= bits:
-        return indef
+        return indef, FPSR_IE
     rshift = 63 - exp
-    mag = _round_shift_right(sig, rshift, sign, rc)
+    mag, inexact = _round_shift_right_ex(sig, rshift, sign, rc)
     sval = -mag if sign else mag
     lo = -(1 << (bits - 1))
     hi = (1 << (bits - 1)) - 1
     if sval < lo or sval > hi:
-        return indef
-    return sval & ((1 << bits) - 1)
+        return indef, FPSR_IE
+    return sval & ((1 << bits) - 1), (FPSR_PE if inexact else 0)
 
 
-def fadd_ext80(a: int, b: int, fpcr: int) -> int:
-    """TM5800 FADD (0x340/0x344)."""
+def ext80_to_int(ext: int, bits: int, rc: int) -> int:
+    return ext80_to_int_ex(ext, bits, rc)[0]
+
+
+def fadd_ext80_ex(a: int, b: int, fpcr: int) -> tuple[int, int]:
+    """TM5800 FADD (0x340/0x344) -> (ext80, fpsr_exc)."""
     prec, rc = fpcr_prec_rc(fpcr)
     sa, ea, ma, ka = _unpack_ext80(a)
     sb, eb, mb, kb = _unpack_ext80(b)
-    if ka == "nan":
-        return _quieten_nan(sa, ma)
-    if kb == "nan":
-        return _quieten_nan(sb, mb)
+    if ka == "nan" or kb == "nan":
+        exc = FPSR_IE if (_is_snan(ka, ma) or _is_snan(kb, mb)) else 0
+        return (_quieten_nan(sa, ma) if ka == "nan" else _quieten_nan(sb, mb)), exc
     if ka == "inf" or kb == "inf":
         if ka == "inf" and kb == "inf":
             if sa != sb:
-                return EXT_QNAN_INDEF
-            return a
-        return a if ka == "inf" else b
+                return EXT_QNAN_INDEF, FPSR_IE
+            return a, 0
+        return (a if ka == "inf" else b), 0
     if ka == "zero" and kb == "zero":
         if sa == sb:
-            return sa << 79
-        return (1 << 79) if rc == RC_RDN else 0
+            return sa << 79, 0
+        return ((1 << 79) if rc == RC_RDN else 0), 0
     if ka == "zero":
-        return _pack_ext80(sb, eb, mb, 64, prec, rc)
+        return _pack_ext80_ex(sb, eb, mb, 64, prec, rc)
     if kb == "zero":
-        return _pack_ext80(sa, ea, ma, 64, prec, rc)
+        return _pack_ext80_ex(sa, ea, ma, 64, prec, rc)
 
-    # Ensure |a| >= |b|
     if ea < eb or (ea == eb and ma < mb):
         sa, ea, ma, sb, eb, mb = sb, eb, mb, sa, ea, ma
     diff = ea - eb
     if sa == sb:
         if diff > 68:
-            # b is strictly below sticky position
-            return _pack_ext80(sa, ea, ma, 64, prec, rc, sticky=True)
+            return _pack_ext80_ex(sa, ea, ma, 64, prec, rc, sticky=True)
         ma_s = ma << 3
         mb_s = (mb << 3) >> diff
         sticky = (mb & ((1 << max(0, diff - 3)) - 1)) != 0 if diff > 3 else False
-        return _pack_ext80(sa, ea, ma_s + mb_s, 67, prec, rc, sticky=sticky)
+        return _pack_ext80_ex(sa, ea, ma_s + mb_s, 67, prec, rc, sticky=sticky)
 
-    # Opposite signs: subtract
     if diff == 0 and ma == mb:
-        return (1 << 79) if rc == RC_RDN else 0
+        return ((1 << 79) if rc == RC_RDN else 0), 0
     if diff > 68:
-        # Subtract tiny sticky amount from ma
         res = (ma << 3) - 1
-        return _pack_ext80(sa, ea, res, 67, prec, rc, sticky=True)
+        return _pack_ext80_ex(sa, ea, res, 67, prec, rc, sticky=True)
     ma_s = ma << 3
     rem_mask = (1 << max(0, diff - 3)) - 1 if diff > 3 else 0
     sticky = (mb & rem_mask) != 0 if diff > 3 else False
     mb_s = (mb << 3) >> diff
     res = ma_s - mb_s - (1 if sticky else 0)
-    return _pack_ext80(sa, ea, res, 67, prec, rc, sticky=sticky)
+    return _pack_ext80_ex(sa, ea, res, 67, prec, rc, sticky=sticky)
+
+
+def fadd_ext80(a: int, b: int, fpcr: int) -> int:
+    return fadd_ext80_ex(a, b, fpcr)[0]
+
+
+def fsub_ext80_ex(a: int, b: int, fpcr: int) -> tuple[int, int]:
+    """TM5800 FSUB (0x348/0x34C): a - b -> (ext80, fpsr_exc)."""
+    sa, _, ma, ka = _unpack_ext80(a)
+    sb, _, mb, kb = _unpack_ext80(b)
+    if ka == "nan" or kb == "nan":
+        exc = FPSR_IE if (_is_snan(ka, ma) or _is_snan(kb, mb)) else 0
+        return (_quieten_nan(sa, ma) if ka == "nan" else _quieten_nan(sb, mb)), exc
+    return fadd_ext80_ex(a, b ^ EXT_SIGN_BIT, fpcr)
 
 
 def fsub_ext80(a: int, b: int, fpcr: int) -> int:
-    """TM5800 FSUB (0x348/0x34C): a - b."""
+    return fsub_ext80_ex(a, b, fpcr)[0]
+
+
+def fmul_ext80_ex(a: int, b: int, fpcr: int) -> tuple[int, int]:
+    """TM5800 FMUL (0x320/0x324): a * b -> (ext80, fpsr_exc)."""
+    prec, rc = fpcr_prec_rc(fpcr)
+    sa, ea, ma, ka = _unpack_ext80(a)
     sb, eb, mb, kb = _unpack_ext80(b)
-    if kb == "nan":
-        sa, _, ma, ka = _unpack_ext80(a)
-        return _quieten_nan(sa, ma) if ka == "nan" else _quieten_nan(sb, mb)
-    return fadd_ext80(a, b ^ EXT_SIGN_BIT, fpcr)
+    if ka == "nan" or kb == "nan":
+        exc = FPSR_IE if (_is_snan(ka, ma) or _is_snan(kb, mb)) else 0
+        return (_quieten_nan(sa, ma) if ka == "nan" else _quieten_nan(sb, mb)), exc
+    sr = sa ^ sb
+    if (ka == "inf" and kb == "zero") or (ka == "zero" and kb == "inf"):
+        return EXT_QNAN_INDEF, FPSR_IE
+    if ka == "inf" or kb == "inf":
+        return (sr << 79) | (0x7FFF << 64) | EXT_INT_BIT, 0
+    if ka == "zero" or kb == "zero":
+        return sr << 79, 0
+    prod = ma * mb
+    return _pack_ext80_ex(sr, ea + eb, prod, 127, prec, rc)
 
 
 def fmul_ext80(a: int, b: int, fpcr: int) -> int:
-    """TM5800 FMUL (0x320/0x324): a * b."""
+    return fmul_ext80_ex(a, b, fpcr)[0]
+
+
+def fdiv_ext80_ex(a: int, b: int, fpcr: int) -> tuple[int, int]:
+    """TM5800 FDIV (0x328/0x32C): a / b -> (ext80, fpsr_exc)."""
     prec, rc = fpcr_prec_rc(fpcr)
     sa, ea, ma, ka = _unpack_ext80(a)
     sb, eb, mb, kb = _unpack_ext80(b)
-    if ka == "nan":
-        return _quieten_nan(sa, ma)
-    if kb == "nan":
-        return _quieten_nan(sb, mb)
+    if ka == "nan" or kb == "nan":
+        exc = FPSR_IE if (_is_snan(ka, ma) or _is_snan(kb, mb)) else 0
+        return (_quieten_nan(sa, ma) if ka == "nan" else _quieten_nan(sb, mb)), exc
     sr = sa ^ sb
-    if (ka == "inf" and kb == "zero") or (ka == "zero" and kb == "inf"):
-        return EXT_QNAN_INDEF
-    if ka == "inf" or kb == "inf":
-        return (sr << 79) | (0x7FFF << 64) | EXT_INT_BIT
-    if ka == "zero" or kb == "zero":
-        return sr << 79
-    prod = ma * mb
-    # ma, mb in [2^63, 2^64) -> prod in [2^126, 2^128), value = prod * 2^(ea + eb - 126)
-    return _pack_ext80(sr, ea + eb, prod, 127, prec, rc)
+    if (ka == "zero" and kb == "zero") or (ka == "inf" and kb == "inf"):
+        return EXT_QNAN_INDEF, FPSR_IE
+    if kb == "zero":
+        return (sr << 79) | (0x7FFF << 64) | EXT_INT_BIT, FPSR_ZE
+    if ka == "inf":
+        return (sr << 79) | (0x7FFF << 64) | EXT_INT_BIT, 0
+    if ka == "zero" or kb == "inf":
+        return sr << 79, 0
+    shift = prec + 2
+    q, rem = divmod(ma << shift, mb)
+    return _pack_ext80_ex(sr, ea - eb, q, shift + 1, prec, rc, sticky=(rem != 0))
 
 
 def fdiv_ext80(a: int, b: int, fpcr: int) -> int:
-    """TM5800 FDIV (0x328/0x32C): a / b."""
-    prec, rc = fpcr_prec_rc(fpcr)
-    sa, ea, ma, ka = _unpack_ext80(a)
-    sb, eb, mb, kb = _unpack_ext80(b)
-    if ka == "nan":
-        return _quieten_nan(sa, ma)
-    if kb == "nan":
-        return _quieten_nan(sb, mb)
-    sr = sa ^ sb
-    if (ka == "zero" and kb == "zero") or (ka == "inf" and kb == "inf"):
-        return EXT_QNAN_INDEF
-    if ka == "inf" or kb == "zero":
-        return (sr << 79) | (0x7FFF << 64) | EXT_INT_BIT
-    if ka == "zero" or kb == "inf":
-        return sr << 79
-    # Compute quotient with prec + 2 bits so round+sticky are exact
-    # ma/mb in (0.5, 2); shift so q has at least prec+2 bits
-    shift = prec + 2
-    q, rem = divmod(ma << shift, mb)
-    # q * 2^(ea - eb - shift) == (ma/mb) * 2^(ea - eb)
-    return _pack_ext80(sr, ea - eb, q, shift + 1, prec, rc, sticky=(rem != 0))
+    return fdiv_ext80_ex(a, b, fpcr)[0]
 
 
-def fsqrt_ext80(a: int, fpcr: int) -> int:
-    """TM5800 FSQRT (0x3E8/0x3EC): sqrt(a)."""
+def fsqrt_ext80_ex(a: int, fpcr: int) -> tuple[int, int]:
+    """TM5800 FSQRT (0x3E8/0x3EC): sqrt(a) -> (ext80, fpsr_exc)."""
     prec, rc = fpcr_prec_rc(fpcr)
     sa, ea, ma, ka = _unpack_ext80(a)
     if ka == "nan":
-        return _quieten_nan(sa, ma)
+        return _quieten_nan(sa, ma), (FPSR_IE if _is_snan(ka, ma) else 0)
     if ka == "zero":
-        return sa << 79
+        return sa << 79, 0
     if sa:
-        return EXT_QNAN_INDEF
+        return EXT_QNAN_INDEF, FPSR_IE
     if ka == "inf":
-        return a
-    # |a| = ma * 2^(ea - 63) with ma in [2^63, 2^64).
-    # Make exponent (ea - 63) even: since 63 is odd, if ea is even then ea-63 is odd -> shift ma left 1.
-    e_adj = ea
-    m_adj = ma
-    if (e_adj & 1) == 0:
-        # Value = (m_adj * 2) * 2^(e_adj - 64), where e_adj - 64 is even!
-        # Wait: let's express as val = M * 2^(2 * E) with M in [2^(2*k), 2^(2*k+2)):
-        # If e_adj is even: e_adj = 2*E, val = (ma * 2^(-63)) * 2^(2*E) = (ma << (2*k - 63)) * 2^(2*E - 2*k)
-        pass
-    # Clean exact formulation:
-    # val = ma * 2^(ea - 63). Pick K = prec + 3.
-    # Want shifted = ma * 2^S such that (ea - 63 - S) is even = 2 * out_shift, and shifted >= 2^(2*K).
-    # Since ma >= 2^63, need 63 + S >= 2*K => S >= 2*K - 63.
+        return a, 0
     k = prec + 3
     s = max(0, 2 * k - 63)
     if ((ea - 63 - s) & 1) != 0:
@@ -429,42 +461,49 @@ def fsqrt_ext80(a: int, fpcr: int) -> int:
     shifted = ma << s
     q = math.isqrt(shifted)
     rem = shifted - q * q
-    # sqrt(val) = q * 2^((ea - 63 - s)//2), with exact sticky=(rem != 0)
     out_exp_lsb = (ea - 63 - s) // 2
-    # _pack_ext80 expects value = sig * 2^(exp - (sig_bits - 1)) -> exp = out_exp_lsb + (sig_bits - 1)
     bl = q.bit_length()
-    return _pack_ext80(0, out_exp_lsb + bl - 1, q, bl, prec, rc, sticky=(rem != 0))
+    return _pack_ext80_ex(0, out_exp_lsb + bl - 1, q, bl, prec, rc, sticky=(rem != 0))
 
 
-def fcom_ext80(a: int, b: int) -> int:
-    """TM5800 FCOM/FUCOM: return FPSR CC bits (C3=0x4000, C2=0x0400, C0=0x0100)."""
+def fsqrt_ext80(a: int, fpcr: int) -> int:
+    return fsqrt_ext80_ex(a, fpcr)[0]
+
+
+def fcom_ext80_ex(a: int, b: int, *, unordered: bool = False) -> tuple[int, int]:
+    """TM5800 FCOM (unordered=False) / FUCOM (unordered=True) -> (cc_bits, fpsr_exc).
+    FCOM raises FPSR_IE on any NaN; FUCOM raises FPSR_IE only on sNaN."""
     sa, ea, ma, ka = _unpack_ext80(a)
     sb, eb, mb, kb = _unpack_ext80(b)
     if ka == "nan" or kb == "nan":
-        return FPSR_C3 | FPSR_C2 | FPSR_C0
+        if unordered:
+            exc = FPSR_IE if (_is_snan(ka, ma) or _is_snan(kb, mb)) else 0
+        else:
+            exc = FPSR_IE
+        return FPSR_C3 | FPSR_C2 | FPSR_C0, exc
     if ka == "zero" and kb == "zero":
-        return FPSR_C3
+        return FPSR_C3, 0
     if sa != sb:
-        # One negative, one positive (not both zero)
-        return FPSR_C0 if sa else 0
-    # Same sign
+        return (FPSR_C0 if sa else 0), 0
     if ka == "inf" and kb == "inf":
-        return FPSR_C3
+        return FPSR_C3, 0
     if ka == "inf":
-        return FPSR_C0 if sa else 0
+        return (FPSR_C0 if sa else 0), 0
     if kb == "inf":
-        return 0 if sa else FPSR_C0
+        return (0 if sa else FPSR_C0), 0
     if ka == "zero":
-        # a == 0, b != 0, same sign
-        return 0 if sb else FPSR_C0
+        return (0 if sb else FPSR_C0), 0
     if kb == "zero":
-        return FPSR_C0 if sa else 0
-    # Both finite non-zero, same sign
+        return (FPSR_C0 if sa else 0), 0
     if (ea, ma) == (eb, mb):
-        return FPSR_C3
+        return FPSR_C3, 0
     a_gt_mag = (ea, ma) > (eb, mb)
     a_gt = (not a_gt_mag) if sa else a_gt_mag
-    return 0 if a_gt else FPSR_C0
+    return (0 if a_gt else FPSR_C0), 0
+
+
+def fcom_ext80(a: int, b: int) -> int:
+    return fcom_ext80_ex(a, b, unordered=False)[0]
 
 
 def fbrcc_taken(fpsr: int, cc: int) -> bool:

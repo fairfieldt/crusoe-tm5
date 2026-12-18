@@ -236,11 +236,15 @@ def run_both(
             audit_live_jit_cache(cpu, audit_name)
         cpus.append(cpu)
     c_i, c_j = cpus
-    # Compare x0..x31, f0..f31, and full guest RAM
+    # Compare x0..x31, f0..f31, fcsr (incl. fflags!), and full guest RAM
     assert c_i.read_rv_xregs(is_jit=False) == c_j.read_rv_xregs(is_jit=True), (
         f"xreg mismatch!\ninterp={c_i.read_rv_xregs()}\njit={c_j.read_rv_xregs(is_jit=True)}"
     )
     assert read_fregs(c_i) == read_fregs(c_j), "freg mismatch between interp and JIT!"
+    assert read_state_u32(c_i, s2.OFF_FCSR) == read_state_u32(c_j, s2.OFF_FCSR), (
+        f"fcsr mismatch: interp=0x{read_state_u32(c_i, s2.OFF_FCSR):02x} "
+        f"jit=0x{read_state_u32(c_j, s2.OFF_FCSR):02x}"
+    )
     assert c_i.guest_ram == c_j.guest_ram, "guest RAM mismatch between interp and JIT!"
     return c_i, c_j
 
@@ -799,6 +803,138 @@ class TestRV32JitHwFpu(unittest.TestCase):
             )
             if (width, height) == (16, 12):
                 self.assertGreater(c_i.steps / c_j.steps, 20.0)
+
+    def test_10_fflags_nv_dz_of_uf_nx_interp_and_jit(self) -> None:
+        """Verify exact IEEE-754 fcsr.fflags (NV/DZ/OF/UF/NX, tininess-after-rounding,
+        sNaN vs qNaN, FMIN/FMAX/FEQ/FLT/FLE, FCVT.W/WU, FMADD) in BOTH Interp AND JIT!"""
+        NX, UF, OF, DZ, NV = 0x01, 0x02, 0x04, 0x08, 0x10
+        data_va = s2.RV_RAM_BASE + 0x2000
+        out_va = s2.RV_RAM_BASE + 0x3000
+
+        # Double-precision constants at data_va + i*8:
+        #  0: 1.0, 1: 2^-60, 2: 3.0, 3: 2.0, 4: +0.0, 5: -0.0, 6: -1.0,
+        #  7: +Inf, 8: -Inf, 9: qNaN, 10: sNaN, 11: 1e200, 12: 1e-200,
+        #  13: 2^-1022 (min normal), 14: (1.0 - 2^-53) -> min_norm*(1-2^-53) rounds UP to min_norm under RNE!
+        #  15: 2^-1020, 16: 2^-5 (product = exact subnormal 2^-1025!),
+        #  17: 0.5, 18: -2^31 (-2147483648.0), 19: -0.9, 20: 1.5, 21: 42.0,
+        #  22: DBL_MAX, 23: boxed f32 sNaN, 24: unboxed f32
+        min_norm = 0x0010000000000000
+        almost_one = tfp.f64_bits(1.0) - 1   # 1.0 - 2^-53; min_norm * almost_one = 2^-1022 - 2^-1075 -> rounds UP to 2^-1022 under RNE!
+        sub_inex_b = tfp.f64_bits(0.5) + 1   # 0.5 + 2^-53; min_norm * (0.5 + 2^-53) = 2^-1023 + 2^-1075 -> stays subnormal, inexact (UF|NX)!
+        vals = [
+            tfp.f64_bits(1.0),               # 0
+            tfp.f64_bits(2.0 ** -60),        # 1
+            tfp.f64_bits(3.0),               # 2
+            tfp.f64_bits(2.0),               # 3
+            0x0000000000000000,              # 4: +0.0
+            0x8000000000000000,              # 5: -0.0
+            tfp.f64_bits(-1.0),              # 6
+            0x7FF0000000000000,              # 7: +Inf
+            0xFFF0000000000000,              # 8: -Inf
+            0x7FF8000000000000,              # 9: qNaN
+            0x7FF0000000000001,              # 10: sNaN
+            tfp.f64_bits(1e200),             # 11
+            tfp.f64_bits(1e-200),            # 12
+            min_norm,                        # 13
+            almost_one,                      # 14
+            tfp.f64_bits(2.0 ** -1020),      # 15
+            tfp.f64_bits(2.0 ** -5),         # 16
+            sub_inex_b,                      # 17
+            tfp.f64_bits(-2147483648.0),     # 18: -2^31
+            tfp.f64_bits(-0.9),              # 19
+            tfp.f64_bits(1.5),               # 20
+            tfp.f64_bits(42.0),              # 21
+            0x7FEFFFFFFFFFFFFF,              # 22: DBL_MAX
+            tfp.box_f32(0x7F800001),         # 23: boxed f32 sNaN
+            0x123456787F800001,              # 24: unboxed f32 (treated as qNaN -> NO NV!)
+        ]
+
+        p = tjit.RV32Prog()
+        p.lui(tjit.A0, data_va)
+        p.lui(tjit.A1, out_va)
+        for i in range(len(vals)):
+            p.w32(enc_fld(i, tjit.A0, i * 8))
+
+        expected: list[tuple[str, int]] = []
+
+        def check_case(name: str, emit_fn, exp_flags: int) -> None:
+            idx = len(expected)
+            p.w32(enc_csrrwi(0, 0x001, 0))   # fsflags x0 (clear fflags = 0)
+            emit_fn()
+            p.w32(enc_csrrs(tjit.T0, 0x001, 0))  # frflags t0
+            p.sw(tjit.T0, idx * 4, tjit.A1)
+            expected.append((name, exp_flags))
+
+        # 1. Exact & NX cases
+        check_case("fadd exact 1+2", lambda: p.w32(tfp.enc_fp_r(0x01, 3, 0, 0, 26)), 0)
+        check_case("fadd NX 1+2^-60", lambda: p.w32(tfp.enc_fp_r(0x01, 1, 0, 0, 26)), NX)
+        check_case("fadd NX then FSD then frflags", lambda: (
+            p.w32(tfp.enc_fp_r(0x01, 1, 0, 0, 26)),
+            p.w32(enc_fsd(26, tjit.A1, 512)),
+        ), NX)
+        check_case("fdiv NX 1/3", lambda: p.w32(tfp.enc_fp_r(0x0D, 2, 0, 0, 26)), NX)
+        check_case("fsqrt NX sqrt(2)", lambda: p.w32(tfp.enc_fp_r(0x2D, 0, 3, 0, 26)), NX)
+        check_case("fsqrt exact sqrt(-0)", lambda: p.w32(tfp.enc_fp_r(0x2D, 0, 5, 0, 26)), 0)
+
+        # 2. DZ cases
+        check_case("fdiv DZ 1/+0", lambda: p.w32(tfp.enc_fp_r(0x0D, 4, 0, 0, 26)), DZ)
+        check_case("fdiv DZ -1/-0", lambda: p.w32(tfp.enc_fp_r(0x0D, 5, 6, 0, 26)), DZ)
+
+        # 3. NV cases (arith + FMA + compares + FMIN/FMAX + FCVT)
+        check_case("fadd qNaN+1 -> 0", lambda: p.w32(tfp.enc_fp_r(0x01, 0, 9, 0, 26)), 0)
+        check_case("fadd sNaN+1 -> NV", lambda: p.w32(tfp.enc_fp_r(0x01, 0, 10, 0, 26)), NV)
+        check_case("fadd qNaN+sNaN -> NV", lambda: p.w32(tfp.enc_fp_r(0x01, 10, 9, 0, 26)), NV)
+        check_case("fsub Inf-Inf -> NV", lambda: p.w32(tfp.enc_fp_r(0x05, 7, 7, 0, 26)), NV)
+        check_case("fmul 0*Inf -> NV", lambda: p.w32(tfp.enc_fp_r(0x09, 7, 4, 0, 26)), NV)
+        check_case("fdiv 0/0 -> NV", lambda: p.w32(tfp.enc_fp_r(0x0D, 4, 4, 0, 26)), NV)
+        check_case("fsqrt(-1) -> NV", lambda: p.w32(tfp.enc_fp_r(0x2D, 0, 6, 0, 26)), NV)
+        check_case("fmadd 0*Inf+qNaN -> NV", lambda: p.w32(tfp.enc_fmadd(0x43, 9, 1, 7, 4, 0, 26)), NV)
+        check_case("feq qNaN == 1 -> 0", lambda: p.w32(tfp.enc_fp_r(0x51, 0, 9, 2, tjit.T1)), 0)
+        check_case("feq sNaN == 1 -> NV", lambda: p.w32(tfp.enc_fp_r(0x51, 0, 10, 2, tjit.T1)), NV)
+        check_case("flt qNaN < 1 -> NV", lambda: p.w32(tfp.enc_fp_r(0x51, 0, 9, 1, tjit.T1)), NV)
+        check_case("fle x0, qNaN <= 1 -> NV", lambda: p.w32(tfp.enc_fp_r(0x51, 0, 9, 0, 0)), NV)
+        check_case("fmin qNaN, 1 -> 0", lambda: p.w32(tfp.enc_fp_r(0x15, 0, 9, 0, 26)), 0)
+        check_case("fmin sNaN, 1 -> NV", lambda: p.w32(tfp.enc_fp_r(0x15, 0, 10, 0, 26)), NV)
+        check_case("fcvt.d.s boxed sNaN -> NV", lambda: p.w32(tfp.enc_fp_r(0x21, 0, 23, 0, 26)), NV)
+        check_case("fcvt.d.s unboxed -> 0", lambda: p.w32(tfp.enc_fp_r(0x21, 0, 24, 0, 26)), 0)
+        check_case("fld/fsd sNaN -> 0", lambda: (
+            p.w32(enc_fld(27, tjit.A0, 10 * 8)),
+            p.w32(enc_fsd(27, tjit.A1, 520)),
+        ), 0)
+
+        # 4. OF|NX cases
+        check_case("fmul 1e200*1e200 -> OF|NX", lambda: p.w32(tfp.enc_fp_r(0x09, 11, 11, 0, 26)), OF | NX)
+        check_case("fadd DBL_MAX+DBL_MAX RTZ -> OF|NX", lambda: p.w32(tfp.enc_fp_r(0x01, 22, 22, 1, 26)), OF | NX)
+        check_case("fcvt.s.d 1e200 -> OF|NX", lambda: p.w32(tfp.enc_fp_r(0x20, 1, 11, 0, 26)), OF | NX)
+
+        # 5. UF|NX vs NX (RISC-V tininess AFTER rounding!)
+        check_case("fmul 1e-200*1e-200 -> UF|NX", lambda: p.w32(tfp.enc_fp_r(0x09, 12, 12, 0, 26)), UF | NX)
+        check_case("fmul exact subnormal -> 0", lambda: p.w32(tfp.enc_fp_r(0x09, 16, 15, 0, 26)), 0)
+        check_case("fmul tiny->min_norm (tininess-after-round) -> NX only!", lambda: p.w32(tfp.enc_fp_r(0x09, 14, 13, 0, 26)), NX)
+        check_case("fmul inexact subnormal -> UF|NX", lambda: p.w32(tfp.enc_fp_r(0x09, 17, 13, 0, 26)), UF | NX)
+
+        # 6. FCVT.W/WU & FCVT.S.W
+        check_case("fcvt.w.d(-2^31) -> 0 (in-range!)", lambda: p.w32(tfp.enc_fp_r(0x61, 0, 18, 0, tjit.T1)), 0)
+        check_case("fcvt.wu.d(-0.9, rtz) -> NX (in-range 0!)", lambda: p.w32(tfp.enc_fp_r(0x61, 1, 19, 1, tjit.T1)), NX)
+        check_case("fcvt.w.d(1.5) -> NX", lambda: p.w32(tfp.enc_fp_r(0x61, 0, 20, 0, tjit.T1)), NX)
+        check_case("fcvt.w.d(42.0) -> 0", lambda: p.w32(tfp.enc_fp_r(0x61, 0, 21, 0, tjit.T1)), 0)
+        check_case("fcvt.w.d(qNaN) -> NV", lambda: p.w32(tfp.enc_fp_r(0x61, 0, 9, 0, tjit.T1)), NV)
+        check_case("fcvt.w.d(+Inf) -> NV", lambda: p.w32(tfp.enc_fp_r(0x61, 0, 7, 0, tjit.T1)), NV)
+        check_case("fcvt.s.w(0x01000001) -> NX", lambda: (
+            p.lui(tjit.T2, 0x01000000),
+            p.addi(tjit.T2, tjit.T2, 1),
+            p.w32(tfp.enc_fp_r(0x68, 0, tjit.T2, 0, 26)),
+        ), NX)
+
+        p.addi(tjit.A7, tjit.ZERO, 8)
+        p.ecall()
+
+        init_data = struct.pack(f"<{len(vals)}Q", *vals)
+        c_i, c_j = run_both(p.finalize(), init_mem={data_va: init_data}, audit_name="JIT_CACHE_T10_FFLAGS")
+        out_off = (out_va - s2.RV_RAM_OFF) & MASK32
+        got = struct.unpack_from(f"<{len(expected)}I", c_j.guest_ram, out_off)
+        for idx, (name, exp_f) in enumerate(expected):
+            self.assertEqual(got[idx], exp_f, f"fflags mismatch on {name!r}: got 0x{got[idx]:02x}, expected 0x{exp_f:02x}")
 
 
 if __name__ == "__main__":

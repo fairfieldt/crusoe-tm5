@@ -693,7 +693,7 @@ class RV32FPSoftTests(unittest.TestCase):
         iso_blob, _ = a.finalize(s2.STAGE2_CODE_BASE)
         audit.audit_tm5_blob("STAGE2_FP_ISO", iso_blob, base=s2.STAGE2_CODE_BASE)
         self.assertEqual(e - s, r.fp_bytes)
-        self.assertLess(r.fp_bytes, 12 * 1024, f"FP module {r.fp_bytes} B exceeds 12 KiB budget")
+        self.assertLess(r.fp_bytes, 16 * 1024, f"FP module {r.fp_bytes} B exceeds 16 KiB budget")
 
     def test_02_fmv_and_fsgnj(self) -> None:
         r = get_runner()

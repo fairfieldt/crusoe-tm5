@@ -385,15 +385,22 @@ def _emit_jit_runtime(
     a.nop()
     a.ret()
 
-    # --- jit_fp_store_w30_canon (leaf): store pre-converted FE2D w30 -> [R_M0], canonicalize qNaN ---
-    # Caller issued `fe2d(30, wi)` >= 4 cycles before `call` (so bundle 2 below is >= +6 >= Rule 12's 5).
-    # Preserves ALL 31 RV32 GPRs, R_T0..R_T2, R_M4, R_M5, R_FP_DIRTY! Clobbers R_M0..R_M3, R_TMP.
+    # --- jit_fp_store_w30_canon (leaf): store pre-converted FE2D|4 w30 -> [R_M0], canonicalize qNaN ---
+    # Caller issued `fe2d(30, wi, update_sr=True)` >= 4 cycles before `call`.
+    # If the rounded f64 has biased exp == 0 (subnormal/zero), sets bit 30 (0x40000000) in R_FP_DIRTY
+    # so `jit_fp_sync_to_mem` enforces exact RISC-V tininess-after-rounding on UF!
+    # Preserves ALL 31 RV32 GPRs, R_T0..R_T2, R_M4, R_M5! Clobbers R_M0..R_M3, R_TMP.
     a.label("jit_fp_store_w30_canon")
     a.addi(R_M1, R_M0, 4)
     a.nop()
     a.fst64_cms(R_M0, 30)
     a.ld32_cms(R_M2, R_M0)            # lo (TM5Asm enforces Rule 9 st->ld >= 3 automatically)
     a.ld32_cms(R_M3, R_M1)            # hi
+    a.testl(R_M3, 0x7FF00000)
+    a.br_cc(CC_NE, "jfp_sw30_chknan")
+    a.orl(R_FP_DIRTY, R_FP_DIRTY, 0x40000000)  # allow_uf bit for tininess-after-rounding!
+    a.br("jfp_sw30_ok")
+    a.label("jfp_sw30_chknan")
     a.andl(R_TMP, R_M3, 0x7FFFFFFF)
     a.cmpl(R_TMP, 0x7FF00000)
     a.br_cc(CC_B, "jfp_sw30_ok")
@@ -407,7 +414,7 @@ def _emit_jit_runtime(
     a.label("jfp_sw30_ok")
     a.ret()
 
-    # --- jit_fp_sync_from_mem (leaf): load w0..w29 from OFF_F_BASE & ensure FPCR=0x027F ---
+    # --- jit_fp_sync_from_mem (leaf): load w0..w29 from OFF_F_BASE, ensure FPCR=0x027F & FPSR=0 ---
     # Uses ONLY R_M0, R_M1, R_M2, R_TMP (preserves all 31 GPRs, R_T0..R_T2, R_M3..R_M5).
     a.label("jit_fp_sync_from_mem")
     a.ld_state(R_M0, s2.OFF_JIT_FP_SYNC)
@@ -421,6 +428,10 @@ def _emit_jit_runtime(
     a.addl(R_TMP, R_STATE, s2.OFF_HW_FPCR)
     a.fldcr_cms(R_TMP)
     a.label("jfp_sfm_fpcr_ok")
+    # Clear TM5800 hardware FPSR sticky flags before entering JIT
+    a.addl(R_TMP, R_STATE, s2.OFF_FP_SCRATCH + 12)
+    a.st32_cms(R_TMP, 63)
+    a.fldsr_cms(R_TMP)
     # 3-way pointer-pipelined fld64_cms w0..w29 -> ZERO lsu_delay NOPs!
     ptrs = (R_M0, R_M1, R_M2)
     for k in range(3):
@@ -436,8 +447,9 @@ def _emit_jit_runtime(
     a.ret()
 
     # --- jit_fp_sync_to_mem (fast-path leaf 2 bundles when R_FP_DIRTY==0; non-leaf if dirty) ---
-    # Flushes ONLY dirty bits in R_FP_DIRTY (w0..w29) -> OFF_F_BASE with canonical NaNs, clears R_FP_DIRTY.
-    # Preserves ALL 31 RV32 GPRs, R_T0..R_T2, R_M4, R_M5! Clobbers R_M0..R_M3, R_TMP, J_LR (if dirty).
+    # Flushes dirty w0..w29 (bits 0..29 of R_FP_DIRTY) via FE2D|4 -> OFF_F_BASE with canonical NaNs,
+    # harvests HW FPSR sticky flags (IE/ZE/OE/UE/PE) -> RISC-V OFF_FCSR fflags (with tininess-after-rounding),
+    # clears HW FPSR & R_FP_DIRTY. Preserves ALL 31 RV32 GPRs, R_T0..R_T2, R_M4, R_M5!
     a.label("jit_fp_sync_to_mem")
     a.cmpi(R_FP_DIRTY, 0)
     a.br_cc(CC_E, "jfp_stm_fast_ret")
@@ -454,10 +466,45 @@ def _emit_jit_runtime(
         nxt = f"jfp_stm_skip_{i}"
         a.testl(R_FP_DIRTY, 1 << i)
         a.br_cc(CC_E, nxt)
-        a.fe2d(30, i)
+        a.fe2d(30, i, update_sr=True)
         a.addl(R_M0, R_STATE, s2.OFF_F_BASE + i * 8)
         a.call("jit_fp_store_w30_canon")
         a.label(nxt)
+    # Harvest TM5800 hardware FPSR (16-bit) -> RISC-V OFF_FCSR bits 4:0 (NV/DZ/OF/UF/NX)
+    a.addl(R_M0, R_STATE, s2.OFF_FP_SCRATCH + 12)
+    a.fstsr16_cms(R_M0)
+    a.ld32_cms(R_M1, R_M0)
+    a.mov(R_M2, 63)
+    a.testi(R_M1, 0x01)               # IE -> NV (0x10)
+    a.br_cc(CC_E, "jfp_stm_ze")
+    a.ori(R_M2, R_M2, 0x10)
+    a.label("jfp_stm_ze")
+    a.testi(R_M1, 0x04)               # ZE -> DZ (0x08)
+    a.br_cc(CC_E, "jfp_stm_oe")
+    a.ori(R_M2, R_M2, 0x08)
+    a.label("jfp_stm_oe")
+    a.testi(R_M1, 0x08)               # OE -> OF (0x04)
+    a.br_cc(CC_E, "jfp_stm_pe")
+    a.ori(R_M2, R_M2, 0x04)
+    a.label("jfp_stm_pe")
+    a.testi(R_M1, 0x20)               # PE -> NX (0x01) (+ UF iff UE && allow_uf bit 30)
+    a.br_cc(CC_E, "jfp_stm_apply_sr")
+    a.ori(R_M2, R_M2, 0x01)
+    a.testi(R_M1, 0x10)
+    a.br_cc(CC_E, "jfp_stm_apply_sr")
+    a.testl(R_FP_DIRTY, 0x40000000)
+    a.br_cc(CC_E, "jfp_stm_apply_sr")
+    a.ori(R_M2, R_M2, 0x02)
+    a.label("jfp_stm_apply_sr")
+    a.cmpi(R_M2, 0)
+    a.br_cc(CC_E, "jfp_stm_clr_sr")
+    a.ld_state(R_M3, s2.OFF_FCSR)
+    a.or_(R_M3, R_M3, R_M2)
+    a.st_state(s2.OFF_FCSR, R_M3)
+    a.label("jfp_stm_clr_sr")
+    # Clear HW FPSR so flags are never double-counted if returning to JIT (e.g. stub load/store)
+    a.st32_cms(R_M0, 63)
+    a.fldsr_cms(R_M0)
     a.mov(R_FP_DIRTY, 63)
     a.pop(J_LR)
     a.mtlr(J_LR)
@@ -2573,11 +2620,11 @@ def _emit_jit_codegen_helpers(
     a.movl(J_E3, (5 << 29) | (CC_E << 25))
     a.addi(J_E2, J_CUR, 48)
     a.call("jit_emit_br")
-    # +8: fe2d w30, w[J_RS2]
+    # +8: fe2d|4 w30, w[J_RS2] (records OE/UE/PE in HW FPSR!)
     a.addi(J_E0, 63, 30)
     a.mov(J_E1, 63)
     a.mov(J_E2, J_RS2)
-    a.movl(J_E3, 0x3B8)
+    a.movl(J_E3, 0x3BC)
     a.call("jit_emit_fpu")
     # +16: addl R_M0, R_STATE, OFF_F_BASE + 8*J_RS2
     a.addi(J_E0, 63, R_M0)
@@ -2663,7 +2710,7 @@ def _emit_jit_codegen_helpers(
     a.mtlr(J_LR)
     a.ret()
 
-    # --- jcg_fp_binop: J_OP=tm5_fpu_op (0x340/0x348/0x320/0x328), J_RD, J_RS1, J_RS2 ---
+    # --- jcg_fp_binop: J_OP=tm5_fpu_op|4 (0x344/0x34C/0x324/0x32C), J_RD, J_RS1, J_RS2 ---
     a.label("jcg_fp_binop")
     a.push_lr(J_LR)
     a.call("jit_fp_prepare_compile")
@@ -2681,11 +2728,13 @@ def _emit_jit_codegen_helpers(
     a.call("jit_fp_mark_w")
     a.mov(J_E0, J_RD)
     a.call("jit_fp_mark_dirty")
+    a.addi(J_E0, 63, 31)              # bit 31 = HW FPSR may have sticky flags
+    a.call("jit_fp_mark_dirty")
     a.pop(J_LR)
     a.mtlr(J_LR)
     a.ret()
 
-    # --- jcg_fp_unop: J_OP=tm5_fpu_op (0x3E8 fsqrt / 0x350 fmovf / 0x360 fchs), J_RD, J_RS1 ---
+    # --- jcg_fp_unop: J_OP=tm5_fpu_op (0x3EC fsqrt|4 / 0x350 fmovf / 0x360 fchs), J_RD, J_RS1 ---
     a.label("jcg_fp_unop")
     a.push_lr(J_LR)
     a.call("jit_fp_prepare_compile")
@@ -2693,7 +2742,7 @@ def _emit_jit_codegen_helpers(
     a.call("jit_fp_wait_w")
     a.mov(J_E0, J_RD)
     a.mov(J_E1, J_RS1)
-    a.cmpl(J_OP, 0x3E8)               # FSQRT encodes wx=0, wy=rs1
+    a.cmpl(J_OP, 0x3EC)               # FSQRT|4 encodes wx=0, wy=rs1
     a.br_cc(CC_NE, "jfpu_wx_ok")
     a.mov(J_E1, 63)
     a.label("jfpu_wx_ok")
@@ -2705,30 +2754,49 @@ def _emit_jit_codegen_helpers(
     a.call("jit_fp_mark_w")
     a.mov(J_E0, J_RD)
     a.call("jit_fp_mark_dirty")
+    a.cmpl(J_OP, 0x3EC)
+    a.br_cc(CC_NE, "jfpu_ret")
+    a.addi(J_E0, 63, 31)              # FSQRT|4 updates HW FPSR
+    a.call("jit_fp_mark_dirty")
+    a.label("jfpu_ret")
     a.pop(J_LR)
     a.mtlr(J_LR)
     a.ret()
 
     # --- jcg_fp_cmp: J_OP=(0=FLE.D, 1=FLT.D, 2=FEQ.D), J_RD(int GPR), J_RS1, J_RS2 ---
     a.label("jcg_fp_cmp")
-    a.cmpi(J_RD, 0)
-    a.br_cc(CC_E, "jcg_ret_immediate")
     a.push_lr(J_LR)
     a.call("jit_fp_prepare_compile")
     a.mov(J_E0, J_RS1)
     a.call("jit_fp_wait_w")
     a.mov(J_E0, J_RS2)
     a.call("jit_fp_wait_w")
+    a.addi(J_E0, 63, 31)              # FCOM|4 / FUCOM|4 may set HW FPSR.IE (NV)
+    a.call("jit_fp_mark_dirty")
+    a.cmpi(J_RD, 0)
+    a.br_cc(CC_NE, "jfpcmp_has_rd")
+    # rd == x0: still emit FCOM|4 or FUCOM|4 so NaN raises NV in HW FPSR!
+    a.mov(J_E0, 63)
+    a.mov(J_E1, J_RS1)
+    a.mov(J_E2, J_RS2)
+    a.movl(J_E3, 0x36C)               # FUCOM|4
+    a.cmpi(J_OP, 2)
+    a.br_cc(CC_E, "jfpcmp_x0_emit")
+    a.movl(J_E3, 0x35C)               # FCOM|4
+    a.label("jfpcmp_x0_emit")
+    a.call("jit_emit_fpu")
+    a.br("jfpcmp_done")
+    a.label("jfpcmp_has_rd")
     a.mov(J_E0, J_RD)
     a.call("jit_rv_to_host")
     a.mov(J_E5, J_E0)                 # host_rd
     a.cmpi(J_OP, 2)
     a.br_cc(CC_E, "jfpcmp_feq")
-    # FLE.D (cc=CC_AE=3) / FLT.D (cc=CC_A=7): FCOM(rs2, rs1); addi host_rd, 1; fbrcc +16; mov host_rd, 0
+    # FLE.D (cc=CC_AE=3) / FLT.D (cc=CC_A=7): FCOM|4(rs2, rs1); addi host_rd, 1; fbrcc +16; mov host_rd, 0
     a.mov(J_E0, 63)
     a.mov(J_E1, J_RS2)                # swapped!
     a.mov(J_E2, J_RS1)
-    a.movl(J_E3, 0x358)               # FCOM
+    a.movl(J_E3, 0x35C)               # FCOM|4
     a.call("jit_emit_fpu")
     a.mov(J_E0, J_E5)
     a.addi(J_E1, 63, 63)
@@ -2749,11 +2817,11 @@ def _emit_jit_codegen_helpers(
     a.call("jit_emit_alu0_rr")
     a.br("jfpcmp_done")
     a.label("jfpcmp_feq")
-    # FEQ.D: FUCOM(rs1, rs2); mov host_rd, 0; fbrcc.ne +24; fbrcc.b +16; addi host_rd, 1
+    # FEQ.D: FUCOM|4(rs1, rs2); mov host_rd, 0; fbrcc.ne +24; fbrcc.b +16; addi host_rd, 1
     a.mov(J_E0, 63)
     a.mov(J_E1, J_RS1)
     a.mov(J_E2, J_RS2)
-    a.movl(J_E3, 0x368)               # FUCOM
+    a.movl(J_E3, 0x36C)               # FUCOM|4
     a.call("jit_emit_fpu")
     a.mov(J_E0, J_E5)
     a.addi(J_E1, 63, 63)
@@ -2866,11 +2934,11 @@ def _emit_jit_codegen_helpers(
     a.call("jit_fp_wait_w")
     a.mov(J_E0, J_IMM)
     a.call("jit_fp_wait_w")
-    # w30 = rs1 * rs2
+    # w30 = rs1 * rs2 (FMUL|4 records IE/PE in HW FPSR!)
     a.addi(J_E0, 63, 30)
     a.mov(J_E1, J_RS1)
     a.mov(J_E2, J_RS2)
-    a.movl(J_E3, 0x320)               # FMUL
+    a.movl(J_E3, 0x324)               # FMUL|4
     a.call("jit_emit_fpu")
     a.addi(J_E0, 63, 30)
     a.addi(J_E1, 63, 24)
@@ -2882,7 +2950,7 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E0, J_RD)
     a.addi(J_E1, 63, 30)
     a.mov(J_E2, J_IMM)
-    a.movl(J_E3, 0x340)               # FADD
+    a.movl(J_E3, 0x344)               # FADD|4
     a.call("jit_emit_fpu")
     a.br("jfma_done")
     a.label("jfma_not_0")
@@ -2891,7 +2959,7 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E0, J_RD)
     a.addi(J_E1, 63, 30)
     a.mov(J_E2, J_IMM)
-    a.movl(J_E3, 0x348)               # FSUB
+    a.movl(J_E3, 0x34C)               # FSUB|4
     a.call("jit_emit_fpu")
     a.br("jfma_done")
     a.label("jfma_not_1")
@@ -2900,7 +2968,7 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E0, J_RD)
     a.mov(J_E1, J_IMM)
     a.addi(J_E2, 63, 30)
-    a.movl(J_E3, 0x348)               # FSUB
+    a.movl(J_E3, 0x34C)               # FSUB|4
     a.call("jit_emit_fpu")
     a.br("jfma_done")
     a.label("jfma_3")                 # FNMADD: (-w30) - rs3
@@ -2917,13 +2985,15 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E0, J_RD)
     a.addi(J_E1, 63, 30)
     a.mov(J_E2, J_IMM)
-    a.movl(J_E3, 0x348)               # FSUB
+    a.movl(J_E3, 0x34C)               # FSUB|4
     a.call("jit_emit_fpu")
     a.label("jfma_done")
     a.mov(J_E0, J_RD)
     a.addi(J_E1, 63, 24)
     a.call("jit_fp_mark_w")
     a.mov(J_E0, J_RD)
+    a.call("jit_fp_mark_dirty")
+    a.addi(J_E0, 63, 31)              # HW FPSR dirty
     a.call("jit_fp_mark_dirty")
     a.pop(J_LR)
     a.mtlr(J_LR)
@@ -3833,7 +3903,7 @@ def _emit_jit_compiler(
     a.br_cc(CC_NE, "j32_fp_bin")
     a.cmpi(J_RS2, 0)
     a.br_cc(CC_NE, "jcb_end_interp")
-    a.movl(J_OP, 0x3E8)               # FSQRT
+    a.movl(J_OP, 0x3EC)               # FSQRT|4
     a.call("jcg_fp_unop")
     a.br("jcb_next")
     a.label("j32_fp_bin")
@@ -3841,25 +3911,25 @@ def _emit_jit_compiler(
     a.br_cc(CC_AE, "jcb_end_interp")
     a.cmpi(J_E4, 0x01)
     a.br_cc(CC_NE, "j32_fp_not_add")
-    a.movl(J_OP, 0x340)               # FADD
+    a.movl(J_OP, 0x344)               # FADD|4
     a.call("jcg_fp_binop")
     a.br("jcb_next")
     a.label("j32_fp_not_add")
     a.cmpi(J_E4, 0x05)
     a.br_cc(CC_NE, "j32_fp_not_sub")
-    a.movl(J_OP, 0x348)               # FSUB
+    a.movl(J_OP, 0x34C)               # FSUB|4
     a.call("jcg_fp_binop")
     a.br("jcb_next")
     a.label("j32_fp_not_sub")
     a.cmpi(J_E4, 0x09)
     a.br_cc(CC_NE, "j32_fp_not_mul")
-    a.movl(J_OP, 0x320)               # FMUL
+    a.movl(J_OP, 0x324)               # FMUL|4
     a.call("jcg_fp_binop")
     a.br("jcb_next")
     a.label("j32_fp_not_mul")
     a.cmpi(J_E4, 0x0D)
     a.br_cc(CC_NE, "jcb_end_interp")
-    a.movl(J_OP, 0x328)               # FDIV
+    a.movl(J_OP, 0x32C)               # FDIV|4
     a.call("jcg_fp_binop")
     a.br("jcb_next")
 

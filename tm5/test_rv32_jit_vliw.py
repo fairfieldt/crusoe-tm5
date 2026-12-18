@@ -678,9 +678,13 @@ class Stage2TestCPU(tm5.CPU):
                         elif base_fp in (0x360, 0x350, 0x3E8):  # FCHS, FMOVF, FSQRT
                             chk_w_in(y, "ext80")
                             fp_updates.append(("w", d, cyc + 4, cyc + 5, "ext80"))
+                            if op & 4:
+                                fp_updates.append(("fpsr_st", cyc + 5))
                         elif base_fp in (0x398, 0x3B8):  # FE2S, FE2D
                             chk_w_in(y, "ext80")
                             fp_updates.append(("w", d, cyc + 4, cyc + 5, "f32" if base_fp == 0x398 else "f64"))
+                            if op & 4:
+                                fp_updates.append(("fpsr_st", cyc + 5))
                         elif base_fp in (0x3A0, 0x3A8, 0x3B0):  # FI2E, FL2E, FX2E
                             chk_w_in(y, "raw")
                             fp_updates.append(("w", d, cyc + 4, cyc + 5, "ext80"))
@@ -688,6 +692,8 @@ class Stage2TestCPU(tm5.CPU):
                             chk_w_in(y, "ext80")
                             out_fmt = "i64" if base_fp in (0x3D0, 0x390) else "i32"
                             fp_updates.append(("w", d, cyc + 4, cyc + 5, out_fmt))
+                            if op & 4:
+                                fp_updates.append(("fpsr_st", cyc + 5))
                 elif (atom >> 29) == 0:
                     chk_load(x, f"ALU1 op=0x{op:03x} x")
                     if (op & 3) == 0:
@@ -732,6 +738,9 @@ class Stage2TestCPU(tm5.CPU):
                     fp_updates.append(("w", d, cyc + 2, cyc + 5, "raw"))
                 elif op == 0x0B8:
                     fp_updates.append(("fpcr", cyc + 2))
+                elif op == 0x0B0:
+                    fp_updates.append(("fpcr", cyc + 2))
+                    fp_updates.append(("fpsr_st", cyc + 5))
             elif op in (0x084, 0x08C, 0x0B4, 0x0BC):  # FP LSU stores (FST, FIST, FSTSR, FSTCR)
                 chk_lsu(y, f"FP ST op=0x{op:03x} addr")
                 if op in (0x084, 0x08C):

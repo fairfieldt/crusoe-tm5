@@ -760,29 +760,35 @@ class CPU:
                 if atom & 3 == 0 and d < 32 and x < 32 and y < 32:
                     fpcr = self.csrs.get((FP, 1), tm5_fpu.DEFAULT_FPCR)
                     base_fp = op & ~4
+                    upd_sr = bool(op & 4)
                     if base_fp in (0x340, 0x348, 0x320, 0x328):  # FADD, FSUB, FMUL, FDIV
                         if (WIDE, x) not in self.csrs or (WIDE, y) not in self.csrs:
                             raise Stop("wide-input", x, y)
                         va, vb = self.csrs[WIDE, x], self.csrs[WIDE, y]
                         if base_fp == 0x340:
-                            csr_writes[WIDE, d] = tm5_fpu.fadd_ext80(va, vb, fpcr)
+                            res, exc = tm5_fpu.fadd_ext80_ex(va, vb, fpcr)
                             ops.append("fadd")
                         elif base_fp == 0x348:
-                            csr_writes[WIDE, d] = tm5_fpu.fsub_ext80(va, vb, fpcr)
+                            res, exc = tm5_fpu.fsub_ext80_ex(va, vb, fpcr)
                             ops.append("fsub")
                         elif base_fp == 0x320:
-                            csr_writes[WIDE, d] = tm5_fpu.fmul_ext80(va, vb, fpcr)
+                            res, exc = tm5_fpu.fmul_ext80_ex(va, vb, fpcr)
                             ops.append("fmul")
                         else:
-                            csr_writes[WIDE, d] = tm5_fpu.fdiv_ext80(va, vb, fpcr)
+                            res, exc = tm5_fpu.fdiv_ext80_ex(va, vb, fpcr)
                             ops.append("fdiv")
+                        csr_writes[WIDE, d] = res
+                        if upd_sr and exc:
+                            csr_writes[FP, 2] = self.csrs.get((FP, 2), 0) | exc
                         continue
                     if base_fp in (0x358, 0x368):  # FCOM, FUCOM
                         if (WIDE, x) not in self.csrs or (WIDE, y) not in self.csrs:
                             raise Stop("wide-input", x, y)
-                        cc_bits = tm5_fpu.fcom_ext80(self.csrs[WIDE, x], self.csrs[WIDE, y])
+                        cc_bits, exc = tm5_fpu.fcom_ext80_ex(
+                            self.csrs[WIDE, x], self.csrs[WIDE, y], unordered=(base_fp == 0x368)
+                        )
                         old_sr = self.csrs.get((FP, 2), 0)
-                        csr_writes[FP, 2] = (old_sr & ~tm5_fpu.FPSR_CC_MASK) | cc_bits
+                        csr_writes[FP, 2] = (old_sr & ~tm5_fpu.FPSR_CC_MASK) | cc_bits | (exc if upd_sr else 0)
                         ops.append("fcom" if base_fp == 0x358 else "fucom")
                         continue
                     if base_fp in (0x360, 0x350, 0x3E8, 0x398, 0x3B8,
@@ -791,6 +797,7 @@ class CPU:
                         if (WIDE, y) not in self.csrs:
                             raise Stop("wide-input", y)
                         vy = self.csrs[WIDE, y]
+                        exc = 0
                         if base_fp == 0x360:  # FCHS
                             csr_writes[WIDE, d] = vy ^ tm5_fpu.EXT_SIGN_BIT
                             ops.append("fchs")
@@ -798,13 +805,13 @@ class CPU:
                             csr_writes[WIDE, d] = vy
                             ops.append("fmovf")
                         elif base_fp == 0x3E8:  # FSQRT
-                            csr_writes[WIDE, d] = tm5_fpu.fsqrt_ext80(vy, fpcr)
+                            csr_writes[WIDE, d], exc = tm5_fpu.fsqrt_ext80_ex(vy, fpcr)
                             ops.append("fsqrt")
                         elif base_fp == 0x398:  # FE2S
-                            csr_writes[WIDE, d] = tm5_fpu.ext80_to_f32(vy, fpcr)
+                            csr_writes[WIDE, d], exc = tm5_fpu.ext80_to_f32_ex(vy, fpcr)
                             ops.append("fe2s")
                         elif base_fp == 0x3B8:  # FE2D
-                            csr_writes[WIDE, d] = tm5_fpu.ext80_to_f64(vy, fpcr)
+                            csr_writes[WIDE, d], exc = tm5_fpu.ext80_to_f64_ex(vy, fpcr)
                             ops.append("fe2d")
                         elif base_fp == 0x3A0:  # FI2E (int16 -> ext80)
                             csr_writes[WIDE, d] = tm5_fpu.int_to_ext80(vy, 16)
@@ -818,12 +825,14 @@ class CPU:
                         elif base_fp in (0x3C0, 0x3C8, 0x3D0):  # FE2I / FE2L / FE2X
                             _, rc = tm5_fpu.fpcr_prec_rc(fpcr)
                             bits = 16 if base_fp == 0x3C0 else (32 if base_fp == 0x3C8 else 64)
-                            csr_writes[WIDE, d] = tm5_fpu.ext80_to_int(vy, bits, rc)
+                            csr_writes[WIDE, d], exc = tm5_fpu.ext80_to_int_ex(vy, bits, rc)
                             ops.append(f"fe2i{bits}")
                         else:  # FTNC16 / FTNC32 / FTNC64
                             bits = 16 if base_fp == 0x380 else (32 if base_fp == 0x388 else 64)
-                            csr_writes[WIDE, d] = tm5_fpu.ext80_to_int(vy, bits, tm5_fpu.RC_RTZ)
+                            csr_writes[WIDE, d], exc = tm5_fpu.ext80_to_int_ex(vy, bits, tm5_fpu.RC_RTZ)
                             ops.append(f"ftnc{bits}")
+                        if upd_sr and exc:
+                            csr_writes[FP, 2] = self.csrs.get((FP, 2), 0) | exc
                         continue
             if self.sony and slot == "alu1" and (self.pc, atom) == (0x96DF8, 0xAB041248):
                 csr_writes[WIDE, d] = 0
