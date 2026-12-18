@@ -340,9 +340,13 @@ class TM5Asm:
                 used = [x]
             while any(r != 63 and r in self._recent_writes[-self.lsu_delay:] for r in used):
                 self.nop(commit=commit)
-        # Real-silicon Rule 9: native #p95 store-to-load turnaround requires >=2 intervening
-        # molecules between CMS store (d in {12, 28}) and CMS load (x in {4, 20}).
-        if self.st_cms_delay > 0 and ((op == 0x050 and x == 20) or (is_fp_ld and x in (4, 20))):
+        # Real-silicon Rule 9: store-to-load turnaround requires >=2 intervening molecules
+        # between any RAM store (CMS d in {12, 28} or phys d in {16, 24}) and any RAM load.
+        if self.st_cms_delay > 0 and (
+            (op == 0x050 and x == 20)
+            or (op == 0x040 and x in (16, 17, 18))
+            or (is_fp_ld and x in (4, 20))
+        ):
             while any(self._recent_cms_stores[-self.st_cms_delay:]):
                 self.nop(commit=commit)
         cyc = self._fp_cycle
@@ -361,7 +365,7 @@ class TM5Asm:
         self._record_write(
             d if op in (0x040, 0x050, 0x053, 0x058) else None,
             is_load=(op in (0x040, 0x050, 0x058)),
-            is_cms_store=((op == 0x044 or is_fp_st) and d in (12, 28)),
+            is_cms_store=((op == 0x044 and d in (12, 28, 16, 24)) or (is_fp_st and d in (12, 28))),
         )
 
     def ld32_cms(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:

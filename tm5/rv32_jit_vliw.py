@@ -900,8 +900,8 @@ class _PackedAsm(RV32Asm):
         is_store = op in (0x044, 0x054, 0x05C)
         is_fp_ld = op in (0x080, 0x088, 0x0B0, 0x0B8)
         is_fp_st = op in (0x084, 0x08C, 0x0B4, 0x0BC)
-        is_ld_cms = (op == 0x050 and x == 20) or (is_fp_ld and x in (4, 20))
-        is_st_cms = (op == 0x044 and d in (12, 28)) or (is_fp_st and d in (12, 28))
+        is_ld_cms = (op == 0x050 and x == 20) or (op == 0x040 and x in (16, 17, 18)) or (is_fp_ld and x in (4, 20))
+        is_st_cms = (op == 0x044 and d in (12, 28, 16, 24)) or (is_fp_st and d in (12, 28))
         is_io = (is_load and x in (17, 18)) or (is_store and d in (10, 25))
 
         if is_fence:
@@ -3463,13 +3463,8 @@ def _emit_jit_vliw_scheduler(a: RV32Asm) -> None:
     a.shli(J_W1, J_E0, 16)
     a.orl(J_W1, J_W1, 63 << 8)
     a.or_(J_W1, J_W1, J_E2)
-    a.mov(R_TMP2, 63)                          # aflags = 0
-    a.cmpi(J_E3, 0x50)
-    a.br_cc(CC_NE, "jslsu_ld_go")
-    a.cmpi(J_E1, 20)                           # ld32_cms (x=20)
-    a.br_cc(CC_NE, "jslsu_ld_go")
+    # Real-silicon Rule 9: enforce >=2 intervening molecules after ANY RAM store before ANY RAM load!
     a.addi(R_TMP2, 63, SAFL_IS_LD_CMS)
-    a.label("jslsu_ld_go")
     a.addi(J_E1, 63, SKIND_LSU_LD)
     a.mov(J_E3, J_W1)
     a.mov(J_E2, R_TMP2)
@@ -3480,11 +3475,7 @@ def _emit_jit_vliw_scheduler(a: RV32Asm) -> None:
     a.shli(R_TMP, J_E1, 8)
     a.or_(J_W1, J_W1, R_TMP)
     a.or_(J_W1, J_W1, J_E2)
-    a.mov(R_TMP2, 63)
-    a.cmpi(J_E0, 12)
-    a.br_cc(CC_NE, "jslsu_st_go")
     a.addi(R_TMP2, 63, SAFL_IS_ST_CMS)
-    a.label("jslsu_st_go")
     a.addi(J_E1, 63, SKIND_LSU_ST)
     a.mov(J_E3, J_W1)
     a.mov(J_E2, R_TMP2)
