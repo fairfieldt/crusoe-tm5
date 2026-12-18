@@ -26,7 +26,7 @@ import hashlib
 from pathlib import Path
 import struct
 
-from .p95_as import ILLEGAL_PAD_WORDS, NOP_ATOM, P95Object, P95Reloc
+from .p95_as import ILLEGAL_PAD_WORDS, LSU_NOP_ATOM, NOP_ATOM, P95Object, P95Reloc
 
 
 @dataclass
@@ -386,8 +386,17 @@ def link_ship_of_theseus(
             orig_slice = orig_img[orig_off : orig_off + orig_size]
 
             if placement == "in-place":
-                # Compare new_bytes (plus any trailing pad if orig had ILLEGAL pad) against orig_slice
+                # Zero-cycle 16B alignment expansion: if an in-place function is exactly 8B shorter
+                # than its slot and ends on an 8B Form-3 bundle at a 16B-aligned VA, expand that
+                # trailing Form-3 bundle to its equivalent 16B Form-0 encoding (exact Boot ROM / CMS rule).
                 padded = bytearray(new_bytes)
+                if orig_size - len(padded) == 8 and len(padded) >= 8 and ((orig_va + len(padded) - 8) & 15) == 0:
+                    lw0, lw1 = struct.unpack_from("<2I", padded, len(padded) - 8)
+                    if ((lw1 >> 29) & 3) == 3:
+                        cbit = lw1 & 0x80000000
+                        a0 = lw1 & 0x1FFFFFFF
+                        del padded[-8:]
+                        padded.extend(struct.pack("<4I", lw0, 0x80000000 | a0, NOP_ATOM, cbit | LSU_NOP_ATOM))
                 while len(padded) < orig_size:
                     padded.extend(struct.pack("<2I", *ILLEGAL_PAD_WORDS))
                 padded_bytes = bytes(padded[:orig_size])

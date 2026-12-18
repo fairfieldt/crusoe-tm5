@@ -89,6 +89,8 @@ ALU_IMM8_OPS: dict[str, tuple[int, str | None]] = {
     "and.g": (0x127, "x86"),
     "andn": (0x113, None),
     "or": (0x13B, None),
+    "or.8": (0x139, None),
+    "or.16": (0x13A, None),
     "or.g": (0x13F, "x86"),
     "xor": (0x11B, None),
     "asub": (0x173, "native"),
@@ -1149,26 +1151,280 @@ def _rebuild_atom_rw(a: Atom, dst: str | None, srcs: tuple[str, ...]) -> None:
     a.writes = frozenset(wset)
 
 
+def _is_reg_move(a: Atom) -> tuple[int, int] | None:
+    """If atom `a` is a pure GPR copy `or rD, rS, r63` (no flags), return (rD, rS)."""
+    if a.kind != "alu_any" or a.mnemonic != "or":
+        return None
+    op = (a.word >> 20) & 0x1FF
+    if op != 0x138:
+        return None
+    d = (a.word >> 14) & 63
+    x = (a.word >> 8) & 63
+    y = (a.word >> 2) & 63
+    if y == REG_ZERO and x != REG_ZERO and d not in (REG_SINK, REG_ZERO):
+        return (d, x)
+    if x == REG_ZERO and y != REG_ZERO and d not in (REG_SINK, REG_ZERO):
+        return (d, y)
+    return None
+
+
+def _cms_copy_prop_block(atoms: list[Atom], live_out: set[int]) -> list[Atom]:
+    """Sound intra-block copy propagation, backward copy coalescing, and dead-copy removal.
+
+    Strictly respects whole-function `live_out` so no register live across block boundaries
+    is ever lost or clobbered.
+    """
+    if len(atoms) < 2:
+        return atoms
+    out = list(atoms)
+    for _it in range(4):
+        changed = False
+        n = len(out)
+        fields = [_infer_atom_gpr_fields(a) for a in out]
+
+        # Pass A: Remove self-copies `or rX, rX, r63`
+        keep: list[Atom] = []
+        for a in out:
+            mv = _is_reg_move(a)
+            if mv is not None and mv[0] == mv[1]:
+                changed = True
+                continue
+            keep.append(a)
+        if changed:
+            out = keep
+            continue
+
+        # Pass B: Forward copy propagation from `or rD, rS, r63`
+        for i in range(n):
+            mv = _is_reg_move(out[i])
+            if mv is None:
+                continue
+            rd, rs = mv
+            # Track uses of `rd` from i+1 until either `rd` or `rs` is overwritten
+            rs_killed = False
+            rd_killed = False
+            all_uses_safe = True
+            use_sites: list[tuple[int, str]] = []
+            for j in range(i + 1, n):
+                aj = out[j]
+                fj = fields[j]
+                if aj.is_call or aj.is_barrier:
+                    all_uses_safe = False
+                    break
+                # Check reads of rd
+                if f"r{rd}" in aj.reads:
+                    if rs_killed or fj is None:
+                        all_uses_safe = False
+                        break
+                    for sf in fj[1]:
+                        if ((aj.word >> _FIELD_SHIFT[sf]) & 63) == rd:
+                            use_sites.append((j, sf))
+                # Check writes to rd or rs
+                if f"r{rd}" in aj.writes:
+                    rd_killed = True
+                    break
+                if f"r{rs}" in aj.writes:
+                    rs_killed = True
+            # We can substitute every safe use of rd -> rs even if rd stays live,
+            # and we can delete the copy `out[i]` iff rd is dead on exit (rd_killed or rd not in live_out)!
+            if all_uses_safe and use_sites:
+                for u_idx, sf in use_sites:
+                    _patch_atom_field(out[u_idx], sf, rd, rs)
+                    fu = fields[u_idx]
+                    assert fu is not None
+                    _rebuild_atom_rw(out[u_idx], fu[0], fu[1])
+                if rd_killed or (rd not in live_out):
+                    del out[i]
+                changed = True
+                break
+            if all_uses_safe and not use_sites and (rd_killed or (rd not in live_out)):
+                del out[i]
+                changed = True
+                break
+        if changed:
+            continue
+
+        # Pass C: Backward copy coalescing: `op rT, ...; ...; or rDest, rT, r63`
+        # If `rT` is written at `i`, only read by `out[j]` (`or rDest, rT, r63`), dead after `j`,
+        # and `rDest` is neither read nor written in `i+1..j-1` (and safe for `out[i]` to write `rDest`):
+        for j in range(1, n):
+            mv = _is_reg_move(out[j])
+            if mv is None:
+                continue
+            rdest, rt = mv
+            if rdest == rt:
+                continue
+            # Find the defining atom `i` of `rt` before `j`
+            def_i = -1
+            for k in range(j - 1, -1, -1):
+                if f"r{rt}" in out[k].writes:
+                    def_i = k
+                    break
+                if f"r{rt}" in out[k].reads or out[k].is_call or out[k].is_barrier:
+                    break
+            if def_i < 0:
+                continue
+            fi = fields[def_i]
+            if fi is None or fi[0] != "d":
+                continue
+            # Ensure subword load doesn't coalesce onto r0..r7 (which merges low bits!)
+            if out[def_i].is_ram_load and (out[def_i].word & 3) < 3 and rdest < 8:
+                continue
+            # Check `rdest` is not read or written in (def_i+1 .. j-1), and `rt` is not read after `j`
+            ok = True
+            for k in range(def_i + 1, j):
+                if (
+                    f"r{rdest}" in out[k].reads
+                    or f"r{rdest}" in out[k].writes
+                    or f"r{rt}" in out[k].reads
+                    or out[k].is_call
+                    or out[k].is_barrier
+                ):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            # Ensure `rt` is dead after `j`
+            rt_dead_after = rt not in live_out
+            for k in range(j + 1, n):
+                if f"r{rt}" in out[k].reads or out[k].is_call or out[k].is_barrier:
+                    rt_dead_after = False
+                    break
+                if f"r{rt}" in out[k].writes:
+                    rt_dead_after = True
+                    break
+            if not rt_dead_after:
+                continue
+            # Coalesce!
+            _patch_atom_field(out[def_i], "d", rt, rdest)
+            _rebuild_atom_rw(out[def_i], fi[0], fi[1])
+            del out[j]
+            changed = True
+            break
+        if not changed:
+            break
+    return out
+
+
+def _cms_fold_bit_test_asele(atoms: list[Atom], live_out: set[int]) -> list[Atom]:
+    """Fold `and/andi rT, rX, mask; asub r62, rT, r63; asele rD, rT, y` -> `aand/aandi r62, rX, mask; asele rD, r63, y`.
+
+    Soundness: `asele` selects its `x` operand ONLY when `ZF == 1`, which guarantees `rT == 0 == r63`!
+    Eliminates 1 instruction and 1 cycle whenever `rT` is dead after `asele`.
+    """
+    n = len(atoms)
+    if n < 3:
+        return atoms
+    out = list(atoms)
+    for i in range(n - 2):
+        a0, a1, a2 = out[i], out[i + 1], out[i + 2]
+        op0 = (a0.word >> 20) & 0x1FF
+        if op0 not in (0x120, 0x123, 0x1A3):
+            continue
+        op1 = (a1.word >> 20) & 0x1FF
+        if op1 != 0x170 or ((a1.word >> 14) & 63) != REG_SINK or ((a1.word >> 2) & 63) != REG_ZERO:
+            continue
+        rt = (a0.word >> 14) & 63
+        if rt in (REG_SINK, REG_ZERO) or ((a1.word >> 8) & 63) != rt:
+            continue
+        op2 = (a2.word >> 20) & 0x1FF
+        if op2 not in (0x1A8, 0x1AB) or ((a2.word >> 8) & 63) != rt:
+            continue
+        # Ensure `rt` is not also used as `y` of asele (if RR) and is dead after a2
+        if op2 == 0x1A8 and ((a2.word >> 2) & 63) == rt:
+            continue
+        rd2 = (a2.word >> 14) & 63
+        dead = (rd2 == rt) or (rt not in live_out)
+        for k in range(i + 3, n):
+            if f"r{rt}" in out[k].reads or out[k].is_call or out[k].is_barrier:
+                dead = False
+                break
+            if f"r{rt}" in out[k].writes:
+                dead = True
+                break
+        if not dead:
+            continue
+        # Transform a0 into aand/aandi r62, rX, mask, patch a2 x->r63, delete a1!
+        new_op = {0x120: 0x160, 0x123: 0x163, 0x1A3: 0x1E3}[op0]
+        a0.word = (a0.word & ~((0x1FF << 20) | (63 << 14))) | (new_op << 20) | (REG_SINK << 14)
+        a0.mnemonic = "aandi" if op0 == 0x1A3 else "aand"
+        a0.writes = frozenset({"flags"})
+        _patch_atom_field(a2, "x", rt, REG_ZERO)
+        f2 = _infer_atom_gpr_fields(a2)
+        if f2 is not None:
+            _rebuild_atom_rw(a2, f2[0], f2[1])
+        del out[i + 1]
+        break
+    return out
+
+
+def _cms_narrow_byte_stores(atoms: list[Atom], live_out: set[int]) -> None:
+    """Narrow `or rT, r63, imm8` (0x13B) to `or.8` (0x139) when `rT` ONLY feeds `st.8` and dies."""
+    n = len(atoms)
+    for i, a in enumerate(atoms):
+        if a.kind != "alu_any" or a.mnemonic != "or":
+            continue
+        if ((a.word >> 20) & 0x1FF) != 0x13B:
+            continue
+        x = (a.word >> 8) & 63
+        if x != REG_ZERO:
+            continue
+        rd = (a.word >> 14) & 63
+        if rd in (REG_SINK, REG_ZERO):
+            continue
+        uses: list[int] = []
+        dead = rd not in live_out
+        for j in range(i + 1, n):
+            aj = atoms[j]
+            if f"r{rd}" in aj.reads:
+                uses.append(j)
+            if f"r{rd}" in aj.writes:
+                dead = True
+                break
+            if aj.is_call or aj.is_barrier:
+                dead = False
+                break
+        if not dead or not uses:
+            continue
+        # Only narrow if EVERY use is `st.8` reading `rd` as data (`x`), NOT address (`y`)!
+        if all(
+            atoms[u].is_ram_store
+            and (atoms[u].word & 3) == 1
+            and ((atoms[u].word >> 8) & 63) == rd
+            and ((atoms[u].word >> 2) & 63) != rd
+            for u in uses
+        ):
+            a.word = (a.word & ~(0x1FF << 20)) | (0x139 << 20)
+            a.mnemonic = "or.8"
+
+
 def _cms_analyze_block_temps(
     atoms: list[Atom],
     *,
     is_func_entry: bool = False,
     preserve_guest: bool = False,
+    live_in: set[int] | None = None,
+    live_out: set[int] | None = None,
 ) -> tuple[list[list], list[int], list[tuple[str | None, tuple[str, ...]] | None]] | None:
-    """Identify safe, dead-at-exit intra-block live ranges in single-block leaf functions.
+    """Identify safe, dead-at-exit intra-block live ranges using exact whole-function liveness.
 
-    Soundness: only transforms single-block functions (`is_func_entry` and terminating in
-    unconditional `ret`) where no caller-saved temp can be live-through across basic blocks.
+    When `live_in`/`live_out` are provided (computed by whole-function CFG dataflow analysis),
+    safely renames intra-block local temps in ANY basic block without touching live-in,
+    live-out, or live-through registers. Falls back to single-block leaf functions when
+    called standalone without whole-function liveness.
     """
     n = len(atoms)
-    if n < 2 or not is_func_entry:
+    if n < 2:
         return None
     pool = _CMS_TEMP_POOL_GUEST if preserve_guest else _CMS_TEMP_POOL_FULL
     pool_set = set(pool)
 
     ends_in_uncond_ret = bool(atoms[-1].is_ret and not atoms[-1].is_cond_ret)
-    if not ends_in_uncond_ret:
-        return None
+    has_cfg_liveness = (live_in is not None) and (live_out is not None)
+    if not has_cfg_liveness:
+        if not (is_func_entry and ends_in_uncond_ret):
+            return None
+
     fields: list[tuple[str | None, tuple[str, ...]] | None] = []
     for a in atoms:
         if a.is_call or a.is_barrier:
@@ -1178,6 +1434,10 @@ def _cms_analyze_block_temps(
     active_def: dict[int, int] = {}
     ranges: list[list] = []  # [def_idx, orig_reg, [(idx, field), ...], dead_before_exit, safe]
     pinned_regs: set[int] = set()
+    if has_cfg_liveness:
+        assert live_in is not None and live_out is not None
+        pinned_regs.update(live_in)
+        pinned_regs.update(live_out)
 
     for i, a in enumerate(atoms):
         fi = fields[i]
@@ -1223,11 +1483,19 @@ def _cms_analyze_block_temps(
                         pinned_regs.add(r)
 
     for r, ridx in active_def.items():
-        if ends_in_uncond_ret and r in pool_set:
-            ranges[ridx][3] = True
+        if has_cfg_liveness:
+            assert live_out is not None
+            if r not in live_out and r in pool_set:
+                ranges[ridx][3] = True
+            else:
+                ranges[ridx][3] = False
+                pinned_regs.add(r)
         else:
-            ranges[ridx][3] = False
-            pinned_regs.add(r)
+            if ends_in_uncond_ret and r in pool_set:
+                ranges[ridx][3] = True
+            else:
+                ranges[ridx][3] = False
+                pinned_regs.add(r)
 
     renameable = [rg for rg in ranges if rg[3] and rg[4] and rg[2]]
     if len(renameable) < 2:
@@ -1305,6 +1573,8 @@ def schedule_basic_block(
     alap_lsu: bool = True,
     cms_regalloc: bool = True,
     preserve_guest: bool = False,
+    live_in: set[int] | None = None,
+    live_out: set[int] | None = None,
 ) -> list[BundleIR]:
     """List-schedule and bundle a single basic block of sequential P95 atoms.
 
@@ -1324,7 +1594,11 @@ def schedule_basic_block(
     temp_info = None
     if cms_regalloc and schedule_reorder:
         temp_info = _cms_analyze_block_temps(
-            atoms, is_func_entry=is_func_entry, preserve_guest=preserve_guest
+            atoms,
+            is_func_entry=is_func_entry,
+            preserve_guest=preserve_guest,
+            live_in=live_in,
+            live_out=live_out,
         )
         if temp_info is not None:
             renameable, free_regs, fields = temp_info
@@ -1459,7 +1733,18 @@ def schedule_basic_block(
             if ai.writes & {"flags", "eflags", "link"}:
                 continue
             non_br_succs = [(v, lat) for v, lat in edges[i] if not atoms[v].is_branch]
-            if not non_br_succs or not all(atoms[v].kind == "lsu" for v, _ in non_br_succs):
+            if not non_br_succs:
+                # ALU op feeding ONLY a terminating branch/ret (e.g. tail-call arg setup `or r41, r63, r63`):
+                # note BR shares word 0 with alu0_lit, so BR cannot issue before `lit_count` cycles!
+                br_succs = [(v, lat) for v, lat in edges[i] if atoms[v].is_branch and lat == 0]
+                if br_succs and ai.kind == "alu_any":
+                    lit_floor = sum(1 for a in atoms if a.kind == "alu0_lit")
+                    target = max(min(asap[v] for v, _ in br_succs), lit_floor)
+                    if target > asap[i] and alu_reserved.get(target, 0) < 1:
+                        release_cycle[i] = target
+                        alu_reserved[target] = alu_reserved.get(target, 0) + 1
+                continue
+            if not all(atoms[v].kind == "lsu" for v, _ in non_br_succs):
                 continue
             target = min(asap[v] - lat for v, lat in non_br_succs)
             if target <= asap[i]:
@@ -1595,7 +1880,7 @@ def schedule_basic_block(
 
 @dataclass
 class SectionItem:
-    kind: str  # "label", "bundle", "align", "data"
+    kind: str  # "label", "bundle", "align", "data", "block"
     label: str = ""
     bundle: BundleIR | None = None
     align: int = 8
@@ -1603,6 +1888,194 @@ class SectionItem:
     word_sym: str | None = None
     word_addend: int = 0
     is_func_start: bool = False
+    atoms: list[Atom] | None = None
+    blk_commit: bool = True
+    blk_iram: bool = True
+    blk_preserve_guest: bool = False
+    blk_is_entry: bool = False
+
+
+_ALL_GPRS: frozenset[int] = frozenset(range(62))
+_CALL_ARG_GPRS: frozenset[int] = frozenset({40, 41, 42, 43, 44, 45})
+_RET_LIVE_GPRS: frozenset[int] = frozenset({40, 41, 47, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 25, 26, 27, 28, 29, 30, 31, 32, 33})
+_CALLER_SAVED_GPRS: frozenset[int] = frozenset(
+    list(range(0, 11)) + [24] + list(range(34, 46)) + list(range(48, 61))
+)
+
+
+def _gpr_set(names: frozenset[str]) -> set[int]:
+    out: set[int] = set()
+    for s in names:
+        if s.startswith("r") and s[1:].isdigit():
+            r = int(s[1:])
+            if 0 <= r < 62:
+                out.add(r)
+    return out
+
+
+def _schedule_all_text_blocks(
+    items: list[SectionItem],
+    rodata_items: list[SectionItem],
+    *,
+    load_delay: int,
+    st_cms_delay: int,
+    schedule_reorder: bool,
+    alap_lsu: bool,
+    cms_regalloc: bool,
+) -> list[SectionItem]:
+    """Perform whole-function CFG liveness analysis, copy propagation, and VLIW scheduling."""
+    if not any(it.kind == "block" for it in items):
+        return items
+
+    # Collect any labels referenced by rodata jump tables (indirect jump targets!)
+    rodata_label_refs = {it.word_sym for it in rodata_items if it.kind == "data" and it.word_sym}
+
+    # Partition `items` into per-function slices (starting at each `is_func_start` label)
+    fn_starts: list[int] = []
+    for idx, it in enumerate(items):
+        if it.kind == "label" and it.is_func_start:
+            fn_starts.append(idx)
+    if not fn_starts:
+        slices = [(0, len(items))]
+    else:
+        slices = []
+        if fn_starts[0] > 0:
+            slices.append((0, fn_starts[0]))
+        for k, s in enumerate(fn_starts):
+            e = fn_starts[k + 1] if k + 1 < len(fn_starts) else len(items)
+            slices.append((s, e))
+
+    out_items: list[SectionItem] = []
+
+    for s_idx, e_idx in slices:
+        fn_slice = items[s_idx:e_idx]
+        block_positions = [idx for idx, it in enumerate(fn_slice) if it.kind == "block"]
+        if not block_positions:
+            out_items.extend(fn_slice)
+            continue
+
+        # Map local labels in this function -> block index
+        num_b = len(block_positions)
+        label_to_blk: dict[str, int] = {}
+        next_blk_idx = 0
+        has_explicit_bundle = False
+        has_jump_table = False
+        for idx, it in enumerate(fn_slice):
+            if it.kind == "bundle":
+                has_explicit_bundle = True
+            elif it.kind == "label":
+                if it.label in rodata_label_refs:
+                    has_jump_table = True
+                if next_blk_idx < num_b:
+                    label_to_blk[it.label] = next_blk_idx
+            elif it.kind == "block":
+                next_blk_idx += 1
+
+        # Build CFG successors & local use/def sets for every block
+        use_sets: list[set[int]] = [set() for _ in range(num_b)]
+        def_sets: list[set[int]] = [set() for _ in range(num_b)]
+        succs: list[list[int]] = [[] for _ in range(num_b)]
+        extra_out: list[set[int]] = [set() for _ in range(num_b)]
+
+        for bi, pos in enumerate(block_positions):
+            atoms = fn_slice[pos].atoms or []
+            u_set: set[int] = set()
+            d_set: set[int] = set()
+            for a in atoms:
+                r_g = _gpr_set(a.reads)
+                if a.is_call:
+                    r_g |= _CALL_ARG_GPRS
+                elif a.is_ret:
+                    r_g |= _RET_LIVE_GPRS
+                u_set |= (r_g - d_set)
+                w_g = _gpr_set(a.writes)
+                if a.is_call:
+                    w_g |= _CALLER_SAVED_GPRS
+                d_set |= w_g
+            use_sets[bi] = u_set
+            def_sets[bi] = d_set
+
+            last = atoms[-1] if atoms else None
+            if has_explicit_bundle or has_jump_table:
+                extra_out[bi] |= _ALL_GPRS
+            if last is None or not last.is_branch:
+                if bi + 1 < num_b:
+                    succs[bi].append(bi + 1)
+                else:
+                    extra_out[bi] |= _ALL_GPRS
+            elif last.is_call:
+                if bi + 1 < num_b:
+                    succs[bi].append(bi + 1)
+                else:
+                    extra_out[bi] |= _RET_LIVE_GPRS
+            elif last.is_ret:
+                extra_out[bi] |= _RET_LIVE_GPRS
+                if last.is_cond_ret and bi + 1 < num_b:
+                    succs[bi].append(bi + 1)
+            elif last.mnemonic in ("br", "jmp", "b"):
+                if last.branch_sym in label_to_blk:
+                    succs[bi].append(label_to_blk[last.branch_sym])
+                else:
+                    # External tail call (sibcall): all arg regs + callee-saved live!
+                    extra_out[bi] |= _CALL_ARG_GPRS | _RET_LIVE_GPRS
+            else:
+                # Conditional branch (abrcc_*, brcc_*)
+                if last.branch_sym in label_to_blk:
+                    succs[bi].append(label_to_blk[last.branch_sym])
+                else:
+                    extra_out[bi] |= _ALL_GPRS
+                if bi + 1 < num_b:
+                    succs[bi].append(bi + 1)
+
+        # Iterative backward dataflow fixed point
+        live_in: list[set[int]] = [set(use_sets[b]) for b in range(num_b)]
+        live_out: list[set[int]] = [set(extra_out[b]) for b in range(num_b)]
+        for _ in range(num_b * 4 + 8):
+            changed = False
+            for bi in range(num_b - 1, -1, -1):
+                new_out = set(extra_out[bi])
+                for s in succs[bi]:
+                    new_out |= live_in[s]
+                new_in = use_sets[bi] | (new_out - def_sets[bi])
+                if new_out != live_out[bi] or new_in != live_in[bi]:
+                    live_out[bi] = new_out
+                    live_in[bi] = new_in
+                    changed = True
+            if not changed:
+                break
+
+        # Schedule each block using exact whole-function live_in / live_out
+        blk_cursor = 0
+        for it in fn_slice:
+            if it.kind != "block":
+                out_items.append(it)
+                continue
+            atoms = list(it.atoms or [])
+            li = live_in[blk_cursor]
+            lo = live_out[blk_cursor]
+            if schedule_reorder and cms_regalloc:
+                atoms = _cms_copy_prop_block(atoms, lo)
+                atoms = _cms_fold_bit_test_asele(atoms, lo)
+                _cms_narrow_byte_stores(atoms, lo)
+            bnds = schedule_basic_block(
+                atoms,
+                commit=it.blk_commit,
+                is_func_entry=it.blk_is_entry,
+                load_delay=load_delay,
+                st_cms_delay=st_cms_delay,
+                use_iram_trampoline=it.blk_iram,
+                schedule_reorder=schedule_reorder,
+                alap_lsu=alap_lsu,
+                cms_regalloc=cms_regalloc,
+                preserve_guest=it.blk_preserve_guest,
+                live_in=li,
+                live_out=lo,
+            )
+            for b in bnds:
+                out_items.append(SectionItem(kind="bundle", bundle=b))
+            blk_cursor += 1
+
+    return out_items
 
 
 @dataclass
@@ -1786,20 +2259,16 @@ def _parse_and_layout(
         nonlocal pending_atoms, pending_is_entry
         if not pending_atoms:
             return
-        bnds = schedule_basic_block(
-            pending_atoms,
-            commit=cur_commit,
-            is_func_entry=pending_is_entry,
-            load_delay=load_delay,
-            st_cms_delay=st_cms_delay,
-            use_iram_trampoline=cur_iram,
-            schedule_reorder=schedule_reorder,
-            alap_lsu=alap_lsu,
-            cms_regalloc=cms_regalloc,
-            preserve_guest=cur_preserve_guest,
+        text_items.append(
+            SectionItem(
+                kind="block",
+                atoms=pending_atoms,
+                blk_commit=cur_commit,
+                blk_iram=cur_iram,
+                blk_preserve_guest=cur_preserve_guest,
+                blk_is_entry=pending_is_entry,
+            )
         )
-        for b in bnds:
-            text_items.append(SectionItem(kind="bundle", bundle=b))
         pending_atoms = []
         pending_is_entry = False
 
@@ -1996,6 +2465,17 @@ def _parse_and_layout(
 
     flush_block()
 
+    # Pass 1.5: Whole-function CFG liveness + copy-prop + VLIW scheduling
+    text_items = _schedule_all_text_blocks(
+        text_items,
+        rodata_items,
+        load_delay=load_delay,
+        st_cms_delay=st_cms_delay,
+        schedule_reorder=schedule_reorder,
+        alap_lsu=alap_lsu,
+        cms_regalloc=cms_regalloc,
+    )
+
     # Pass 2: Iterative layout + 16-byte alignment enforcement for 128-bit (form 0) molecules
     eff_base = pinned_base if pinned_base is not None else base
     max_align_passes = max(256, len(text_items) * 2)
@@ -2033,12 +2513,29 @@ def _parse_and_layout(
                         changed = True
                         break
                     lbl_idx = i - 1
-                    while lbl_idx >= 0 and text_items[lbl_idx].kind == "label":
+                    while lbl_idx >= 0 and text_items[lbl_idx].kind in ("label", "align"):
                         lbl_idx -= 1
                     is_fn_entry = any(
-                        text_items[k].is_func_start for k in range(lbl_idx + 1, i)
+                        text_items[k].kind == "label" and text_items[k].is_func_start
+                        for k in range(lbl_idx + 1, i)
                     )
                     if is_fn_entry:
+                        # Exact Boot ROM / CMS zero-cycle rule: if immediately preceded by an
+                        # expandable 8B RET/BR bundle from the previous function, expand it to 16B!
+                        if (
+                            expand_16b_align
+                            and lbl_idx >= 0
+                            and text_items[lbl_idx].kind == "bundle"
+                            and text_items[lbl_idx].bundle is not None
+                            and text_items[lbl_idx].bundle.raw_words is None
+                            and not text_items[lbl_idx].bundle.is_pad_illegal
+                            and text_items[lbl_idx].bundle.size == 8
+                            and text_items[lbl_idx].bundle.bru is not None
+                            and text_items[lbl_idx].bundle.bru.is_ret
+                        ):
+                            text_items[lbl_idx].bundle.force_128 = True
+                            changed = True
+                            break
                         pad = BundleIR(is_pad_illegal=True)
                         text_items.insert(lbl_idx + 1, SectionItem(kind="bundle", bundle=pad))
                         changed = True

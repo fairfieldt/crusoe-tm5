@@ -507,6 +507,23 @@ p95_output_bit_test (op0, op1)
 }
 
 const char *
+p95_output_zero_extract_test (op0, width_rtx, pos_rtx)
+     rtx op0 ATTRIBUTE_UNUSED;
+     rtx width_rtx;
+     rtx pos_rtx;
+{
+  static char buf[64];
+  int width = INTVAL (width_rtx);
+  int pos = INTVAL (pos_rtx);
+  unsigned int mask = (width >= 32) ? 0xFFFFFFFFu : (((1u << width) - 1u) << pos);
+  if (mask <= 127u)
+    sprintf (buf, "%s r62, %%0, %u", TARGET_X86_FLAGS ? "and.g" : "aand", mask);
+  else
+    sprintf (buf, "%s r62, %%0, %u", TARGET_X86_FLAGS ? "andi.g" : "aandi", mask);
+  return buf;
+}
+
+const char *
 p95_output_movcc (code, operands)
      enum rtx_code code;
      rtx *operands;
