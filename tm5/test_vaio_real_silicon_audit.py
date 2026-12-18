@@ -136,9 +136,14 @@ def audit_tm5_blob(
                     f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (lsu=0x{lsu_word:08x}); "
                     "real CMS 4.3.0#7 uses (0x50, x=20) for #p95, (0x40, x=16) for #x86 phys, (0x40, x=32) for HW-TLB VA, and (0x40, x=17) for #86a MMIO"
                 )
+        elif op == 0x008:
+            assert x == 48 and k == 1, (
+                f"{name}+0x{off:x}: unexpected PROBE op=0x008 x={x} k={k} (lsu=0x{lsu_word:08x})"
+            )
+            stats["ld_local6"] += 1
         elif op == 0x043:
             imm8 = atom & 0xFF
-            assert x == 6 and imm8 in (0x08,), (
+            assert x == 6 and imm8 in (0x02, 0x08, 0x22, 0x59), (
                 f"{name}+0x{off:x}: unexpected local load op=0x043 x={x} imm=0x{imm8:02x} (lsu=0x{lsu_word:08x})"
             )
             stats["ld_local6"] += 1
@@ -146,7 +151,7 @@ def audit_tm5_blob(
             imm8 = atom & 0xFF
             if d == 29 and imm8 in (8, 9):
                 stats["local_st"] += 1
-            elif d == 14 and imm8 in (0x10, 0x18, 0x20, 0x40, 0x48, 0x59):
+            elif d == 14 and imm8 in (0x02, 0x10, 0x18, 0x20, 0x40, 0x48, 0x50, 0x59):
                 stats["st_local6"] += 1
             else:
                 raise AssertionError(

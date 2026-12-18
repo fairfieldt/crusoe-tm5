@@ -240,13 +240,18 @@ class RV32Asm(TM5Asm):
         op = (atom >> 20) & 0x1FF
         d = (atom >> 14) & 63
         x = (atom >> 8) & 63
+        y = (atom >> 2) & 63
         if op == 0x047 and self.lsu_delay > 0:
             # ST local6[imm8], x_reg (op=0x047, d=14): wait for x_reg lsu_delay
             while x != 63 and x in self._recent_writes[-self.lsu_delay:]:
                 self.nop(commit=commit)
+        elif op == 0x008 and self.lsu_delay > 0:
+            # VA->PA translate probe (op=0x008, x=48, y=va_reg, k=1; stock CMS 0x11ae70): wait for y
+            while y != 63 and y in self._recent_writes[-self.lsu_delay:]:
+                self.nop(commit=commit)
         super().lsu(atom, commit=commit)
-        if op == 0x043:
-            # LD local6[imm8], d (op=0x043, x=6): patch _record_write to mark d as an in-flight load
+        if op in (0x043, 0x008):
+            # LD local6[imm8], d (op=0x43) or VA->PA translate (op=0x008): mark d as in-flight load
             self._recent_writes[-1] = None if d in (62, 63) else d
             self._recent_loads[-1] = None if d in (62, 63) else d
 
@@ -470,8 +475,13 @@ class RV32Asm(TM5Asm):
 
     def st_local6(self, imm8: int, val_reg: int, *, commit: bool | None = None) -> None:
         # Write TM5800 Local Bank 6 MMU/TLB control reg (op=0x47, d=14, x=val_reg, imm8;
-        # e.g. 0x10=TLB VA, 0x18=TLB PTE commit, 0x20=TLB way, 0x40/0x48=uTLB, 0x59=IRAM unlock)
+        # e.g. 0x02=CPL/WP, 0x10=TLB VA, 0x18=TLB PTE commit, 0x20=TLB way, 0x40/0x48/0x50=uTLB, 0x59=IRAM unlock)
         self.lsu((0x47 << 20) | (14 << 14) | ((val_reg & 63) << 8) | (imm8 & 0xFF), commit=commit)
+
+    def translate_va_to_pa(self, d: int, va_reg: int, *, commit: bool | None = None) -> None:
+        # Exact Sony CMS 4.3.0#7 `0x11ae70` VA->PA main-TLB lookup for IRAM+0x0B0 uTLB refill:
+        #   op=0x008, d=dst, x=48, y=va_reg, k=1
+        self.lsu((0x008 << 20) | ((d & 63) << 14) | (48 << 8) | ((va_reg & 63) << 2) | 1, commit=commit)
 
     def rdcsr_flags(self, d: int, *, commit: bool | None = None) -> None:
         # RDCSR d, 460:1 (exact CMS 4.3.0#7 0x175860/0x175870 saved flags)
@@ -580,6 +590,23 @@ class RV32Asm(TM5Asm):
         # op=0x54 d=10 x=val y=port k=2; op=0x5c d=10 x=val y=port+4 k=2
         self.lsu((0x54 << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port_reg & 63) << 2) | 2, commit=commit)
         self.lsu((0x5C << 20) | (10 << 14) | ((val_reg & 63) << 8) | ((port4_reg & 63) << 2) | 2, commit=commit)
+
+    def in32_r0(self, port_reg: int, port4_reg: int, *, commit: bool | None = None) -> None:
+        # Exact Sony CMS 4.3.0#7 IN EAX, DX pair (0x0990c0..0x0990c8):
+        # FENCE; op=0x50 d=r0 x=18 y=port k=3; op=0x58 d=r0 x=18 y=port+4 k=3
+        self.mov(0, 63, commit=commit)
+        self.fence(commit=commit)
+        self.lsu((0x50 << 20) | (0 << 14) | (18 << 8) | ((port_reg & 63) << 2) | 3, commit=commit)
+        self.lsu((0x58 << 20) | (0 << 14) | (18 << 8) | ((port4_reg & 63) << 2) | 3, commit=commit)
+        self.nop(commit=commit)
+        self.nop(commit=commit)
+
+    def out32_r0(self, port_reg: int, port4_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # Exact Sony CMS 4.3.0#7 OUT DX, EAX pair (0x099540..0x099548):
+        # mov r0, val_reg; op=0x54 d=10 x=r0 y=port k=3; op=0x5c d=10 x=r0 y=port+4 k=3
+        self.mov(0, val_reg, commit=commit)
+        self.lsu((0x54 << 20) | (10 << 14) | (0 << 8) | ((port_reg & 63) << 2) | 3, commit=commit)
+        self.lsu((0x5C << 20) | (10 << 14) | (0 << 8) | ((port4_reg & 63) << 2) | 3, commit=commit)
 
     # --- Hardware MMX 32x32->64 Multiply & Coupled SHLD|CATNE20 Divide-Step (verified in CMS 4.3.0#7) ---
 
@@ -1419,6 +1446,18 @@ def _emit_mmio(
             a.andl(R_M1, 0, 0xFFFF)
             a.ret()
             a.label(nxt)
+        # 32-bit hardware PCI Type-1 config ports (+0x54 = 0xCF8, +0x58 = 0xCFC)
+        for off_b, port_num in ((0x54, 0x0CF8), (0x58, 0x0CFC)):
+            nxt = a.uid("acpir32")
+            a.cmpi(R_M2, off_b)
+            a.br_cc(CC_NE, nxt)
+            a.movl(R_M3, port_num)
+            a.movl(R_M5, port_num + 4)
+            a.in32_r0(R_M3, R_M5, commit=True)
+            a.mov(R_T2, R_M4)
+            a.mov(R_M1, 0)
+            a.ret()
+            a.label(nxt)
         for off_b, diag_pa in ((0x1C, 0x0001FF0C), (0x20, 0x0001FF10)):
             nxt_diag = a.uid("acpidiag")
             a.cmpi(R_M2, off_b)
@@ -1811,10 +1850,10 @@ def _emit_mmio(
         a.ret()
 
         # Direct uncached PCI MMIO write (#86a, op=0x44 d=25 + FENCE)
-        # First check ACPI/CMOS I/O port bridge [0x10002000, 0x10002028)
+        # First check ACPI/CMOS/PCI-CF8 I/O port bridge [0x10002000, 0x10002060)
         a.label("mmio_w_pci_mmio")
         a.addl(R_M2, R_A0, (-ACPI_IO_BASE) & MASK32)
-        a.cmpl(R_M2, 0x28)
+        a.cmpl(R_M2, 0x60)
         a.br_cc(CC_AE, "mmio_w_pci_mmio_real")
         a.mov(R_M0, 63)
         for off_b, port_num in ((0x00, 0x0070), (0x04, 0x0071)):
@@ -1833,6 +1872,15 @@ def _emit_mmio(
             a.movl(R_M3, port_num)
             a.movl(R_M5, port_num + 4)
             a.br("acpi_w16_do")
+            a.label(nxt)
+        for off_b, port_num in ((0x54, 0x0CF8), (0x58, 0x0CFC)):
+            nxt = a.uid("acpiw32")
+            a.cmpi(R_M2, off_b)
+            a.br_cc(CC_NE, nxt)
+            a.mov(R_M4, R_A2)
+            a.movl(R_M3, port_num)
+            a.movl(R_M5, port_num + 4)
+            a.br("acpi_w32_do")
             a.label(nxt)
         a.ret()
         a.label("acpi_w8_do")
@@ -1854,6 +1902,18 @@ def _emit_mmio(
             a.testi(R_TMP2, 8, commit=True)
             a.br_cc(CC_E, "acpi_w16_sr8", commit=True)
         a.out16(R_M3, R_M5, R_M4, commit=True)
+        a.nop(commit=True)
+        a.nop(commit=True)
+        a.alu1(0x72800003, commit=True)    # FLUSHB
+        a.fence(commit=True)
+        a.ret()
+        a.label("acpi_w32_do")
+        if vga_wait_sr8:
+            a.label("acpi_w32_sr8")
+            a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
+            a.testi(R_TMP2, 8, commit=True)
+            a.br_cc(CC_E, "acpi_w32_sr8", commit=True)
+        a.out32_r0(R_M3, R_M5, R_M4, commit=True)
         a.nop(commit=True)
         a.nop(commit=True)
         a.alu1(0x72800003, commit=True)    # FLUSHB

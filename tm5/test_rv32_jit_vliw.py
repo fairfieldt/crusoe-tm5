@@ -595,13 +595,18 @@ class Stage2TestCPU(tm5.CPU):
         self.hw_tlb: list[list[tuple[int, int] | None]] = [[None] * 64 for _ in range(4)]
         self.hw_tlb_rr: list[int] = [0] * 64
         self.hw_utlb: dict[int, tuple[int, int]] = {}
-        self.hw_local6: dict[int, int] = {0x08: 0, 0x10: 0, 0x20: 0, 0x48: 0, 0x59: 0xFC}
+        # Real-silicon takeover enters with CPL=0, CR0.WP=0 (local6[0x02]=0x00) and IRAM locked (0xFC)!
+        self.hw_local6: dict[int, int] = {
+            0x02: 0x00, 0x08: 0, 0x10: 0, 0x20: 0, 0x22: 0, 0x48: 0, 0x50: 0, 0x59: 0xFC,
+        }
         self._hw_tlb_miss_way: int = 0
+        self._in_hw_tlb_trap: bool = False
         self.hw_tlb_hits = 0
         self.hw_tlb_misses = 0
         self.hw_tlb_prots = 0
         self.hw_tlb_refills = 0
         self.hw_tlb_evictions = 0
+        self.hw_utlb_misses = 0
 
     def _check_silicon_before_exec(
         self, b: tm5.Bundle
@@ -873,6 +878,11 @@ class Stage2TestCPU(tm5.CPU):
                 if d not in (62, 63):
                     written.add(d)
                     loaded.add(d)
+            elif op == 0x008:  # PROBE.guest.8 (VA->PA main TLB lookup for IRAM+0x0B0 uTLB refill)
+                chk_lsu(y, "PROBE.guest.8 va")
+                if d not in (62, 63):
+                    written.add(d)
+                    loaded.add(d)
             elif op == 0x043:  # LD local6[imm8]
                 if d not in (62, 63):
                     written.add(d)
@@ -1004,22 +1014,19 @@ class Stage2TestCPU(tm5.CPU):
     def _unpack_flags(self, val: int) -> None:
         self.flags = tm5.Flags(bool(val & 1), bool(val & 2), bool(val & 4), bool(val & 8))
 
-    def _hw_tlb_lookup(self, va_page: int) -> int | None:
-        u = self.hw_utlb.get((va_page >> 12) & 31)
-        if u is not None and u[0] == va_page:
-            return u[1]
+    def _hw_tlb_lookup_main(self, va_page: int) -> int | None:
         set_idx = (va_page >> 12) & 63
         for way in range(4):
             ent = self.hw_tlb[way][set_idx]
             if ent is not None and ent[0] == va_page:
-                self.hw_utlb[(va_page >> 12) & 31] = ent
                 return ent[1]
         return None
 
-    def _enter_hw_tlb_trap(self, iram_pc: int, va: int, *, is_miss: bool) -> None:
+    def _enter_hw_tlb_trap(self, iram_pc: int, va: int, *, is_miss: bool, cause22: int = 0) -> None:
         if iram_pc not in self.hw_iram:
             raise tm5.Stop("unpatched-iram-vector", iram_pc)
         self.hw_local6[0x08] = va & 0xFFFFFFFF
+        self.hw_local6[0x22] = cause22 & 0xFF
         if is_miss:
             va_page = va & 0xFFFFF000
             self.hw_local6[0x10] = va_page
@@ -1035,14 +1042,20 @@ class Stage2TestCPU(tm5.CPU):
             self._hw_tlb_miss_way = way
         self.csrs[(0x460, 1)] = self._pack_flags()
         self.csrs[(0x4E0, 56)] = (0x80 << 24) | ((self.pc >> 3) & 0x7FFFFF)
+        self._in_hw_tlb_trap = True
         self.pc = iram_pc
         self.steps += 1
 
     def _exec_stage2_special(self, b: tm5.Bundle) -> bool:
         """Handle Stage-2 HW-TLB / IRAM / CSR / RFE / DRAM / VGA / port ops (with parallel ALU/BRU!)."""
+        if self._in_hw_tlb_trap and b.commit:
+            raise SiliconViolation(
+                f"Real-silicon HW-TLB violation: CMIT=1 inside active IRAM exception handler at PC=0x{self.pc:08x}!"
+            )
         # A. BRU_IND_04 (0x04800000): RFE from HW TLB handler
         if b.branch == 0x04800000:
             epc = self.csrs[(0x4E0, 56)]
+            self._in_hw_tlb_trap = False
             self.pc = (epc & 0x7FFFFF) << 3
             self.steps += 1
             return True
@@ -1078,7 +1091,19 @@ class Stage2TestCPU(tm5.CPU):
             return False
         op, d, x, y, k = atom >> 20, (atom >> 14) & 63, (atom >> 8) & 63, (atom >> 2) & 63, atom & 3
 
-        # 0a. LD local6[imm8] (op=0x43, x=6; may dual-issue with ALU1 RDCSR 460:1 in IRAM+0x080/+0x090!)
+        # 0. PROBE.guest.8 (op=0x008, x=48, y=va_reg, k=1; stock CMS 0x11ae70 VA->PA lookup)
+        if op == 0x008 and x == 48 and k == 1:
+            va = self.read_reg(y)
+            pte = self._hw_tlb_lookup_main(va & 0xFFFFF000)
+            if pte is None:
+                raise SiliconViolation(f"PROBE.guest.8 missed main TLB for VA=0x{va:08x} at PC=0x{self.pc:08x}")
+            if d not in (62, 63):
+                self.regs[d] = ((pte & 0xFFFFF000) | (va & 0xFFF)) & 0xFFFFFFFF
+            self.pc += len(b.words) * 4
+            self.steps += 1
+            return True
+
+        # 0a. LD local6[imm8] (op=0x43, x=6; may dual-issue with ALU1 RDCSR 460:1 in IRAM+0x080..+0x0B0!)
         if op == 0x043 and x == 6:
             imm8 = atom & 0xFF
             for slot, raw in b.alu:
@@ -1096,28 +1121,44 @@ class Stage2TestCPU(tm5.CPU):
         if op == 0x047 and d == 14:
             imm8 = atom & 0xFF
             val = self.read_reg(x)
-            if imm8 == 0x59:
+            if imm8 == 0x02:
+                self.hw_local6[0x02] = val & 0xFF
+            elif imm8 == 0x59:
                 self.hw_local6[0x59] = val & 0xFF
-                self.hw_iram_unlocked = (val & 0xFF) == 0xBC
+                self.hw_iram_unlocked = (val & 0x40) == 0
             elif imm8 == 0x20:
                 self.hw_local6[0x20] = val & 3
             elif imm8 == 0x10:
-                self.hw_local6[0x10] = val & 0xFFFFF000
+                self.hw_local6[0x10] = val & 0xFFFFFFFF
             elif imm8 == 0x18:
-                va_page = self.hw_local6[0x10] & 0xFFFFF000
+                raw10 = self.hw_local6[0x10]
+                va_page = raw10 & 0xFFFFF000
                 set_idx = (va_page >> 12) & 63
                 if val == 0:
-                    self.hw_tlb[self.hw_local6[0x20] & 3][set_idx] = None
+                    w = self.hw_local6[0x20] & 3
+                    if raw10 & 1:
+                        # Stock CMS 0x127d00 bit-0 bulk invalidate (4 consecutive sets / 16 KiB)
+                        base_set = set_idx & ~3
+                        for off in range(4):
+                            self.hw_tlb[w][base_set + off] = None
+                    else:
+                        self.hw_tlb[w][set_idx] = None
                 else:
                     if self.hw_tlb[self._hw_tlb_miss_way][set_idx] is not None:
                         self.hw_tlb_evictions += 1
                     self.hw_tlb[self._hw_tlb_miss_way][set_idx] = (va_page, val)
-                    self.hw_utlb[(va_page >> 12) & 31] = (va_page, val)
                     self.hw_tlb_refills += 1
             elif imm8 == 0x48:
                 self.hw_local6[0x48] = val
+            elif imm8 == 0x50:
+                self.hw_local6[0x50] = val
             elif imm8 == 0x40:
-                if val == 0:
+                if self._in_hw_tlb_trap:
+                    # IRAM+0x0B0 uTLB refill commits PA tag from local6[0x48] for faulting VA!
+                    va_page = self.hw_local6[0x08] & 0xFFFFF000
+                    pa_page = self.hw_local6[0x48] & 0xFFFFF000
+                    self.hw_utlb[(va_page >> 12) & 31] = (va_page, pa_page | 0x5F)
+                elif val == 0:
                     self.hw_utlb.pop((self.hw_local6[0x48] >> 12) & 31, None)
             else:
                 raise SiliconViolation(f"Unsupported local6[0x{imm8:02x}] write at PC=0x{self.pc:08x}")
@@ -1136,7 +1177,7 @@ class Stage2TestCPU(tm5.CPU):
             width = 1 << (k - 1)
             if va & (width - 1):
                 raise SiliconViolation(f"Rule 6: unaligned ld{width*8}_guest_va at 0x{va:08x} (PC=0x{self.pc:08x})")
-            pte = self._hw_tlb_lookup(va & 0xFFFFF000)
+            pte = self._hw_tlb_lookup_main(va & 0xFFFFF000)
             if pte is None:
                 self.hw_tlb_misses += 1
                 self._enter_hw_tlb_trap(0x04000090, va, is_miss=True)
@@ -1148,19 +1189,29 @@ class Stage2TestCPU(tm5.CPU):
             val = int.from_bytes(self.guest_ram[addr : addr + width], "little")
             kind = "ld_phys"
         # 0d. HW-TLB translated guest VA stores (op=0x44, d=40, k=1,2,3)
+        # Faithful real TM5800 silicon model:
+        #   - main TLB miss -> IRAM+0x0A0 with local6[0x22] = 0
+        #   - W=0 fault (enforced ONLY when local6[0x02] & 0x09 != 0!) -> IRAM+0x0A0 with local6[0x22] = 4
+        #   - uTLB (SMC cache) miss on main-TLB hit -> IRAM+0x0B0
         elif op == 0x044 and d == 40 and k in (1, 2, 3):
             va = self.read_reg(y)
             width = 1 << (k - 1)
             if va & (width - 1):
                 raise SiliconViolation(f"Rule 6: unaligned st{width*8}_guest_va at 0x{va:08x} (PC=0x{self.pc:08x})")
-            pte = self._hw_tlb_lookup(va & 0xFFFFF000)
+            va_page = va & 0xFFFFF000
+            pte = self._hw_tlb_lookup_main(va_page)
             if pte is None:
                 self.hw_tlb_misses += 1
-                self._enter_hw_tlb_trap(0x04000090, va, is_miss=True)
+                self._enter_hw_tlb_trap(0x040000A0, va, is_miss=True, cause22=0)
                 return True
-            if (pte & 2) == 0:  # W=0 -> HW TLB Protection Fault (IRAM+0x080)!
+            if (pte & 2) == 0 and (self.hw_local6.get(0x02, 0) & 0x09) != 0:
                 self.hw_tlb_prots += 1
-                self._enter_hw_tlb_trap(0x04000080, va, is_miss=False)
+                self._enter_hw_tlb_trap(0x040000A0, va, is_miss=False, cause22=4)
+                return True
+            u = self.hw_utlb.get((va_page >> 12) & 31)
+            if u is None or u[0] != va_page:
+                self.hw_utlb_misses += 1
+                self._enter_hw_tlb_trap(0x040000B0, va, is_miss=False, cause22=0)
                 return True
             self.hw_tlb_hits += 1
             addr = (pte & 0xFFFFF000) | (va & 0xFFF)
@@ -3681,6 +3732,10 @@ class TestRv32JitVliw(unittest.TestCase):
             # Signed zeros & exact cancellation across opcodes and RDN vs RNE
             ("fma_exact_cancel_rne", tfp.f64_bits(1.5), tfp.f64_bits(2.0), tfp.f64_bits(-3.0), 0x43, 0, POS_ZERO, 0),
             ("fma_exact_cancel_rdn", tfp.f64_bits(1.5), tfp.f64_bits(2.0), tfp.f64_bits(-3.0), 0x43, 2, NEG_ZERO, 0),
+            # Adversarial Dekker-splitter regression (fails with 2^32+16, passes with exact 2^32+1!)
+            ("fma_dekker_bit32_cancel", 0x3FF00000FFFFFFFF, 0x3FF00000FFFFFFFF, 0xBFF00001FFFFFFFE, 0x43, 0, None, None),
+            ("fma_dekker_bit32_rdn", 0x3FF00000FFFFFFFF, 0x3FF00000FFFFFFFF, 0xBFF00001FFFFFFFE, 0x43, 2, None, None),
+            ("fma_dekker_full53_rne", 0x3FFFFFFFFFFFFFFF, 0x3FFFFFFFFFFFFFFF, 0xC00FFFFFFFFFFFFE, 0x43, 0, None, None),
             ("fnmadd_z_negz_rne", POS_ZERO, POS_ZERO, NEG_ZERO, 0x4F, 0, POS_ZERO, 0),
             ("fnmadd_z_negz_rdn", POS_ZERO, POS_ZERO, NEG_ZERO, 0x4F, 2, NEG_ZERO, 0),
             ("fnmadd_z_posz_rne", POS_ZERO, POS_ZERO, POS_ZERO, 0x4F, 0, NEG_ZERO, 0),

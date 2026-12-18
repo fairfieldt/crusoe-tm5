@@ -41,6 +41,9 @@
 #define OFF_PM1_CNT_8086 0x18U
 #define OFF_DIAG0        0x1CU
 #define OFF_DIAG1        0x20U
+#define OFF_PCI_ADDR     0x54U /* Real hardware PCI Type-1 CONFIG_ADDRESS (port 0xCF8, 32-bit) */
+#define OFF_PCI_DATA     0x58U /* Real hardware PCI Type-1 CONFIG_DATA    (port 0xCFC, 32-bit) */
+#define ALI_PMU_BDF      0x80008800U /* Bus 0 Dev 0x11 Fn 0 (ALi M7101 10b9:7101) */
 
 #define RTC_EVENT        0x0400U
 #define WAKE_STATUS      0x8000U
@@ -148,30 +151,42 @@ static void ohci_power_off_bar(int mem_fd, uint32_t bar0_pa) {
     munmap(m, 4096);
 }
 
-/* Exact Sony VAIO PCG-C1MSX SMM M0+0x20a6 ALi M7101 (00:11.0) S4 prep:
+static uint32_t pci_hw_rd32(uint32_t bdf, uint8_t reg) {
+    wr32(acpi, OFF_PCI_ADDR, bdf | (uint32_t)(reg & 0xFCU));
+    return rd32(acpi, OFF_PCI_DATA);
+}
+static void pci_hw_wr32(uint32_t bdf, uint8_t reg, uint32_t val) {
+    wr32(acpi, OFF_PCI_ADDR, bdf | (uint32_t)(reg & 0xFCU));
+    wr32(acpi, OFF_PCI_DATA, val);
+}
+
+/* Exact Sony VAIO PCG-C1MSX SMM M0+0x20a6 ALi M7101 (00:11.0) S4 prep via REAL HW 0xCF8/0xCFC:
  *   - reg 0x8A (GP14) &= 0xFC: physically cuts external USB1 (00:14.0) VBUS power (DSDT USB1.PWRF)
  *   - reg 0xBF |= 0x80, reg 0x83 |= 0x0B: ALi M7101 S4 PMU control bits
  */
-static void ali_pmu_s4_prep(int mem_fd) {
-    void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, ALI_PMU_ECAM_PA);
-    if (m == MAP_FAILED) return;
-    volatile uint32_t *pmu = (volatile uint32_t *)m;
-    uint32_t id = pmu[0x00 >> 2];
+static int ali_pmu_s4_prep(void) {
+    uint32_t id = pci_hw_rd32(ALI_PMU_BDF, 0x00U);
     if (id != 0x710110B9U) {
-        fprintf(stderr, "vaio-s4: unexpected PMU PCI ID 0x%08x (skipping ECAM prep)\n", id);
-        munmap(m, 4096);
-        return;
+        fprintf(stderr, "vaio-s4: ERROR unexpected HW PMU PCI ID 0x%08x (expected 0x710110b9)\n", id);
+        return 0;
     }
+    uint32_t d88 = pci_hw_rd32(ALI_PMU_BDF, 0x88U);
+    uint32_t dbc = pci_hw_rd32(ALI_PMU_BDF, 0xBCU);
+    uint32_t d80 = pci_hw_rd32(ALI_PMU_BDF, 0x80U);
     /* reg 0x8A (byte 2 of dword 0x88): GP14 &= 0xFC (cut USB1 VBUS) */
-    uint32_t d88 = pmu[0x88 >> 2];
-    pmu[0x88 >> 2] = d88 & ~(0x03U << 16);
+    pci_hw_wr32(ALI_PMU_BDF, 0x88U, d88 & ~(0x03U << 16));
     /* reg 0xBF (byte 3 of dword 0xBC): |= 0x80 */
-    uint32_t dbc = pmu[0xBC >> 2];
-    pmu[0xBC >> 2] = dbc | (0x80U << 24);
+    pci_hw_wr32(ALI_PMU_BDF, 0xBCU, dbc | (0x80U << 24));
     /* reg 0x83 (byte 3 of dword 0x80): |= 0x0B */
-    uint32_t d80 = pmu[0x80 >> 2];
-    pmu[0x80 >> 2] = d80 | (0x0BU << 24);
-    munmap(m, 4096);
+    pci_hw_wr32(ALI_PMU_BDF, 0x80U, d80 | (0x0BU << 24));
+    uint32_t post88 = pci_hw_rd32(ALI_PMU_BDF, 0x88U);
+    uint32_t postbc = pci_hw_rd32(ALI_PMU_BDF, 0xBCU);
+    uint32_t post80 = pci_hw_rd32(ALI_PMU_BDF, 0x80U);
+    fprintf(stderr,
+            "vaio-s4: HW PMU 00:11.0 id=0x%08x 88:0x%08x->0x%08x BC:0x%08x->0x%08x 80:0x%08x->0x%08x\n",
+            id, d88, post88, dbc, postbc, d80, post80);
+    fflush(stderr);
+    return (post88 & (0x03U << 16)) == 0U;
 }
 
 static int kbc_read_ms(uint8_t *byte, uint32_t ms);
@@ -251,10 +266,13 @@ static int kbc_send(int aux, uint8_t b) {
 
 int main(int argc, char **argv) {
     int probe_only = 0;
+    int disarm_wdt = 0;
     uint32_t wake_secs = 8U;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--probe") == 0 || strcmp(argv[i], "--dry-run") == 0) {
             probe_only = 1;
+        } else if (strcmp(argv[i], "--disarm-wdt") == 0) {
+            disarm_wdt = 1;
         } else {
             unsigned long v = strtoul(argv[i], NULL, 0);
             if (v >= 3U && v <= 120U) wake_secs = (uint32_t)v;
@@ -295,14 +313,29 @@ int main(int argc, char **argv) {
         cnt_port = 0x8086U;
     }
 
+    if (disarm_wdt) {
+        uint32_t id = pci_hw_rd32(ALI_PMU_BDF, 0x00U);
+        uint32_t pre = pci_hw_rd32(ALI_PMU_BDF, 0xCCU);
+        if (id == 0x710110B9U) {
+            pci_hw_wr32(ALI_PMU_BDF, 0xCCU, 0U);
+        }
+        uint32_t post = pci_hw_rd32(ALI_PMU_BDF, 0xCCU);
+        fprintf(stderr, "vaio-s4: HW WDT 00:11.0 id=0x%08x regCC: 0x%08x -> 0x%08x\n", id, pre, post);
+        return (id == 0x710110B9U && post == 0U) ? 0 : 1;
+    }
+
+    uint32_t pmu_id = pci_hw_rd32(ALI_PMU_BDF, 0x00U);
+    uint32_t pmu_88 = (pmu_id == 0x710110B9U) ? pci_hw_rd32(ALI_PMU_BDF, 0x88U) : 0U;
+    uint32_t pmu_cc = (pmu_id == 0x710110B9U) ? pci_hw_rd32(ALI_PMU_BDF, 0xCCU) : 0U;
     fprintf(stderr,
             "vaio-s4: diag0=0x%08x (8086 pre=0x%04x post=0x%04x) diag1=0x%08x (8004=0x%04x sts=0x%04x)\n"
             "vaio-s4: live STS=0x%04x EN=0x%04x CNT_8004=0x%04x CNT_8086=0x%04x -> selected=0x%04x (0x%04x)\n"
-            "vaio-s4: CMOS RTC=%02x:%02x:%02x day=%02x regB=0x%02x day_alrm=0x%02x\n",
+            "vaio-s4: CMOS RTC=%02x:%02x:%02x day=%02x regB=0x%02x day_alrm=0x%02x HW_PMU=0x%08x GP14=0x%08x WDT=0x%08x\n",
             d0, d0 >> 16, d0 & 0xFFFFU, d1, d1 >> 16, d1 & 0xFFFFU,
             pm1_sts, pm1_en, cnt_8004, cnt_8086, cnt_port, cnt_val,
             cmos_read(0x04), cmos_read(0x02), cmos_read(0x00),
-            cmos_read(0x07), cmos_read(0x0B), cmos_read(DAY_ALARM));
+            cmos_read(0x07), cmos_read(0x0B), cmos_read(DAY_ALARM),
+            pmu_id, pmu_88, pmu_cc);
 
     if (probe_only) {
         return (cnt_off != 0U) ? 0 : 2;
@@ -355,7 +388,10 @@ int main(int argc, char **argv) {
     usleep(100000);
 
     /* Replicate Sony SMM M0+0x20a6 right before writing PM1_CNT (0x8004) */
-    ali_pmu_s4_prep(fd);
+    if (!ali_pmu_s4_prep()) {
+        fprintf(stderr, "vaio-s4: ABORTING S4 — HW ALi PMU GP14 USB1 VBUS cut failed!\n");
+        return 4;
+    }
     usleep(50000);
     sony_h8s_ec_s4_notify();
     usleep(50000);

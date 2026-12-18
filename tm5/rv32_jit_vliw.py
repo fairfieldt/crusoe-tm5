@@ -208,8 +208,10 @@ JIT_FAULT_MAP_WATERMARK = 24576                     # 75% max load factor
 #   IRAM slot = 0x11000 + offset // 8                  (IRAM+0x080=0x11010 prot, IRAM+0x090=0x11012 miss)
 HW_TLB_PTE_RW = 0x5F
 HW_TLB_PTE_RO = 0x1D
-IRAM_SLOT_TLB_PROT = 0x11010
-IRAM_SLOT_TLB_MISS = 0x11012
+IRAM_SLOT_TLB_PROT = 0x11010   # IRAM+0x080: general/protection MMU fault
+IRAM_SLOT_TLB_MISS = 0x11012   # IRAM+0x090: read TLB miss
+IRAM_SLOT_TLB_WMISS = 0x11014  # IRAM+0x0A0: write TLB miss / W=0 store fault
+IRAM_SLOT_UTLB_MISS = 0x11016  # IRAM+0x0B0: 32-entry micro-TLB / SMC miss on store
 
 # Compile-time stub descriptor queue inside STAGE2_STATE_BASE (64 x 32 B = 2 KiB)
 JIT_STUB_QUEUE_BASE = STAGE2_STATE_BASE + 0x400
@@ -426,7 +428,9 @@ class _JitTargetTable:
         "jit_sret_fast",
         "jit_csr_recheck_irq",
         "hw_tlb_miss_sv32",
+        "hw_tlb_wmiss_sv32",
         "hw_tlb_prot_sv32",
+        "hw_utlb_miss",
     )
 
     def __init__(self) -> None:
@@ -7939,257 +7943,356 @@ def _emit_hw_tlb_runtime(a: RV32Asm, syms: _JitTargetTable) -> None:
     a.st32_cms(R_TMP2, J_E1, commit=True)
     a.ret()
 
-    # --- hw_tlb_flush (leaf): flush all 4 ways x 64 sets main TLB + 32 micro-TLB entries ---
-    # Matches stock Sony CMS 4.3.0#7 `0x127d00..0x127dc8` & `0x127ef0..0x127f58`.
-    # Clobbers ONLY R_M0..R_M3, R_TMP; preserves ALL r1..r51 and J_LR!
-    a.label("hw_tlb_flush")
-    a.ld_state(R_M0, OFF_JIT_HW_TLB_FLUSHES)
-    a.addi(R_M0, R_M0, 1)
-    a.st_state(OFF_JIT_HW_TLB_FLUSHES, R_M0)
-    a.addi(R_M0, 63, 3)                   # way = 3..0
-    a.movl(R_M2, 0x40000)                 # 64 sets * 4 KiB
-    a.label("hwtf_way_loop")
-    a.st_local6(0x20, R_M0)               # select TLB way
-    a.mov(R_M1, 63)                       # set_va = 0x00000..0x3F000
-    a.label("hwtf_set_loop")
-    a.st_local6(0x10, R_M1)               # tag/set VA
-    a.st_local6(0x18, 63)                 # PTE = 0 (invalidate)
-    a.addl(R_M1, R_M1, 0x1000)
-    a.cmp(R_M1, R_M2)
-    a.br_cc(CC_B, "hwtf_set_loop")
-    a.addi(R_M0, R_M0, -1)
-    a.cmpi(R_M0, 0)
-    a.br_cc(CC_GE, "hwtf_way_loop")
-    # Flush all 32 micro-TLB entries (0x00000..0x1F000 step 0x1000 via local6[0x48/0x40])
-    a.mov(R_M1, 63)
-    a.movl(R_M2, 0x20000)
-    a.label("hwtf_utlb_loop")
-    a.st_local6(0x48, R_M1)
-    a.st_local6(0x40, 63)
-    a.addl(R_M1, R_M1, 0x1000)
-    a.cmp(R_M1, R_M2)
-    a.br_cc(CC_B, "hwtf_utlb_loop")
-    a.ret()
-
-    # --- hw_tlb_init (non-leaf): patch IRAM+0x080..0x098 (`0x11010..0x11013`) & flush HW TLB ---
-    # Exact Sony CMS 4.3.0#7 `0x127cd0..0x127cf8` IRAM unlock/commit/lock sequence,
-    # using R_M0 (r52) & R_M1 (r53) so pinned RV32 x28..x31 (r48..r51) are NEVER clobbered!
-    a.label("hw_tlb_init")
-    a.push_lr(J_LR)
-
-    def _emit_patch_iram_slot(w0_reg: int, w1_reg: int, slot: int) -> None:
-        a.wrcsr_iram_lo(w0_reg)
-        a.wrcsr_iram_hi(w1_reg)
-        a.movl(R_TMP, 0xBC)
-        a.st_local6(0x59, R_TMP)          # unlock IRAM write gate
-        a.movl(R_TMP2, slot)
-        a.wrcsr_iram_commit(R_TMP2)       # commit (w0, w1) -> IRAM slot
-        a.movl(R_TMP, 0xFC)
-        a.st_local6(0x59, R_TMP)          # re-lock IRAM write gate (never touch s49!)
-
-    # Shared bundle 0 for IRAM+0x080 (0x11010) and IRAM+0x090 (0x11012):
-    #   { RDCSR R_M0, 460:1 | LD R_M1, local6[0x08] } (exact twin of stock 0x175870!)
-    a.movl(R_M0, 0x46000103 | (R_M0 << 14))
-    a.movl(R_M1, 0x24300608 | (R_M1 << 14))
-    _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_PROT)
-    _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_MISS)
-
-    # IRAM+0x088 (0x11011): BR hw_tlb_prot_sv32 (exact twin of stock 0x175868!)
-    syms.emit_movl_sym(a, R_M0, "hw_tlb_prot_sv32")
-    a.shri(R_M0, R_M0, 3)
-    a.andl(R_M0, R_M0, 0x7FFFFF)
-    a.orl(R_M0, R_M0, 0x80000000)
-    a.movl(R_M1, 0x74800003)
-    _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_PROT + 1)
-
-    # IRAM+0x098 (0x11013): BR hw_tlb_miss_sv32
-    syms.emit_movl_sym(a, R_M0, "hw_tlb_miss_sv32")
-    a.shri(R_M0, R_M0, 3)
-    a.andl(R_M0, R_M0, 0x7FFFFF)
-    a.orl(R_M0, R_M0, 0x80000000)
-    a.movl(R_M1, 0x74800003)
-    _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_MISS + 1)
-
-    a.fence()
-    a.call("hw_tlb_flush")
-    a.pop(J_LR)
-    a.mtlr(J_LR)
-    a.ret()
-
     # =========================================================================
-    # hw_tlb_miss_sv32: TM5800 IRAM+0x090 Hardware TLB Miss Handler for Sv32!
+    # TM5800 Hardware Shadow-TLB Runtime (`CMIT=0` throughout!)
     # =========================================================================
-    # Entry contract (from patched IRAM+0x090..0x098):
-    #   R_M0 (r52) = saved CSR 460:1 (flags)
-    #   R_M1 (r53) = faulting guest VA (in-flight load from local6[0x08] @ t=0; ready @ t>=3!)
-    # Register invariant:
-    #   Uses ONLY r52..r60 (R_M0..R_M5, J_LR, R_TMP, R_TMP2) and ZERO stack!
-    #   Preserves 100% of r0..r51 (ALL 31 pinned RV32 GPRs + R_T0..R_T2 + VM state + R_SP)!
-    a.label("hw_tlb_miss_sv32")
-    a.rdcsr_epc(R_M2)                     # t=2: read CSR 4e0:56 (does NOT read R_M1!)
-    a.shli(R_M3, R_M2, 8)                 # t=3: R_M1 load latency is now 100% drained!
-    a.shri(R_M3, R_M3, 5)                 # R_M3 = fault_pc (byte addr in [0x00480000, 0x00800000))
-    # Count HW TLB miss (diagnostic)
-    a.ld_state(R_TMP2, OFF_JIT_HW_TLB_MISSES)
-    a.addi(R_TMP2, R_TMP2, 1)
-    a.st_state(OFF_JIT_HW_TLB_MISSES, R_TMP2)
-    # Inspect w1 of faulting bundle at fault_pc+4: op=0x40 (load) -> bit 22=0; op=0x44 (store) -> bit 22=1!
-    a.addi(R_TMP, R_M3, 4)
-    a.ld32_cms(R_M3, R_TMP)
-    a.andl(R_M3, R_M3, 0x00400000)        # R_M3 = 0 (LOAD) or 0x00400000 (STORE)
+    # Stock Sony CMS 4.3.0#7 emits 100% `CMIT=0` inside every hardware exception
+    # handler (`0x175860..0x175898`, `0x116e20`, `0x1775a0`, `0x11b010`, `0x11ae70`,
+    # `0x11b440`, `0x11a800`) and every IRAM/TLB management routine (`0x127cd0..0x127f58`).
+    # `CMIT=1` inside an exception handler commits shadow registers and corrupts
+    # the trapped molecule's retry/rollback state before `RFE`.
+    prev_commit_default = a.commit_default
+    a.commit_default = False
+    try:
+        # --- hw_tlb_flush (leaf, CMIT=0): exact Sony CMS 4.3.0#7 `0x127d00..0x127dc8` ---
+        # Main TLB bulk invalidate: bit 0 = 1 (`0x00001..0x7C001`, stride `0x4000`, 32 writes x 4 ways 3..0)
+        # Micro-TLB invalidate: `local6[0x50] = 0`, then 32 entries (`0x00000..0x1F000` step `0x1000`).
+        # Clobbers ONLY R_M0..R_M2, R_TMP; preserves ALL r0..r51, R_M3..R_M5, and J_LR!
+        a.label("hw_tlb_flush")
+        a.ld_state(R_M0, OFF_JIT_HW_TLB_FLUSHES)
+        a.addi(R_M0, R_M0, 1)
+        a.st_state(OFF_JIT_HW_TLB_FLUSHES, R_M0)
+        a.addi(R_M0, 63, 3)                   # way = 3..0
+        a.movl(R_M2, 0x80000)                 # 32 x 0x4000 per way (covers bit 18 / 128 sets & 64 sets)
+        a.label("hwtf_way_loop")
+        a.st_local6(0x20, R_M0)               # select TLB way
+        a.addi(R_M1, 63, 1)                   # BIT 0 = 1 (exact stock 0x127d00 bulk-invalidate mode!)
+        a.label("hwtf_set_loop")
+        a.st_local6(0x10, R_M1)               # tag/set VA | 1 (0x00001..0x7C001)
+        a.st_local6(0x18, 63)                 # PTE = 0 (invalidate)
+        a.addl(R_M1, R_M1, 0x4000)
+        a.cmp(R_M1, R_M2)
+        a.br_cc(CC_B, "hwtf_set_loop")
+        a.addi(R_M0, R_M0, -1)
+        a.cmpi(R_M0, 0)
+        a.br_cc(CC_GE, "hwtf_way_loop")
+        # Flush all 32 micro-TLB entries (local6[0x50]=0, then 0x00000..0x1F000 step 0x1000 via 0x48/0x40)
+        a.st_local6(0x50, 63)
+        a.mov(R_M1, 63)
+        a.movl(R_M2, 0x20000)
+        a.label("hwtf_utlb_loop")
+        a.st_local6(0x48, R_M1)
+        a.st_local6(0x40, 63)
+        a.addl(R_M1, R_M1, 0x1000)
+        a.cmp(R_M1, R_M2)
+        a.br_cc(CC_B, "hwtf_utlb_loop")
+        a.ret()
 
-    # Walk Sv32 page table from R_SATP: root_pa = (R_SATP & 0x3FFFFF) << 12
-    a.andl(R_M5, R_SATP, 0x003FFFFF)
-    a.shli(R_M5, R_M5, 12)                # R_M5 = root_pa
-    a.shri(R_TMP, R_M1, 22)               # vpn1
-    a.shladd(J_LR, R_TMP, R_M5, 2)        # J_LR = pte1_pa
-    a.addl(R_TMP, J_LR, (-RV_RAM_BASE) & MASK32)
-    a.cmp(R_TMP, R_RAM_SIZE)
-    a.br_cc(CC_AE, "hw_tlb_divert_to_stub")
-    a.sub(R_TMP, J_LR, R_RAM_OFF)
-    a.ld32_phys(R_M4, R_TMP)              # R_M4 = pte1
-    # Check V==1 and !(R==0 && W==1)
-    a.testi(R_M4, 1)
-    a.br_cc(CC_E, "hw_tlb_divert_to_stub")
-    a.andi(R_TMP, R_M4, 6)
-    a.cmpi(R_TMP, 4)
-    a.br_cc(CC_E, "hw_tlb_divert_to_stub")
-    # Leaf (R|X != 0 -> superpage)?
-    a.testi(R_M4, 10)
-    a.br_cc(CC_NE, "hwt_superpage")
+        # --- hw_tlb_init (non-leaf, CMIT=0): patch ALL 4 IRAM MMU vectors + set local6[0x02]=0x09 ---
+        # Patches IRAM+0x080 (prot), +0x090 (read miss), +0x0A0 (write miss/W=0), +0x0B0 (uTLB/SMC miss).
+        # Uses RMW on local6[0x59] in strictly 3 consecutive CMIT=0 bundles per slot (never touches s49!).
+        # Sets local6[0x02] = 0x09 (CPL=3 bit 3 | CR0.WP=1 bit 0, AC=0) so W=0 on HW_TLB_PTE_RO is enforced!
+        # Saves %link in R_M4 (bundle 1 after independent bundle 0 -> satisfies Rule 8 CALL->MFLR >= 1).
+        a.label("hw_tlb_init")
+        a.ld_local6(R_M5, 0x59)               # bundle 0: read current local6[0x59] (hides CALL->MFLR!)
+        a.mflr(R_M4)                          # bundle 1: save %link in R_M4 (preserved by hw_tlb_flush)
+        a.andl(R_TMP, R_M5, 0xBF)             # unlocked local6[0x59] = orig & ~0x40 (waits R_M5 load)
 
-    # Non-leaf L1 -> L0 page table: PA[33:32] must be 0
-    a.shri(R_TMP, R_M4, 30)
-    a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "hw_tlb_divert_to_stub")
-    a.shri(R_M5, R_M4, 10)
-    a.shli(R_M5, R_M5, 12)                # l0_base
-    a.shri(R_TMP, R_M1, 12)
-    a.andl(R_TMP, R_TMP, 0x3FF)           # vpn0
-    a.shladd(J_LR, R_TMP, R_M5, 2)        # J_LR = pte0_pa
-    a.addl(R_TMP, J_LR, (-RV_RAM_BASE) & MASK32)
-    a.cmp(R_TMP, R_RAM_SIZE)
-    a.br_cc(CC_AE, "hw_tlb_divert_to_stub")
-    a.sub(R_TMP, J_LR, R_RAM_OFF)
-    a.ld32_phys(R_M4, R_TMP)              # R_M4 = pte0
-    # Must be valid leaf: V==1, !(R==0 && W==1), (R|X)!=0, PA[33:32]==0
-    a.testi(R_M4, 1)
-    a.br_cc(CC_E, "hw_tlb_divert_to_stub")
-    a.andi(R_TMP, R_M4, 6)
-    a.cmpi(R_TMP, 4)
-    a.br_cc(CC_E, "hw_tlb_divert_to_stub")
-    a.testi(R_M4, 10)
-    a.br_cc(CC_E, "hw_tlb_divert_to_stub")
-    a.shri(R_TMP, R_M4, 30)
-    a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "hw_tlb_divert_to_stub")
-    a.shri(R_M5, R_M4, 10)
-    a.shli(R_M5, R_M5, 12)                # R_M5 = pa_page
-    a.br("hwt_check_perm")
+        def _emit_patch_iram_slot(w0_reg: int, w1_reg: int, slot: int) -> None:
+            a.wrcsr_iram_lo(w0_reg)
+            a.wrcsr_iram_hi(w1_reg)
+            a.movl(R_M3, slot)
+            # Strictly 3 consecutive CMIT=0 bundles with zero intervening literals (stock 0x127ce8..0x127cf8)
+            a.st_local6(0x59, R_TMP)          # 1. unlock IRAM write gate (bit 6 = 0)
+            a.wrcsr_iram_commit(R_M3)         # 2. commit (w0, w1) -> IRAM slot
+            a.st_local6(0x59, R_M5)           # 3. restore original local6[0x59] (never touch s49!)
 
-    a.label("hwt_superpage")
-    # 4 MiB superpage: PPN[0] (bits 19:10) and PA[33:32] (bits 31:30) must be 0
-    a.andl(R_TMP, R_M4, 0xC00FFC00)
-    a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "hw_tlb_divert_to_stub")
-    a.shri(R_M5, R_M4, 20)
-    a.shli(R_M5, R_M5, 22)
-    a.andl(R_TMP, R_M1, 0x003FF000)
-    a.or_(R_M5, R_M5, R_TMP)              # R_M5 = pa_page
+        # Shared bundle 0 for IRAM+0x080, +0x090, +0x0B0:
+        #   { RDCSR R_M0, 460:1 | LD R_M1, local6[0x08] } (exact twin of stock 0x175870!)
+        a.movl(R_M0, 0x46000103 | (R_M0 << 14))
+        a.movl(R_M1, 0x24300608 | (R_M1 << 14))
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_PROT)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_MISS)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UTLB_MISS)
 
-    a.label("hwt_check_perm")
-    # R_M4 = leaf PTE, R_M5 = pa_page, R_M3 = is_store
-    # U-bit (16) check
-    a.cmpi(R_PRIV, 0)
-    a.br_cc(CC_NE, "hwt_priv_s")
-    a.testi(R_M4, 16)
-    a.br_cc(CC_E, "hw_tlb_divert_to_stub")
-    a.br("hwt_check_rwx")
-    a.label("hwt_priv_s")
-    a.testi(R_M4, 16)
-    a.br_cc(CC_E, "hwt_check_rwx")
-    a.testl(R_SSTATUS, SSTATUS_SUM)
-    a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+        # IRAM+0x0A0 (0x11014): { RDCSR R_M0, 460:1 | LD R_M2, local6[0x22] }
+        # Exact twin of stock 0x175880 so W=0 protection faults (local6[0x22]==4) divert
+        # cleanly without touching local6[0x18], while genuine write misses refill via hw_tlb_miss_sv32!
+        a.movl(R_M0, 0x46000103 | (R_M0 << 14))
+        a.movl(R_M1, 0x24300622 | (R_M2 << 14))
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_WMISS)
 
-    a.label("hwt_check_rwx")
-    # A-bit (64) required for all accesses
-    a.testi(R_M4, 64)
-    a.br_cc(CC_E, "hw_tlb_divert_to_stub")
-    a.cmpi(R_M3, 0)
-    a.br_cc(CC_NE, "hwt_is_store")
-    # LOAD: require R (2), or (X (8) && MXR)
-    a.testi(R_M4, 2)
-    a.br_cc(CC_NE, "hwt_perm_ok")
-    a.testi(R_M4, 8)
-    a.br_cc(CC_E, "hw_tlb_divert_to_stub")
-    a.testl(R_SSTATUS, SSTATUS_MXR)
-    a.br_cc(CC_E, "hw_tlb_divert_to_stub")
-    a.br("hwt_perm_ok")
-    a.label("hwt_is_store")
-    # STORE: require W (4) and D (128) -> (pte & 0x84) == 0x84
-    a.andl(R_TMP, R_M4, 0x84)
-    a.cmpl(R_TMP, 0x84)
-    a.br_cc(CC_NE, "hw_tlb_divert_to_stub")
+        # IRAM+0x088 (0x11011): BR hw_tlb_prot_sv32
+        syms.emit_movl_sym(a, R_M0, "hw_tlb_prot_sv32")
+        a.shri(R_M0, R_M0, 3)
+        a.andl(R_M0, R_M0, 0x7FFFFF)
+        a.orl(R_M0, R_M0, 0x80000000)
+        a.movl(R_M1, 0x74800003)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_PROT + 1)
 
-    a.label("hwt_perm_ok")
-    # Only cache RAM [RV_RAM_BASE, RV_RAM_BASE + R_RAM_SIZE) in HW TLB; MMIO diverts to stub!
-    a.addl(R_TMP, R_M5, (-RV_RAM_BASE) & MASK32)
-    a.cmp(R_TMP, R_RAM_SIZE)
-    a.br_cc(CC_AE, "hw_tlb_divert_to_stub")
-    a.sub(R_M5, R_M5, R_RAM_OFF)          # R_M5 = guest_page_base (4 KiB aligned)
-    # Install W=1 (0x5F) iff leaf PTE has BOTH W=1 and D=1; otherwise W=0 (0x1D)!
-    a.andl(R_TMP, R_M4, 0x84)
-    a.cmpl(R_TMP, 0x84)
-    a.br_cc(CC_E, "hwt_attr_rw")
-    a.ori(R_M5, R_M5, HW_TLB_PTE_RO)
-    a.br("hwt_commit_pte")
-    a.label("hwt_attr_rw")
-    a.ori(R_M5, R_M5, HW_TLB_PTE_RW)
-    a.label("hwt_commit_pte")
-    a.st_local6(0x18, R_M5)               # commit HW TLB entry for hardware-latched VA
-    a.wrcsr_flags(R_M0)                   # restore saved flags (CSR 460:1)
-    a.rfe()                               # BRU_IND_04: retry faulting ld/st (now hits in HW TLB!)
+        # IRAM+0x098 (0x11013): BR hw_tlb_miss_sv32 (read TLB miss)
+        syms.emit_movl_sym(a, R_M0, "hw_tlb_miss_sv32")
+        a.shri(R_M0, R_M0, 3)
+        a.andl(R_M0, R_M0, 0x7FFFFF)
+        a.orl(R_M0, R_M0, 0x80000000)
+        a.movl(R_M1, 0x74800003)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_MISS + 1)
 
-    # =========================================================================
-    # hw_tlb_prot_sv32 (IRAM+0x080) & hw_tlb_divert_to_stub
-    # =========================================================================
-    # Redirects CSR 4e0:56 from faulting lsu_pc -> cold STUB_LOAD / STUB_STORE
-    # with ALL r0..r51 intact (zero rollback!), then returns via BRU_IND_04!
-    a.label("hw_tlb_prot_sv32")
-    a.rdcsr_epc(R_M2)                     # R_M2 = CSR 4e0:56 (t=2; never touches R_M1!)
+        # IRAM+0x0A8 (0x11015): BR hw_tlb_wmiss_sv32 (write TLB miss vs W=0 fault dispatch)
+        syms.emit_movl_sym(a, R_M0, "hw_tlb_wmiss_sv32")
+        a.shri(R_M0, R_M0, 3)
+        a.andl(R_M0, R_M0, 0x7FFFFF)
+        a.orl(R_M0, R_M0, 0x80000000)
+        a.movl(R_M1, 0x74800003)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_WMISS + 1)
 
-    a.label("hw_tlb_divert_to_stub")
-    a.ld_state(R_TMP2, OFF_JIT_HW_TLB_DIVERTS)
-    a.addi(R_TMP2, R_TMP2, 1)
-    a.st_state(OFF_JIT_HW_TLB_DIVERTS, R_TMP2)
-    # fault_pc = (R_M2 << 8) >> 5
-    a.shli(R_M3, R_M2, 8)
-    a.shri(R_M3, R_M3, 5)
-    # Probe open-addressed JIT_FAULT_MAP_BASE for fault_pc -> stub_pc
-    a.shri(R_M4, R_M3, 3)
-    a.shri(R_M5, R_M3, 15)
-    a.xor(R_M4, R_M4, R_M5)
-    a.andl(R_M4, R_M4, JIT_FAULT_MAP_MASK)
-    a.label("hwtd_probe")
-    a.shli(R_M5, R_M4, 3)
-    a.addl(R_M5, R_M5, JIT_FAULT_MAP_BASE)
-    a.ld32_cms(J_LR, R_M5)
-    a.cmp(J_LR, R_M3)
-    a.br_cc(CC_E, "hwtd_found")
-    a.addi(R_M4, R_M4, 1)
-    a.andl(R_M4, R_M4, JIT_FAULT_MAP_MASK)
-    a.br("hwtd_probe")
-    a.label("hwtd_found")
-    a.addi(R_M5, R_M5, 4)
-    a.ld32_cms(R_M5, R_M5)                # R_M5 = stub_native_pc (in [0x00480000, 0x00800000))
-    # Build diverted EPC: preserve top byte (bits 31:24), clear IRAM bit 23, set stub_pc >> 3
-    a.andl(R_M2, R_M2, 0xFF000000)
-    a.shri(R_M5, R_M5, 3)
-    a.andl(R_M5, R_M5, 0x7FFFFF)
-    a.or_(R_M2, R_M2, R_M5)
-    a.wrcsr_epc(R_M2)                     # WRCSR1 4e0:56 + 3 NOPs (exact CMS 0x11a858 spacing!)
-    a.wrcsr_flags(R_M0)                   # restore saved flags (CSR 460:1)
-    a.rfe()                               # BRU_IND_04: jump directly into cold STUB_LOAD/STUB_STORE!
+        # IRAM+0x0B8 (0x11017): BR hw_utlb_miss (32-entry micro-TLB / SMC store refill!)
+        syms.emit_movl_sym(a, R_M0, "hw_utlb_miss")
+        a.shri(R_M0, R_M0, 3)
+        a.andl(R_M0, R_M0, 0x7FFFFF)
+        a.orl(R_M0, R_M0, 0x80000000)
+        a.movl(R_M1, 0x74800003)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UTLB_MISS + 1)
+
+        # Enforce hardware W=0 write protection via RMW on local6[0x02]:
+        # Stage-1 takeover enters with CPL=0, CR0.WP=0 (bits 3 & 0 clear), so TM5800 HW TLB
+        # ignores W=0 on stores. Set bit 3 (CPL=3) & bit 0 (CR0.WP=1), clear bit 2 (AC=0),
+        # preserving all other hardware bits in local6[0x02] (stock CMS 0x093b10/0x175960).
+        a.ld_local6(R_M0, 0x02)
+        a.ori(R_M0, R_M0, 0x09)
+        a.andl(R_M0, R_M0, 0xFB)
+        a.st_local6(0x02, R_M0)
+
+        a.fence()
+        a.call("hw_tlb_flush")
+        a.mtlr(R_M4)
+        a.ret()
+
+        # =====================================================================
+        # hw_utlb_miss: TM5800 IRAM+0x0B0 Micro-TLB (SMC) Refill on Store (CMIT=0)
+        # =====================================================================
+        # Entry contract (from patched IRAM+0x0B0..0x0B8):
+        #   R_M0 (r52) = saved CSR 460:1 (flags)
+        #   R_M1 (r53) = faulting guest VA (LD_LOC6[0x08] @ t=0, BR @ t=1 -> ready @ t=3!)
+        # Uses ONLY R_M0..R_M2 (r52..r54); preserves ALL r0..r51!
+        # Matches stock Sony CMS 4.3.0#7 `0x11ae70..0x11aed0` (including 1 NOP before RFE).
+        a.label("hw_utlb_miss")
+        a.nop()                               # t=2: wait for R_M1 load latency
+        a.nop()                               # t=3: R_M1 ready for LSU y-operand (lsu_delay=2!)
+        a.translate_va_to_pa(R_M2, R_M1)      # op=0x008, d=R_M2, x=48, y=R_M1, k=1 (main TLB VA->PA)
+        a.st_local6(0x48, R_M2)               # RV32Asm auto-inserts 2 NOPs for R_M2 load latency!
+        a.st_local6(0x50, 63)                 # SMC watch mask = 0
+        a.st_local6(0x40, 63)                 # commit uTLB entry
+        a.wrcsr_flags(R_M0)                   # restore saved flags (CSR 460:1)
+        a.nop()                               # stock CMS 0x11aec8: 1 NOP between WRCSR 460:1 and RFE
+        a.rfe()                               # BRU_IND_04: retry store (now hits in uTLB!)
+
+        # =====================================================================
+        # hw_tlb_wmiss_sv32: TM5800 IRAM+0x0A0 Write Miss vs W=0 Fault Dispatch (CMIT=0)
+        # =====================================================================
+        # Entry contract (from patched IRAM+0x0A0..0x0A8, twin of stock 0x175880 + 0x11b010):
+        #   R_M0 (r52) = saved CSR 460:1 (flags)
+        #   R_M2 (r54) = local6[0x22] cause (in-flight load @ t=0, ready @ t=3!)
+        # If local6[0x22] == 4 (W=0 write-protection fault where hardware may not have latched
+        # a victim way), divert cleanly to hw_tlb_prot_sv32 -> STUB_STORE; otherwise load VA
+        # from local6[0x08] and fall through to hw_tlb_miss_sv32!
+        a.label("hw_tlb_wmiss_sv32")
+        a.ld_local6(R_M1, 0x08)               # t=2: load faulting guest VA into R_M1 (hides R_M2 load!)
+        a.nop()                               # t=3: R_M2 ready!
+        a.cmpi(R_M2, 4)
+        a.br_cc(CC_E, "hw_tlb_prot_sv32")     # W=0 fault -> divert to STUB_STORE without touching local6[0x18]
+        # Fall through to hw_tlb_miss_sv32 (R_M1 load latency already >= 2 cycles elapsed!)
+
+        # =====================================================================
+        # hw_tlb_miss_sv32: TM5800 IRAM+0x090/+0x0A0 Hardware TLB Miss Handler (CMIT=0)
+        # =====================================================================
+        # Entry contract (from patched IRAM+0x090..0x098 or IRAM+0x0A0..0x0A8):
+        #   R_M0 (r52) = saved CSR 460:1 (flags)
+        #   R_M1 (r53) = faulting guest VA (in-flight load from local6[0x08] @ t=0; ready @ t>=3!)
+        # Register invariant:
+        #   Uses ONLY r52..r60 (R_M0..R_M5, J_LR, R_TMP, R_TMP2) and ZERO stack!
+        #   Preserves 100% of r0..r51 (ALL 31 pinned RV32 GPRs + R_T0..R_T2 + VM state + R_SP)!
+        a.label("hw_tlb_miss_sv32")
+        a.rdcsr_epc(R_M2)                     # t=2: read CSR 4e0:56 (does NOT read R_M1!)
+        a.shli(R_M3, R_M2, 8)                 # t=3: R_M1 load latency is now 100% drained!
+        a.shri(R_M3, R_M3, 5)                 # R_M3 = fault_pc (byte addr in [0x00480000, 0x00800000))
+        # Count HW TLB miss (diagnostic)
+        a.ld_state(R_TMP2, OFF_JIT_HW_TLB_MISSES)
+        a.addi(R_TMP2, R_TMP2, 1)
+        a.st_state(OFF_JIT_HW_TLB_MISSES, R_TMP2)
+        # Inspect w1 of faulting bundle at fault_pc+4: op=0x40 (load) -> bit 22=0; op=0x44 (store) -> bit 22=1!
+        a.addi(R_TMP, R_M3, 4)
+        a.ld32_cms(R_M3, R_TMP)
+        a.andl(R_M3, R_M3, 0x00400000)        # R_M3 = 0 (LOAD) or 0x00400000 (STORE)
+
+        # Walk Sv32 page table from R_SATP: root_pa = (R_SATP & 0x3FFFFF) << 12
+        a.andl(R_M5, R_SATP, 0x003FFFFF)
+        a.shli(R_M5, R_M5, 12)                # R_M5 = root_pa
+        a.shri(R_TMP, R_M1, 22)               # vpn1
+        a.shladd(J_LR, R_TMP, R_M5, 2)        # J_LR = pte1_pa
+        a.addl(R_TMP, J_LR, (-RV_RAM_BASE) & MASK32)
+        a.cmp(R_TMP, R_RAM_SIZE)
+        a.br_cc(CC_AE, "hw_tlb_divert_to_stub")
+        a.sub(R_TMP, J_LR, R_RAM_OFF)
+        a.ld32_phys(R_M4, R_TMP)              # R_M4 = pte1
+        # Check V==1 and !(R==0 && W==1)
+        a.testi(R_M4, 1)
+        a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+        a.andi(R_TMP, R_M4, 6)
+        a.cmpi(R_TMP, 4)
+        a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+        # Leaf (R|X != 0 -> superpage)?
+        a.testi(R_M4, 10)
+        a.br_cc(CC_NE, "hwt_superpage")
+
+        # Non-leaf L1 -> L0 page table: PA[33:32] must be 0
+        a.shri(R_TMP, R_M4, 30)
+        a.cmpi(R_TMP, 0)
+        a.br_cc(CC_NE, "hw_tlb_divert_to_stub")
+        a.shri(R_M5, R_M4, 10)
+        a.shli(R_M5, R_M5, 12)                # l0_base
+        a.shri(R_TMP, R_M1, 12)
+        a.andl(R_TMP, R_TMP, 0x3FF)           # vpn0
+        a.shladd(J_LR, R_TMP, R_M5, 2)        # J_LR = pte0_pa
+        a.addl(R_TMP, J_LR, (-RV_RAM_BASE) & MASK32)
+        a.cmp(R_TMP, R_RAM_SIZE)
+        a.br_cc(CC_AE, "hw_tlb_divert_to_stub")
+        a.sub(R_TMP, J_LR, R_RAM_OFF)
+        a.ld32_phys(R_M4, R_TMP)              # R_M4 = pte0
+        # Must be valid leaf: V==1, !(R==0 && W==1), (R|X)!=0, PA[33:32]==0
+        a.testi(R_M4, 1)
+        a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+        a.andi(R_TMP, R_M4, 6)
+        a.cmpi(R_TMP, 4)
+        a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+        a.testi(R_M4, 10)
+        a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+        a.shri(R_TMP, R_M4, 30)
+        a.cmpi(R_TMP, 0)
+        a.br_cc(CC_NE, "hw_tlb_divert_to_stub")
+        a.shri(R_M5, R_M4, 10)
+        a.shli(R_M5, R_M5, 12)                # R_M5 = pa_page
+        a.br("hwt_check_perm")
+
+        a.label("hwt_superpage")
+        # 4 MiB superpage: PPN[0] (bits 19:10) and PA[33:32] (bits 31:30) must be 0
+        a.andl(R_TMP, R_M4, 0xC00FFC00)
+        a.cmpi(R_TMP, 0)
+        a.br_cc(CC_NE, "hw_tlb_divert_to_stub")
+        a.shri(R_M5, R_M4, 20)
+        a.shli(R_M5, R_M5, 22)
+        a.andl(R_TMP, R_M1, 0x003FF000)
+        a.or_(R_M5, R_M5, R_TMP)              # R_M5 = pa_page
+
+        a.label("hwt_check_perm")
+        # R_M4 = leaf PTE, R_M5 = pa_page, R_M3 = is_store
+        # U-bit (16) check
+        a.cmpi(R_PRIV, 0)
+        a.br_cc(CC_NE, "hwt_priv_s")
+        a.testi(R_M4, 16)
+        a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+        a.br("hwt_check_rwx")
+        a.label("hwt_priv_s")
+        a.testi(R_M4, 16)
+        a.br_cc(CC_E, "hwt_check_rwx")
+        a.testl(R_SSTATUS, SSTATUS_SUM)
+        a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+
+        a.label("hwt_check_rwx")
+        # A-bit (64) required for all accesses
+        a.testi(R_M4, 64)
+        a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+        a.cmpi(R_M3, 0)
+        a.br_cc(CC_NE, "hwt_is_store")
+        # LOAD: require R (2), or (X (8) && MXR)
+        a.testi(R_M4, 2)
+        a.br_cc(CC_NE, "hwt_perm_ok")
+        a.testi(R_M4, 8)
+        a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+        a.testl(R_SSTATUS, SSTATUS_MXR)
+        a.br_cc(CC_E, "hw_tlb_divert_to_stub")
+        a.br("hwt_perm_ok")
+        a.label("hwt_is_store")
+        # STORE: require W (4) and D (128) -> (pte & 0x84) == 0x84
+        a.andl(R_TMP, R_M4, 0x84)
+        a.cmpl(R_TMP, 0x84)
+        a.br_cc(CC_NE, "hw_tlb_divert_to_stub")
+
+        a.label("hwt_perm_ok")
+        # Only cache RAM [RV_RAM_BASE, RV_RAM_BASE + R_RAM_SIZE) in HW TLB; MMIO diverts to stub!
+        a.addl(R_TMP, R_M5, (-RV_RAM_BASE) & MASK32)
+        a.cmp(R_TMP, R_RAM_SIZE)
+        a.br_cc(CC_AE, "hw_tlb_divert_to_stub")
+        a.sub(R_M5, R_M5, R_RAM_OFF)          # R_M5 = guest_page_base (4 KiB aligned)
+        # Install W=1 (0x5F) iff leaf PTE has BOTH W=1 and D=1; otherwise W=0 (0x1D)!
+        a.andl(R_TMP, R_M4, 0x84)
+        a.cmpl(R_TMP, 0x84)
+        a.br_cc(CC_E, "hwt_attr_rw")
+        a.ori(R_M5, R_M5, HW_TLB_PTE_RO)
+        a.br("hwt_commit_pte")
+        a.label("hwt_attr_rw")
+        a.ori(R_M5, R_M5, HW_TLB_PTE_RW)
+        a.label("hwt_commit_pte")
+        a.st_local6(0x18, R_M5)               # commit HW TLB entry for hardware-latched VA
+        a.wrcsr_flags(R_M0)                   # restore saved flags (CSR 460:1)
+        a.nop()                               # stock CMS 0x11aec8: 1 NOP between WRCSR 460:1 and RFE
+        a.rfe()                               # BRU_IND_04: retry faulting ld/st (now hits in HW TLB!)
+
+        # =====================================================================
+        # hw_tlb_prot_sv32 (IRAM+0x080) & hw_tlb_divert_to_stub (CMIT=0)
+        # =====================================================================
+        # Redirects CSR 4e0:56 from faulting lsu_pc -> cold STUB_LOAD / STUB_STORE
+        # with ALL r0..r51 intact (zero rollback!), then returns via BRU_IND_04!
+        a.label("hw_tlb_prot_sv32")
+        a.rdcsr_epc(R_M2)                     # R_M2 = CSR 4e0:56 (t=2; never touches R_M1!)
+
+        a.label("hw_tlb_divert_to_stub")
+        a.ld_state(R_TMP2, OFF_JIT_HW_TLB_DIVERTS)
+        a.addi(R_TMP2, R_TMP2, 1)
+        a.st_state(OFF_JIT_HW_TLB_DIVERTS, R_TMP2)
+        # fault_pc = (R_M2 << 8) >> 5
+        a.shli(R_M3, R_M2, 8)
+        a.shri(R_M3, R_M3, 5)
+        # Probe open-addressed JIT_FAULT_MAP_BASE for fault_pc -> stub_pc (bounded + empty-slot guarded!)
+        a.shri(R_M4, R_M3, 3)
+        a.shri(R_M5, R_M3, 15)
+        a.xor(R_M4, R_M4, R_M5)
+        a.andl(R_M4, R_M4, JIT_FAULT_MAP_MASK)
+        a.movl(R_TMP, JIT_FAULT_MAP_ENTRIES)
+        a.label("hwtd_probe")
+        a.shli(R_M5, R_M4, 3)
+        a.addl(R_M5, R_M5, JIT_FAULT_MAP_BASE)
+        a.ld32_cms(J_LR, R_M5)
+        a.cmp(J_LR, R_M3)
+        a.br_cc(CC_E, "hwtd_found")
+        # Guard against empty slot or full-table wrap (unexpected trap PC -> never hang silently!)
+        a.cmpi(J_LR, 0)
+        a.br_cc(CC_E, "hwtd_unmapped")
+        a.addi(R_TMP, R_TMP, -1)
+        a.cmpi(R_TMP, 0)
+        a.br_cc(CC_E, "hwtd_unmapped")
+        a.addi(R_M4, R_M4, 1)
+        a.andl(R_M4, R_M4, JIT_FAULT_MAP_MASK)
+        a.br("hwtd_probe")
+        a.label("hwtd_unmapped")
+        # Record faulting PC into OFF_JIT_HW_TLB_DIVERTS (high bit set) and spin visibly
+        a.orl(R_TMP2, R_M3, 0x80000000)
+        a.st_state(OFF_JIT_HW_TLB_DIVERTS, R_TMP2)
+        a.br("hwtd_unmapped")
+        a.label("hwtd_found")
+        a.addi(R_M5, R_M5, 4)
+        a.ld32_cms(R_M5, R_M5)                # R_M5 = stub_native_pc (in [0x00480000, 0x00800000))
+        # Build diverted EPC matching stock CMS 0x11a828 verbatim: 0xFF000000 | ((stub_pc >> 3) & 0x7FFFFF)
+        # (NEVER preserve raw hardware trap-cause bits in [31:24]!)
+        a.shri(R_M5, R_M5, 3)
+        a.andl(R_M5, R_M5, 0x7FFFFF)
+        a.orl(R_M2, R_M5, 0xFF000000)
+        a.wrcsr_epc(R_M2)                     # WRCSR1 4e0:56 + 3 NOPs (exact CMS 0x11a858 spacing!)
+        a.wrcsr_flags(R_M0)                   # restore saved flags (CSR 460:1)
+        a.nop()                               # stock CMS 0x11aec8: 1 NOP between WRCSR 460:1 and RFE
+        a.rfe()                               # BRU_IND_04: jump directly into cold STUB_LOAD/STUB_STORE!
+    finally:
+        a.commit_default = prev_commit_default
 
 
 # =============================================================================

@@ -700,10 +700,10 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, "fpu_fma64_ab_zero")
 
-    # 3. Finite non-zero a, b: store Dekker splitter C = 2^32 + 1 (0x41F00000_01000000)
+    # 3. Finite non-zero a, b: store Dekker splitter C = 2^32 + 1 (0x41F00000_00100000)
     a.addl(R_M2, R_STATE, OFF_FP_SCRATCH)
     a.addi(R_M3, R_M2, 4)
-    a.movl(R_TMP, 0x01000000)
+    a.movl(R_TMP, 0x00100000)
     a.movl(R_TMP2, 0x41F00000)
     a.st32_cms(R_M2, R_TMP)
     a.st32_cms(R_M3, R_TMP2)
