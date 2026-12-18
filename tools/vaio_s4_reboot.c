@@ -130,6 +130,23 @@ static void unbind_pci_driver_all(const char *driver_dir) {
     closedir(d);
 }
 
+static void ohci_power_off_bar(int mem_fd, uint32_t bar0_pa) {
+    void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, bar0_pa);
+    if (m == MAP_FAILED) return;
+    volatile uint32_t *ohci = (volatile uint32_t *)m;
+    /* OHCI HcRhStatus (+0x50): bit 0 = ClearGlobalPower; HcRhPortStatus[0..2] (+0x54..0x5C): bit 9 = ClearPortPower */
+    ohci[0x50 >> 2] = 0x00000001U;
+    ohci[0x54 >> 2] = 0x00000200U;
+    ohci[0x58 >> 2] = 0x00000200U;
+    ohci[0x5C >> 2] = 0x00000200U;
+    usleep(50000);
+    /* OHCI HcControl (+0x04) = 0 (USBRESET), HcCommandStatus (+0x08) = 1 (HostControllerReset) */
+    ohci[0x04 >> 2] = 0x00000000U;
+    ohci[0x08 >> 2] = 0x00000001U;
+    usleep(20000);
+    munmap(m, 4096);
+}
+
 static void unbind_device(const char *unbind_path, const char *dev_name) {
     int fd = open(unbind_path, O_WRONLY);
     if (fd >= 0) {
@@ -250,6 +267,11 @@ int main(int argc, char **argv) {
     unbind_pci_driver_all("/sys/bus/pci/drivers/ohci-pci");
     unbind_pci_driver_all("/sys/bus/pci/drivers/ehci-pci");
     sync();
+    usleep(100000);
+    /* Cut USB root-hub port power & reset both ALi M5237 OHCI controllers (00:0f.0 & 00:14.0)
+     * so downstream USB hubs/devices lose VBUS state before S4 (avoids BIOS 0211!). */
+    ohci_power_off_bar(fd, 0x000E0000U);
+    ohci_power_off_bar(fd, 0x40103000U);
     usleep(200000);
 
     /* Quiet pointing stick & keyboard (matches proven zero-0211 drossrst.c sequence:
