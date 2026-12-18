@@ -32,8 +32,10 @@ from m68k_asm import A, D, M68kAsm, abs_l, disp, ind, post, pre  # noqa: E402
 from m68k_jit_vliw import emit_m68k_jit  # noqa: E402
 from m68k_stage2_bus import (  # noqa: E402
     CFG_FLAG_ENABLE_JIT,
+    CFG_FLAG_HW_TSC,
     CFG_FLAG_NO_QEMU_EXIT,
     CFG_FLAG_QUIET_COM1,
+    CFG_FLAG_REALTIME_VBL,
     CFG_FLAG_VGA_TEXT_LOG,
     CFG_FLAG_WARMSTART,
     MAC_CONFIG_GUEST_ADDR,
@@ -192,6 +194,9 @@ def build_vaio_m68k_elf(
     target: str,
     out_path: Path,
     enable_jit: bool = False,
+    realtime_vbl: bool = True,
+    use_pit_vbl: bool = False,
+    radeon_2d: bool = False,
     wdt_min: int = 0,
     width: int = 1280,
     height: int = 600,
@@ -276,6 +281,8 @@ def build_vaio_m68k_elf(
         flags = CFG_FLAG_WARMSTART | CFG_FLAG_QUIET_COM1 | CFG_FLAG_NO_QEMU_EXIT
         if target == "mac-diag":
             flags |= CFG_FLAG_VGA_TEXT_LOG
+        elif realtime_vbl:
+            flags |= CFG_FLAG_REALTIME_VBL if use_pit_vbl else CFG_FLAG_HW_TSC
         if enable_jit:
             flags |= CFG_FLAG_ENABLE_JIT
         cfg_blob = build_mac_config(
@@ -289,7 +296,7 @@ def build_vaio_m68k_elf(
             fb_width=width,
             fb_height=height,
             fb_mac_addr=fb_mac_addr,
-            vga_mode=0 if target == "mac-diag" else 3,
+            vga_mode=0 if target == "mac-diag" else (4 if radeon_2d else 3),
             fb_phys=fb_phys,
             fb_stride=VAIO_RADEON_STRIDE,
         )
@@ -418,6 +425,9 @@ def build_vaio_m68k_elf(
         "stage2_bytes": len(stage2_bin),
         "stage2_molecules": audit_stats["molecules"],
         "jit": enable_jit,
+        "vbl_clock": ("none" if not realtime_vbl or target not in ("mac-qmark", "mac-sys6")
+                      else ("pit-ch0" if use_pit_vbl else "hw-tsc")),
+        "radeon_2d": bool(radeon_2d and enable_fb),
         "fb": f"{width}x{height}" if enable_fb else "VGA-text-80x25",
         "wdt_regcc": hex(wdt_regcc),
         "sparse_disk_bytes": len(sparse_disk_bytes),
@@ -428,6 +438,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=("fib-test", "mac-qmark", "mac-sys6", "mac-diag"), required=True)
     parser.add_argument("--jit", action="store_true", help="Enable Stage-2 VLIW JIT")
+    parser.add_argument("--no-realtime", action="store_true", help="Disable 60 Hz real-time VBL pacing (turbo mode)")
+    parser.add_argument("--pit-vbl", action="store_true", help="Use 8254 PIT ch0 instead of TM5800 HW TSC for 60 Hz VBL")
+    parser.add_argument("--radeon-2d", action="store_true", help="Use ATI Radeon M6 2D engine HOST_DATA 1-bit mono expansion (vga_mode=4)")
     parser.add_argument("--wdt-min", type=int, default=0, help="ALi M7101 WDT timeout in minutes (0=60s default)")
     parser.add_argument("--width", type=int, default=1280, help="Mac Plus FB width (1280 or 512)")
     parser.add_argument("--height", type=int, default=600, help="Mac Plus FB height (600 or 342)")
@@ -439,6 +452,9 @@ def main() -> int:
         target=args.target,
         out_path=args.out,
         enable_jit=args.jit,
+        realtime_vbl=not args.no_realtime,
+        use_pit_vbl=args.pit_vbl,
+        radeon_2d=args.radeon_2d,
         wdt_min=args.wdt_min,
         width=args.width,
         height=args.height,

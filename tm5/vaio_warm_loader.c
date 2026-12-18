@@ -568,6 +568,20 @@ static void radeon_m6_set_1280x600_xrgb8888(void) {
     /* Turn CRTC back on in 1280x600x32 linear mode! */
     WREG(0x50, ctrl);
     WREG(0x54, ext);
+
+    /* Initialize R100 / Mobility Radeon M6 2D engine defaults (exact dross radeond/engine.rs
+     * sequence) and publish MMIO PA + MC_FB_LOCATION base at 0x0001FF20..0x0001FF24 for Stage-2. */
+    WREG(0x1C3C, 0U);                    /* RB3D_CNTL = 0 (2D mode) */
+    WREG(0x16E8, 0x1FFF1FFFU);           /* DEFAULT_SC_BOTTOM_RIGHT = disable scissor */
+    WREG(0x16CC, 0xFFFFFFFFU);           /* DP_WRITE_MASK = all planes */
+    WREG(0x16C0, 3U);                    /* DP_CNTL = L->R, T->B */
+    WREG(0x1478, 0U);                    /* DP_BRUSH_BKGD_CLR */
+    WREG(0x15D8, 0U);                    /* DP_SRC_FRGD_CLR = black */
+    WREG(0x15DC, 0x00FFFFFFU);           /* DP_SRC_BKGD_CLR = white */
+    WREG(0x16C4, RREG(0x16C4) & ~(1U << 29)); /* DP_DATATYPE: clear HOST_BIG_ENDIAN_EN */
+    volatile uint32_t *r2d_info = (volatile uint32_t *)(uintptr_t)0x0001FF20U;
+    r2d_info[0] = mmio_pa;
+    r2d_info[1] = (RREG(0x148) & 0xFFFFU) << 16;
     #undef RREG
     #undef WREG
 }

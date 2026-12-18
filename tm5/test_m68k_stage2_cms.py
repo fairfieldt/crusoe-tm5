@@ -48,6 +48,9 @@ from m68k_frontend import Reference, State, run as run_m68k_ref
 from mac_plus import patch_rom_screen_size, patch_rom_sony_driver
 import test_tm5_m68k as _t68k
 from m68k_stage2_bus import (
+    CFG_FLAG_ENABLE_JIT,
+    CFG_FLAG_REALTIME_VBL,
+    CFG_FLAG_WARMSTART,
     MAC_CONFIG_GUEST_ADDR,
     MAC_GUEST_DISK_BASE,
     MAC_GUEST_RAM_BASE,
@@ -55,8 +58,6 @@ from m68k_stage2_bus import (
     STAGE2_CODE_BASE,
 )
 from m68k_stage2_cms import (
-    CFG_FLAG_ENABLE_JIT,
-    CFG_FLAG_WARMSTART,
     build_m68k_stage2_binary,
     build_mac_config,
 )
@@ -190,6 +191,9 @@ def build_m68k_loader_mbr(
         x.emit(b"\x66\xBA\xCE\x01\x66\xAD\x66\xEF")  # mov dx, 0x1CE; lodsw; out dx, ax
         x.emit(b"\x66\x42\x66\xAD\x66\xEF\x49")      # inc dx (0x1CF); lodsw; out dx, ax; dec ecx
         x.jcc8(0x75, "vbe_lp")
+
+    # Configure i8042 Set-2->Set-1 translation (0x60 <- 0x40), enable kbd (0xAE) + AUX mouse (0xA8, 0xD4 0xF4), drain ACK
+    x.emit(b"\xB0\x60\xE6\x64\xB0\x40\xE6\x60\xB0\xAE\xE6\x64\xB0\xA8\xE6\x64\xB0\xD4\xE6\x64\xB0\xF4\xE6\x60\xE4\x60")
 
     # Invoke Stage-1 WRMSR 0x8086C0DF -> permanent Stage-2 takeover!
     x.emit(b"\xB9" + struct.pack("<I", MSR_STAGE1_LOAD))
@@ -331,22 +335,36 @@ def ppm_to_png(ppm_path: Path, png_path: Path) -> tuple[int, int]:
     return w, h
 
 
+def _qmp_connect(sock_path: Path) -> tuple[socket.socket, object]:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(str(sock_path))
+    f = s.makefile("rwb", buffering=0)
+    f.readline()  # greeting
+    f.write(b'{"execute":"qmp_capabilities"}\n')
+    f.readline()
+    return s, f
+
+
+def _qmp_cmd(f: object, cmd: dict[str, object]) -> dict[str, object]:
+    f.write((json.dumps(cmd) + "\n").encode("utf-8"))  # type: ignore[attr-defined]
+    while True:
+        line = f.readline()  # type: ignore[attr-defined]
+        if not line:
+            return {}
+        obj = json.loads(line.decode("utf-8"))
+        if "return" in obj or "error" in obj:
+            return obj
+
+
 def _qmp_screendump(sock_path: Path, ppm_path: Path) -> bool:
     """Capture a QEMU VGA/VBE framebuffer dump via QMP `screendump`."""
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(5.0)
-        s.connect(str(sock_path))
-        f = s.makefile("rwb", buffering=0)
-        f.readline()  # greeting
-        f.write(b'{"execute":"qmp_capabilities"}\n')
-        f.readline()
-        req = json.dumps({"execute": "screendump", "arguments": {"filename": str(ppm_path)}}) + "\n"
-        f.write(req.encode())
-        resp = f.readline()
-        f.close()
+        s, f = _qmp_connect(sock_path)
+        resp = _qmp_cmd(f, {"execute": "screendump", "arguments": {"filename": str(ppm_path)}})
+        f.close()  # type: ignore[attr-defined]
         s.close()
-        return b'"return"' in resp and ppm_path.exists()
+        return "return" in resp and ppm_path.exists()
     except OSError:
         return False
 
@@ -395,6 +413,9 @@ def run_m68k_on_tm5(
     stop_marker: bytes | None = None,
     stop_marker_count: int = 1,
     screendump_ppm: Path | None = None,
+    qmp_on_marker: bytes | None = None,
+    qmp_on_marker_count: int = 1,
+    qmp_callback: object | None = None,
     timeout_s: float = 60.0,
     stream_serial: bool = False,
 ) -> dict[str, object]:
@@ -441,7 +462,7 @@ def run_m68k_on_tm5(
         ]
         if slave_disk_path is not None:
             cmd += ["-drive", f"file={slave_disk_path},format=raw,if=ide,index=1,snapshot=on"]
-        if screendump_ppm is not None:
+        if screendump_ppm is not None or qmp_callback is not None:
             cmd += [
                 "-display",
                 "none",
@@ -456,6 +477,7 @@ def run_m68k_on_tm5(
         stopped = None
         seen = 0
         dumped = False
+        qmp_ran = False
         with qerr_path.open("wb") as ferr:
             proc = subprocess.Popen(cmd, cwd=td, stdout=subprocess.DEVNULL, stderr=ferr)
             try:
@@ -467,6 +489,14 @@ def run_m68k_on_tm5(
                                 sys.stdout.buffer.write(data[seen:])
                                 sys.stdout.buffer.flush()
                             seen = len(data)
+                        if (
+                            qmp_callback is not None
+                            and not qmp_ran
+                            and qmp_on_marker is not None
+                            and data.count(qmp_on_marker) >= qmp_on_marker_count
+                        ):
+                            qmp_ran = True
+                            qmp_callback(qmp_sock)
                         if stop_marker is not None and data.count(stop_marker) >= stop_marker_count:
                             if screendump_ppm is not None and not dumped:
                                 dumped = _qmp_screendump(qmp_sock, screendump_ppm)
@@ -852,6 +882,112 @@ class TestM68kStage2CMS(unittest.TestCase):
         w, h = ppm_to_png(ppm_path, png_path)
         self.assertEqual((w, h), (1280, 600))
         print(f"  [M5B VAIO 1280x600 Sys6] OK in {res['elapsed_s']:.2f}s -> {png_path} ({w}x{h})")
+
+    def test_realtime_60hz_pit_vbl_pacing_on_vaio_c1msx(self) -> None:
+        """Verify 8254 PIT ch0 real-time 60 Hz VBL pacing (CFG_FLAG_REALTIME_VBL) ticks cleanly."""
+        if not DEFAULT_VMAC_ROM.exists():
+            self.skipTest(f"vMac.ROM not found at {DEFAULT_VMAC_ROM}")
+        rom_sony = patch_rom_sony_driver(DEFAULT_VMAC_ROM.read_bytes())
+        cfg = build_mac_config(
+            mode=1,
+            flags=CFG_FLAG_WARMSTART | CFG_FLAG_REALTIME_VBL,
+            max_insns=0,
+            vbl_every=25_000,
+            disk_mode=0,
+            fb_width=512,
+            fb_height=342,
+            fb_mac_addr=0x003FA700,
+            vga_mode=0,
+        )
+        disk = build_m68k_boot_disk(
+            stage2_code=self.stage2_code,
+            config_bytes=cfg,
+            rom_bytes=rom_sony,
+            guest_ram_zero=4 * 1024 * 1024,
+        )
+        res = run_m68k_on_tm5(
+            disk_bytes=disk,
+            load_mbr=self.mbr_snap,
+            stop_marker=b"MAC:V=",
+            stop_marker_count=20,  # 20 heartbeats x 2 VBLs = ~40 VBLs (~0.67s @ 60 Hz!)
+            timeout_s=30.0,
+        )
+        serial = str(res["serial"])
+        self.assertEqual(res["stopped"], "MARKER", f"PIT 60 Hz VBL did not tick:\n{serial[-800:]}")
+        self.assertGreaterEqual(float(res["elapsed_s"]), 0.55, "VBLs ran too fast for 60 Hz PIT pacing!")
+        print(f"  [PIT 60Hz VBL] OK: 40 VBLs in {res['elapsed_s']:.2f}s (expected >= 0.67s)")
+
+    def test_ps2_keyboard_arrows_and_mouse_on_system6_vaio_c1msx(self) -> None:
+        """Verify PS/2 keyboard (0xE0 Down Arrow + Return) and PS/2 AUX mouse move live
+        Macintosh System 6 + Lightspeed C cursor and file dialog on qemu-system-tm5."""
+        if not DEFAULT_VMAC_ROM.exists() or not DEFAULT_SYS6_DISK.exists():
+            self.skipTest("vMac.ROM or disk1.dsk not found")
+        jit_code, _syms = build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit)
+        rom_sony = patch_rom_sony_driver(DEFAULT_VMAC_ROM.read_bytes())
+        rom_vaio, fb_mac_addr = patch_rom_screen_size(rom_sony, width=1280, height=600)
+        disk_blocks = DEFAULT_SYS6_DISK.stat().st_size // 512
+        cfg = build_mac_config(
+            mode=1,
+            flags=CFG_FLAG_WARMSTART | CFG_FLAG_ENABLE_JIT,
+            max_insns=0,
+            vbl_every=25_000,
+            disk_mode=2,
+            disk_base=0,
+            disk_blocks=disk_blocks,
+            fb_width=1280,
+            fb_height=600,
+            fb_mac_addr=fb_mac_addr,
+            vga_mode=2,
+            fb_stride=1280 * 4,
+        )
+        disk = build_m68k_boot_disk(
+            stage2_code=jit_code,
+            config_bytes=cfg,
+            rom_bytes=rom_vaio,
+            guest_ram_zero=4 * 1024 * 1024,
+            vga_mode=2,
+            vbe_width=1280,
+            vbe_height=600,
+        )
+        before_ppm = Path("/tmp/m68k_stage2_hid_before.ppm")
+        after_ppm = Path("/tmp/m68k_stage2_hid_after.ppm")
+
+        def send_hid_events(sock_path: Path) -> None:
+            _qmp_screendump(sock_path, before_ppm)
+            s, f = _qmp_connect(sock_path)
+            try:
+                # 1) Move PS/2 AUX mouse right & down (+160, +80)
+                for _ in range(4):
+                    _qmp_cmd(f, {"execute": "human-monitor-command", "arguments": {"command-line": "mouse_move 40 20"}})
+                    time.sleep(0.1)
+                # 2) Press Down Arrow twice (0xE0 0x50 -> Mac 0x79 0x11: Font/DA -> Games -> LSC) then Return!
+                for key in ("down", "down", "ret"):
+                    _qmp_cmd(f, {"execute": "human-monitor-command", "arguments": {"command-line": f"sendkey {key} 80"}})
+                    time.sleep(1.0)
+            finally:
+                f.close()  # type: ignore[attr-defined]
+                s.close()
+
+        res = run_m68k_on_tm5(
+            disk_bytes=disk,
+            slave_disk_path=DEFAULT_SYS6_DISK,
+            load_mbr=self.mbr_snap,
+            qmp_on_marker=b"AP=0C4C6967",
+            qmp_on_marker_count=4,
+            qmp_callback=send_hid_events,
+            stop_marker=b"AP=0C4C6967",
+            stop_marker_count=16,
+            screendump_ppm=after_ppm,
+            timeout_s=150.0,
+        )
+        self.assertEqual(res["stopped"], "MARKER", f"System 6 HID test timed out:\n{str(res['serial'])[-800:]}")
+        self.assertTrue(before_ppm.exists() and after_ppm.exists())
+        before_bytes = before_ppm.read_bytes()
+        after_bytes = after_ppm.read_bytes()
+        self.assertNotEqual(before_bytes, after_bytes, "Screen did not change after PS/2 mouse + Down/Return keys!")
+        ppm_to_png(before_ppm, Path("/tmp/m68k_stage2_hid_before.png"))
+        w, h = ppm_to_png(after_ppm, Path("/tmp/m68k_stage2_hid_after.png"))
+        print(f"  [PS/2 HID Kbd+Mouse] OK in {res['elapsed_s']:.2f}s -> /tmp/m68k_stage2_hid_after.png ({w}x{h})")
 
 
 if __name__ == "__main__":

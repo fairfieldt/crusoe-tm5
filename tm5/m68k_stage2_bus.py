@@ -46,9 +46,9 @@ STAGE2_CODE_BASE = 0x00400000
 STAGE2_STACK_TOP = 0x0043FFF0
 STAGE2_STATE_BASE = 0x00440000
 JIT_TB_BASE = 0x00450000       # 32768 x 8B = 256 KiB direct-mapped TB table (zero ROM collisions!)
-JIT_CODE_BASE = 0x00490000     # 3.44 MiB bump-allocated VLIW JIT code cache
-JIT_CODE_END = 0x00800000
-JIT_CODE_WATERMARK = 0x007F0000
+JIT_CODE_BASE = 0x00490000     # 7.44 MiB bump-allocated VLIW JIT code cache (safe < 0xEFF000 OEM)
+JIT_CODE_END = 0x00C00000
+JIT_CODE_WATERMARK = 0x00BF0000
 JIT_DIRTY_BITMAP = 0x00448000  # 1024-byte dirty-page bitmap
 
 # --- x86 Guest Physical DRAM Map (VAIO TOM = 112 MiB) ---
@@ -173,6 +173,10 @@ OFF_EXC_COUNT = 0x16C
 OFF_VGA_POS = 0x170       # 80x25 VGA text cursor index (0..1999) when CFG_FLAG_VGA_TEXT_LOG set
 OFF_CFG_FLAGS = 0x174     # Copy of boot config flags (MAC_CONFIG_GUEST_ADDR + 0x08)
 OFF_FB_INIT = 0x178       # 0 until first Radeon M6 linear FB frame has been blitted
+OFF_PIT_LAST = 0x17C      # Last 16-bit 8254 PIT ch0 count (counts down @ 1,193,182 Hz)
+OFF_PIT_ACCUM = 0x180     # Accumulated PIT ticks toward next 60 Hz VBL (19,886 ticks/VBL)
+OFF_PIT_INIT = 0x184      # 1 once PIT ch0 has been initialized
+OFF_TSC_LAST = 0x188      # Last 32-bit TM5800 HW TSC >> 6 count (13,438,281 Hz; 223,971 ticks/VBL)
 
 # Boot config flags (MAC_CONFIG_GUEST_ADDR + 0x08)
 CFG_FLAG_WARMSTART = 1 << 0     # Pre-set Mac RAM 0x02AE = 0x00400000 to skip 13M-insn mod-3 RAM test
@@ -180,6 +184,15 @@ CFG_FLAG_ENABLE_JIT = 1 << 1    # Enable Milestone 5 Stage-2 VLIW JIT
 CFG_FLAG_QUIET_COM1 = 1 << 2    # Skip out8(0x3F8) (real VAIO has no COM1 UART)
 CFG_FLAG_VGA_TEXT_LOG = 1 << 3  # Mirror ASCII log to 80x25 VGA text @ 0x000B8000
 CFG_FLAG_NO_QEMU_EXIT = 1 << 4  # Skip out8(0x00F4) on halt (real VAIO spins cleanly for WDT reset)
+CFG_FLAG_REALTIME_VBL = 1 << 5  # Pace VBLs to real 60 Hz via 8254 PIT ch0 (0x40/0x43) + 30 Hz diff-blit
+CFG_FLAG_HW_TSC = 1 << 6        # Pace VBLs to real 60 Hz via TM5800 HW TSC (RDCSR1 4e0:62/63 >> 6, 0 ISA I/O!)
+
+PIT_TICKS_PER_VBL = 19_886      # 1,193,182 Hz / 60 Hz = 19,886.37 ticks per Mac VBL (16.667 ms)
+HW_TSC_TICKS_PER_VBL = 223_971  # 860.05 MHz / 64 / 60 Hz = 223,971.35 ticks per Mac VBL (16.667 ms)
+
+# Radeon M6 2D engine handoff telemetry placed by vaio_warm_loader.c (disjoint from RV32 0x1FF00..0x1FF10)
+VAIO_RADEON_MMIO_PA_ADDR = 0x0001FF20
+VAIO_RADEON_MC_FB_ADDR = 0x0001FF24
 
 # JIT runtime state (+0x200..+0x23F)
 OFF_JIT_CURSOR = 0x200
@@ -190,13 +203,88 @@ OFF_JIT_MISSES = 0x210
 OFF_JIT_FLUSHES = 0x214
 OFF_JIT_IN_SYNC = 0x218
 
-# PS/2 keyboard & mouse state (+0x300..+0x33F)
+# PS/2 keyboard & mouse state (+0x300..+0x4BF)
 OFF_MOUSE_X = 0x300
 OFF_MOUSE_Y = 0x304
 OFF_MOUSE_BTN = 0x308
+OFF_MOUSE_PKT_IDX = 0x30C # 0..2 byte index in 3-byte PS/2 AUX pointing-stick packet
 OFF_KBD_Q_HEAD = 0x310
 OFF_KBD_Q_TAIL = 0x314
-OFF_KBD_Q_BUF = 0x320     # 32 x u32 Mac keycode ring buffer (+0x320..+0x39C)
+OFF_MOUSE_B0 = 0x318      # Saved PS/2 AUX packet byte 0 (buttons + sign bits)
+OFF_MOUSE_B1 = 0x31C      # Saved PS/2 AUX packet byte 1 (dx)
+OFF_KBD_Q_BUF = 0x320     # 64 x u32 Mac raw keycode ring buffer (+0x320..+0x41C)
+OFF_PS2_E0 = 0x420        # 1 if previous PS/2 keyboard byte was 0xE0 extended prefix
+OFF_KBD_MAP = 0x440       # 32 x u32 packed 128-byte PS/2 Set-1 -> Mac Plus raw keycode table
+
+# PC PS/2 Set-1 scancode (0x00..0x7F) -> Macintosh Plus M0110A raw key-down byte `(vk << 1) | 1`.
+# 0x00 = unmapped. Left Alt (0x38) -> Command (0x37 -> 0x6F), Left Ctrl (0x1D) -> Option (0x3A -> 0x75).
+PS2_SET1_TO_MAC_RAW: dict[int, int] = {
+    0x01: (0x35 << 1) | 1,  # Esc -> Escape (0x6B)
+    0x02: (0x12 << 1) | 1,  # 1
+    0x03: (0x13 << 1) | 1,  # 2
+    0x04: (0x14 << 1) | 1,  # 3
+    0x05: (0x15 << 1) | 1,  # 4
+    0x06: (0x17 << 1) | 1,  # 5
+    0x07: (0x16 << 1) | 1,  # 6
+    0x08: (0x1A << 1) | 1,  # 7
+    0x09: (0x1C << 1) | 1,  # 8
+    0x0A: (0x19 << 1) | 1,  # 9
+    0x0B: (0x1D << 1) | 1,  # 0
+    0x0C: (0x1B << 1) | 1,  # -
+    0x0D: (0x18 << 1) | 1,  # =
+    0x0E: (0x33 << 1) | 1,  # Backspace
+    0x0F: (0x30 << 1) | 1,  # Tab
+    0x10: (0x0C << 1) | 1,  # Q
+    0x11: (0x0D << 1) | 1,  # W
+    0x12: (0x0E << 1) | 1,  # E
+    0x13: (0x0F << 1) | 1,  # R
+    0x14: (0x11 << 1) | 1,  # T
+    0x15: (0x10 << 1) | 1,  # Y
+    0x16: (0x20 << 1) | 1,  # U
+    0x17: (0x22 << 1) | 1,  # I
+    0x18: (0x1F << 1) | 1,  # O
+    0x19: (0x23 << 1) | 1,  # P
+    0x1A: (0x21 << 1) | 1,  # [
+    0x1B: (0x1E << 1) | 1,  # ]
+    0x1C: (0x24 << 1) | 1,  # Return (0x49)
+    0x1D: (0x3A << 1) | 1,  # Left Ctrl -> Mac Option (0x75)
+    0x1E: (0x00 << 1) | 1,  # A
+    0x1F: (0x01 << 1) | 1,  # S
+    0x20: (0x02 << 1) | 1,  # D
+    0x21: (0x03 << 1) | 1,  # F
+    0x22: (0x05 << 1) | 1,  # G
+    0x23: (0x04 << 1) | 1,  # H
+    0x24: (0x26 << 1) | 1,  # J
+    0x25: (0x28 << 1) | 1,  # K
+    0x26: (0x25 << 1) | 1,  # L
+    0x27: (0x29 << 1) | 1,  # ;
+    0x28: (0x27 << 1) | 1,  # '
+    0x29: (0x32 << 1) | 1,  # `
+    0x2A: (0x38 << 1) | 1,  # Left Shift (0x71)
+    0x2B: (0x2A << 1) | 1,  # \
+    0x2C: (0x06 << 1) | 1,  # Z
+    0x2D: (0x07 << 1) | 1,  # X
+    0x2E: (0x08 << 1) | 1,  # C
+    0x2F: (0x09 << 1) | 1,  # V
+    0x30: (0x0B << 1) | 1,  # B
+    0x31: (0x2D << 1) | 1,  # N
+    0x32: (0x2E << 1) | 1,  # M
+    0x33: (0x2B << 1) | 1,  # ,
+    0x34: (0x2F << 1) | 1,  # .
+    0x35: (0x2C << 1) | 1,  # /
+    0x36: (0x38 << 1) | 1,  # Right Shift (0x71)
+    0x38: (0x37 << 1) | 1,  # Left Alt -> Mac Command (0x6F)
+    0x39: (0x31 << 1) | 1,  # Space (0x63)
+    0x3A: (0x39 << 1) | 1,  # Caps Lock (0x73)
+}
+
+
+def build_ps2_kbd_map_words() -> list[int]:
+    """Pack the 128-byte PS/2 Set-1 -> Mac Plus raw keycode table into 32 u32 words."""
+    tbl = bytearray(128)
+    for sc, raw in PS2_SET1_TO_MAC_RAW.items():
+        tbl[sc & 0x7F] = raw & 0x7F
+    return [int.from_bytes(tbl[i : i + 4], "little") for i in range(0, 128, 4)]
 
 # IDE 512-byte sector bounce buffer in CMS RAM (+0x1000..+0x11FF)
 OFF_IDE_BUF = 0x1000
@@ -218,6 +306,29 @@ class M68kStage2Asm(RV32Asm):
         # Real TM5800 silicon LD.H (op=0x40, k=2) leaves upper 16 bits unzeroed!
         super().ld16_phys(d, addr_reg, commit=commit)
         self.andl(d, d, 0xFFFF, commit=commit)
+
+    def rdcsr1_tsc_lo(self, d: int, *, commit: bool | None = None) -> None:
+        # RDCSR1 d, 4e0:62 (exact CMS 4.3.0#7 0x0a5d10 TM5800 64-bit hardware TSC low 32 bits)
+        self.alu1(0x4E003E03 | ((d & 63) << 14), commit=commit)
+
+    def rdcsr1_tsc_hi(self, d: int, *, commit: bool | None = None) -> None:
+        # RDCSR1 d, 4e0:63 (exact CMS 4.3.0#7 0x0a5d08/0x0a5d18 TM5800 64-bit hardware TSC high 32 bits)
+        self.alu1(0x4E003F03 | ((d & 63) << 14), commit=commit)
+
+    def emit_rd_hw_time(self, lo_reg: int, hi_reg: int, tmp_reg: int) -> None:
+        """Tear-free TM5800 64-bit hardware TSC (860.05 MHz) >> 6 = 13,438,281 Hz (0 ISA I/O!)."""
+        self.rdcsr1_tsc_hi(hi_reg)
+        self.rdcsr1_tsc_lo(lo_reg)
+        self.rdcsr1_tsc_hi(tmp_reg)
+        self.cmpi(lo_reg, 0)
+        lbl_neg = self.uid("hwtsc_neg")
+        self.br_cc(CC_S, lbl_neg)
+        self.mov(hi_reg, tmp_reg)
+        self.label(lbl_neg)
+        self.shri(lo_reg, lo_reg, 6)
+        self.shli(tmp_reg, hi_reg, 26)
+        self.or_(lo_reg, lo_reg, tmp_reg)
+        self.shri(hi_reg, hi_reg, 6)
 
     def xori(self, d: int, x: int, imm8: int, *, commit: bool | None = None) -> None:
         assert x != R_TMP and -128 <= imm8 <= 127
@@ -544,10 +655,13 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.ld_st(R_M2, OFF_FB_ROWBYTES)
     a.ld_st(R_M3, OFF_FB_HEIGHT)
 
-    # Mode 3 (VAIO Radeon M6 linear 32bpp): handles FB_SHADOW_BASE diff-blit directly!
+    # Mode 3 (VAIO Radeon M6 linear 32bpp diff-blit) & Mode 4 (Radeon M6 2D HOST_DATA mono expand):
+    # both maintain FB_SHADOW_BASE directly!
     a.ld_st(R_V1, OFF_VGA_MODE)
     a.cmpi(R_V1, 3)
     a.br_cc(CC_E, "fb_vaio_radeon_32bpp")
+    a.cmpi(R_V1, 4)
+    a.br_cc(CC_E, "fb_vaio_radeon_2d")
 
     # Always copy raw 1-bit Mac framebuffer to FB_SHADOW_BASE (fast 32-bit word copy!)
     a.movl(R_M1, FB_SHADOW_BASE)
@@ -712,6 +826,179 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.addi(R_V0, 63, 1)
     a.st_st(OFF_FB_INIT, R_V0)
     a.fence()
+    a.br("fb_blit_done")
+
+    # Mode 4: Real Sony VAIO ATI Mobility Radeon M6 2D Engine HOST_DATA Mono->32bpp Color Expansion!
+    # 32x less PCI bandwidth than CPU pixel expansion: writes 1 raw 32-pixel Mac FB dword per 32 pixels
+    # into HOST_DATA0 (0x17C0) / HOST_DATA_LAST (0x17E0) over only the dirty scanline band [y_min..y_max]!
+    # Falls back transparently to fb_vaio_radeon_32bpp if Radeon MMIO PA (0x0001FF20) is 0.
+    a.label("fb_vaio_radeon_2d")
+    a.movl(R_TMP, VAIO_RADEON_MMIO_PA_ADDR)
+    a.ld32_phys(R_F0, R_TMP)           # R_F0 = Radeon M6 MMIO BAR2 PA (e.g. 0xE8000000)
+    a.cmpi(R_F0, 0)
+    a.br_cc(CC_E, "fb_vaio_radeon_32bpp")
+    a.movl(R_TMP, VAIO_RADEON_MC_FB_ADDR)
+    a.ld32_phys(R_F1, R_TMP)           # R_F1 = MC_FB_LOCATION base (e.g. 0xF0000000)
+    a.cmpi(R_F1, 0)
+    a.br_cc(CC_E, "fb_vaio_radeon_32bpp")
+    a.ld_st(R_V0, OFF_FB_WIDTH)
+    a.movl(R_V1, 1280)                 # 2D engine path targets fullscreen 1280x600; centered 512x342 uses 32bpp diff-blit
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_NE, "fb_vaio_radeon_32bpp")
+
+    # Pass 1: Scan all rows against FB_SHADOW_BASE -> update shadow & find dirty [y_min..y_max]
+    a.ld_st(R_F2, OFF_FB_INIT)         # 0 on first frame (force full [0..height-1])
+    a.movl(R_F3, 0xFFFFFFFF)           # R_F3 = y_min (-1 = none)
+    a.movl(R_V5, 0)                    # R_V5 = y_max
+    a.mov(R_V4, R_M0)                  # src ptr
+    a.movl(R_M1, FB_SHADOW_BASE)       # shadow ptr
+    a.addi(R_M4, 63, 0)                # y = 0 .. height-1
+    a.label("r2d_scan_row")
+    a.cmp(R_M4, R_M3)
+    a.br_cc(CC_AE, "r2d_scan_done")
+    a.shri(R_M5, R_M2, 2)              # words per row
+    a.addi(R_V2, 63, 0)                # row_dirty = 0
+    a.cmpi(R_F2, 0)
+    a.br_cc(CC_NE, "r2d_scan_w")
+    a.addi(R_V2, 63, 1)                # first frame forces dirty
+    a.label("r2d_scan_w")
+    a.ld32_phys(R_V0, R_V4)
+    a.ld32_phys(R_V3, R_M1)
+    a.cmp(R_V0, R_V3)
+    a.br_cc(CC_E, "r2d_scan_wnxt")
+    a.st32_guest(R_M1, R_V0)
+    a.addi(R_V2, 63, 1)
+    a.label("r2d_scan_wnxt")
+    a.addi(R_V4, R_V4, 4)
+    a.addi(R_M1, R_M1, 4)
+    a.addi(R_M5, R_M5, -1)
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_NE, "r2d_scan_w")
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_E, "r2d_scan_rnxt")
+    a.cmpi(R_F3, 0)
+    a.br_cc(CC_GE, "r2d_scan_ymax")
+    a.mov(R_F3, R_M4)                  # y_min = y
+    a.label("r2d_scan_ymax")
+    a.mov(R_V5, R_M4)                  # y_max = y
+    a.label("r2d_scan_rnxt")
+    a.addi(R_M4, R_M4, 1)
+    a.br("r2d_scan_row")
+
+    a.label("r2d_scan_done")
+    a.addi(R_V0, 63, 1)
+    a.st_st(OFF_FB_INIT, R_V0)
+    a.cmpi(R_F3, 0)
+    a.br_cc(CC_L, "fb_blit_done")      # zero dirty rows -> 0 MMIO writes!
+
+    # Wait for RBBM_STATUS (mmio + 0x0E40) FIFO >= 10 entries before programming 2D blit
+    a.addl(R_M1, R_F0, 0x0E40)
+    a.label("r2d_fifo_hdr")
+    a.ld32_mmio(R_V0, R_M1)
+    a.andi(R_V0, R_V0, 0x7F)
+    a.cmpi(R_V0, 10)
+    a.br_cc(CC_B, "r2d_fifo_hdr")
+
+    # Compute x_off, y_off from OFF_FB_PHYS - 0xF0000000 (supports both fullscreen 1280x600 & centered 512x342!)
+    # For fullscreen 1280x600, x_off=0, y_off=0; write directly to scanout @ mc_fb_base + 0.
+    a.ld_st(R_V0, OFF_FB_STRIDE)
+    a.shri(R_V0, R_V0, 6)              # pitch / 64
+    a.shli(R_V0, R_V0, 22)
+    a.shri(R_V1, R_F1, 10)             # mc_fb_base >> 10
+    a.or_(R_V2, R_V0, R_V1)            # R_V2 = DST_PITCH_OFFSET
+
+    # Helper macro inline: sr8-paced MMIO write to R_F0 + off
+    def _r2d_w(off: int, val_reg: int) -> None:
+        lbl = a.uid("r2dw")
+        a.addl(R_TMP, R_F0, off)
+        a.label(lbl)
+        a.rdcsr_sr8(R_TMP2)
+        a.testi(R_TMP2, 8)
+        a.br_cc(CC_E, lbl)
+        a.st32_vga(R_TMP, val_reg, vga_sel=25)
+
+    # Program R100 2D engine HOST_DATA 1-bit mono -> 32bpp XRGB8888 expansion
+    a.movl(R_V0, 0x33CC06F2)           # GMC_DST_PITCH_OFFSET_CNTL|BRUSH_NONE|32BPP|MONO_FG_BG|SRCCOPY|HOST_DATA|CLR_CMP_DIS|AUX_CLIP_CLR
+    _r2d_w(0x146C, R_V0)               # DP_GUI_MASTER_CNTL
+    a.addi(R_V0, 63, 0)                # Mac bit 1 = BLACK (0x00000000)
+    _r2d_w(0x15D8, R_V0)               # DP_SRC_FRGD_CLR
+    a.movl(R_V0, 0x00FFFFFF)           # Mac bit 0 = WHITE (0x00FFFFFF)
+    _r2d_w(0x15DC, R_V0)               # DP_SRC_BKGD_CLR
+    a.addi(R_V0, 63, 3)                # DST_X_LEFT_TO_RIGHT | DST_Y_TOP_TO_BOTTOM
+    _r2d_w(0x16C0, R_V0)               # DP_CNTL
+    _r2d_w(0x142C, R_V2)               # DST_PITCH_OFFSET
+    # DST_Y_X = (y_min << 16) | 0; DST_HEIGHT_WIDTH = ((y_max - y_min + 1) << 16) | width
+    a.shli(R_V0, R_F3, 16)
+    _r2d_w(0x1438, R_V0)               # DST_Y_X
+    a.sub(R_V1, R_V5, R_F3)
+    a.addi(R_V1, R_V1, 1)              # R_V1 = dirty_h
+    a.ld_st(R_V0, OFF_FB_WIDTH)
+    a.shli(R_V2, R_V1, 16)
+    a.or_(R_V2, R_V2, R_V0)
+    _r2d_w(0x143C, R_V2)               # DST_HEIGHT_WIDTH (starts HOST_DATA blit!)
+
+    # Compute source start = R_M0 + y_min * R_M2, total dwords = dirty_h * (R_M2 >> 2)
+    # Use repeated add for y_min * R_M2 (no IMULS!)
+    a.mov(R_V4, R_M0)
+    a.mov(R_V3, R_F3)
+    a.label("r2d_ymul")
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_E, "r2d_ymul_done")
+    a.add(R_V4, R_V4, R_M2)
+    a.addi(R_V3, R_V3, -1)
+    a.br("r2d_ymul")
+    a.label("r2d_ymul_done")
+    # Total dwords = dirty_h * (R_M2 >> 2)
+    a.shri(R_V2, R_M2, 2)              # words per row
+    a.addi(R_M4, 63, 0)                # total dwords
+    a.mov(R_V3, R_V1)                  # dirty_h
+    a.label("r2d_wmul")
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_E, "r2d_wmul_done")
+    a.add(R_M4, R_M4, R_V2)
+    a.addi(R_V3, R_V3, -1)
+    a.br("r2d_wmul")
+    a.label("r2d_wmul_done")
+
+    # Stream R_M4 dwords into HOST_DATA0 (0x17C0), final dword into HOST_DATA_LAST (0x17E0)!
+    a.addl(R_F2, R_F0, 0x17C0)         # R_F2 = HOST_DATA0
+    a.addi(R_M5, 63, 0)                # FIFO credits remaining
+    a.label("r2d_stream")
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_E, "r2d_flush")
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_G, "r2d_fifo_ok")
+    a.label("r2d_fifo_wait")
+    a.ld32_mmio(R_M5, R_M1)            # RBBM_STATUS
+    a.andi(R_M5, R_M5, 0x7F)
+    a.cmpi(R_M5, 16)
+    a.br_cc(CC_B, "r2d_fifo_wait")
+    a.label("r2d_fifo_ok")
+    a.ld32_phys(R_V0, R_V4)
+    a.addi(R_V4, R_V4, 4)
+    a.addi(R_M4, R_M4, -1)
+    a.addi(R_M5, R_M5, -1)
+    a.mov(R_TMP, R_F2)                 # HOST_DATA0
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_NE, "r2d_sr8")
+    a.addl(R_TMP, R_F0, 0x17E0)        # final dword -> HOST_DATA_LAST!
+    a.label("r2d_sr8")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "r2d_sr8")
+    a.st32_vga(R_TMP, R_V0, vga_sel=25)
+    a.br("r2d_stream")
+
+    a.label("r2d_flush")
+    # Ensure FIFO has room before flushing 2D destination cache (DSTCACHE_CTLSTAT 0x1714 = RB2D_DC_FLUSH_ALL 0xF)
+    a.label("r2d_fifo_end")
+    a.ld32_mmio(R_V0, R_M1)
+    a.andi(R_V0, R_V0, 0x7F)
+    a.cmpi(R_V0, 2)
+    a.br_cc(CC_B, "r2d_fifo_end")
+    a.addi(R_V0, 63, 0x0F)
+    _r2d_w(0x1714, R_V0)
+    a.fence()
 
     a.label("fb_blit_done")
     a.pop(R_M5)
@@ -722,49 +1009,286 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.pop(R_M0)
     a.pop_lr_ret()
 
-    # --- ps2_poll_mac() — drain VAIO i8042 port 0x64/0x60 into Mac Plus keyboard queue ---
-    a.label("ps2_poll_mac")
+    # --- pit_init() — program 8254 PIT ch0 (0x43/0x40) to Mode 2 free-running 16-bit down-counter ---
+    # Runs at exact 1,193,182 Hz on both real Sony VAIO PCG-C1MSX and qemu-system-tm5.
+    a.label("pit_init")
     a.push_lr(R_LR)
-    a.movl(R_A2, 0x0064)
+    a.movl(R_A0, 0x0043)
+    a.addi(R_A1, 63, 0x34)             # ch0, lobyte/hibyte, Mode 2 rate generator, binary
+    a.call("port_out8_sync")
+    a.movl(R_A0, 0x0040)
+    a.addi(R_A1, 63, 0)                # reload low = 0
+    a.call("port_out8_sync")
+    a.movl(R_A0, 0x0040)
+    a.addi(R_A1, 63, 0)                # reload high = 0 (count = 65536)
+    a.call("port_out8_sync")
+    a.call("pit_read16")
+    a.st_st(OFF_PIT_LAST, R_V0)
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_PIT_ACCUM, R_V0)
+    a.addi(R_V0, 63, 1)
+    a.st_st(OFF_PIT_INIT, R_V0)
+    a.pop_lr_ret()
+
+    # --- pit_read16() -> R_V0 (0..65535 current 8254 PIT ch0 count; preserves R_M0..R_M5) ---
+    a.label("pit_read16")
+    a.push_lr(R_LR)
+    a.movl(R_A0, 0x0043)
+    a.addi(R_A1, 63, 0x00)             # latch ch0 count
+    a.call("port_out8_sync")
+    a.movl(R_A2, 0x0040)
     a.in8_r0_r40()
-    a.testi(0, 1)                      # OBF (bit 0) set?
-    a.br_cc(CC_E, "ps2_done")
-    a.mov(R_V1, 0)                     # save status (bit 5 = AUX mouse)
-    a.movl(R_A2, 0x0060)
-    a.in8_r0_r40()                     # r0 = scancode byte
-    a.testi(R_V1, 0x20)
-    a.br_cc(CC_NE, "ps2_done")         # mouse packet ignored for now; keyboard handled below
-    # Translate basic PC Set-1 Return (0x1C -> Mac 0x49) / Space (0x39 -> Mac 0x63) / generic
-    # Queue raw byte if room in 32-entry ring buffer
+    a.andl(R_V1, 0, 0xFF)              # low byte
+    a.movl(R_A2, 0x0040)
+    a.in8_r0_r40()
+    a.andl(R_V0, 0, 0xFF)              # high byte
+    a.shli(R_V0, R_V0, 8)
+    a.or_(R_V0, R_V0, R_V1)
+    a.pop_lr_ret()
+
+    # --- kbd_enqueue(R_A0 = raw Mac M0110A byte) — leaf, clobbers R_V2..R_V4, R_TMP ---
+    a.label("kbd_enqueue")
     a.ld_st(R_V2, OFF_KBD_Q_TAIL)
     a.addi(R_V3, R_V2, 1)
-    a.andi(R_V3, R_V3, 31)
+    a.andi(R_V3, R_V3, 63)
     a.ld_st(R_V4, OFF_KBD_Q_HEAD)
     a.cmp(R_V3, R_V4)
-    a.br_cc(CC_E, "ps2_done")
-    # Simple keycode map for common keys (Return 0x1C -> 0x49, Space 0x39 -> 0x63)
-    a.mov(R_V5, 0)
-    a.andl(R_V5, R_V5, 0x7F)
-    a.addi(R_V4, 63, 0x7B)             # default Null
-    a.cmpi(R_V5, 0x1C)
-    a.br_cc(CC_NE, "ps2_k1")
-    a.addi(R_V4, 63, 0x49)             # Mac Return key
-    a.label("ps2_k1")
-    a.cmpi(R_V5, 0x39)
-    a.br_cc(CC_NE, "ps2_k2")
-    a.addi(R_V4, 63, 0x63)             # Mac Space key
-    a.label("ps2_k2")
-    a.cmpi(R_V4, 0x7B)
-    a.br_cc(CC_E, "ps2_done")
-    a.testl(0, 0x80)
-    a.br_cc(CC_E, "ps2_kdown")
-    a.orl(R_V4, R_V4, 0x80)            # Mac key-up bit 7
-    a.label("ps2_kdown")
+    a.br_cc(CC_E, "kq_full")
     a.addl(R_TMP, R_STATE, OFF_KBD_Q_BUF)
     a.shladd(R_TMP, R_V2, R_TMP, 2)
+    a.andl(R_V4, R_A0, 0xFF)
     a.st32_cms(R_TMP, R_V4)
     a.st_st(OFF_KBD_Q_TAIL, R_V3)
+    a.label("kq_full")
+    a.ret()
+
+    # --- ps2_poll_mac() — drain up to 16 bytes from VAIO i8042 (0x64/0x60) ---
+    # Translates full PC Set-1 keyboard (incl. 0xE0 arrows/Cmd/Opt) -> Mac M0110A VIA queue
+    # AND 3-byte PS/2 AUX pointing-stick packets -> Mac MTemp/RawMouse/CrsrNew + VIA button!
+    a.label("ps2_poll_mac")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.push(R_M2)
+    a.push(R_M3)
+    a.addi(R_M0, 63, 16)               # drain up to 16 bytes per poll
+    a.label("ps2_loop")
+    a.cmpi(R_M0, 0)
+    a.br_cc(CC_E, "ps2_done")
+    a.addi(R_M0, R_M0, -1)
+    a.movl(R_A2, 0x0064)
+    a.in8_r0_r40()
+    a.andl(R_M1, 0, 0xFF)              # R_M1 = i8042 status
+    a.testi(R_M1, 1)                   # OBF (bit 0) set?
+    a.br_cc(CC_E, "ps2_done")
+    a.movl(R_A2, 0x0060)
+    a.in8_r0_r40()
+    a.andl(R_M2, 0, 0xFF)              # R_M2 = data byte (0..255)
+    a.testi(R_M1, 0x20)                # AUXB (bit 5) set => PS/2 pointing stick mouse!
+    a.br_cc(CC_NE, "ps2_mouse")
+
+    # ---- PS/2 Keyboard Byte (R_M2) ----
+    a.cmpl(R_M2, 0xE0)
+    a.br_cc(CC_NE, "ps2_k_not_e0")
+    a.addi(R_V0, 63, 1)
+    a.st_st(OFF_PS2_E0, R_V0)
+    a.br("ps2_loop")
+
+    a.label("ps2_k_not_e0")
+    # Ignore protocol bytes >= 0xE1 (0xE1 Pause, 0xFA ACK, 0xFE Resend, 0xFF Error)
+    a.cmpl(R_M2, 0xE1)
+    a.br_cc(CC_AE, "ps2_loop")
+
+    a.andl(R_V5, R_M2, 0x80)           # R_V5 = 0x80 if break (key-up), 0x00 if make (key-down)
+    a.andl(R_V1, R_M2, 0x7F)           # R_V1 = 7-bit Set-1 scancode
+    a.ld_st(R_V0, OFF_PS2_E0)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "ps2_k_normal")
+    # Clear 0xE0 prefix flag and dispatch extended keys (arrows, KP Enter, Cmd/Opt, Del)
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_PS2_E0, R_V0)
+    # 2-byte M0110A 0x79 arrow/keypad keys
+    a.addi(R_M3, 63, 0)                # R_M3 = second byte if 0x79-prefixed
+    a.cmpi(R_V1, 0x48)                 # Up Arrow -> 0x79, 0x1B
+    a.br_cc(CC_NE, "ps2_e0_dn")
+    a.addi(R_M3, 63, 0x1B)
+    a.br("ps2_e0_79")
+    a.label("ps2_e0_dn")
+    a.cmpi(R_V1, 0x50)                 # Down Arrow -> 0x79, 0x11
+    a.br_cc(CC_NE, "ps2_e0_lt")
+    a.addi(R_M3, 63, 0x11)
+    a.br("ps2_e0_79")
+    a.label("ps2_e0_lt")
+    a.cmpi(R_V1, 0x4B)                 # Left Arrow -> 0x79, 0x0D
+    a.br_cc(CC_NE, "ps2_e0_rt")
+    a.addi(R_M3, 63, 0x0D)
+    a.br("ps2_e0_79")
+    a.label("ps2_e0_rt")
+    a.cmpi(R_V1, 0x4D)                 # Right Arrow -> 0x79, 0x05
+    a.br_cc(CC_NE, "ps2_e0_kpe")
+    a.addi(R_M3, 63, 0x05)
+    a.br("ps2_e0_79")
+    a.label("ps2_e0_kpe")
+    a.cmpi(R_V1, 0x1C)                 # KP Enter -> 0x79, 0x19
+    a.br_cc(CC_NE, "ps2_e0_1b")
+    a.addi(R_M3, 63, 0x19)
+    a.label("ps2_e0_79")
+    a.or_(R_M3, R_M3, R_V5)            # attach key-up bit 7
+    a.addi(R_A0, 63, 0x79)
+    a.call("kbd_enqueue")
+    a.mov(R_A0, R_M3)
+    a.call("kbd_enqueue")
+    a.br("ps2_loop")
+
+    # Single-byte extended keys (Right Alt / Win -> Command 0x6F, Right Ctrl -> Option 0x75, Del -> BS 0x67)
+    a.label("ps2_e0_1b")
+    a.cmpi(R_V1, 0x38)                 # Right Alt -> Command
+    a.br_cc(CC_E, "ps2_e0_cmd")
+    a.cmpi(R_V1, 0x5B)                 # Left Win -> Command
+    a.br_cc(CC_E, "ps2_e0_cmd")
+    a.cmpi(R_V1, 0x5C)                 # Right Win -> Command
+    a.br_cc(CC_NE, "ps2_e0_opt")
+    a.label("ps2_e0_cmd")
+    a.addi(R_A0, 63, 0x6F)
+    a.or_(R_A0, R_A0, R_V5)
+    a.call("kbd_enqueue")
+    a.br("ps2_loop")
+    a.label("ps2_e0_opt")
+    a.cmpi(R_V1, 0x1D)                 # Right Ctrl -> Option
+    a.br_cc(CC_NE, "ps2_e0_del")
+    a.addi(R_A0, 63, 0x75)
+    a.or_(R_A0, R_A0, R_V5)
+    a.call("kbd_enqueue")
+    a.br("ps2_loop")
+    a.label("ps2_e0_del")
+    a.cmpi(R_V1, 0x53)                 # Delete -> Backspace (0x67)
+    a.br_cc(CC_NE, "ps2_loop")
+    a.addi(R_A0, 63, 0x67)
+    a.or_(R_A0, R_A0, R_V5)
+    a.call("kbd_enqueue")
+    a.br("ps2_loop")
+
+    # Standard 1-byte Set-1 table lookup in OFF_KBD_MAP (32 packed u32 words)
+    a.label("ps2_k_normal")
+    a.shri(R_V0, R_V1, 2)              # word index 0..31
+    a.addl(R_TMP, R_STATE, OFF_KBD_MAP)
+    a.shladd(R_TMP, R_V0, R_TMP, 2)
+    a.ld32_cms(R_V0, R_TMP)
+    a.andi(R_V2, R_V1, 3)
+    a.shli(R_V2, R_V2, 3)              # bit shift 0, 8, 16, 24
+    a.srl(R_V0, R_V0, R_V2)
+    a.andl(R_A0, R_V0, 0xFF)
+    a.cmpi(R_A0, 0)
+    a.br_cc(CC_E, "ps2_loop")
+    a.or_(R_A0, R_A0, R_V5)            # attach Mac key-up bit 7
+    a.call("kbd_enqueue")
+    a.br("ps2_loop")
+
+    # ---- PS/2 AUX Pointing Stick / Mouse 3-Byte Packet (R_M2) ----
+    a.label("ps2_mouse")
+    a.ld_st(R_V0, OFF_MOUSE_PKT_IDX)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "ps2_m_b12")
+    # Byte 0: MUST have bit 3 (0x08) sync bit set!
+    a.testi(R_M2, 0x08)
+    a.br_cc(CC_E, "ps2_loop")          # out-of-sync byte (e.g. 0xFA ACK) -> drop!
+    a.st_st(OFF_MOUSE_B0, R_M2)
+    a.addi(R_V0, 63, 1)
+    a.st_st(OFF_MOUSE_PKT_IDX, R_V0)
+    a.br("ps2_loop")
+
+    a.label("ps2_m_b12")
+    a.cmpi(R_V0, 1)
+    a.br_cc(CC_NE, "ps2_m_b2")
+    a.st_st(OFF_MOUSE_B1, R_M2)
+    a.addi(R_V0, 63, 2)
+    a.st_st(OFF_MOUSE_PKT_IDX, R_V0)
+    a.br("ps2_loop")
+
+    # Byte 2 completes 3-byte PS/2 mouse packet: b0=OFF_MOUSE_B0, b1=OFF_MOUSE_B1, b2=R_M2
+    a.label("ps2_m_b2")
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_MOUSE_PKT_IDX, R_V0)
+    a.ld_st(R_V1, OFF_MOUSE_B0)        # R_V1 = flags (bit0=LBtn, bit4=Xsign, bit5=Ysign, bit6/7=ovf)
+    a.ld_st(R_V2, OFF_MOUSE_B1)        # R_V2 = dx_raw
+    # Update Mac Plus VIA_IN_B bit 3 (active-low: 0=down, 1=up) from left button (bit 0)
+    a.ld_st(R_V3, OFF_VIA_IN_B)
+    a.testi(R_V1, 1)
+    a.br_cc(CC_E, "ps2_m_btn_up")
+    a.andl(R_V3, R_V3, 0xF7)           # bit 3 = 0 (button DOWN)
+    a.br("ps2_m_btn_st")
+    a.label("ps2_m_btn_up")
+    a.ori(R_V3, R_V3, 0x08)            # bit 3 = 1 (button UP)
+    a.label("ps2_m_btn_st")
+    a.st_st(OFF_VIA_IN_B, R_V3)
+    # Ignore motion if X/Y overflow bits (0xC0) set
+    a.testl(R_V1, 0xC0)
+    a.br_cc(CC_NE, "ps2_loop")
+    # Sign-extend dx (using bit 4 of flags) and dy (using bit 5 of flags)
+    a.testi(R_V1, 0x10)
+    a.br_cc(CC_E, "ps2_m_dx_pos")
+    a.orl(R_V2, R_V2, 0xFFFFFF00)
+    a.label("ps2_m_dx_pos")
+    a.mov(R_V3, R_M2)                  # dy_raw
+    a.testi(R_V1, 0x20)
+    a.br_cc(CC_E, "ps2_m_dy_pos")
+    a.orl(R_V3, R_V3, 0xFFFFFF00)
+    a.label("ps2_m_dy_pos")
+    # X = clamp(OFF_MOUSE_X + dx, 0, OFF_FB_WIDTH - 1)
+    a.ld_st(R_V4, OFF_MOUSE_X)
+    a.add(R_V4, R_V4, R_V2)
+    a.cmpi(R_V4, 0)
+    a.br_cc(CC_GE, "ps2_m_x_hi")
+    a.addi(R_V4, 63, 0)
+    a.label("ps2_m_x_hi")
+    a.ld_st(R_V0, OFF_FB_WIDTH)
+    a.addi(R_V0, R_V0, -1)
+    a.cmp(R_V4, R_V0)
+    a.br_cc(CC_LE, "ps2_m_x_ok")
+    a.mov(R_V4, R_V0)
+    a.label("ps2_m_x_ok")
+    a.st_st(OFF_MOUSE_X, R_V4)
+    # Y = clamp(OFF_MOUSE_Y - dy, 0, OFF_FB_HEIGHT - 1)  (PS/2 +Y is UP, Mac +Y is DOWN!)
+    a.ld_st(R_V5, OFF_MOUSE_Y)
+    a.sub(R_V5, R_V5, R_V3)
+    a.cmpi(R_V5, 0)
+    a.br_cc(CC_GE, "ps2_m_y_hi")
+    a.addi(R_V5, 63, 0)
+    a.label("ps2_m_y_hi")
+    a.ld_st(R_V0, OFF_FB_HEIGHT)
+    a.addi(R_V0, R_V0, -1)
+    a.cmp(R_V5, R_V0)
+    a.br_cc(CC_LE, "ps2_m_y_ok")
+    a.mov(R_V5, R_V0)
+    a.label("ps2_m_y_ok")
+    a.st_st(OFF_MOUSE_Y, R_V5)
+    # Inject into Mac Plus low-memory globals (MTemp $0828, RawMouse $082C, CrsrNew $08CE)
+    # ONLY once Mac RAM is mapped (R_OVL == 0) and QuickDraw cursor is coupled (CrsrCouple $08CF != 0)!
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "ps2_loop")
+    a.shli(R_M3, R_V5, 16)
+    a.andl(R_V4, R_V4, 0xFFFF)
+    a.or_(R_M3, R_M3, R_V4)            # R_M3 = (Y << 16) | X (Mac Point: v, h)
+    a.movl(R_A0, 0x08CF)               # CrsrCouple
+    a.call("mem_r8")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "ps2_loop")
+    a.movl(R_A0, 0x0828)               # MTemp
+    a.mov(R_A1, R_M3)
+    a.call("mem_w32")
+    a.movl(R_A0, 0x082C)               # RawMouse
+    a.mov(R_A1, R_M3)
+    a.call("mem_w32")
+    a.movl(R_A0, 0x08CE)               # CrsrNew = 0xFF (triggers jCrsrTask redraw on VBL!)
+    a.movl(R_A1, 0xFF)
+    a.call("mem_w8")
+    a.br("ps2_loop")
+
     a.label("ps2_done")
+    a.pop(R_M3)
+    a.pop(R_M2)
+    a.pop(R_M1)
+    a.pop(R_M0)
     a.pop_lr_ret()
 
 
@@ -1294,7 +1818,7 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.shladd(R_TMP, R_V3, R_TMP, 2)
     a.ld32_cms(R_V2, R_TMP)
     a.addi(R_V3, R_V3, 1)
-    a.andi(R_V3, R_V3, 31)
+    a.andi(R_V3, R_V3, 63)
     a.st_st(OFF_KBD_Q_HEAD, R_V3)
     a.label("vw_10_set")
     a.st_st(OFF_KBD_REPLY, R_V2)
@@ -2276,6 +2800,55 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.st_st(OFF_KBD_CNT, R_V0)
 
     a.label("vt_vbl_irq")
+    # Always poll PS/2 keyboard & pointing stick (~1 kHz on real VAIO -> zero dropped bytes!)
+    a.call("ps2_poll_mac")
+
+    # Optional real-time 60 Hz wall-clock VBL pacing:
+    #   1) CFG_FLAG_HW_TSC: TM5800 64-bit HW TSC (RDCSR1 4e0:62/63 >> 6 = 13,438,281 Hz; 0 ISA I/O!)
+    #   2) CFG_FLAG_REALTIME_VBL: 8254 PIT ch0 (1,193,182 Hz / 60 = 19,886 ticks/VBL)
+    a.ld_st(R_V0, OFF_CFG_FLAGS)
+    a.testi(R_V0, CFG_FLAG_HW_TSC)
+    a.br_cc(CC_E, "vt_chk_pit")
+    a.emit_rd_hw_time(R_V0, R_V1, R_V2)  # R_V0 = HW TSC >> 6 (13,438,281 Hz)
+    a.ld_st(R_V1, OFF_TSC_LAST)
+    a.sub(R_V2, R_V0, R_V1)              # unsigned 32-bit elapsed ticks
+    a.cmpl(R_V2, HW_TSC_TICKS_PER_VBL)
+    a.br_cc(CC_AE, "vt_tsc_due")
+    a.call("via_update_irq")             # still deliver pending keyboard/T1/T2 IRQs immediately!
+    a.br("vt_done")
+    a.label("vt_tsc_due")
+    a.addl(R_V1, R_V1, HW_TSC_TICKS_PER_VBL)
+    a.cmpl(R_V2, HW_TSC_TICKS_PER_VBL * 2)
+    a.br_cc(CC_B, "vt_tsc_st")
+    a.mov(R_V1, R_V0)                    # clamp after long blit so VBLs don't burst!
+    a.label("vt_tsc_st")
+    a.st_st(OFF_TSC_LAST, R_V1)
+    a.br("vt_fire_vbl")
+
+    a.label("vt_chk_pit")
+    a.testi(R_V0, CFG_FLAG_REALTIME_VBL)
+    a.br_cc(CC_E, "vt_fire_vbl")
+    a.call("pit_read16")               # R_V0 = current 16-bit down-counter (0..65535)
+    a.ld_st(R_V1, OFF_PIT_LAST)
+    a.st_st(OFF_PIT_LAST, R_V0)
+    a.sub(R_V1, R_V1, R_V0)
+    a.andl(R_V1, R_V1, 0xFFFF)         # elapsed PIT ticks since last poll
+    a.ld_st(R_V2, OFF_PIT_ACCUM)
+    a.add(R_V2, R_V2, R_V1)
+    a.cmpl(R_V2, PIT_TICKS_PER_VBL)
+    a.br_cc(CC_AE, "vt_pit_due")
+    a.st_st(OFF_PIT_ACCUM, R_V2)
+    a.call("via_update_irq")           # still deliver any pending T1/T2/keyboard IRQ immediately!
+    a.br("vt_done")
+    a.label("vt_pit_due")
+    a.addl(R_V2, R_V2, (-PIT_TICKS_PER_VBL) & MASK32)
+    a.cmpl(R_V2, PIT_TICKS_PER_VBL * 2)
+    a.br_cc(CC_B, "vt_pit_st")
+    a.addi(R_V2, 63, 0)                # clamp after long blit/load so VBLs don't burst!
+    a.label("vt_pit_st")
+    a.st_st(OFF_PIT_ACCUM, R_V2)
+
+    a.label("vt_fire_vbl")
     # Fire 60 Hz VBL IRQ (bit 1 = 0x02)
     a.ld_st(R_V2, OFF_VIA_IFR)
     a.ori(R_V2, R_V2, 0x02)
@@ -2298,14 +2871,20 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.label("vt_sub_st")
     a.st_st(OFF_VBL_SUB, R_V1)
     a.call("via_update_irq")
-    a.call("ps2_poll_mac")
 
-    # Blit Mac framebuffer every 10 VBLs (6 Hz visual refresh keeps emulation fast!)
+    # Blit Mac framebuffer: every 2 VBLs (30 Hz) in realtime/HW-TSC mode (smooth cursor!), else every 15 VBLs
     a.ld_st(R_V0, OFF_VBL_COUNT)
     a.ld_st(R_V1, OFF_LOG_NEXT)
     a.cmp(R_V0, R_V1)
     a.br_cc(CC_B, "vt_done")
+    a.ld_st(R_V2, OFF_CFG_FLAGS)
+    a.testi(R_V2, CFG_FLAG_REALTIME_VBL | CFG_FLAG_HW_TSC)
+    a.br_cc(CC_E, "vt_step_15")
+    a.addi(R_V1, R_V0, 2)
+    a.br("vt_step_st")
+    a.label("vt_step_15")
     a.addi(R_V1, R_V0, 15)
+    a.label("vt_step_st")
     a.st_st(OFF_LOG_NEXT, R_V1)
     a.call("mac_fb_blit")
     # Emit compact COM1 heartbeat: "MAC:V=<vbl> PC=<pc> S=<sony> R=<rd>\r\n"

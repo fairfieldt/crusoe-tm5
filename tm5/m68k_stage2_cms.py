@@ -30,8 +30,10 @@ from cms_mod_loader import (
 )
 from m68k_stage2_bus import (
     CFG_FLAG_ENABLE_JIT,
+    CFG_FLAG_HW_TSC,
     CFG_FLAG_NO_QEMU_EXIT,
     CFG_FLAG_QUIET_COM1,
+    CFG_FLAG_REALTIME_VBL,
     CFG_FLAG_VGA_TEXT_LOG,
     CFG_FLAG_WARMSTART,
     FB_SHADOW_BASE,
@@ -66,11 +68,14 @@ from m68k_stage2_bus import (
     OFF_JIT_IN_SYNC,
     OFF_JIT_MISSES,
     OFF_KBD_CNT,
+    OFF_KBD_MAP,
     OFF_KBD_Q_HEAD,
     OFF_KBD_Q_TAIL,
     OFF_KBD_REPLY,
     OFF_LOG_NEXT,
     OFF_MAX_INSNS,
+    OFF_MOUSE_X,
+    OFF_MOUSE_Y,
     OFF_PRAM,
     OFF_PV_DCE,
     OFF_PV_ERR,
@@ -88,6 +93,7 @@ from m68k_stage2_bus import (
     OFF_SONY_OPS,
     OFF_SONY_RD,
     OFF_SONY_WR,
+    OFF_TSC_LAST,
     OFF_VBL_COUNT,
     OFF_VBL_EVERY,
     OFF_VBL_SUB,
@@ -157,6 +163,7 @@ from m68k_stage2_bus import (
     STAGE2_STACK_TOP,
     STAGE2_STATE_BASE,
     M68kStage2Asm,
+    build_ps2_kbd_map_words,
     emit_io_helpers,
     emit_mac_bus_and_via,
 )
@@ -2843,9 +2850,9 @@ def emit_stage2_entry_and_loop(
     a.addi(R_IRQ, 63, 0)
     a.addi(R_JIT_EN, 63, 0)
 
-    # Zero CMS state region (0x00440000..0x004403FF = 256 words)
+    # Zero CMS state region (0x00440000..0x004404FF = 320 words)
     a.mov(R_T0, R_STATE)
-    a.movl(R_T1, 256)
+    a.movl(R_T1, 320)
     a.addi(R_T2, 63, 0)
     a.label("init_zero_st")
     a.st32_cms(R_T0, R_T2)
@@ -2945,6 +2952,30 @@ def emit_stage2_entry_and_loop(
         a.movl(R_V0, val)
         a.st_st(OFF_PRAM + idx * 4, R_V0)
 
+    # Center initial PS/2 mouse cursor & populate 128-byte PS/2 Set-1 -> Mac Plus keycode table
+    a.ld_st(R_V0, OFF_FB_WIDTH)
+    a.shri(R_V0, R_V0, 1)
+    a.st_st(OFF_MOUSE_X, R_V0)
+    a.ld_st(R_V0, OFF_FB_HEIGHT)
+    a.shri(R_V0, R_V0, 1)
+    a.st_st(OFF_MOUSE_Y, R_V0)
+    for idx, word in enumerate(build_ps2_kbd_map_words()):
+        if word != 0:
+            a.movl(R_V0, word)
+            a.st_st(OFF_KBD_MAP + idx * 4, R_V0)
+
+    # Initialize TM5800 HW TSC or 8254 PIT ch0 if real-time 60 Hz VBL pacing requested
+    a.testi(R_T2, CFG_FLAG_HW_TSC)
+    a.br_cc(CC_E, "init_pit_chk")
+    a.emit_rd_hw_time(R_V0, R_V1, R_V2)
+    a.st_st(OFF_TSC_LAST, R_V0)
+    a.br("init_warm_chk")
+    a.label("init_pit_chk")
+    a.testi(R_T2, CFG_FLAG_REALTIME_VBL)
+    a.br_cc(CC_E, "init_warm_chk")
+    a.call("pit_init")
+
+    a.label("init_warm_chk")
     # Optional WarmStart (RAM[0x02AE] = 0x00400000 big-endian) to skip 13M-insn mod-3 test
     a.testi(R_T2, CFG_FLAG_WARMSTART)
     a.br_cc(CC_E, "init_vectors")
