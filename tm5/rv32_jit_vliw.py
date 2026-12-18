@@ -1323,6 +1323,30 @@ def _emit_jit_runtime(
     a.br_cc(CC_B, "jit_zero_tb_loop")
     a.ret()
 
+    # --- jit_flush_asid (leaf): invalidate ONLY TB entries matching 9-bit ASID in R_A0 ---
+    # Preserves all other ASIDs (Xorg, Fluxbox, xterm, init) and avoids nuking the 7.5 MiB
+    # JIT code cache on Linux `sfence.vma x0, asid` (fork/execve/exit_mmap/munmap).
+    # Clobbers R_M0..R_M4, R_TMP, R_TMP2; preserves %link and guest x1..x27.
+    a.label("jit_flush_asid")
+    a.movl(R_M0, JIT_TB_BASE + 4)
+    a.movl(R_M4, JIT_TB_BASE + JIT_TB_BYTES + 4)
+    a.andl(R_M3, R_A0, 0x1FF)
+    a.shli(R_M3, R_M3, 22)
+    a.movl(R_M2, 0x7FC00000)
+    a.label("jit_flush_asid_loop")
+    a.ld32_cms(R_M1, R_M0)
+    a.and_(R_TMP, R_M1, R_M2)
+    a.cmp(R_TMP, R_M3)
+    a.br_cc(CC_NE, "jit_flush_asid_next")
+    a.addi(R_TMP2, R_M0, 8)
+    a.st32_cms(R_TMP2, 63, commit=True)
+    a.label("jit_flush_asid_next")
+    a.addi(R_M0, R_M0, 16)
+    a.cmp(R_M0, R_M4)
+    a.br_cc(CC_B, "jit_flush_asid_loop")
+    a.nop(commit=True)
+    a.ret()
+
     # --- jit_flush (O(1) TB epoch bump + fault-map clear when HW-TLB enabled) ---
     # Because `tag_flags` embeds `(gen << 3)`, bumping `OFF_JIT_GEN` invalidates ALL
     # 8192 TB entries in O(1) without scanning the 128 KiB TB table!

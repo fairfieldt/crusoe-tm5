@@ -130,11 +130,28 @@ static void unbind_pci_driver_all(const char *driver_dir) {
     closedir(d);
 }
 
+static void unbind_device(const char *unbind_path, const char *dev_name) {
+    int fd = open(unbind_path, O_WRONLY);
+    if (fd >= 0) {
+        (void)write(fd, dev_name, strlen(dev_name));
+        close(fd);
+    }
+}
+
+static int kbc_read_ms(uint8_t *byte, uint32_t ms) {
+    for (uint32_t i = 0; i < ms * 10U; i++) {
+        if (rd32(kbc, 4) & 1U) {
+            *byte = (uint8_t)(rd32(kbc, 0) & 0xFFU);
+            return 1;
+        }
+        usleep(100);
+    }
+    return 0;
+}
+
 static void kbc_drain(void) {
-    for (int i = 0; i < 64; i++) {
-        if ((rd32(kbc, 4) & 1U) == 0U) break;
-        (void)rd32(kbc, 0);
-        usleep(1000);
+    uint8_t b;
+    for (int i = 0; i < 64 && kbc_read_ms(&b, 20U); i++) {
     }
 }
 
@@ -153,12 +170,11 @@ static int kbc_send(int aux, uint8_t b) {
     }
     if (!kbc_wait_ibf()) return 0;
     wr32(kbc, 0, b);
-    for (int i = 0; i < 200; i++) {
-        if (rd32(kbc, 4) & 1U) {
-            (void)rd32(kbc, 0);
-            return 1;
-        }
-        usleep(1000);
+    uint8_t ans = 0;
+    for (int i = 0; i < 16; i++) {
+        if (!kbc_read_ms(&ans, 100U)) return 0;
+        if (ans == 0xFAU) return 1;
+        if (ans == 0xFEU || ans == 0xFCU) return 0;
     }
     return 0;
 }
@@ -228,19 +244,23 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    /* Quiesce storage & USB OHCI/EHCI before S4 power-off */
+    /* Quiesce storage, USB OHCI/EHCI, and native serio i8042 driver before S4 power-off */
     sync();
+    unbind_device("/sys/bus/platform/drivers/dross-i8042-mmio/unbind", "10001000.i8042");
     unbind_pci_driver_all("/sys/bus/pci/drivers/ohci-pci");
     unbind_pci_driver_all("/sys/bus/pci/drivers/ehci-pci");
     sync();
     usleep(200000);
 
-    /* Quiet pointing stick & keyboard */
+    /* Quiet pointing stick & keyboard (matches proven zero-0211 drossrst.c sequence:
+     * disable AUX streaming, reset keyboard and wait up to 1000 ms for 0xAA BAT pass) */
     kbc_drain();
     (void)kbc_send(1, 0xF5U);
     kbc_drain();
-    (void)kbc_send(0, 0xFFU);
-    usleep(100000);
+    uint8_t bat = 0;
+    if (kbc_send(0, 0xFFU)) {
+        (void)kbc_read_ms(&bat, 1000U);
+    }
     kbc_drain();
 
     /* Program CMOS RTC alarm + day-of-month alarm and enable ALi PM1 RTC wake */

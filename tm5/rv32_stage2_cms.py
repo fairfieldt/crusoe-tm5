@@ -4320,17 +4320,31 @@ def _emit_main_loop(
     a.br_cc(CC_NE, "illegal_insn")
     a.cmpi(R_PRIV, 0)
     a.br_cc(CC_E, "illegal_insn")
-    # Fast single-page path when rs1 != 0 (`sfence.vma va, rs2`):
-    # Invalidate only that 1 slot in ITLB/DTLB_R/DTLB_W, and only flush the 3.5 MiB
-    # JIT cache if that guest VA page actually has compiled TBs in JIT_CODE_PAGE_BITMAP!
+    # Fast single-page / per-ASID paths for SFENCE.VMA rs1, rs2:
+    #   - rs1 == 0, rs2 == 0: full `tlb_flush` (SW/HW TLB + full JIT cache)
+    #   - rs1 == 0, rs2 != 0: `tlb_flush_sw` + per-ASID `jit_flush_asid` (preserves 7.5 MiB cache!)
+    #   - rs1 != 0: invalidate 1 SW-TLB slot (+ HW-TLB), and only touch JIT if VA page has
+    #     compiled code in JIT_CODE_PAGE_BITMAP (per-ASID if rs2 != 0, else full `jit_flush`).
     a.shri(R_T0, R_INSN, 15)
     a.andi(R_T0, R_T0, 31)
+    a.shri(R_T2, R_INSN, 20)
+    a.andi(R_T2, R_T2, 31)
     sfence_va = a.uid("sfence_va")
+    sfence_asid = a.uid("sfence_asid")
     sfence_done = a.uid("sfence_done")
     a.cmpi(R_T0, 0)
     a.br_cc(CC_NE, sfence_va)
+    if enable_jit:
+        a.cmpi(R_T2, 0)
+        a.br_cc(CC_NE, sfence_asid)
     a.call("tlb_flush")
     a.br(sfence_done)
+    if enable_jit:
+        a.label(sfence_asid)
+        a.call("tlb_flush_sw")
+        a.ld_xreg(R_A0, R_T2)
+        a.call("jit_flush_asid")
+        a.br(sfence_done)
     a.label(sfence_va)
     a.ld_xreg(R_T0, R_T0)
     a.shri(R_M0, R_T0, 12)
@@ -4346,6 +4360,7 @@ def _emit_main_loop(
         a.call("hw_tlb_flush")
     if enable_jit:
         from rv32_jit_vliw import JIT_CODE_PAGE_BITMAP
+        sfence_va_full = a.uid("sfence_va_full")
         a.shri(R_M0, R_T0, 17)
         a.andl(R_M0, R_M0, 0xFFF)
         a.shli(R_M0, R_M0, 2)
@@ -4358,6 +4373,12 @@ def _emit_main_loop(
         a.and_(R_M1, R_M1, R_TMP)
         a.cmpi(R_M1, 0)
         a.br_cc(CC_E, sfence_done)
+        a.cmpi(R_T2, 0)
+        a.br_cc(CC_E, sfence_va_full)
+        a.ld_xreg(R_A0, R_T2)
+        a.call("jit_flush_asid")
+        a.br(sfence_done)
+        a.label(sfence_va_full)
         a.call("jit_flush")
     a.label(sfence_done)
     a.br("retire")
