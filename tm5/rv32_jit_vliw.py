@@ -1777,6 +1777,18 @@ def _emit_jit_runtime(
         a.ld_state(R_TMP2, s2.OFF_SIP)
         a.or_(R_M0, R_TMP, R_TMP2)
         a.label("jit_irq_nops2")
+        # Zero-cost CMS-RAM check: if PS/2 FIFO non-empty and PLIC IRQ 12 enabled, deliver immediately!
+        a.ld_state(R_M1, s2.OFF_PS2_HEAD)
+        a.ld_state(R_M2, s2.OFF_PS2_TAIL)
+        a.cmp(R_M1, R_M2)
+        a.br_cc(CC_E, "jit_irq_nops2_irq")
+        a.ld_state(R_M1, s2.OFF_PLIC_CLM_S)
+        a.cmpi(R_M1, 0)
+        a.br_cc(CC_NE, "jit_irq_nops2_irq")
+        a.ld_state(R_M1, s2.OFF_PLIC_EN_S0)
+        a.testl(R_M1, 1 << s2.I8042_IRQ)
+        a.br_cc(CC_NE, "jit_irq_slow")
+        a.label("jit_irq_nops2_irq")
     if pci_passthru:
         # Poll hardware PCI IRQ 9 every 32nd jit_check_irqs (widened from 4 -> 8x fewer ISA inb(0xA0) stalls!)
         a.ld_state(R_M1, s2.OFF_PCI_POLL)
