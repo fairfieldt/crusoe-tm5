@@ -189,6 +189,37 @@ def pack_sparse_disk(disk_bytes: bytes) -> tuple[bytes, int, int]:
     return packed, n_blocks, bm_len_aligned
 
 
+def build_bench_ram(*, quick: bool = False) -> tuple[bytes, int, int]:
+    """Compile tools/vaio_bench_m68k.c with m68k-elf-gcc -m68000 -O2 into 4 MiB RAM image."""
+    repo_root = Path(__file__).resolve().parent.parent
+    c_src = repo_root / "tools" / "vaio_bench_m68k.c"
+    ld_src = repo_root / "tools" / "vaio_bench_m68k.ld"
+    if not c_src.exists() or not ld_src.exists():
+        raise FileNotFoundError(f"Missing m68k benchmark sources: {c_src}, {ld_src}")
+    with tempfile.TemporaryDirectory(prefix="m68k_bench_") as td:
+        elf = Path(td) / "vaio_bench_m68k.elf"
+        raw = Path(td) / "vaio_bench_m68k.bin"
+        cc = [
+            "m68k-elf-gcc", "-m68000", "-O2", "-ffreestanding", "-nostdlib",
+            f"-DBENCH_QUICK={1 if quick else 0}",
+            "-T", str(ld_src), str(c_src), "-lgcc", "-o", str(elf),
+        ]
+        res = subprocess.run(cc, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"m68k-elf-gcc failed:\n{res.stderr}\n{res.stdout}")
+        res2 = subprocess.run(
+            ["m68k-elf-objcopy", "-O", "binary", str(elf), str(raw)],
+            capture_output=True, text=True,
+        )
+        if res2.returncode != 0:
+            raise RuntimeError(f"m68k-elf-objcopy failed:\n{res2.stderr}")
+        code = raw.read_bytes()
+    ram = bytearray(0x400 + len(code))
+    struct.pack_into(">II", ram, 0, 0x00080000, 0x00000400)
+    ram[0x400 : 0x400 + len(code)] = code
+    return bytes(ram), 0x00000400, 0x00080000
+
+
 def build_vaio_m68k_elf(
     *,
     target: str,
@@ -197,6 +228,7 @@ def build_vaio_m68k_elf(
     realtime_vbl: bool = True,
     use_pit_vbl: bool = False,
     radeon_2d: bool = False,
+    quick: bool = False,
     wdt_min: int = 0,
     width: int = 1280,
     height: int = 600,
@@ -237,6 +269,25 @@ def build_vaio_m68k_elf(
             mode=0,
             flags=flags,
             max_insns=500_000,
+            vbl_every=25_000,
+            vga_mode=0,
+            init_pc=init_pc,
+            init_sp=init_sp,
+        )
+        elf_link_addr = 0x00100000
+    elif target == "bench":
+        enable_fb = False
+        ram_blob, init_pc, init_sp = build_bench_ram(quick=quick)
+        ram_bss = (4 * 1024 * 1024) - len(ram_blob)
+        rom_blob = b""
+        flags = CFG_FLAG_QUIET_COM1 | CFG_FLAG_VGA_TEXT_LOG | CFG_FLAG_NO_QEMU_EXIT
+        flags |= CFG_FLAG_REALTIME_VBL if use_pit_vbl else CFG_FLAG_HW_TSC
+        if enable_jit:
+            flags |= CFG_FLAG_ENABLE_JIT
+        cfg_blob = build_mac_config(
+            mode=0,
+            flags=flags,
+            max_insns=0,
             vbl_every=25_000,
             vga_mode=0,
             init_pc=init_pc,
@@ -436,8 +487,9 @@ def build_vaio_m68k_elf(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", choices=("fib-test", "mac-qmark", "mac-sys6", "mac-diag"), required=True)
+    parser.add_argument("--target", choices=("fib-test", "bench", "mac-qmark", "mac-sys6", "mac-diag"), required=True)
     parser.add_argument("--jit", action="store_true", help="Enable Stage-2 VLIW JIT")
+    parser.add_argument("--quick", action="store_true", help="Use --quick working sets for --target bench")
     parser.add_argument("--no-realtime", action="store_true", help="Disable 60 Hz real-time VBL pacing (turbo mode)")
     parser.add_argument("--pit-vbl", action="store_true", help="Use 8254 PIT ch0 instead of TM5800 HW TSC for 60 Hz VBL")
     parser.add_argument("--radeon-2d", action="store_true", help="Use ATI Radeon M6 2D engine HOST_DATA 1-bit mono expansion (vga_mode=4)")
@@ -455,6 +507,7 @@ def main() -> int:
         realtime_vbl=not args.no_realtime,
         use_pit_vbl=args.pit_vbl,
         radeon_2d=args.radeon_2d,
+        quick=args.quick,
         wdt_min=args.wdt_min,
         width=args.width,
         height=args.height,

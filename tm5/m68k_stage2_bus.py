@@ -187,6 +187,8 @@ CFG_FLAG_NO_QEMU_EXIT = 1 << 4  # Skip out8(0x00F4) on halt (real VAIO spins cle
 CFG_FLAG_REALTIME_VBL = 1 << 5  # Pace VBLs to real 60 Hz via 8254 PIT ch0 (0x40/0x43) + 30 Hz diff-blit
 CFG_FLAG_HW_TSC = 1 << 6        # Pace VBLs to real 60 Hz via TM5800 HW TSC (RDCSR1 4e0:62/63 >> 6, 0 ISA I/O!)
 
+PIT_HZ = 1_193_182              # Standard PC 8254 PIT ch0 oscillator frequency
+HW_TSC_SHIFTED_HZ = 13_438_281  # TM5800 860.05 MHz HW TSC >> 6 (matches RV32 benchmark baseline)
 PIT_TICKS_PER_VBL = 19_886      # 1,193,182 Hz / 60 Hz = 19,886.37 ticks per Mac VBL (16.667 ms)
 HW_TSC_TICKS_PER_VBL = 223_971  # 860.05 MHz / 64 / 60 Hz = 223,971.35 ticks per Mac VBL (16.667 ms)
 
@@ -916,6 +918,7 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
         a.testi(R_TMP2, 8)
         a.br_cc(CC_E, lbl)
         a.st32_vga(R_TMP, val_reg, vga_sel=25)
+        a.fence()
 
     # Program R100 2D engine HOST_DATA 1-bit mono -> 32bpp XRGB8888 expansion
     a.movl(R_V0, 0x33CC06F2)           # GMC_DST_PITCH_OFFSET_CNTL|BRUSH_NONE|32BPP|MONO_FG_BG|SRCCOPY|HOST_DATA|CLR_CMP_DIS|AUX_CLIP_CLR
@@ -960,9 +963,11 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.br("r2d_wmul")
     a.label("r2d_wmul_done")
 
-    # Stream R_M4 dwords into HOST_DATA0 (0x17C0), final dword into HOST_DATA_LAST (0x17E0)!
+    # Stream R_M4 dwords across HOST_DATA0..HOST_DATA7 (0x17C0..0x17DC), final dword -> HOST_DATA_LAST (0x17E0)!
+    # Cycling 8 distinct alias registers + FENCE per 8-dword burst prevents TM5800 same-address store merging!
     a.addl(R_F2, R_F0, 0x17C0)         # R_F2 = HOST_DATA0
     a.addi(R_M5, 63, 0)                # FIFO credits remaining
+    a.addi(R_V3, 63, 0)                # alias offset 0,4,8,12,16,20,24,28
     a.label("r2d_stream")
     a.cmpi(R_M4, 0)
     a.br_cc(CC_E, "r2d_flush")
@@ -971,14 +976,17 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.label("r2d_fifo_wait")
     a.ld32_mmio(R_M5, R_M1)            # RBBM_STATUS
     a.andi(R_M5, R_M5, 0x7F)
-    a.cmpi(R_M5, 16)
+    a.cmpi(R_M5, 18)
     a.br_cc(CC_B, "r2d_fifo_wait")
+    a.addi(R_M5, R_M5, -2)             # keep 2-slot safety margin
     a.label("r2d_fifo_ok")
     a.ld32_phys(R_V0, R_V4)
     a.addi(R_V4, R_V4, 4)
     a.addi(R_M4, R_M4, -1)
     a.addi(R_M5, R_M5, -1)
-    a.mov(R_TMP, R_F2)                 # HOST_DATA0
+    a.add(R_TMP, R_F2, R_V3)           # HOST_DATA0..HOST_DATA7
+    a.addi(R_V3, R_V3, 4)
+    a.andi(R_V3, R_V3, 0x1C)
     a.cmpi(R_M4, 0)
     a.br_cc(CC_NE, "r2d_sr8")
     a.addl(R_TMP, R_F0, 0x17E0)        # final dword -> HOST_DATA_LAST!
@@ -987,6 +995,9 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.testi(R_TMP2, 8)
     a.br_cc(CC_E, "r2d_sr8")
     a.st32_vga(R_TMP, R_V0, vga_sel=25)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "r2d_stream")
+    a.fence()
     a.br("r2d_stream")
 
     a.label("r2d_flush")
@@ -2412,6 +2423,11 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.label("mem_w8")
     a.cmpi(R_MODE, 0)
     a.br_cc(CC_NE, "mw8_mac")
+    a.cmpl(R_A0, 0x00F80000)
+    a.br_cc(CC_NE, "mw8_flat_ram")
+    a.mov(R_A0, R_A1)
+    a.br("com1_putc")                  # bare-metal console putc -> COM1 + 80x25 VGA text
+    a.label("mw8_flat_ram")
     a.andl(R_TMP, R_A0, 0x003FFFFF)
     a.add(R_TMP, R_RAM, R_TMP)
     a.st8_guest(R_TMP, R_A1)
@@ -2579,8 +2595,49 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.label("mem_r32")
     a.cmpi(R_MODE, 0)
     a.br_cc(CC_NE, "mr32_mac")
+    a.cmpl(R_A0, 0x00F80000)
+    a.br_cc(CC_AE, "mr32_flat_mmio")
     a.andl(R_V1, R_A0, 0x003FFFFE)
     a.br("mr32_ram_do")
+    a.label("mr32_flat_mmio")
+    a.cmpl(R_A0, 0x00F8000C)
+    a.br_cc(CC_NE, "mr32_fm_hz")
+    # 0x00F8000C: monotonic 32-bit timer tick (HW TSC >> 6 @ 13.438 MHz or PIT @ 1.193 MHz)
+    a.ld_st(R_V0, OFF_CFG_FLAGS)
+    a.testi(R_V0, CFG_FLAG_HW_TSC)
+    a.br_cc(CC_E, "mr32_fm_pit")
+    a.emit_rd_hw_time(R_V0, R_V1, R_V2)
+    a.ret()
+    a.label("mr32_fm_pit")
+    a.push_lr(R_LR)
+    a.call("pit_read16")
+    a.ld_st(R_V1, OFF_PIT_LAST)
+    a.st_st(OFF_PIT_LAST, R_V0)
+    a.sub(R_V1, R_V1, R_V0)
+    a.andl(R_V1, R_V1, 0xFFFF)
+    a.ld_st(R_V0, OFF_PIT_ACCUM)
+    a.add(R_V0, R_V0, R_V1)
+    a.st_st(OFF_PIT_ACCUM, R_V0)
+    a.pop_lr_ret()
+    a.label("mr32_fm_hz")
+    a.cmpl(R_A0, 0x00F80010)
+    a.br_cc(CC_NE, "mr32_fm_jb")
+    a.ld_st(R_V1, OFF_CFG_FLAGS)
+    a.testi(R_V1, CFG_FLAG_HW_TSC)
+    a.br_cc(CC_E, "mr32_fm_pithz")
+    a.movl(R_V0, HW_TSC_SHIFTED_HZ)
+    a.ret()
+    a.label("mr32_fm_pithz")
+    a.movl(R_V0, PIT_HZ)
+    a.ret()
+    a.label("mr32_fm_jb")
+    a.cmpl(R_A0, 0x00F80014)
+    a.br_cc(CC_NE, "mr32_fm_zero")
+    a.ld_st(R_V0, OFF_JIT_BLOCKS)
+    a.ret()
+    a.label("mr32_fm_zero")
+    a.addi(R_V0, 63, 0)
+    a.ret()
     a.label("mr32_mac")
     a.andl(R_V1, R_A0, 0x00FFFFFE)
     a.cmpl(R_V1, 0x00400000)

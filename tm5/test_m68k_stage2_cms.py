@@ -989,6 +989,63 @@ class TestM68kStage2CMS(unittest.TestCase):
         w, h = ppm_to_png(after_ppm, Path("/tmp/m68k_stage2_hid_after.png"))
         print(f"  [PS/2 HID Kbd+Mouse] OK in {res['elapsed_s']:.2f}s -> /tmp/m68k_stage2_hid_after.png ({w}x{h})")
 
+    def test_vaio_bench_m68k_mmio_and_sha256_on_vaio_c1msx(self) -> None:
+        """Verify tools/vaio_bench_m68k.c compiles with m68k-elf-gcc -m68000 -O2 and exercises
+        flat-mode benchmark MMIO (0x00F80000 putc, 0x00F8000C timer, 0x00F80010 Hz, 0x00F80014 JB)."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        if not shutil.which("m68k-elf-gcc"):
+            self.skipTest("m68k-elf-gcc not installed")
+        repo_root = Path(__file__).resolve().parent.parent
+        c_src = repo_root / "tools" / "vaio_bench_m68k.c"
+        ld_src = repo_root / "tools" / "vaio_bench_m68k.ld"
+        self.assertTrue(c_src.exists() and ld_src.exists())
+        # Shrink SHA-256 buffer to 64 B so the test completes in ~2s under nested QEMU emulation.
+        src = c_src.read_text().replace("quick ? (128 * 1024)", "quick ? 64").replace("quick ? 0.05", "quick ? 0.001")
+        with tempfile.TemporaryDirectory(prefix="m68k_bench_ut_") as td:
+            c_tmp = Path(td) / "bench_ut.c"
+            elf_tmp = Path(td) / "bench_ut.elf"
+            raw_tmp = Path(td) / "bench_ut.bin"
+            c_tmp.write_text(src)
+            subprocess.run(
+                [
+                    "m68k-elf-gcc", "-m68000", "-O2", "-ffreestanding", "-nostdlib",
+                    "-DBENCH_QUICK=1", "-T", str(ld_src), str(c_tmp), "-lgcc", "-o", str(elf_tmp),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                ["m68k-elf-objcopy", "-O", "binary", str(elf_tmp), str(raw_tmp)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            code = raw_tmp.read_bytes()
+        ram = bytearray(0x400 + len(code))
+        struct.pack_into(">II", ram, 0, 0x00080000, 0x00000400)
+        ram[0x400 : 0x400 + len(code)] = code
+        jit_code, _syms = build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit)
+        cfg = build_mac_config(
+            mode=0,
+            flags=CFG_FLAG_ENABLE_JIT | CFG_FLAG_REALTIME_VBL,
+            max_insns=500_000,
+            vbl_every=25_000,
+            vga_mode=0,
+            init_pc=0x00000400,
+            init_sp=0x00080000,
+        )
+        disk = build_m68k_boot_disk(stage2_code=jit_code, config_bytes=cfg, guest_ram_init=bytes(ram))
+        res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=self.mbr_snap, timeout_s=30.0)
+        serial = str(res["serial"])
+        self.assertIn("Hz=1193182", serial, serial)
+        self.assertIn("SHA-256 (int/rot)", serial, serial)
+        self.assertIn("0xf5ce7604", serial, serial)
+        print("  [vaio_bench_m68k MMIO+JIT] OK: SHA-256 64B checksum 0xf5ce7604 verified!")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

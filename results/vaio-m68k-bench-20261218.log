@@ -1,0 +1,40 @@
+# Sony VAIO PCG-C1MSX (TM5800 867 MHz) Apples-to-Apples Motorola 68000 Benchmark
+# Date: 2026-12-18 15:43 PST
+# Branch: experiment/m68k-frontend (crusoe-tm5)
+# Image: /tmp/vaio-m68k-bench-jit.elf (built via tm5/vaio_m68k_boot.py --target bench --jit)
+# Guest Binary: tools/vaio_bench_m68k.c (GCC 16.2.0, -m68000 -O2 -ffreestanding -nostdlib -lgcc)
+# Clock: TM5800 hardware 64-bit TSC (860.05 MHz >> 6 = 13,438,281 Hz, identical to RV32 baseline)
+# Stage-2 Runtime: First-gen M68000->TM5800 VLIW JIT (10,484 molecules, 0 real-silicon audit violations)
+#
+# Reference: RV32 JIT baseline in results/vaio-rv32-perf-s4-bench-20261218.log (exact same 32-bit checksums!)
+
+=== Run 1 (2026-12-18 15:39 PST, WDT 2m) ===
+Benchmark            | Time (s) | Throughput/Score |   Checksum | Match vs RV32/x86
+---------------------+----------+------------------+------------+------------------
+SHA-256 (int/rot)    |   13.684 |      0.04 MiB/s  | 0x2575e4cd | EXACT
+Sieve (primes)       |    1.030 |      0.97 runs/s | 0x0000561c | EXACT
+Dhrystone-class      |    6.963 |      4.09 DMIPS  | 0xd5aec27b | EXACT
+CoreMark-mix (MUL)   |    1.181 |     33.86 iter/s | 0x0c7ce436 | EXACT
+Quicksort (u32)      |    1.429 |      0.03 Mkeys/s| 0x7fb12dd5 | EXACT
+Mem XOR blit         |    1.490 |      5.37 MiB/s  | 0x43dd7e4d | EXACT
+
+=== Run 2 (2026-12-18 15:43 PST, WDT 3m) ===
+Benchmark            | Time (s) | Throughput/Score |   Checksum | Match vs RV32/x86
+---------------------+----------+------------------+------------+------------------
+SHA-256 (int/rot)    |   13.684 |      0.04 MiB/s  | 0x2575e4cd | EXACT
+Sieve (primes)       |    1.026 |      0.97 runs/s | 0x0000561c | EXACT
+Dhrystone-class      |    6.964 |      4.09 DMIPS  | 0xd5aec27b | EXACT
+CoreMark-mix (MUL)   |    1.181 |     33.86 iter/s | 0x0c7ce436 | EXACT
+Quicksort (u32)      |    1.429 |      0.03 Mkeys/s| 0x7fb12dd5 | EXACT
+Mem XOR blit         |    1.490 |      5.37 MiB/s  | 0x43dd7e4d | EXACT
+
+Notes:
+- All 6 integer/memory full-mode kernels match x86 CMS 4.3.0#7 and RV32 VLIW JIT
+  deterministic 32-bit checksums bit-for-bit on physical TM5800 silicon.
+- Dhrystone-class (4.09 DMIPS) is ~6-8x faster than a stock 8 MHz Macintosh Plus MC68000 (~0.5-0.7 DMIPS).
+- FP Mandelbrot (f64) runs pure 68000 software IEEE-754 double precision in libgcc (~1.03B 68k insns
+  for warmup + 1 full 80x60 frame, verified identical between interp and JIT on 4x4 in QEMU: 0xdde45707),
+  exceeding the 3-minute watchdog after the 6 integer benchmarks.
+- Headroom: first-gen m68k VLIW JIT currently translates ~15 core opcodes natively and exits to the
+  interpreter on rotates/shifts/MULS/EOR/ADDX/EXG/indexed EA; expanding JIT opcode coverage + direct
+  block chaining is the main lever toward closing the gap with RV32 JIT (141.97 DMIPS, 100.91 MiB/s).

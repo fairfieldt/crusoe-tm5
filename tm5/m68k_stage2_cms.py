@@ -2990,6 +2990,11 @@ def emit_stage2_entry_and_loop(
 
     a.label("init_flat")
     a.addi(R_OVL, 63, 0)
+    a.testi(R_T2, CFG_FLAG_HW_TSC)
+    a.br_cc(CC_NE, "init_vectors")
+    a.testi(R_T2, CFG_FLAG_REALTIME_VBL)
+    a.br_cc(CC_E, "init_vectors")
+    a.call("pit_init")
 
     a.label("init_vectors")
     a.movl(R_SR, 0x2700)               # Supervisor mode, IPL = 7
