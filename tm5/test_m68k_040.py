@@ -1294,3 +1294,482 @@ class TestFPSP(FPDiffBase):
         self.assertEqual(st.fp[2], 0x4000E000000000000000)                    # 3.5
         self.assertEqual(st.d[:3], [0x00000001, 0x50000000, 0])               # 1.50E+0  (k = 3)
         self.assertEqual(st.d[3:6], [0xC0020003, 0x14000000, 0])              # -3.14E-2 (k = -4)
+
+
+# ---------------------------------------------------------------------------
+# Unit tests (model only)
+# ---------------------------------------------------------------------------
+
+UNIT_PRELUDE = """
+    .text
+    .globl _start
+_start:
+    lea 0x3f000,%sp
+    lea vtab,%a0
+    movec %a0,%vbr
+    lea 0x40000,%a6
+    bra.w main
+"""
+
+
+def _unit_vtab(handlers: dict[int, str], default: str = "unexpected") -> str:
+    return "    .align 4\nvtab:\n" + "".join(f"    .long {handlers.get(k, default)}\n" for k in range(256))
+
+
+@unittest.skipUnless(HAVE_BINUTILS, "needs m68k-elf binutils")
+class UnitBase(unittest.TestCase):
+    def build(self, body: str, handlers: dict[int, str], extra: str = "", **kw):
+        src = (UNIT_PRELUDE + "main:\n" + body + "\ndone:\n    bra.s done\nunexpected:\n    move.l #0xbad0bad0,%d7\n"
+               "    move.w 6(%sp),%d6\n    bra.s done\n" + extra + _unit_vtab(handlers))
+        code, syms = assemble(src)
+        st = make_state([(ORG, code)], ORG, **kw)
+        return st, syms
+
+    def run_to(self, st, pc: int, budget: int = 200000):
+        e = m68k_040.engine(st)
+        for _ in range(budget):
+            if st.pc == pc:
+                return
+            _n, ex = e.run(1)
+            if ex is not None:
+                self.fail(f"model stopped: {ex}")
+        self.fail("budget exhausted")
+
+    def mem32(self, st, a: int, n: int = 1):
+        return list(struct.unpack(f">{n}I", bytes(st.ram[a:a + 4 * n])))
+
+
+
+class TestUnits(UnitBase):
+    # -- FPU traps ---------------------------------------------------------------
+
+    def test_unimplemented_fp_instruction_frame_and_fsave_unimp_frame(self):
+        body = """
+    fmove.l #-2,%fp2
+    lea buf,%a0
+    fsin.d (%a0)+,%fp2
+after:
+    move.l %a0,%d1
+"""
+        extra = """
+h11:
+    movem.l (%sp),%d2-%d4            | SR/PC, PC/fmt, EA
+    fmove.l %fpiar,%d5
+    fsave -(%sp)
+    lea (%sp),%a1
+    movem.l (%a1),%d0/%a2-%a5        | first 20 bytes of the 52-byte frame
+    lea 0x40000,%a3
+    moveq #12,%d0
+1:  move.l (%a1)+,(%a3)+
+    dbra %d0,1b
+    lea 52(%sp),%sp
+    rte
+    .align 4
+buf: .long 0x3ff00000,0
+"""
+        st, syms = self.build(body, {11: "h11"}, extra)
+        self.run_to(st, syms["done"])
+        self.assertEqual(st.d[7], 0)
+        sr_pc, pc_fmt, ea = st.d[2], st.d[3], st.d[4]
+        self.assertEqual(((sr_pc & 0xFFFF) << 16) | (pc_fmt >> 16), syms["after"], "stacked PC = next insn")
+        self.assertEqual(pc_fmt & 0xFFFF, 0x202C, "format $2, vector 11")
+        self.assertEqual(ea, syms["buf"], "EA field")
+        self.assertEqual(st.d[1], syms["buf"] + 8, "(An)+ side effect kept")
+        self.assertEqual(st.d[5], syms["after"] - 4, "FPIAR = faulting instruction")
+        fr = bytes(st.ram[0x40000:0x40000 + 52])
+        self.assertEqual(fr[:4], b"\x41\x30\x00\x00")
+        self.assertEqual(int.from_bytes(fr[16:18], "big"), 0x550E)              # CMDREG1B = ext word
+        self.assertEqual(fr[12], 0x10)                                           # STAG: norm, ete15
+        self.assertEqual(fr[20], 0x00)                                           # DTAG: -2.0 normal
+        self.assertEqual(fr[25] & 0x20, 0x20)                                    # U flag
+        self.assertEqual(fr[40:52].hex(), "3fff00008000000000000000")            # ETEMP = 1.0
+        self.assertEqual(fr[28:40].hex(), "c00000008000000000000000")            # FPTEMP = -2.0
+        self.assertEqual(st.fp[2], 0xC0008000000000000000, "destination untouched")
+
+    def test_fmovecr_and_unknown_opmodes(self):
+        body = """
+    .short 0xf201,0x5c00             | FMOVECR with a non-zero <ea> field: plain F-line
+l1:
+    fmovecr #0,%fp0                  | FMOVECR: unimplemented (format $2)
+l2:
+    .short 0xf200,0x0005             | opmode $05: unimplemented on the 040
+l3:
+"""
+        extra = """
+h11:
+    move.w 6(%sp),(%a6)+
+    move.l 2(%sp),(%a6)+
+    cmp.w #0x002c,6(%sp)
+    bne.s 1f
+    addq.l #4,2(%sp)                 | format $0 F-line: skip the instruction
+1:  rte                              | format $2: PC already points past it
+"""
+        st, syms = self.build(body, {11: "h11"}, extra)
+        self.run_to(st, syms["done"])
+        log = bytes(st.ram[0x40000:0x40000 + 18])
+        recs = [struct.unpack(">HI", log[k:k + 6]) for k in range(0, 18, 6)]
+        self.assertEqual(recs[0], (0x002C, syms["l1"] - 4))
+        self.assertEqual(recs[1], (0x202C, syms["l2"]))
+        self.assertEqual(recs[2], (0x202C, syms["l3"]))
+
+    def test_unsupported_data_type_frame_and_frestore_completion(self):
+        body = """
+    fmove.l #3,%fp1
+    fadd.x den,%fp1
+after:
+    nop
+"""
+        extra = """
+h55:
+    move.l (%sp),%d2
+    move.l 4(%sp),%d3
+    fsave -(%sp)
+    move.l (%sp),%d4
+    move.b 72(%sp),%d5               | E_BYTE
+    bclr #2,72(%sp)                  | clear E1: the FPSP would normalise ETEMP here
+    move.l #0x3fff0000,88(%sp)       | ETEMP := 1.0 (pretend the denormal was 1.0)
+    move.l #0x80000000,92(%sp)
+    clr.l 96(%sp)
+    frestore (%sp)+                  | completes FADD: fp1 = 3 + 1
+    rte
+    .align 4
+den: .long 0x00000000,0x40000000,0
+"""
+        st, syms = self.build(body, {55: "h55"}, extra)
+        self.run_to(st, syms["done"])
+        self.assertEqual(st.d[7], 0)
+        self.assertEqual(((st.d[2] & 0xFFFF) << 16) | (st.d[3] >> 16), syms["after"], "PC = next instruction")
+        self.assertEqual(st.d[3] & 0xFFFF, 0x00DC, "format $0, vector 55")
+        self.assertEqual(st.d[4], 0x41600000, "BUSY frame")
+        self.assertEqual(st.d[5] & 0x04, 0x04, "E1")
+        self.assertEqual(st.fp[1], 0x4001_8000000000000000, "completed after FRESTORE")
+
+    def test_frestore_null_idle_and_privilege(self):
+        body = """
+    fmove.l #5,%fp3
+    fmove.l #0x30,%fpcr
+    fsave -(%sp)
+    move.l (%sp)+,%d1                | idle frame
+    clr.l -(%sp)
+    frestore (%sp)+                  | null frame: FPU reset
+    fmove.l %fpcr,%d2
+    move.l #0x12340000,-(%sp)
+    frestore (%sp)+                  | bad version: format error
+    andi.w #0xdfff,%sr               | user mode
+    fsave -(%sp)                     | privilege violation
+"""
+        extra = """
+h14:
+    move.w 6(%sp),%d3
+    addq.l #2,2(%sp)
+    rte
+h8:
+    move.w 6(%sp),%d4
+    bra done
+"""
+        st, syms = self.build(body, {14: "h14", 8: "h8"}, extra)
+        self.run_to(st, syms["done"])
+        self.assertEqual(st.d[1], 0x41000000)
+        self.assertEqual(st.d[2], 0)
+        self.assertEqual(st.fp[3], m68k_frontend_FP_NAN())
+        self.assertEqual(st.d[3] & 0xFFF, 14 * 4)
+        self.assertEqual(st.d[4] & 0xFFF, 8 * 4)
+
+    def test_bsun_fdbcc_and_ftrapcc(self):
+        body = """
+    fmove.l #0x01000000,%fpsr        | NaN condition code
+    fbueq 1f                         | non-signalling: no BSUN
+1:  fmove.l %fpsr,%d1
+    fbsf 2f                          | signalling predicate, BSUN disabled: status only
+2:  fmove.l %fpsr,%d2
+    fmove.l #0x8000,%fpcr            | enable BSUN
+    fbgt 3f
+3:  fmove.l #0,%fpcr
+    fmove.l #0x04000000,%fpsr        | Z
+    moveq #5,%d5
+    moveq #0,%d6
+4:  addq.l #1,%d6
+    fdbeq %d5,4b                     | condition true: falls through at once
+    moveq #3,%d5
+5:  addq.l #1,%d6
+    fdbne %d5,5b                     | condition false: loops until counter -1
+"""
+        extra = """
+h48:
+    move.w 6(%sp),%d3
+    move.l 2(%sp),%d4
+    addq.l #4,2(%sp)
+    rte
+"""
+        st, syms = self.build(body, {48: "h48"}, extra)
+        self.run_to(st, syms["done"])
+        self.assertEqual(st.d[1] & 0xFFFF, 0)
+        self.assertEqual(st.d[2] & 0xFFFF, 0x8080, "BSUN + IOP")
+        self.assertEqual(st.d[3] & 0xFFF, 48 * 4)
+        self.assertEqual(st.d[6], 1 + 4)
+        self.assertEqual(st.d[5] & 0xFFFF, 0xFFFF)
+
+    # -- integer / system -------------------------------------------------------
+
+    def test_address_error_bus_error_restart(self):
+        class Bus:
+            def __init__(self, ram):
+                self.ram = ram
+                self.fail = {0x200000}
+
+            def _chk(self, a, n, w):
+                if a in self.fail:
+                    raise BusError(a, w, n)
+
+            def read_u8(self, a, kind="load"):
+                self._chk(a, 1, False)
+                return self.ram[a]
+
+            def read_u16(self, a, kind="load"):
+                self._chk(a, 2, False)
+                return int.from_bytes(self.ram[a:a + 2], "big")
+
+            def read_u32(self, a, kind="load"):
+                self._chk(a, 4, False)
+                return int.from_bytes(self.ram[a:a + 4], "big")
+
+            def write_u8(self, a, v, kind="store"):
+                self._chk(a, 1, True)
+                self.ram[a] = v
+
+            def write_u16(self, a, v, kind="store"):
+                self._chk(a, 2, True)
+                self.ram[a:a + 2] = v.to_bytes(2, "big")
+
+            def write_u32(self, a, v, kind="store"):
+                self._chk(a, 4, True)
+                self.ram[a:a + 4] = v.to_bytes(4, "big")
+        body = """
+    lea odd,%a0
+    jmp (%a0)                        | address error (odd target)
+back:
+    move.l #0x11223344,0x200000      | bus error, retried after the handler
+    move.l 0x200000,%d2
+"""
+        extra = """
+h3:
+    move.w 6(%sp),%d0
+    move.l 8(%sp),%d1                | address field
+    move.l #back,2(%sp)
+    rte
+h2:
+    move.w 6(%sp),%d3
+    move.w 12(%sp),%d4               | SSW
+    move.l 20(%sp),%d5               | fault address
+    clr.l bus_fail
+    rte
+    .align 4
+bus_fail: .long 1
+odd = back+1
+"""
+        st, syms = self.build(body, {3: "h3", 2: "h2"}, extra, ram_size=0x300000)
+        bus = Bus(st.ram)
+        st.bus = bus
+        e = m68k_040.engine(st)
+        for _ in range(1000):
+            if st.pc == syms["done"]:
+                break
+            if st.pc == syms["h2"]:
+                bus.fail.clear()
+            _n, ex = e.run(1)
+            self.assertIsNone(ex)
+        self.assertEqual(st.d[0] & 0xF0FF, 0x200C)
+        self.assertEqual(st.d[1], syms["back"] + 1)
+        self.assertEqual(st.d[3] & 0xF0FF, 0x7008)
+        self.assertEqual(st.d[4] & 0x0160, 0x0000, "write, long")
+        self.assertEqual(st.d[5], 0x200000)
+        self.assertEqual(st.d[2], 0x11223344)
+
+    def test_interrupts_master_stack_stop_and_rte(self):
+        body = """
+    move.l #0x30000,%d0
+    movec %d0,%msp
+    ori.w #0x1000,%sr                 | M=1: interrupts build a throwaway frame on the ISP
+    andi.w #0xf8ff,%sr               | IPL 0
+    move.l %sp,%d1
+    stop #0x3000
+    nop
+"""
+        extra = """
+h26:
+    move.l %sp,%d2
+    move.w %sr,%d3
+    movec %msp,%d4
+    move.l %d4,%a0
+    move.w 6(%a0),%d5                | format/vector of the MSP frame
+    rte
+"""
+        st, syms = self.build(body, {26: "h26"}, extra)
+        e = m68k_040.engine(st)
+        while st.pc != syms["main"] + 0x24 and not st.halted:
+            e.run(1)
+        n, ex = e.run(1)
+        self.assertEqual(ex.op, "stop")
+        st.pending_ipl = 2
+        self.run_to(st, syms["h26"] + 2)
+        st.pending_ipl = 0
+        self.run_to(st, syms["done"])
+        self.assertEqual(st.d[3] & 0x3700, 0x2200, "S=1, M=0, IPL=2")
+        self.assertEqual(st.d[5], 0x0068, "format $0 vector 26 on the MSP")
+        self.assertEqual(st.d[2], 0x3F000 - 8, "throwaway format $1 frame on the ISP")
+        self.assertEqual(st.sr & 0x1000, 0x1000, "RTE through the throwaway frame restores M")
+
+    def test_self_modifying_code_and_cache_hooks(self):
+        body = """
+    moveq #0,%d0
+    moveq #2,%d7
+1:  move.w #0x5280,patch             | addq.l #1,%d0
+patch:
+    nop
+    move.w #0x5480,patch             | addq.l #2,%d0 for the next round
+    dbra %d7,1b
+    cinva %bc
+    cpushl %dc,(%a0)
+    moveq #0,%d7
+"""
+        st, syms = self.build(body, {})
+        calls = []
+        st.on_cache_flush = lambda scope, addr: calls.append(scope)
+        self.run_to(st, syms["done"])
+        self.assertEqual(st.d[0], 3, "each round executes the freshly written instruction")
+        self.assertTrue(calls)
+        # external write + invalidate_code()
+        st2, syms2 = self.build("    moveq #1,%d0\nl:\n    moveq #5,%d1\n    nop\nl2:\n", {})
+        self.run_to(st2, syms2["l2"])
+        st2.ram[syms2["l"]:syms2["l"] + 2] = bytes.fromhex("7209")      # moveq #9,%d1
+        st2.invalidate_code(syms2["l"], 2)
+        st2.pc = syms2["l"]
+        self.run_to(st2, syms2["l2"])
+        self.assertEqual(st2.d[1], 9)
+
+    def test_pack_unpk_known_answers(self):
+        body = """
+    move.w #0x0102,%d0
+    pack %d0,%d1,#0
+    move.b #0x34,%d2
+    unpk %d2,%d3,#0x3030
+    lea src+2,%a0
+    lea dst+1,%a1
+    pack -(%a0),-(%a1),#0x0000
+    move.b dst,%d4
+"""
+        extra = "src: .byte 0x05,0x06\ndst: .byte 0,0\n"
+        st, syms = self.build(body, {}, extra)
+        self.run_to(st, syms["done"])
+        self.assertEqual(st.d[1] & 0xFF, 0x12)
+        self.assertEqual(st.d[3] & 0xFFFF, 0x3334)
+        self.assertEqual(st.d[4] & 0xFF, 0x56)
+
+    def test_clone_and_68000_mode_rejects_020_opcodes(self):
+        st = make_state([(ORG, bytes.fromhex("49c0"))], ORG)        # extb.l %d0
+        st.d[0] = 0x80
+        st.vbr = 0x1234
+        st.fp[3] = 0x3FFF8000000000000000
+        c = st.clone()
+        self.assertEqual((c.cpu_model, c.vbr, c.fp[3]), ("68040", 0x1234, st.fp[3]))
+        m68k_040.engine(st).run(1)
+        self.assertEqual(st.d[0], 0xFFFFFF80)
+        old = State(ram=bytearray(0x10000), pc=ORG)
+        old.ram[ORG:ORG + 2] = bytes.fromhex("49c0")
+        ex = step(old, Reference())
+        self.assertEqual(ex.op, "trap")
+
+
+def m68k_frontend_FP_NAN() -> int:
+    from m68k_frontend import FP_RESET_NAN
+    return FP_RESET_NAN
+
+
+@unittest.skipUnless(HAVE_BINUTILS, "needs m68k-elf binutils")
+class TestMMUUnits(UnitBase):
+    def test_8k_pages_indirect_descriptor_and_used_modified_bits(self):
+        body = """
+    move.l #0x0000c000,%d0
+    movec %d0,%itt0
+    movec %d0,%dtt0                  | 0x00xxxxxx transparent
+    move.l #0x80000,%d0
+    movec %d0,%urp
+    movec %d0,%srp
+    move.l #0xc000,%d0
+    movec %d0,%tc                    | enable, 8K pages
+    pflusha
+    move.l 0x10002468,%d1            | page 0 (direct)
+    move.l #0xcafef00d,0x10003ff0    | same page, write -> M bit
+    move.l 0x1000600c,%d2            | page 3 (indirect descriptor)
+    lea 0x10002000,%a0
+    ptestr (%a0)
+    movec %mmusr,%d3
+    moveq #0,%d0
+    movec %d0,%tc
+"""
+        st, syms = self.build(body, {})
+        r = st.ram
+
+        def put(a, v):
+            r[a:a + 4] = v.to_bytes(4, "big")
+        L = 0x10002468
+        put(0x80000 + ((L >> 25) & 0x7F) * 4, 0x81000 | 2)
+        put(0x81000 + ((L >> 18) & 0x7F) * 4, 0x82000 | 2)
+        put(0x82000 + ((L >> 13) & 0x1F) * 4, 0x0A0000 | 1)          # page 1 -> phys 0xA0000
+        put(0x82000 + ((0x1000600C >> 13) & 0x1F) * 4, 0x83000 | 2)  # page 3 -> indirect
+        put(0x83000, 0x0C0000 | 1)                                    # -> phys 0xC0000
+        put(0x0A0000 + 0x0468, 0x11111111)
+        put(0x0C0000 + 0x000C, 0x33333333)
+        self.run_to(st, syms["done"])
+        self.assertEqual(st.d[1], 0x11111111)
+        self.assertEqual(self.mem32(st, 0x0A0000 + 0x1FF0)[0], 0xCAFEF00D)
+        self.assertEqual(st.d[2], 0x33333333)
+        pd = self.mem32(st, 0x82000 + ((L >> 13) & 0x1F) * 4)[0]
+        self.assertEqual(pd & 0x18, 0x18, "U and M set in the page descriptor")
+        self.assertEqual(self.mem32(st, 0x83000)[0] & 0x08, 0x08, "U set in the indirect target")
+        self.assertEqual(st.d[3] & 0xFFFFE000, 0x0A0000, "MMUSR physical address")
+        self.assertEqual(st.d[3] & 1, 1, "MMUSR R")
+
+
+class TestCWorkloads(DiffBase):
+    def test_c_int64_math_bitfields_and_sorting(self):
+        if not GCC:
+            self.skipTest("needs m68k-elf-gcc")
+        csrc = r"""
+typedef unsigned long long u64; typedef long long s64; typedef unsigned long u32;
+struct bf { unsigned a:3; signed b:7; unsigned c:13; unsigned d:9; } __attribute__((packed));
+volatile u32 out[64];
+static u64 rng = 0x123456789abcdefULL;
+static u64 next(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
+static void isort(s64 *v, int n) { for (int i = 1; i < n; ++i) { s64 x = v[i]; int j = i - 1; while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; --j; } v[j + 1] = x; } }
+void work(void) {
+    s64 v[24]; struct bf b[8]; u64 h = 1469598103934665603ULL; u32 k = 0;
+    for (int i = 0; i < 24; ++i) v[i] = (s64)next() >> (i & 15);
+    isort(v, 24);
+    for (int i = 0; i < 24; ++i) { h ^= (u64)v[i]; h *= 1099511628211ULL; }
+    u64 q = h / 0x1234567ULL, r = h % 0x89abcdefULL; s64 sq = (s64)h / -77LL;
+    for (int i = 0; i < 8; ++i) { b[i].a = i * 3; b[i].b = -i * 9; b[i].c = i * 1000 + 7; b[i].d = 511 - i; }
+    for (int i = 0; i < 8; ++i) k = k * 31 + b[i].a + (u32)b[i].b + b[i].c * 3 + b[i].d;
+    out[0] = (u32)(h >> 32); out[1] = (u32)h; out[2] = (u32)(q >> 32); out[3] = (u32)q;
+    out[4] = (u32)(r >> 32); out[5] = (u32)r; out[6] = (u32)((u64)sq >> 32); out[7] = (u32)sq; out[8] = k;
+    out[9] = (u32)(v[0] >> 32); out[10] = (u32)v[23]; out[11] = __builtin_clzll(h | 1) + __builtin_popcountll(q);
+}
+"""
+        start = """
+    .text
+    .globl _start
+_start:
+    lea 0x3f000,%sp
+    jsr work
+done:
+    bra.s done
+"""
+        code, syms = compile_c(csrc.replace("__builtin_clzll(h | 1) + __builtin_popcountll(q)", "(u32)(h % 1000003)"),
+                               start)
+        blobs = [(ORG, code)]
+        out = syms["out"]
+        q, qmem = run_qemu(blobs, ORG, syms["done"], [(out, 256)])
+        st = run_model(blobs, ORG, syms["done"])
+        self.assertEqual(bytes(st.ram[out:out + 256]).hex(), qmem[out].hex())
+        self.assertEqual([hex(x) for x in st.d], [hex(x) for x in q["d"]])
+        self.assertEqual([hex(x) for x in st.a], [hex(x) for x in q["a"]])
