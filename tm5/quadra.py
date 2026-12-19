@@ -749,6 +749,7 @@ class Q800VIA1(MOS6522):
         self.adb_data_in_size = self.adb_data_in_index = self.adb_data_out_index = 0
         self.adb_autopoll_cmd = 0
         self.timer_hack_state = 0
+        self.code_invalidate = None  # set by QuadraBus: RAM written behind the CPU's back
         self.adb_data_ready = self.gpio_in[VIA1_IRQ_ADB_READY_BIT]
         # realize: 1 Hz + 60 Hz timers armed at realize time, RTC base from host clock
         self.one_second_timer = clock.new_timer(self._one_second, scale=SCALE_MS, name="via1.1hz")
@@ -1013,6 +1014,8 @@ class Q800VIA1(MOS6522):
             if addr == VIA_REG_IER and val == 0x20:
                 struct.pack_into(">H", self.ram, MACOS_TIMEDBRA, MACOS_TIMEDBRA_VALUE)
                 struct.pack_into(">H", self.ram, MACOS_TIMESCCB, MACOS_TIMESCCB_VALUE)
+                if self.code_invalidate is not None:
+                    self.code_invalidate(MACOS_TIMEDBRA, 4)
                 self.timer_hack_state = 4
         elif st == 4:
             if addr == VIA_REG_PCR and val == 0x22:
@@ -2244,6 +2247,7 @@ class QuadraBus:
         self.via1 = Q800VIA1(self.clock, self.glue.gpio_in[GLUE_IRQ_IN_VIA1], self.glue.auxmode_in,
                              self.ram, rtc_time=rtc_time, pram=pram)
         self.via2 = Q800VIA2(self.clock, self.glue.gpio_in[GLUE_IRQ_IN_VIA2])
+        self.via1.code_invalidate = self.invalidate_code
         self.glue.irqs[GLUE_IRQ_NUBUS_9] = self.via2.nubus_irq[VIA2_NUBUS_IRQ_9]
         self.glue.irqs[GLUE_IRQ_ASC] = self.via2.gpio_in[VIA2_IRQ_ASC_BIT]
 
@@ -2327,6 +2331,13 @@ class QuadraBus:
     def dma_write(self, addr: int, data: bytes) -> None:
         for i, b in enumerate(data):
             self.write_u8(addr + i, b, "dma")
+        self.invalidate_code(addr, len(data))
+
+    def invalidate_code(self, paddr: int, length: int) -> None:
+        """RAM written by a device (not the CPU): drop stale 68040 decodes."""
+        cpu = getattr(self, "cpu", None)
+        if cpu is not None and hasattr(cpu, "invalidate_code"):
+            cpu.invalidate_code(paddr, length)
 
     # -- slow-path dispatch ------------------------------------------------
     def _region(self, a: int):
