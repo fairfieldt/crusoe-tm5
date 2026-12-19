@@ -1,0 +1,82 @@
+# Sony VAIO PCG-C1MSX (TM5800 867 MHz) Apples-to-Apples Linux 6.12.20 Benchmark
+# Date: 2026-12-18 19:15 PST (2026-12-19 03:15 UTC)
+# Source SHA: 2a40b9cf8ce341535cf03f2c7c2c4ba6ea598f7c (crusoe-tm5 main)
+# Image: build/vaio-rv32-linux-radeon-fluxbox-all4-hwtlb-live.elf (stage2_bytes=117824)
+#   Build command:
+#     python3 tm5/vaio_warm_boot.py --mode rv32 --rv32-target linux \
+#       --kernel build/vmlinux-rv32-hw-serio \
+#       --initrd build/initramfs-rv32-netfluxbox.cpio.gz \
+#       --fb --pci --jit --hw-tlb --hw-tsc --ram-mb 109 --no-fb-shadow --wdt-min 6 \
+#       --bootargs-extra "radeon.modeset=1 radeon.no_wb=1" \
+#       --out build/vaio-rv32-linux-radeon-fluxbox-all4-hwtlb-live.elf
+#   (WDT disarmed live after boot via `/sbin/vaio-s4-reboot --disarm-wdt`: regCC 0x02000086 -> 0x00000000)
+#   Live Radeon M6 KMS + Fluxbox X11 desktop verified (1280x600 LVDS, `[drm] ring test succeeded in 0 usecs`).
+# Binary: build/vaio-bench-rv32 (Clang 19.1.7, -O2 -static, rv32imafdc)
+# Clock: TM5800 hardware 64-bit TSC (860.05 MHz >> 6 = 13,438,281 Hz);
+#        cross-checked against Mac wall clock (5.379s / 5.389s incl. TCP+shell vs 4.359s / 4.334s internal).
+
+=== Correctness Gate: rv32-linux-stress-rv32 --quick ===
+rv32_linux_stress (quick mode) on Linux 6.12.20 (riscv32)
+  [PASS] fpu_preempt         0.601s  chk=0xb88cf535  (FPU sstatus.FS preemption + SIGALRM torture)
+  [PASS] ieee754_matrix      0.746s  chk=0xae912e80  (IEEE-754 rounding modes, subnormals, NaN/FMA)
+  [PASS] vm_cow_mprotect     0.296s  chk=0x1b3d5981  (Sv32 fork() COW + mprotect/SIGSEGV recovery)
+  [PASS] atomics_futex       0.410s  chk=0x9e681509  (RV32A AMO/LR-SC atomics + pthread_mutex futex)
+  [PASS] rv32m_smc_sig       0.175s  chk=0xc0dd8308  (RV32M corners + jump-table + fence.i + SIGILL)
+SUMMARY: 5/5 passed in 2.643s
+
+=== Zero-F1 Self-Reboot Gate (verified on Probe #20 prior to prod boot) ===
+`/sbin/vaio-s4-reboot 8` -> `:8099` returned cleanly on its own in 35.7s (`pre_wdt_regcc=0x00000000`, `wdt_disarm_ok=1`, zero `<F1>`).
+
+=== Run 1 (idle Fluxbox desktop, Mac wall clock = 5.379s) ===
+Benchmark            | Time (s) | Throughput/Score |   Checksum
+---------------------+----------+------------------+-----------
+SHA-256 (int/rot)    |    0.541 |      5.54 MiB/s  | 0x2575e4cd
+Sieve (primes)       |    0.507 |     78.94 runs/s | 0x0000561c
+Dhrystone-class      |    0.547 |    260.22 DMIPS  | 0xd5aec27b
+CoreMark-mix (MUL)   |    0.507 |   5287.29 iter/s | 0x0c7ce436
+Quicksort (u32)      |    0.518 |      1.55 Mkeys/s | 0x7fb12dd5
+Mem XOR blit         |    0.502 |    191.21 MiB/s  | 0x43dd7e4d
+FP Mandelbrot (f64)  |    0.548 |     11.33 MFLOPS | 0xd6084e76
+Linux syscalls       |    0.690 |     52.17 kcalls/s | 0x00015fca
+---------------------+----------+------------------+-----------
+Total wall time: 4.359 s
+
+Stage-2 / HW-TLB telemetry delta across Run 1:
+  JIT_BLOCKS      : 0x006A2109 -> 0x006C6D4C (+150,595)
+  JIT_FLUSHES     : 0x00000601 -> 0x0000061F (+30)
+  HW_TLB_MISSES   : 0x062E1D8D -> 0x06438DB8 (+1,405,483)
+  HW_TLB_DIVERTS  : 0x01476D15 -> 0x0147795A (+3,141)
+  HW_TLB_FLUSHES  : 0x01930E73 -> 0x019970D3 (+418,400)
+  FL_FENCEI       : 0x00001114 -> 0x00001114 (+0)
+  FL_SFENCE       : 0x00000004 -> 0x00000004 (+0)
+  FL_FCSR         : 0x00000064 -> 0x00000064 (+0)
+  FL_FULL         : 0x00000593 -> 0x000005B0 (+29)
+  FL_RFNC         : 0x00000000 -> 0x00000000 (+0)
+
+=== Run 2 (idle Fluxbox desktop, Mac wall clock = 5.389s) ===
+Benchmark            | Time (s) | Throughput/Score |   Checksum
+---------------------+----------+------------------+-----------
+SHA-256 (int/rot)    |    0.529 |      5.67 MiB/s  | 0x2575e4cd
+Sieve (primes)       |    0.503 |     81.53 runs/s | 0x0000561c
+Dhrystone-class      |    0.531 |    267.91 DMIPS  | 0xd5aec27b
+CoreMark-mix (MUL)   |    0.506 |   5298.20 iter/s | 0x0c7ce436
+Quicksort (u32)      |    0.525 |      1.52 Mkeys/s | 0x7fb12dd5
+Mem XOR blit         |    0.504 |    190.64 MiB/s  | 0x43dd7e4d
+FP Mandelbrot (f64)  |    0.550 |     11.28 MFLOPS | 0xd6084e76
+Linux syscalls       |    0.686 |     52.47 kcalls/s | 0x00015fca
+---------------------+----------+------------------+-----------
+Total wall time: 4.334 s
+
+=== Before (SW-TLB, 2f5c114) vs After (HW-TLB + Exact FMA + Per-ASID SFENCE, 2a40b9c) ===
+Benchmark            | SW-TLB (2f5c114)  | HW-TLB (2a40b9c)  | Delta
+---------------------+-------------------+-------------------+--------
+SHA-256 (int/rot)    |   3.99 MiB/s      |   5.67 MiB/s      | +1.42x
+Sieve (primes)       |  47.00 runs/s     |  81.53 runs/s     | +1.73x
+Dhrystone-class      | 141.97 DMIPS      | 267.91 DMIPS      | +1.89x
+CoreMark-mix (MUL)   | 4016.40 iter/s    | 5298.20 iter/s    | +1.32x
+Quicksort (u32)      |   0.90 Mkeys/s    |   1.55 Mkeys/s    | +1.72x
+Mem XOR blit         | 100.91 MiB/s      | 191.21 MiB/s      | +1.89x
+FP Mandelbrot (f64)  |  93.48 MFLOPS (*) |  11.33 MFLOPS (**) | exact IEEE-754 single-rounded FMA
+Linux syscalls       |  92.70 kcalls/s   |  52.47 kcalls/s   | -0.57x (hw_tlb_flush on U<->S ecall/sret)
+(*) 2f5c114 used non-exact double-rounded FMA (failed ieee754_matrix fma_cancel).
+(**) 2a40b9c uses exact single-rounded IEEE-754 FMA (passes 5/5 rv32-linux-stress including fma_cancel).

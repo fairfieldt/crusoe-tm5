@@ -28,6 +28,7 @@ from rv32_stage2_cms import (
     MASK32,
     OFF_F_BASE,
     OFF_FCSR,
+    OFF_FMA_SCRATCH,
     OFF_FP_SCRATCH,
     OFF_HW_FPCR,
     R_A0,
@@ -436,45 +437,78 @@ def _emit_helpers(a: RV32Asm) -> None:
 
     # If r_dn == r_up -> exact or NaN/Inf -> harvest IE/ZE only (never PE/OF/UF)
     a.cmp(R_A0, R_M2)
-    a.br_cc(CC_NE, "fpu_ex_diff")
+    a.br_cc(CC_NE, "fpu_ex_call_bk")
     a.cmp(R_A1, R_M3)
     a.br_cc(CC_E, "fpu_ex_ret_exact")
 
-    a.label("fpu_ex_diff")
+    a.label("fpu_ex_call_bk")
+    a.call("fpu_hw_exact_bracket64")
+    a.pop(R_T0)
+    a.br("fpu_ret_lr")
+
+    a.label("fpu_ex_ret_exact")
+    # Exact or NaN/Inf: harvest IE/ZE from e_dn FPSR only (not PE/OE/UE)
+    a.addl(R_M0, R_STATE, OFF_FP_SCRATCH + 12)
+    a.fstsr16_cms(R_M0)
+    a.ld32_cms(R_M0, R_M0)
+    a.mov(R_TMP, 63)
+    a.testi(R_M0, 0x01)
+    a.br_cc(CC_E, "fpu_ex_ex_ze")
+    a.ori(R_TMP, R_TMP, FFLAGS_NV)
+    a.label("fpu_ex_ex_ze")
+    a.testi(R_M0, 0x04)
+    a.br_cc(CC_E, "fpu_ex_ex_raise")
+    a.ori(R_TMP, R_TMP, FFLAGS_DZ)
+    a.label("fpu_ex_ex_raise")
+    a.call("fpu_raise_flags")
+    a.pop(R_T0)
+    a.br("fpu_ret_lr")
+
+    # -------------------------------------------------------------------------
+    # fpu_hw_exact_bracket64 (non-leaf):
+    #   Shared exact IEEE-754 binary64 bracket resolver for `fpu_hw_exact_binop64`
+    #   and `fpu_hw_exact_fma64` (all 5 RMs, subnormals, exact |X|>=2^1024 OF check).
+    #   Inputs: w28=e_dn (<=X), w29=e_up (>=X), (R_M2,R_M3)=r_dn, (R_A0,R_A1)=r_up
+    #           (r_dn != r_up; both canonicalized), R_IMM=rm (0..4).
+    #   Outputs: (R_A0,R_A1)=exact f64 result; raises exact fflags in OFF_FCSR.
+    #   Preserves: R_INSN, R_ILEN, R_RD, R_RS1, R_RS2, R_IMM, R_T0..R_T8, w0..w27.
+    # -------------------------------------------------------------------------
+    a.label("fpu_hw_exact_bracket64")
+    a.push_lr(R_LR_SAVE)
     # Exact zero cancellation: r_dn == -0.0 and r_up == +0.0 -> exact (no fflags!)
     a.or_(R_TMP, R_A0, R_A1)
     a.or_(R_TMP, R_TMP, R_M2)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ex_inexact")
+    a.br_cc(CC_NE, "fpu_bk64_inexact")
     a.cmpl(R_M3, 0x80000000)
-    a.br_cc(CC_NE, "fpu_ex_inexact")
+    a.br_cc(CC_NE, "fpu_bk64_inexact")
     a.cmpi(R_IMM, 2)                   # RM_RDN -> -0.0, all others -> +0.0
-    a.br_cc(CC_NE, "fpu_ex_ret_exact")
+    a.br_cc(CC_NE, "fpu_ret_lr")
     a.mov(R_A0, R_M2)
     a.mov(R_A1, R_M3)
-    a.br("fpu_ex_ret_exact")
+    a.br("fpu_ret_lr")
 
-    a.label("fpu_ex_inexact")
+    a.label("fpu_bk64_inexact")
     a.cmpi(R_IMM, 2)                   # RM_RDN
-    a.br_cc(CC_E, "fpu_ex_ret_dn")
+    a.br_cc(CC_E, "fpu_bk64_ret_dn")
     a.cmpi(R_IMM, 3)                   # RM_RUP
-    a.br_cc(CC_E, "fpu_ex_ret_up")
+    a.br_cc(CC_E, "fpu_bk64_ret_up")
     a.cmpi(R_IMM, 1)                   # RM_RTZ -> r_up if neg else r_dn
-    a.br_cc(CC_NE, "fpu_ex_mid")
+    a.br_cc(CC_NE, "fpu_bk64_mid")
     a.cmpi(R_M3, 0)
-    a.br_cc(CC_L, "fpu_ex_ret_up")
-    a.br("fpu_ex_ret_dn")
+    a.br_cc(CC_L, "fpu_bk64_ret_up")
+    a.br("fpu_bk64_ret_dn")
 
     # RM_RNE (0) or RM_RMM (4): compute exact midpoint w30 in 64-bit extended RNE
-    a.label("fpu_ex_mid")
+    a.label("fpu_bk64_mid")
     a.movl(R_M4, 0x037F)
     a.call("fpu_hw_set_fpcr")
     a.andl(R_TMP, R_A1, 0x7FFFFFFF)
     a.cmpl(R_TMP, 0x7FF00000)
-    a.br_cc(CC_E, "fpu_ex_mid_ovf")
+    a.br_cc(CC_E, "fpu_bk64_mid_ovf")
     a.andl(R_TMP, R_M3, 0x7FFFFFFF)
     a.cmpl(R_TMP, 0x7FF00000)
-    a.br_cc(CC_E, "fpu_ex_mid_ovf")
+    a.br_cc(CC_E, "fpu_bk64_mid_ovf")
 
     a.addl(R_M0, R_STATE, OFF_FP_SCRATCH)
     a.addi(R_M1, R_M0, 4)
@@ -496,9 +530,9 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.st32_cms(R_M1, R_TMP)
     a.fld64_cms(31, R_M0)
     a.fmul(30, 30, 31)                 # w30 = mid
-    a.br("fpu_ex_cmp_mid")
+    a.br("fpu_bk64_cmp_mid")
 
-    a.label("fpu_ex_mid_ovf")
+    a.label("fpu_bk64_mid_ovf")
     a.andl(R_TMP, R_M3, 0x80000000)
     a.addl(R_M0, R_STATE, OFF_FP_SCRATCH)
     a.addi(R_M1, R_M0, 4)
@@ -517,78 +551,459 @@ def _emit_helpers(a: RV32Asm) -> None:
     a.fld64_cms(31, R_M0)
     a.fadd(30, 30, 31)                 # w30 = ±(DBL_MAX + 2^970)
 
-    a.label("fpu_ex_cmp_mid")
+    a.label("fpu_bk64_cmp_mid")
     a.fcom(28, 30)
-    a.fbr_cc(CC_A, "fpu_ex_ret_up")    # e_dn > mid -> pick r_up
+    a.fbr_cc(CC_A, "fpu_bk64_ret_up")  # e_dn > mid -> pick r_up
     a.fcom(29, 30)
-    a.fbr_cc(CC_B, "fpu_ex_ret_dn")    # e_up < mid -> pick r_dn
+    a.fbr_cc(CC_B, "fpu_bk64_ret_dn")  # e_up < mid -> pick r_dn
     a.fcom(28, 30)
-    a.fbr_cc(CC_NE, "fpu_ex_chk_upeq") # e_dn < mid -> check e_up == mid
+    a.fbr_cc(CC_NE, "fpu_bk64_chk_upeq")  # e_dn < mid -> check e_up == mid
     a.fcom(29, 30)
-    a.fbr_cc(CC_A, "fpu_ex_ret_up")    # e_dn == mid && e_up > mid -> pick r_up
-    a.br("fpu_ex_tie")
-    a.label("fpu_ex_chk_upeq")
+    a.fbr_cc(CC_A, "fpu_bk64_ret_up")  # e_dn == mid && e_up > mid -> pick r_up
+    a.br("fpu_bk64_tie")
+    a.label("fpu_bk64_chk_upeq")
     a.fcom(29, 30)
-    a.fbr_cc(CC_E, "fpu_ex_ret_dn")    # e_dn < mid && e_up == mid -> pick r_dn
+    a.fbr_cc(CC_E, "fpu_bk64_ret_dn")  # e_dn < mid && e_up == mid -> pick r_dn
 
-    a.label("fpu_ex_tie")
+    a.label("fpu_bk64_tie")
     a.cmpi(R_IMM, 4)                   # RM_RMM: away from zero
-    a.br_cc(CC_NE, "fpu_ex_tie_rne")
+    a.br_cc(CC_NE, "fpu_bk64_tie_rne")
     a.cmpi(R_M3, 0)
-    a.br_cc(CC_L, "fpu_ex_ret_dn")
-    a.br("fpu_ex_ret_up")
-    a.label("fpu_ex_tie_rne")
+    a.br_cc(CC_L, "fpu_bk64_ret_dn")
+    a.br("fpu_bk64_ret_up")
+    a.label("fpu_bk64_tie_rne")
     a.testi(R_M2, 1)                   # RNE: even LSB
-    a.br_cc(CC_E, "fpu_ex_ret_dn")
-    a.br("fpu_ex_ret_up")
+    a.br_cc(CC_E, "fpu_bk64_ret_dn")
+    a.br("fpu_bk64_ret_up")
 
-    a.label("fpu_ex_ret_dn")
-    a.mov(R_M4, R_A1)                  # preserve r_up_hi to detect +DBL_MAX/+Inf overflow
+    a.label("fpu_bk64_ret_dn")
+    a.mov(R_M4, R_A1)                  # preserve r_up_hi
     a.mov(R_A0, R_M2)
     a.mov(R_A1, R_M3)
-    a.br("fpu_ex_flag_chk")
-    a.label("fpu_ex_ret_up")
+    a.br("fpu_bk64_flag_chk")
+    a.label("fpu_bk64_ret_up")
     a.mov(R_M4, R_A1)
-    a.label("fpu_ex_flag_chk")
-    # Inexact result: raise OF|NX if overflowed (r_dn or r_up was ±Inf), UF|NX if exp==0, else NX!
+    a.label("fpu_bk64_flag_chk")
+    # Exact IEEE-754 flags for inexact result:
+    # 1. Chosen result is ±Inf -> OF | NX
+    a.andl(R_TMP, R_A1, 0x7FFFFFFF)
+    a.cmpl(R_TMP, 0x7FF00000)
+    a.br_cc(CC_E, "fpu_bk64_flag_ovf")
+    # 2. Other bracket end was ±Inf (|X| > DBL_MAX, chosen ±DBL_MAX): OF iff |X| >= 2^1024!
     a.andl(R_TMP, R_M3, 0x7FFFFFFF)
     a.cmpl(R_TMP, 0x7FF00000)
-    a.br_cc(CC_E, "fpu_ex_flag_ovf")
+    a.br_cc(CC_E, "fpu_bk64_chk_2e1024")
     a.andl(R_TMP, R_M4, 0x7FFFFFFF)
     a.cmpl(R_TMP, 0x7FF00000)
-    a.br_cc(CC_E, "fpu_ex_flag_ovf")
+    a.br_cc(CC_NE, "fpu_bk64_chk_uf")
+    a.label("fpu_bk64_chk_2e1024")
+    # Construct exact ±2^1024 = (±2^1023) + (±2^1023) in w30 (PC=3 already active!)
+    a.andl(R_TMP, R_A1, 0x80000000)
+    a.orl(R_TMP2, R_TMP, 0x7FE00000)   # ±2^1023
+    a.addl(R_M0, R_STATE, OFF_FP_SCRATCH)
+    a.addi(R_M1, R_M0, 4)
+    a.st32_cms(R_M0, 63)
+    a.st32_cms(R_M1, R_TMP2)
+    a.fld64_cms(30, R_M0)
+    a.fadd(30, 30, 30)                 # w30 = ±2^1024 exact
+    a.cmpi(R_A1, 0)
+    a.br_cc(CC_L, "fpu_bk64_ovf_neg")
+    a.fcom(28, 30)                     # positive: X >= 2^1024 iff e_dn >= +2^1024
+    a.fbr_cc(CC_AE, "fpu_bk64_flag_ovf")
+    a.br("fpu_bk64_flag_nx")
+    a.label("fpu_bk64_ovf_neg")
+    a.fcom(29, 30)                     # negative: X <= -2^1024 iff e_up <= -2^1024
+    a.fbr_cc(CC_BE, "fpu_bk64_flag_ovf")
+    a.br("fpu_bk64_flag_nx")
+
+    a.label("fpu_bk64_chk_uf")
     a.andl(R_TMP, R_A1, 0x7FF00000)
     a.cmpi(R_TMP, 0)
-    a.br_cc(CC_NE, "fpu_ex_flag_nx")
+    a.br_cc(CC_NE, "fpu_bk64_flag_nx")
     a.addi(R_TMP, 63, FFLAGS_UF | FFLAGS_NX)
-    a.br("fpu_ex_flag_do")
-    a.label("fpu_ex_flag_ovf")
+    a.br("fpu_bk64_flag_do")
+    a.label("fpu_bk64_flag_ovf")
     a.addi(R_TMP, 63, FFLAGS_OF | FFLAGS_NX)
-    a.br("fpu_ex_flag_do")
-    a.label("fpu_ex_flag_nx")
+    a.br("fpu_bk64_flag_do")
+    a.label("fpu_bk64_flag_nx")
     a.addi(R_TMP, 63, FFLAGS_NX)
-    a.label("fpu_ex_flag_do")
+    a.label("fpu_bk64_flag_do")
     a.call("fpu_raise_flags")
-    a.pop(R_T0)
     a.br("fpu_ret_lr")
 
-    a.label("fpu_ex_ret_exact")
-    # Exact or NaN/Inf: harvest IE/ZE from e_dn FPSR only (not PE/OE/UE)
+    # fpu_hw_fst64_w31 (leaf): store pre-FE2D w31 -> OFF_FP_SCRATCH -> (R_A0, R_A1).
+    # Caller issued `fe2d(31, ...)` immediately before `call` (call + addl + addi + 2 nops = 5 cyc >= Rule 12!).
+    a.label("fpu_hw_fst64_w31")
+    a.addl(R_M0, R_STATE, OFF_FP_SCRATCH)
+    a.addi(R_M1, R_M0, 4)
+    a.nop()
+    a.nop()
+    a.fst64_cms(R_M0, 31)
+    a.ld32_cms(R_A0, R_M0)
+    a.ld32_cms(R_A1, R_M1)
+    a.ret()
+
+    # -------------------------------------------------------------------------
+    # fpu_hw_exact_fma64 (non-leaf, 100% IEEE-754 single-rounded binary64 FMA):
+    #   Inputs: OFF_FMA_SCRATCH +0/+8/+16 = raw f64 (a, b, c),
+    #           R_T0 = op (0=FMADD, 1=FMSUB, 2=FNMSUB, 3=FNMADD), R_IMM = rm (0..4).
+    #   Outputs: (R_A0, R_A1) = exact IEEE-754 f64 result; raises exact fflags.
+    #   Preserves: R_INSN, R_ILEN, R_RD, R_RS1, R_RS2, R_IMM, R_T3..R_T8, w0..w25!
+    # -------------------------------------------------------------------------
+    a.label("fpu_hw_exact_fma64")
+    a.push_lr(R_LR_SAVE)
+    a.addl(R_M0, R_STATE, OFF_FMA_SCRATCH)
+    a.addi(R_M1, R_M0, 4)
+    a.addi(R_M4, R_M0, 8)
+    a.ld32_cms(R_A0, R_M0)             # a_lo
+    a.ld32_cms(R_A1, R_M1)             # a_hi
+    a.addi(R_M5, R_M0, 12)
+    a.ld32_cms(R_A2, R_M4)             # b_lo
+    a.ld32_cms(R_A3, R_M5)             # b_hi
+    a.addi(R_T1, R_M0, 16)
+    a.addi(R_T2, R_M0, 20)
+    a.ld32_cms(R_M2, R_T1)             # c_lo
+    a.ld32_cms(R_M3, R_T2)             # c_hi
+
+    # Apply op sign flips: bit 1 negates a (product), bit 0 negates c
+    a.movl(R_TMP, 0x80000000)
+    a.testi(R_T0, 2)
+    a.br_cc(CC_E, "fpu_fma64_no_nega")
+    a.xor(R_A1, R_A1, R_TMP)
+    a.st32_cms(R_M1, R_A1)
+    a.label("fpu_fma64_no_nega")
+    a.testi(R_T0, 1)
+    a.br_cc(CC_E, "fpu_fma64_no_negc")
+    a.xor(R_M3, R_M3, R_TMP)
+    a.st32_cms(R_T2, R_M3)
+    a.label("fpu_fma64_no_negc")
+
+    # 1. Inf/NaN special case (any biased exp == 0x7FF) -> HW PC=3 eval, harvest IE->NV only
+    a.movl(R_TMP2, 0x7FF00000)
+    a.and_(R_TMP, R_A1, R_TMP2)
+    a.cmp(R_TMP, R_TMP2)
+    a.br_cc(CC_E, "fpu_fma64_special")
+    a.and_(R_TMP, R_A3, R_TMP2)
+    a.cmp(R_TMP, R_TMP2)
+    a.br_cc(CC_E, "fpu_fma64_special")
+    a.and_(R_TMP, R_M3, R_TMP2)
+    a.cmp(R_TMP, R_TMP2)
+    a.br_cc(CC_E, "fpu_fma64_special")
+
+    # 2. Finite a == 0 || b == 0 -> exact signed zero + c (no fflags)
+    a.andl(R_TMP, R_A1, 0x7FFFFFFF)
+    a.or_(R_TMP, R_TMP, R_A0)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fpu_fma64_ab_zero")
+    a.andl(R_TMP, R_A3, 0x7FFFFFFF)
+    a.or_(R_TMP, R_TMP, R_A2)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fpu_fma64_ab_zero")
+
+    # 3. Finite non-zero a, b: store Dekker splitter C = 2^32 + 1 (0x41F00000_00100000)
+    a.addl(R_M2, R_STATE, OFF_FP_SCRATCH)
+    a.addi(R_M3, R_M2, 4)
+    a.movl(R_TMP, 0x00100000)
+    a.movl(R_TMP2, 0x41F00000)
+    a.st32_cms(R_M2, R_TMP)
+    a.st32_cms(R_M3, R_TMP2)
+    a.movl(R_M4, 0x037F)               # PC=3 (64-bit sig, 15-bit exp), RNE
+    a.call("fpu_hw_set_fpcr")
+    a.addi(R_M4, R_M0, 8)
+    a.fld64_cms(26, R_M0)              # w26 = a'
+    a.fld64_cms(27, R_M4)              # w27 = b
+    a.fld64_cms(28, R_M2)              # w28 = C = 2^32 + 1
+
+    # Interleaved Veltkamp/Dekker TwoProduct(a', b) in PC=3 -> (w29=p, w26=e), exact to 106 bits!
+    a.fmul(29, 26, 27)                 # w29 = p = a' * b
+    a.fmul(30, 28, 26)                 # w30 = ta = C * a'
+    a.fmul(31, 28, 27)                 # w31 = tb = C * b
+    a.fsub(28, 30, 26)                 # w28 = ta - a'
+    a.fsub(30, 30, 28)                 # w30 = ah = ta - (ta - a')
+    a.fsub(28, 31, 27)                 # w28 = tb - b
+    a.fsub(26, 26, 30)                 # w26 = al = a' - ah
+    a.fsub(31, 31, 28)                 # w31 = bh = tb - (tb - b)
+    a.fsub(27, 27, 31)                 # w27 = bl = b - bh
+    a.fmul(28, 30, 31)                 # w28 = ah * bh
+    a.fmul(30, 30, 27)                 # w30 = ah * bl
+    a.fmul(31, 26, 31)                 # w31 = al * bh
+    a.fmul(26, 26, 27)                 # w26 = al * bl
+    a.fld64_cms(27, R_T1)              # w27 = c' (OFF_FMA_SCRATCH+16; hides w28 latency!)
+    a.fsub(28, 28, 29)                 # w28 = ah*bh - p
+    # Interleaved Dekker sum + Knuth TwoSum(p, c') -> exact a'*b + c' = w30(s) + w27(t) + w26(e)!
+    a.fadd(28, 28, 30)                 # w28 = (ah*bh - p) + ah*bl
+    a.fadd(30, 29, 27)                 # w30 = s = p + c'
+    a.fadd(28, 28, 31)                 # w28 = ((ah*bh - p) + ah*bl) + al*bh
+    a.fsub(31, 30, 29)                 # w31 = v = s - p
+    a.fadd(26, 28, 26)                 # w26 = e = (((ah*bh - p) + ah*bl) + al*bh) + al*bl
+    a.fsub(28, 30, 31)                 # w28 = s - v
+    a.fsub(27, 27, 31)                 # w27 = c' - v
+    a.fsub(29, 29, 28)                 # w29 = p - (s - v)
+    a.fadd(27, 29, 27)                 # w27 = t = (p - (s - v)) + (c' - v)
+
+    # Lower bracket in PC=3 RDN (0x077F): w28 = e_dn, (R_M2, R_M3) = r_dn
+    a.movl(R_M4, 0x077F)
+    a.call("fpu_hw_set_fpcr")
+    a.fadd(31, 27, 26)                 # u_dn = RD_64(t + e)
+    a.fadd(28, 30, 31)                 # e_dn = RD_64(s + u_dn)
+    a.fe2d(31, 28)
+    a.call("fpu_hw_fst64_w31")
+    a.mov(R_M2, R_A0)                  # r_dn_lo
+    a.mov(R_M3, R_A1)                  # r_dn_hi
+
+    # Upper bracket in PC=3 RUP (0x0B7F): w29 = e_up, (R_A0, R_A1) = r_up
+    a.movl(R_M4, 0x0B7F)
+    a.call("fpu_hw_set_fpcr")
+    a.fadd(31, 27, 26)                 # u_up = RU_64(t + e)
+    a.fadd(29, 30, 31)                 # e_up = RU_64(s + u_up)
+    a.fe2d(31, 29)
+    a.call("fpu_hw_fst64_w31")         # (R_A0, R_A1) = (r_up_lo, r_up_hi)
+
+    # Exact cancellation (a!=0 && b!=0): |r_dn|==0 && |r_up|==0 -> RDN ? -0.0 : +0.0, 0 flags!
+    a.or_(R_TMP, R_A0, R_M2)
+    a.or_(R_TMP2, R_A1, R_M3)
+    a.andl(R_TMP2, R_TMP2, 0x7FFFFFFF)
+    a.or_(R_TMP, R_TMP, R_TMP2)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "fpu_fma64_chk_eq")
+    a.mov(R_A0, 63)
+    a.mov(R_A1, 63)
+    a.cmpi(R_IMM, 2)
+    a.br_cc(CC_NE, "fpu_ret_lr")
+    a.movl(R_A1, 0x80000000)
+    a.br("fpu_ret_lr")
+
+    # Exact finite non-zero: r_dn == r_up -> return directly with 0 flags (never read stale FPSR!)
+    a.label("fpu_fma64_chk_eq")
+    a.cmp(R_A0, R_M2)
+    a.br_cc(CC_NE, "fpu_fma64_inex")
+    a.cmp(R_A1, R_M3)
+    a.br_cc(CC_E, "fpu_ret_lr")
+
+    a.label("fpu_fma64_inex")
+    a.call("fpu_hw_exact_bracket64")
+    a.br("fpu_ret_lr")
+
+    a.label("fpu_fma64_ab_zero")
+    a.andl(R_TMP, R_M3, 0x7FFFFFFF)
+    a.or_(R_TMP, R_TMP, R_M2)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "fpu_fma64_ret_c")
+    a.xor(R_TMP, R_A1, R_A3)
+    a.andl(R_TMP, R_TMP, 0x80000000)   # p_sign
+    a.andl(R_TMP2, R_M3, 0x80000000)   # c_sign
+    a.mov(R_A0, 63)
+    a.cmp(R_TMP, R_TMP2)
+    a.br_cc(CC_NE, "fpu_fma64_z_diff")
+    a.mov(R_A1, R_TMP)
+    a.br("fpu_ret_lr")
+    a.label("fpu_fma64_z_diff")
+    a.mov(R_A1, 63)
+    a.cmpi(R_IMM, 2)                   # RM_RDN -> -0.0, all others -> +0.0
+    a.br_cc(CC_NE, "fpu_ret_lr")
+    a.movl(R_A1, 0x80000000)
+    a.br("fpu_ret_lr")
+    a.label("fpu_fma64_ret_c")
+    a.mov(R_A0, R_M2)
+    a.mov(R_A1, R_M3)
+    a.br("fpu_ret_lr")
+
+    a.label("fpu_fma64_special")
+    a.call("fpu_hw_clear_fpsr")
+    a.movl(R_M4, 0x037F)
+    a.call("fpu_hw_set_fpcr")
+    a.addl(R_M0, R_STATE, OFF_FMA_SCRATCH)
+    a.addi(R_M4, R_M0, 8)
+    a.addi(R_T1, R_M0, 16)
+    a.fld64_cms(26, R_M0)              # a'
+    a.fld64_cms(27, R_M4)              # b
+    a.fld64_cms(28, R_T1)              # c'
+    a.fmul(29, 26, 27, update_sr=True)
+    a.fadd(30, 29, 28, update_sr=True)
+    a.fe2d(31, 30)                     # NO update_sr (harvest IE only!)
+    a.call("fpu_hw_fst64_w31")
+    a.call("fpu_hw_canon_f64")
     a.addl(R_M0, R_STATE, OFF_FP_SCRATCH + 12)
     a.fstsr16_cms(R_M0)
     a.ld32_cms(R_M0, R_M0)
-    a.mov(R_TMP, 63)
-    a.testi(R_M0, 0x01)
-    a.br_cc(CC_E, "fpu_ex_ex_ze")
-    a.ori(R_TMP, R_TMP, FFLAGS_NV)
-    a.label("fpu_ex_ex_ze")
-    a.testi(R_M0, 0x04)
-    a.br_cc(CC_E, "fpu_ex_ex_raise")
-    a.ori(R_TMP, R_TMP, FFLAGS_DZ)
-    a.label("fpu_ex_ex_raise")
+    a.testi(R_M0, 0x01)                # IE -> NV ONLY
+    a.br_cc(CC_E, "fpu_ret_lr")
+    a.addi(R_TMP, 63, FFLAGS_NV)
     a.call("fpu_raise_flags")
-    a.pop(R_T0)
     a.br("fpu_ret_lr")
+
+    # -------------------------------------------------------------------------
+    # fpu_hw_exact_fma32 (non-leaf, 100% IEEE-754 single-rounded binary32 FMA):
+    #   Inputs: OFF_FMA_SCRATCH +0/+8/+16 = raw 64-bit f-regs (a, b, c),
+    #           R_T0 = op (0=FMADD, 1=FMSUB, 2=FNMSUB, 3=FNMADD), R_IMM = rm (0..4).
+    #   Outputs: R_A0 = exact f32, R_A1 = 0xFFFFFFFF (NaN-boxed); raises exact fflags.
+    #   Preserves: R_INSN, R_ILEN, R_RD, R_RS1, R_RS2, R_IMM, R_T3..R_T7, w0..w25!
+    # -------------------------------------------------------------------------
+    a.label("fpu_hw_exact_fma32")
+    a.push_lr(R_LR_SAVE)
+    a.addl(R_M0, R_STATE, OFF_FMA_SCRATCH)
+    a.addi(R_M1, R_M0, 4)
+    a.addi(R_M4, R_M0, 8)
+    a.ld32_cms(R_A0, R_M0)             # a_lo
+    a.ld32_cms(R_A1, R_M1)             # a_hi
+    a.addi(R_M5, R_M0, 12)
+    a.ld32_cms(R_A2, R_M4)             # b_lo
+    a.ld32_cms(R_A3, R_M5)             # b_hi
+    a.addi(R_T1, R_M0, 16)
+    a.addi(R_T2, R_M0, 20)
+    a.ld32_cms(R_M2, R_T1)             # c_lo
+    a.ld32_cms(R_M3, R_T2)             # c_hi
+
+    # NaN-box sanitize each operand (unboxed -> canonical qNaN, no NV)
+    a.cmpl(R_A1, MASK32)
+    a.br_cc(CC_E, "fpu_fma32_a_ok")
+    a.movl(R_A0, F32_QNAN)
+    a.label("fpu_fma32_a_ok")
+    a.cmpl(R_A3, MASK32)
+    a.br_cc(CC_E, "fpu_fma32_b_ok")
+    a.movl(R_A2, F32_QNAN)
+    a.label("fpu_fma32_b_ok")
+    a.cmpl(R_M3, MASK32)
+    a.br_cc(CC_E, "fpu_fma32_c_ok")
+    a.movl(R_M2, F32_QNAN)
+    a.label("fpu_fma32_c_ok")
+
+    # Apply op sign flips: bit 1 negates a, bit 0 negates c
+    a.movl(R_TMP, 0x80000000)
+    a.testi(R_T0, 2)
+    a.br_cc(CC_E, "fpu_fma32_no_nega")
+    a.xor(R_A0, R_A0, R_TMP)
+    a.label("fpu_fma32_no_nega")
+    a.testi(R_T0, 1)
+    a.br_cc(CC_E, "fpu_fma32_no_negc")
+    a.xor(R_M2, R_M2, R_TMP)
+    a.label("fpu_fma32_no_negc")
+
+    # Store sanitized 32-bit (a', b, c') at OFF_FMA_SCRATCH +0/+4/+8
+    a.st32_cms(R_M0, R_A0)
+    a.st32_cms(R_M1, R_A2)
+    a.st32_cms(R_M4, R_M2)
+
+    # 1. Inf/NaN special case (any exp == 0xFF)
+    a.movl(R_TMP2, 0x7F800000)
+    a.and_(R_TMP, R_A0, R_TMP2)
+    a.cmp(R_TMP, R_TMP2)
+    a.br_cc(CC_E, "fpu_fma32_special")
+    a.and_(R_TMP, R_A2, R_TMP2)
+    a.cmp(R_TMP, R_TMP2)
+    a.br_cc(CC_E, "fpu_fma32_special")
+    a.and_(R_TMP, R_M2, R_TMP2)
+    a.cmp(R_TMP, R_TMP2)
+    a.br_cc(CC_E, "fpu_fma32_special")
+
+    # 2. Finite a == 0 || b == 0 -> exact signed zero + c (no fflags)
+    a.andl(R_TMP, R_A0, 0x7FFFFFFF)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fpu_fma32_ab_zero")
+    a.andl(R_TMP, R_A2, 0x7FFFFFFF)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "fpu_fma32_ab_zero")
+
+    # 3. Finite non-zero a, b: 24x24 = 48-bit product is 100% EXACT in a single PC=3 fmul!
+    #    Boldo-Melquiond Round-to-Odd: bracket a'*b+c' as [d_dn, d_up] in binary64 (always normal,
+    #    since |a'*b+c'| in [2^-298, 2^257] << [2^-1022, 2^1024]), pick the odd f64 (or equal),
+    #    then `fpu_f64_to_f32` produces 100% bit-exact f32 + exact OF/UF/NX for ALL 5 RMs!
+    a.movl(R_M4, 0x077F)               # PC=3, RDN
+    a.call("fpu_hw_set_fpcr")
+    a.addi(R_M4, R_M0, 8)
+    a.fld32_cms(26, R_M0)              # w26 = a'
+    a.fld32_cms(27, R_M1)              # w27 = b
+    a.fld32_cms(28, R_M4)              # w28 = c'
+    a.fmul(29, 26, 27)                 # w29 = a' * b EXACT (48-bit <= 64-bit!)
+    a.fadd(30, 29, 28)                 # w30 = e_dn = RD_64(a'*b + c')
+    a.fe2d(31, 30)
+    a.call("fpu_hw_fst64_w31")
+    a.mov(R_M2, R_A0)                  # d_dn_lo
+    a.mov(R_M3, R_A1)                  # d_dn_hi
+
+    a.movl(R_M4, 0x0B7F)               # PC=3, RUP
+    a.call("fpu_hw_set_fpcr")
+    a.fadd(30, 29, 28)                 # w30 = e_up = RU_64(a'*b + c')
+    a.fe2d(31, 30)
+    a.call("fpu_hw_fst64_w31")         # (R_A0, R_A1) = (d_up_lo, d_up_hi)
+
+    # Exact cancellation (a!=0 && b!=0): |d_dn|==0 && |d_up|==0 -> RDN ? -0.0 : +0.0, 0 flags!
+    a.or_(R_TMP, R_A0, R_M2)
+    a.or_(R_TMP2, R_A1, R_M3)
+    a.andl(R_TMP2, R_TMP2, 0x7FFFFFFF)
+    a.or_(R_TMP, R_TMP, R_TMP2)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "fpu_fma32_rto")
+    a.mov(R_A0, 63)
+    a.cmpi(R_IMM, 2)
+    a.br_cc(CC_NE, "fpu_fma32_box_ret")
+    a.movl(R_A0, 0x80000000)
+    a.br("fpu_fma32_box_ret")
+
+    # Round-to-Odd selection: if d_dn==d_up both are identical; if adjacent, pick the odd one!
+    a.label("fpu_fma32_rto")
+    a.testi(R_M2, 1)
+    a.br_cc(CC_E, "fpu_fma32_do_d2s")
+    a.mov(R_A0, R_M2)
+    a.mov(R_A1, R_M3)
+    a.label("fpu_fma32_do_d2s")
+    a.call("fpu_f64_to_f32")
+    a.br("fpu_ret_lr")
+
+    a.label("fpu_fma32_box_ret")
+    a.movl(R_A1, MASK32)
+    a.br("fpu_ret_lr")
+
+    a.label("fpu_fma32_ab_zero")
+    a.andl(R_TMP, R_M2, 0x7FFFFFFF)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "fpu_fma32_ret_c")
+    a.xor(R_TMP, R_A0, R_A2)
+    a.andl(R_TMP, R_TMP, 0x80000000)   # p_sign
+    a.andl(R_TMP2, R_M2, 0x80000000)   # c_sign
+    a.cmp(R_TMP, R_TMP2)
+    a.br_cc(CC_NE, "fpu_fma32_z_diff")
+    a.mov(R_A0, R_TMP)
+    a.br("fpu_fma32_box_ret")
+    a.label("fpu_fma32_z_diff")
+    a.mov(R_A0, 63)
+    a.cmpi(R_IMM, 2)
+    a.br_cc(CC_NE, "fpu_fma32_box_ret")
+    a.movl(R_A0, 0x80000000)
+    a.br("fpu_fma32_box_ret")
+    a.label("fpu_fma32_ret_c")
+    a.mov(R_A0, R_M2)
+    a.br("fpu_fma32_box_ret")
+
+    a.label("fpu_fma32_special")
+    a.call("fpu_hw_clear_fpsr")
+    a.movl(R_M4, 0x037F)
+    a.call("fpu_hw_set_fpcr")
+    a.addl(R_M0, R_STATE, OFF_FMA_SCRATCH)
+    a.addi(R_M1, R_M0, 4)
+    a.addi(R_M4, R_M0, 8)
+    a.fld32_cms(26, R_M0)              # a'
+    a.fld32_cms(27, R_M1)              # b
+    a.fld32_cms(28, R_M4)              # c'
+    a.fmul(29, 26, 27, update_sr=True)
+    a.fadd(30, 29, 28, update_sr=True)
+    a.fe2s(30, 30)                     # NO update_sr (harvest IE only!)
+    a.addl(R_M0, R_STATE, OFF_FP_SCRATCH)
+    a.fst32_cms(R_M0, 30)
+    a.ld32_cms(R_A0, R_M0)
+    a.andl(R_TMP, R_A0, 0x7FFFFFFF)
+    a.cmpl(R_TMP, 0x7F800000)
+    a.br_cc(CC_BE, "fpu_fma32_sp_ie")
+    a.movl(R_A0, F32_QNAN)
+    a.label("fpu_fma32_sp_ie")
+    a.addl(R_M0, R_STATE, OFF_FP_SCRATCH + 12)
+    a.fstsr16_cms(R_M0)
+    a.ld32_cms(R_M0, R_M0)
+    a.testi(R_M0, 0x01)                # IE -> NV ONLY
+    a.br_cc(CC_E, "fpu_fma32_box_ret")
+    a.addi(R_TMP, 63, FFLAGS_NV)
+    a.call("fpu_raise_flags")
+    a.br("fpu_fma32_box_ret")
 
     # -------------------------------------------------------------------------
     # fpu_f32_to_f64 (leaf, native TM5800 HW FPU):
@@ -1469,87 +1884,58 @@ def _emit_exec_op_fp(a: RV32Asm) -> None:
 
 
 def _emit_exec_op_fmadd(a: RV32Asm) -> None:
-    """Emit `exec_op_fmadd` for opcodes 0x43 (FMADD), 0x47 (FMSUB), 0x4B (FNMSUB), 0x4F (FNMADD)."""
+    """Emit `exec_op_fmadd` for opcodes 0x43 (FMADD), 0x47 (FMSUB), 0x4B (FNMSUB), 0x4F (FNMADD).
+
+    Uses 100% IEEE-754 single-rounded `fpu_hw_exact_fma64` (.D) and `fpu_hw_exact_fma32` (.S)
+    across all 5 rounding modes (RNE/RTZ/RDN/RUP/RMM + DYN).
+    """
     a.label("exec_op_fmadd")
     a.testl(R_SSTATUS, SSTATUS_FS)
     a.br_cc(CC_E, "illegal_insn")
-    a.shri(R_T0, R_INSN, 25)
-    a.andi(R_T0, R_T0, 3)
-    a.cmpi(R_T0, 2)
+    a.shri(R_T4, R_INSN, 25)
+    a.andi(R_T4, R_T4, 3)              # fmt: 0=.S, 1=.D (preserved across fpu_hw_exact_fma*)
+    a.cmpi(R_T4, 2)
     a.br_cc(CC_AE, "illegal_insn")
 
     a.shri(R_T1, R_INSN, 12)
     a.andi(R_T1, R_T1, 7)
-    a.call("fpu_resolve_rm")
+    a.call("fpu_resolve_rm")           # -> R_IMM (0..4)
 
     a.shri(R_RD, R_INSN, 7)
     a.andi(R_RD, R_RD, 31)
-    a.shri(R_T2, R_INSN, 15)
-    a.andi(R_T2, R_T2, 31)
-    a.shri(R_T3, R_INSN, 20)
-    a.andi(R_T3, R_T3, 31)
+    a.shri(R_T1, R_INSN, 15)
+    a.andi(R_T1, R_T1, 31)             # rs1
+    a.shri(R_T2, R_INSN, 20)
+    a.andi(R_T2, R_T2, 31)             # rs2
+    a.shri(R_T3, R_INSN, 27)           # rs3 (bits 31:27)
 
-    a.cmpi(R_IMM, 4)
-    a.br_cc(CC_E, "fpu_fma_soft")
+    # Copy raw 64-bit f[rs1], f[rs2], f[rs3] -> OFF_FMA_SCRATCH +0/+8/+16
+    a.ld_freg(R_A0, R_A1, R_T1)
+    a.addl(R_M0, R_STATE, OFF_FMA_SCRATCH)
+    a.addi(R_M1, R_M0, 4)
+    a.st32_cms(R_M0, R_A0)
+    a.st32_cms(R_M1, R_A1)
+    a.ld_freg(R_A0, R_A1, R_T2)
+    a.addi(R_M0, R_M0, 8)
+    a.addi(R_M1, R_M1, 8)
+    a.st32_cms(R_M0, R_A0)
+    a.st32_cms(R_M1, R_A1)
+    a.ld_freg(R_A0, R_A1, R_T3)
+    a.addi(R_M0, R_M0, 8)
+    a.addi(R_M1, R_M1, 8)
+    a.st32_cms(R_M0, R_A0)
+    a.st32_cms(R_M1, R_A1)
 
-    # Native TM5800 HW FPU FMA (53-bit double intermediate + optional narrow to f32)
-    a.call("fpu_hw_clear_fpsr")
-    a.movl(R_M4, 0x027F)
-    a.call("fpu_hw_set_rm_fpcr")
-    a.call("fpu_hw_ld_w30")            # w30 = a
-    a.call("fpu_hw_ld_w31")            # w31 = b
-    a.fmul(30, 30, 31, update_sr=True) # w30 = a * b
-    a.testi(R_INSN, 0x08)
-    a.br_cc(CC_E, "fpu_fma_hw_c")
-    a.fchs(30, 30)                     # w30 = -(a * b)
-    a.label("fpu_fma_hw_c")
-    a.shri(R_T3, R_INSN, 27)           # rs3
-    a.call("fpu_hw_ld_w31")            # w31 = c
-    a.testi(R_INSN, 0x04)
-    a.br_cc(CC_E, "fpu_fma_hw_add")
-    a.fchs(31, 31)                     # w31 = -c
-    a.label("fpu_fma_hw_add")
-    a.fadd(30, 30, 31, update_sr=True) # w30 = ±(a * b) ± c
-    a.testi(R_T0, 1)
-    a.br_cc(CC_E, "fpu_fma_hw_s")
-    a.call("fpu_hw_store_w30_d_sr")
+    # R_T0 = (R_INSN >> 2) & 3 (0=FMADD, 1=FMSUB, 2=FNMSUB, 3=FNMADD)
+    a.shri(R_T0, R_INSN, 2)
+    a.andi(R_T0, R_T0, 3)
+    a.cmpi(R_T4, 0)
+    a.br_cc(CC_E, "fpu_fma_do_s")
+    a.call("fpu_hw_exact_fma64")
     a.br("fpu_store_retire")
-    a.label("fpu_fma_hw_s")
-    a.call("fpu_hw_store_w30_s_sr")
+    a.label("fpu_fma_do_s")
+    a.call("fpu_hw_exact_fma32")
     a.br("fpu_store_retire")
-
-    # Exact HW-bracket fallback for RM_RMM (4)
-    a.label("fpu_fma_soft")
-    a.call("fpu_ld_ab_fmt")
-    a.addi(R_T7, 63, 2)                # mul
-    a.call("fpu_hw_exact_binop64")
-    a.push(R_A0)
-    a.push(R_A1)
-
-    a.shri(R_T2, R_INSN, 27)
-    a.call("fpu_ld_a")
-    a.testl(R_INSN, 0x02000000)
-    a.br_cc(CC_NE, "fpu_fma_rs3_ok")
-    a.call("fpu_f32_to_f64")
-    a.label("fpu_fma_rs3_ok")
-    a.mov(R_A2, R_A0)
-    a.mov(R_A3, R_A1)
-    a.pop(R_A1)
-    a.pop(R_A0)
-
-    a.movl(R_TMP, 0x80000000)
-    a.testi(R_INSN, 0x08)
-    a.br_cc(CC_E, "fpu_fma_chk_c")
-    a.xor(R_A1, R_A1, R_TMP)
-    a.label("fpu_fma_chk_c")
-    a.testi(R_INSN, 0x04)
-    a.br_cc(CC_E, "fpu_fma_add")
-    a.xor(R_A3, R_A3, R_TMP)
-
-    a.label("fpu_fma_add")
-    a.mov(R_T7, 63)                    # add
-    a.call("fpu_hw_exact_binop64")
-    a.br("fpu_bin_store")
 
 
 def emit_rv32_fp_ops(a: RV32Asm) -> None:

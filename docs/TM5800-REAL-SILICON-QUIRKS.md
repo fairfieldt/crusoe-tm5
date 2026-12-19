@@ -1,0 +1,177 @@
+# Transmeta Crusoe TM5800 Real-Silicon Microarchitectural Quirks
+
+Empirical catalog of real-silicon TM5800 (P95 VLIW) hardware constraints discovered while bringing up native VLIW runtimes (RV32GC+Sv32 Linux + JIT, Motorola 68000 Macintosh System 6 + JIT, and Stage-1/Stage-2 warm-boot loaders) on a physical **Sony VAIO PCG-C1MSX** (867 MHz TM5800, 128 MiB SDRAM / 16 MiB CMS RAM, ALi M7101/M1535D+, ATI Mobility Radeon M6, stock **CMS 4.3.0#7** `20020207 23:55`).
+
+Every entry below was **forgiven by `qemu-system-tm5` and/or `tm5.py`** but caused hangs, silent data corruption, or broken hardware accesses on physical TM5800 silicon — and was subsequently verified against direct disassembly of stock Sony CMS 4.3.0#7.
+
+---
+
+## 1. Exposed Pipeline & Interlock Latencies
+
+### 1.1 ALU / Load → Dependent LSU Delay (`lsu_delay = 2`)
+- **Rule:** At least **2 intervening molecules** must separate any ALU or load write to register `rX` from an LSU atom using `rX` as base address (`y`) or store value (`x`).
+- **Real-silicon failure:** Issuing an LSU atom at distance 1 or 2 consumes the stale pre-write value of `rX`, dereferencing garbage or storing stale data.
+- **Stock CMS 4.3.0#7 evidence:** Universally observed across CMS; enforced statically by `TM5Asm(lsu_delay=2)` and dynamically by `StrictSiliconMachine`.
+- **Cross-branch caveat:** Latencies cross unconditional/conditional branches, calls, and returns. Ensure `lsu_delay = 2` is drained before branching into a target whose entry bundle issues an LSU atom.
+
+### 1.2 Load → Consumer Delay (`load_delay = 2`)
+- **Rule:** At least **2 intervening molecules** must separate any memory / `local6` load (or `PROBE.guest.8` `op=0x008`) writing `rD` from any consumer of `rD` — **including across branches, calls, and returns**.
+- **Real-silicon failure:** Reading `rD` too early reads the stale value; silent corruption or wild jump.
+- **Note:** On-chip `LDR.local` (`op=0x053`, `local5[8..9]`) has 1-cycle latency, whereas RAM/MMIO/`local6` loads require 2 intervening molecules.
+
+### 1.3 `CALL` → `MFLR` Dependency (`dist >= 1`)
+- **Rule:** Never place `MFLR` (`RDCSR d, 460:58`) at molecule 0 of a direct `CALL` target. At least **1 intervening independent molecule** must execute before `MFLR`.
+- **Real-silicon failure:** Immediate `MFLR` at molecule 0 intermittently captures the **stale** previous `%link` register (layout/cache-sensitive infinite loop or popping `0x00000000` on return).
+- **Stock CMS 4.3.0#7 evidence:** Across **2,944** direct calls to **732** distinct in-image targets, **0** begin with `MFLR`; minimum observed distance is 1 bundle.
+- **Fix:** `push_lr` emits `ADDI R_SP, R_SP, -4` as bundle 0, then `MFLR lr` as bundle 1 (size-neutral, hides the hazard).
+
+### 1.4 `MTLR` → `RET` / `CALL_LINK` / `INVAL` Delay (`3 NOPs + FENCE`)
+- **Rule:** Writing `%link` via `MTLR` (`WRCSR 460:58, y`) requires **3 intervening molecules + `FENCE`** before `RET` (`0x00000000`), `CALL_LINK`, or `INVAL` (matching Bank-0 Stage-4 `0x052658..0x052680`).
+- **Stock CMS 4.3.0#7 evidence:** Stock CMS also relaxes short epilogues through shared IRAM `%link` delay slides (`IRAM+0x3e0..0x400` and `IRAM+0x410..0x430`, where `local_dist + iram_nops == 4` in `224/226` sites).
+
+### 1.5 Native `#p95` CMS-RAM Store → Load Turnaround (`dist >= 3`)
+- **Rule:** After a `#p95` CMS-RAM store (`st32_cms`, `FST`/`FIST`/`FSTSR` to CMS RAM), at least **2 intervening molecules** (`dist >= 3`, or a `FENCE`) must execute before any `#p95` CMS-RAM load (`ld32_cms`, `FLD`/`FILD`/`FLDSR`/`FLDCR`).
+- **Real-silicon failure:** A load at distance 1 or 2 returns `0x00000000` or stale data (observed directly on VAIO silicon: TB registration `st32_cms` at N -> `mov` at N+1 -> stack `ld32_cms` at N+2 popped `0x00000000` even though `[0x0043ffec]` still held `0x00408368`).
+- **Stock CMS 4.3.0#7 evidence:** Across **2,068** native `#p95` stores and **7,267** loads, **0** occur at distance 1 or 2; minimum observed distance is 3 molecules (17 examples, several without `FENCE`).
+
+### 1.6 `IMULS` / `IMULUS` → `FIST.local.64` Latency (`dist >= 5`)
+- **Rule:** At least **5 molecules** must separate an MMX `IMULS`/`IMULUS` write to `wD` (and FPU ALU1 / `FLD` writes) from `FIST.local.64` / `FST` / `FSTSR`.
+- **Stock CMS 4.3.0#7 evidence:** `77/77` `IMULS -> FIST` pairs have distance `>= 5`.
+
+### 1.7 `WRCSR 4e0:56` (EPC) → `RFE` & `WRCSR 460:1` (Flags) → `RFE`
+- **Rule:** After writing `CSR 4e0:56` (`WRCSR1 4e0:56, y`), insert **3 intervening molecules** before `WRCSR 460:1` + `RFE` (5 cycles total, matching stock `0x11a858..0x11a880`). Stock `0x11aec0..0x11aed0` also places **1 NOP** between `WRCSR 460:1` and `RFE`.
+
+---
+
+## 2. Instruction Encoding, Partial Widths & Bundle Alignment
+
+### 2.1 Sub-Word Loads (`ld8_phys`, `ld16_phys`) Do NOT Zero-Extend Upper Bits
+- **Rule:** Real TM5800 `ld8` (`op=0x40, k=1`) and `ld16` (`op=0x40, k=2`) write only bits `[7:0]` or `[15:0]` of the destination register, leaving upper bits `[31:8]` / `[31:16]` **unchanged (dirty)**!
+- **Real-silicon failure:** Discovered in both RV32 Stage-2 and `#2748`'s m68k Stage-2 (Mac Plus reset vector fetched `0x5F5F5D2A` instead of `0x0040002A` when upper bits were not masked). QEMU's `tm5` target zero-extends and hides this bug.
+- **Fix:** Always emit explicit `andl dst, dst, 0xFF` / `0xFFFF` (or sign-extend via `shli 24; sari 24` / `shli 16; sari 16`) after every 8-bit or 16-bit load.
+
+### 2.2 128-Bit `form=0` Bundles MUST Be 16-Byte Aligned
+- **Rule:** Every 128-bit (`form=0`, bits `[30:29] == 00` in word 1) molecule must start at a **16-byte aligned** address (`addr & 15 == 0`).
+- **Stock CMS 4.3.0#7 evidence:** `22,162 / 22,162` (`100.0%`) 128-bit `form=0` bundles are 16-byte aligned (padded with 64-bit NOP `14b00000 20000000` or zero-cycle expansions).
+
+### 2.3 Speculative vs Non-Speculative LSU Selectors (`bit 4 = +16`) & `CMIT=1`
+- **Rule:** Bit 4 (`+16`) of the LSU space selector selects **non-speculative / committed** vs **speculative** accesses across ALL three TM5800 address spaces:
+
+| Address Space | Speculative (`CMIT=0` only!) | Non-Speculative (`CMIT=1` safe) |
+|---|---|---|
+| Guest Physical (`#x86` phys) | `x=0` / `d=8` | **`x=16` / `d=24`** |
+| CMS RAM (`#p95`) | `x=4` / `d=12` | **`x=20` / `d=28`** (`op=0x50, x=20` for load) |
+| Guest Virtual (HW-TLB VA) | `x=32` / `d=40` (**0/110** with `CMIT=1`!) | **`x=48` / `d=56`** (**134** with `CMIT=1`!) |
+
+- **Real-silicon failure:**
+  - `d=8` alias fails on real silicon.
+  - Emitting `ld*_guest_va (x=32)` or `st*_guest_va (d=40)` inside `CMIT=1` bundles hung silently on the very first Sv32 memory access after Linux `relocate_enable_mmu`!
+- **Stock CMS 4.3.0#7 evidence:** Across the entire 1.1 MiB CMS payload:
+  - `LD_VA(x=32)`: `36` with `CMIT=0`, **`0` with `CMIT=1`**.
+  - `LD_VA(x=48)`: `284` with `CMIT=0`, **`24` with `CMIT=1`**.
+  - `ST_VA(d=40)`: `73` with `CMIT=0`, **`0` with `CMIT=1`**.
+  - `ST_VA(d=56)`: `161` with `CMIT=0`, **`110` with `CMIT=1`**.
+
+### 2.4 Instruction Cache Visibility (Self-Modifying / JIT Code Publication)
+- **Rule:** Real TM5800 requires **both** 32-byte halves of every 64-byte line flushed via `FLUSHC` (`op=0x024, d=12, x=0, k=3`), followed by `MTLR` + `3 NOPs` + `FENCE` + `INVAL`, wrapped in outer `FENCE`s.
+- **Real-silicon failure:** Flushing only offset `+0` of a 64-byte line leaves the second 32-byte half (`+32`) invisible to instruction fetch (the "P3 32-byte boundary paradox").
+
+### 2.5 Uncached PCI / VGA / Legacy I/O Port Serialization & MMIO FIFO Store-Buffer Coalescing
+- **Rule:**
+  - Uncached PCI/VGA MMIO loads use `#86a`: `FENCE; NOP; op=0x40 x=17 k={1,2,3}` (stock `0x000AAAB8`, `0x000AB478`).
+  - Uncached PCI/VGA MMIO stores use `d=25` (`#86a`), gated by polling `sr8` (`RDCSR 460:8` bit 3) + `FLUSHB` (`0x72800003`) + `FENCE`.
+  - **VGA text PCI posted-write FIFO (~11-write drop without `sr8`):** Blasting >11 unpaced `st16_vga` writes to `0x000B8000` (e.g. inside `CMIT=0` exception handlers where `sr8` cannot be polled) overflows the ATI Radeon M6 / PCI posted-write FIFO and silently drops subsequent characters. Keep `CMIT=0` diagnostic VGA writes to 1–2 chars, and do multi-character hex dumps only in `CMIT=1` code with `sr8` pacing.
+  - **Same-address MMIO FIFO coalescing (discovered by `#2748` on ATI Mobility Radeon M6):** Streaming back-to-back uncached `st32_vga` (`vga_sel=25`) writes to the **exact same MMIO FIFO address** (e.g. Radeon M6 `HOST_DATA0 = 0x17C0`) without `FENCE` or address cycling can coalesce in TM5800's store buffer, dropping occasional dwords and causing 1-scanline phase-shift streaks in 1-bit monochrome `HOST_DATA` expansion. **Fix:** cycle across ATI R100's 8 alias registers `HOST_DATA0..HOST_DATA7` (`0x17C0..0x17DC`, final word → `HOST_DATA_LAST = 0x17E0`) with `FENCE` per 8-dword burst (and `FENCE` on 2D setup registers).
+  - 16-bit and 32-bit legacy I/O ports use paired `op=0x50/0x58` (`IN`, `x=18, d=r0`, `port` & `port+4`) and `op=0x54/0x5C` (`OUT`, `d=10, x=r0`, `port` & `port+4`) with `k=2` (16-bit) or `k=3` (32-bit), matching stock `0x097960/0x097ef0` and `0x0990c0/0x099540`.
+  - **IDE / ATA PIO serialization (discovered by `#2748` on Toshiba MK8026GAX):** `in8` (`op=0x40, x=18, k=1`) requires 2 committed NOPs (`load_delay=2`) before consuming the result register; ATA-6 requires a 400 ns settle (e.g. 4× alternate-status reads) before polling `BSY`/`DRQ`; and `out16` requires `sr8` pacing + 2 NOPs + `FLUSHB` + `FENCE`.
+
+---
+
+## 3. Hardware TLB, Micro-TLB & IRAM Exception Handling
+
+### 3.1 Five IRAM MMU/TLB Vectors (`+0x010`, `+0x080`, `+0x090`, `+0x0A0`, `+0x0B0`) & `BRU_IND_00` vs `BRU_IND_04`
+- **Rule:** TM5800 dispatches MMU/TLB traps to **five** IRAM vectors (verified in stock CMS `0x1757f0..0x175898`, `0x11b0a0..0x11b230`, `0x11b010`, `0x11ae70`, `0x11c860`, and proven live on VAIO silicon Probes #10–#11):
+  - **`IRAM+0x010` (`0x11002..0x11003`, `vec1` — unified exception dispatcher):** Fires for non-speculative `CMIT=1` guest-VA accesses (`x=48`/`d=56`) and/or when `s49` (`CSR 4e0:49`) is `2` (`0x00280402`), setting `CSR 4e0:56 = 0x7Fxxxxxx` and `local6[0x22]` = cause (`3` = read main-TLB miss, `5` = write main-TLB miss, `6` = micro-TLB/SMC miss on store, `4` = `W=0` write-protection fault). Stock CMS `0x11b0a0..0x11b230` sets `WRCSRI_1 4e0:49, 2` on entry, restores `WRCSRI_1 4e0:49, 0` on exit, and **returns via `BRU_IND_00` (`0x00800000`, 16B `form=0` bundle `00800000 94800003 14800003 03b00600` preceded by `BR -> next`)** — NOT `BRU_IND_04`!
+  - **`IRAM+0x080` (`0x11010..0x11011`)**: General/non-refill MMU/alignment/protection fault (`local6[0x22]`). Returns via `BRU_IND_04` (`0x04800000`).
+  - **`IRAM+0x090` (`0x11012..0x11013`)**: **Read** main-TLB miss (`local6[0x08]` = faulting VA; hardware latches VA + victim way). Returns via `BRU_IND_04`.
+  - **`IRAM+0x0A0` (`0x11014..0x11015`)**: **Write** main-TLB miss (`local6[0x22] != 4`) **AND** `W=0` / write-protection fault (`local6[0x22] == 4`, where hardware does NOT necessarily latch a victim way!). Returns via `BRU_IND_04`.
+  - **`IRAM+0x0B0` (`0x11016..0x11017`)**: **32-entry micro-TLB (SMC translation-protection cache) miss on guest stores**! After flushing the uTLB, the very first store hitting the main TLB traps here. Stock `0x11ae70..0x11aed0` translates VA→PA via `PROBE.guest.8` (`op=0x008, x=48, k=1`), writes `local6[0x48] = PA`, `local6[0x50] = watch_mask` (`0`), `local6[0x40] = 0`, restores `460:1`, `NOP`, `BRU_IND_04`.
+- **Real-silicon failure:** Leaving `+0x010`, `+0x0A0`, or `+0x0B0` unpatched jumps into stock CMS `0x11b0a0`/`0x11b010`/`0x11ae70`, clobbering `r48..r57` and hanging silently. Leaving `s49 = 2` permanently or returning from `IRAM+0x010` via `BRU_IND_04` instead of `WRCSRI_1 4e0:49, 0` + `BRU_IND_00` breaks normal retry.
+
+### 3.2 `CMIT=0` Inside Exception Handlers: Gated Store Buffer, `sr8` Hang & Physical `LDR`
+- **Rule:** **100%** of bundles inside IRAM exception handlers (`+0x010`, `+0x080..+0x0B8`) and TLB flush loops must have **`CMIT=0`**.
+- **Gated store buffer visibility & rollback (proven Probes #6–#11):** Any `CMIT=0` store (`st16_vga`, `st32_cms`, etc.) remains buffered in TM5800's gated store buffer until a **`CMIT=1` molecule completes without trapping**. A terminal spin loop inside a `CMIT=0` handler will NEVER drain diagnostic VGA stores unless preceded by `nop(commit=True); fence(commit=True)`; similarly, if `RFE` retries a `CMIT=1` load/store that immediately re-traps, TM5800 rolls back and discards all `CMIT=0` gated stores.
+- **Polling `sr8` (`CSR 460:8` bit 3) inside `CMIT=0` hangs forever (proven Probe #1):** `sr8` bit 3 never asserts without `CMIT=1`. Never poll `sr8` in `CMIT=0` code.
+- **Physical DRAM reads in `CMIT=0` page-table walks:** Stock CMS `0x117218` and `0x117598` use **`LDR` (`op=0x50, x=16, k=3`)** rather than `LD` (`op=0x40, x=16, k=3`).
+
+### 3.3 IRAM Patching (`local6[0x59]`): 64-Byte Single-Line `CMIT=1` Leaf Routine Mandatory
+- **Rule (proven Probes #4–#5, stock `0x11b720..0x11b758`):**
+  - `local6[0x59]` enters Stage-2 as **`0x000000FC`**. Clearing bit 6 (`0xBC`) switches L1 I-cache RAM into direct IRAM-write mode (`0x11000..0x111FF` = Bank 0 4 KiB; `0x19000..0x191FF` = Bank 1 4 KiB).
+  - The unlock (`ST local6[0x59], 0xBC`) → `WRCSR1 4e0:60` (`w0`) → `WRCSR1 4e0:61` (`w1`) → `NOP` (4-cycle spacing) → `WRCSR1 4e0:51` (`slot`) → relock (`ST local6[0x59], 0xFC`) sequence **MUST run with `CMIT=1` inside ONE 64-byte-aligned L1 I-cache line** (48 bytes between unlock and relock) at an address mod 4 KiB away from the target IRAM slots (`0x000..0x0FF`).
+- **Real-silicon failures:**
+  - Running `ST local6[0x59], 0xBC` with `CMIT=0` fails to commit IRAM writes (Probe #2–#3).
+  - Holding `local6[0x59] = 0xBC` across an unrolled loop that straddles a 4 KiB boundary (`0x0041C000`, mod 4 KiB = `0x000`) immediately clobbers the executing I-cache line and hangs mid-patch (Probe #4).
+- **Normal `s49` (`CSR 4e0:49`) state:** Stage-2 takeover enters with `s49 = 0x00280400` (`s49 & 3 == 0`), matching stock boot `0x11ad50` (`WRCSRI_1 4e0:49, 0`). Keep `s49 = 0` during normal execution (async x86 INTR/SMI masked; `s49 = 2` is only used inside `vec1`, and `s49 = 3` is never used in Stage-2).
+
+### 3.4 `local6[0x02]` Controls Hardware `CPL` & `CR0.WP` (`W=0` Enforcement)
+- **Rule:** Stock CMS `0x093b10` & `0x175960` show `local6[0x02]` bit layout (and Stage-2 takeover enters with `local6[0x02] == 0x00000070`, bits 4–6 set — proven Probe #11!):
+  - Bit 3 (`0x08`): `CPL == 3` (User mode)
+  - Bit 2 (`0x04`): `AC` (Alignment Check)
+  - Bit 0 (`0x01`): `CR0.WP` (Supervisor Write-Protect)
+- **Real-silicon failure:** Stage-1 takeover enters with `CPL=0, CR0.WP=0` (`0x70`), causing TM5800 hardware to **silently ignore `W=0`** on read-only / CoW PTEs (`HW_TLB_PTE_RO = 0x1D`)!
+- **Fix:** RMW `local6[0x02]` via `ori 0x09; andl 0xFFFFFFFB` (`0x79`: `CPL=3, WP=1, AC=0`, preserving bits 4–6) followed by **3 NOPs** (matching stock `0x093b40..0x093b58`).
+
+### 3.5 Diverted Exception PC (`CSR 4e0:56`) Top Byte Must Be `0xFF`, Not Raw Trap Bits
+- **Rule:** When diverting `CSR 4e0:56` to a new PC before `RFE`/`RFE0`, always construct **`0xFF000000 | ((target_pc >> 3) & 0x7FFFFF)`** (stock `0x11a828`). Never preserve raw hardware trap-cause bits `[31:24]`.
+
+### 3.6 Full Main TLB Flush Uses `local6[0x10]` Bit 0 = 1 & Stride `0x4000`
+- **Rule:** Stock CMS full TLB flush (`0x127d00..0x127d50`) sets `local6[0x10]` starting at **`0x00000001` (bit 0 = 1)** and steps by **`0x4000`** for 32 writes (`0x00001..0x7C001`) across ways `3..0`, and writes `local6[0x50] = 0` before flushing the 32 micro-TLB entries (`local6[0x48/0x40]`).
+
+### 3.7 `local6[0x18]` Hardware TLB PTE Attributes
+- **Rule:** Verified against stock CMS `0x116e50..0x116eb0`, `0x117428..0x117460`, and `sub_11cb50` (`0x11cb50`): x86 PTE bits are XORed with per-page attribute table `local5[95][pfn]` (`0x38` for normal WB RAM, `0x20` for uncached VGA/MMIO `0x80000..0xFFFFF`):
+  - `HW_TLB_PTE_RW = 0x5F` (`0x67 ^ 0x38`: `P|W|U|A|D`, WB cacheable RAM, bit 5 SMC = 0)
+  - `HW_TLB_PTE_RO = 0x1D` (`0x25 ^ 0x38`: `P|U|A`, `W=0`, WB cacheable RAM, bit 5 SMC = 0)
+  - Uncached MMIO: `0x47` (`0x67 ^ 0x20`) / `0x05` (`0x25 ^ 0x20`)
+
+### 3.8 Software-Assisted PCI Bus-Master DMA (`IRAM+0x0C0`/`+0x010`, `cause == 14`, `local6[0x49]`) & Atomic IRAM Patching
+- **Hardware mechanism (proven live on VAIO silicon Probes #14–#20 when ATI Mobility Radeon M6 initializes its PCI GART command ring at `RADEON_CP_RB_WPTR = 0xE0110714`):**
+  - Transmeta Crusoe TM5800 implements PCI Bus-Master DMA coherency **in CMS IRAM firmware**! When a PCI bus-master (such as ATI Radeon M6's CP ring fetch) issues a DMA read/write to SDRAM, TM5800 traps the CPU with **`local6[0x22] == 14` (`0x0E`)** and **`local6[0x49] & 0x00100000`** (bit 20 set, observed `0x041002F0`).
+  - Stock Sony CMS 4.3.0#7 (`0x08E000..0x1AA821`) and resident `IRAM+0x1000..0x1FFF` remain intact in CMS RAM/IRAM during Stage-2 takeover:
+    - `0x11acb0` dispatches `cause == 14` → **`IRAM+0x1C00`** (`0x1773e0`) → clears `local6[0x49] = 0` → calls **`IRAM+0x1B40`** (`0x177320`) → **`IRAM+0xEE0`** (`0x1766c0`) → **`IRAM+0x10A0`** (PCI DMA read: `LD.ram` → `WRCSR1 4e0:15`) / **`IRAM+0x11A8`** (PCI DMA write: `RDCSR1 4e0:13` → `STDMA.ram`).
+    - Register footprint of `IRAM+0x1C00 -> IRAM+0x1B40 -> IRAM+0xEE0..0x1320`: strictly `r47` (saved/restored by `IRAM+0x1C00` to `local5[0xCE]`), `r48..r57`, and `r62` (never touches `r0..r46` or `r58..r61`).
+- **Real-silicon failures:**
+  1. Blocking `IRAM+0x0C0` or clearing `local6[0x49]` without running `IRAM+0x1B40`/`IRAM+0xEE0` leaves the PCI Bus-Master DMA unserved, causing `cause == 14` (`local6[0x49] == 0x041002F0`) to re-trap endlessly at `mmio_r_pci_direct` (`[drm] radeon: ring at 0x50001000`, Probes #14–#17).
+  2. Leaving stock `IRAM+0x0C0 -> IRAM+0x0D0 -> 0x11acb0` unpatched skips `0x11b0a0`'s `r48..r57` save/restore (clobbering pinned `x28..x31` and Stage-2 scratch `r52..r57`), and entering `IRAM+0x1C00` with non-zero `CSR 460:59` triggers `IRAM+0x1D50: CATE r31, r63, 0`.
+  3. After stock `0x11b0a0` returns via `0x11b210: WRCSR1 4e0:48, local5[0xA4]`, subsequent `cause == 14` traps on `CMIT=1` code route directly to **`IRAM+0x010` (`vec1`, `EPC = 0x7Fxxxxxx`)** rather than `IRAM+0x0C0` (Probe #18).
+  4. Patching `IRAM+0x010` (`0x11002`) *before* `IRAM+0x018` (`0x11003`) leaves a non-atomic window where stock `0x11003` (`NOP | NOP`) falls through into `IRAM+0x020` (`BR IRAM+0xE50`), hanging mid-init (Probe #19).
+- **Verified fix (Probe #20 — `[drm] ring test succeeded in 0 usecs`, full RV32 Linux + Radeon KMS + Fluxbox boot):**
+  1. Zero `CSR 460:59` in `hw_tlb_init` (`WRCSR csr(0x460,59), r63`, exact stock `0x0b5b20`: `0x46803bff d4b00000`) so `IRAM+0x1B40`/`IRAM+0x1D20` always take the clean CMS-mode return path (`BRU_IND_04`).
+  2. Patch `IRAM+0x0C0` (`0x11018`) and `IRAM+0x0D0` (`0x1101A`) with stock `BR 0x11b0a0` (`0x80023614 0x74800003`), which saves/restores all of `r48..r57` and CSRs in `local5[0xBD..0xCB]`, runs `0x11acb0 -> IRAM+0x1C00 -> IRAM+0x1B40 -> IRAM+0xEE0`, and resumes cleanly via `0x11b1a0..0x11b230` (`BRU_IND_00`).
+  3. Keep our `vec1` entry flag in CMS RAM (`OFF_JIT_VEC1_FLAG`, NOT `local5[0xC0]`, which `0x11b0c0` uses for `r51`), and in `IRAM+0x010` (`hw_tlb_vec1_dispatch`) transparently forward all non-TLB causes (`local6[0x22] not in {3, 4, 5, 6}`) to stock `BR 0x11b0a0` with `r0..r61` and `CSR 460:1` 100% preserved.
+  4. **Atomic IRAM patching order:** always patch `slot+1` (`BR`) *before* `slot+0` for every 2-bundle vector, patch `IRAM+0x010` (`0x11003` → `0x11002`) *last*, and never overwrite unused stock IRAM vectors (`0, 2..7, 14, 15`).
+
+---
+
+## 4. Platform / Northbridge / Chipset Quirks (Sony VAIO PCG-C1MSX)
+
+### 4.1 Hardware PCI Config Space Uses `local6[0x0B/0x13/0x1B]`, NOT Raw `#io` `0xCF8`/`0xCFC`
+- **Rule:** On TM5800 (integrated northbridge), raw `#io` `out32`/`in32` to ports `0xCF8`/`0xCFC` return `0xFFFFFFFF`! Stock CMS intercepts x86 `0xCF8`/`0xCFC` and drives the northbridge's `local6` PCI Type-0 config engine (verified at stock `0x0a48d0..0x0a48e8` and `0x0a4ac0..0x0a4ad0`):
+  - `selector = (1 << idsel) | (cf8_addr & 0x7FC)` where `slot = (cf8_addr >> 11) & 31` and `idsel = 11 if slot == 21 else 11 + slot` (e.g. ALi M7101 `00:11.0` → `slot=17` → `idsel=28` → `0x10000000 | reg`).
+  - **Read:** `local6[0x13] = 0xAF` (`0xA0 | byte_enables`), `local6[0x0B] = selector`, `val = local6[0x1B]`.
+  - **Write:** `local6[0x13] = 0xBF` (`0xB0 | byte_enables`), `local6[0x0B] = selector`, `local6[0x1B] = val` (`CMIT=1`) + `FENCE`.
+
+### 4.2 Sony VAIO FADT `PM1a_CNT` (`0x8086`) Is an SMM Trap; Real ALi M7101 `PM1_CNT` Is `0x8004`
+- **Rule:** When running under Stage-2 takeover (`s49 = 0`, SMM disabled), Sony's FADT `PM1a_CNT` port `0x8086` (trapped via `00:11.0:0xA8=0x8085`) floats `0xFFFF`. The real hardware ALi M7101 `PM1_CNT` register is port **`0x8004`** (paired with `PM1_STS = 0x8000`, `PM1_EN = 0x8002`).
+
+### 4.3 Sony VAIO S4 Wake `0211: Keyboard error` Requires Exact SMM `M0+0x20a6` Sequence
+- **Rule:** Writing raw `0x8004` without Sony's PhoenixBIOS SMM `M0+0x20a6` prep leaves external USB1 (`00:14.0`) VBUS powered on through S4 (OHCI software `ClearPortPower` does NOT cut the MOSFET!) and leaves the Hitachi H8S/2149 EC unaware of S4, triggering BIOS POST `0211: Keyboard error` on wake.
+- **Required sequence before writing `PM1_CNT (0x8004)`:**
+  1. Via real hardware PCI config (`local6[0x0B/0x13/0x1B]` to `00:11.0` ALi M7101): `reg 0x8A (GP14) &= 0xFC` (physically cuts USB1 VBUS), `reg 0xBF |= 0x80`, `reg 0x83 |= 0x0B`.
+  2. Via i8042 ports `0x64`/`0x60`: `0x64 <- 0xB1` (pause KBC), `0x64 <- 0xBE`, `0x60 <- 0x90`, `0x60 <- 0x04` (H8S EC S4 notify) + read ACK.
+
+### 4.4 Hardware TSC (`CSR 4e0:62/63`) Runs at 860.05 MHz
+- **Rule:** Stock CMS `0x0a5d08..0x0a5d20` reads `RDCSR1 4e0:63` (`hi_before`), `RDCSR1 4e0:62` (`lo`), `RDCSR1 4e0:63` (`hi_after`), selecting `hi_before` if `(int32_t)lo < 0` else `hi_after` for tear-free 64-bit wall-clock time.
+
+### 4.5 Stage-1 / CMS Stack & Register Preservation
+- **Rule:** Returning into stock CMS (e.g., Stage-1 install / `WRMSR` probes) requires preserving `r1..r15`. Under full Stage-2 `TAKEOVER` (`s49 = 0`, non-returning), all GPRs are available (RV32 pins `x1..x31` directly to TM5800 `r1..r31` / `r48..r51`).
+- **Framebuffer shadow:** `vaio_warm_loader.c`'s `radeon_m6_set_1280x600_xrgb8888()` zeroes 3 MiB at `RV32_FB_SHADOW_BASE` when non-zero; pass `--no-fb-shadow` (`RV32_FB_SHADOW_BASE = 0`) for high-linked ELFs or `>106 MiB` guest RAM.

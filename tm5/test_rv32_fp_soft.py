@@ -287,6 +287,121 @@ def ref_f64_binop(op: str, a64: int, b64: int, rm: int) -> int:
     raise ValueError(op)
 
 
+def ref_fma_exact(a_bits: int, b_bits: int, c_bits: int, neg_p: bool, neg_c: bool, rm: int, *, is_f64: bool) -> tuple[int, int]:
+    """Exact IEEE-754 single-rounded FMA oracle (all 5 RMs, .D and .S) -> (result_bits, fflags)."""
+    NX, UF, OF, NV = 0x01, 0x02, 0x04, 0x10
+    if is_f64:
+        exp_bits, frac_bits, qnan = 11, 52, F64_QNAN
+        raw = [a_bits & MASK64, b_bits & MASK64, c_bits & MASK64]
+    else:
+        exp_bits, frac_bits, qnan = 8, 23, F32_QNAN
+        raw = []
+        for x in (a_bits, b_bits, c_bits):
+            if ((x >> 32) & MASK32) != NAN_BOX_HI:
+                raw.append(F32_QNAN)
+            else:
+                raw.append(x & MASK32)
+    sign_shift = exp_bits + frac_bits
+    max_e = (1 << exp_bits) - 1
+    bias = (1 << (exp_bits - 1)) - 1
+    min_norm = 1 - bias
+    frac_mask = (1 << frac_bits) - 1
+    qbit = 1 << (frac_bits - 1)
+
+    def unpack(u: int) -> tuple[int, int, int, str]:
+        s = (u >> sign_shift) & 1
+        e = (u >> frac_bits) & max_e
+        f = u & frac_mask
+        if e == max_e:
+            if f == 0:
+                return s, e, f, "inf"
+            return s, e, f, ("qnan" if (f & qbit) else "snan")
+        if e == 0 and f == 0:
+            return s, 0, 0, "zero"
+        return s, e, f, "fin"
+
+    sa, ea, fa, ka = unpack(raw[0])
+    sb, eb, fb, kb = unpack(raw[1])
+    sc, ec, fc, kc = unpack(raw[2])
+    if neg_p:
+        sa ^= 1
+    if neg_c:
+        sc ^= 1
+
+    any_snan = "snan" in (ka, kb, kc)
+    zero_inf = (ka == "zero" and kb == "inf") or (ka == "inf" and kb == "zero")
+    if "qnan" in (ka, kb, kc) or any_snan:
+        return qnan, (NV if (any_snan or zero_inf) else 0)
+    if zero_inf:
+        return qnan, NV
+    if ka == "inf" or kb == "inf":
+        sp = sa ^ sb
+        if kc == "inf" and sc != sp:
+            return qnan, NV
+        return (sp << sign_shift) | (max_e << frac_bits), 0
+    if kc == "inf":
+        return (sc << sign_shift) | (max_e << frac_bits), 0
+
+    if ka == "zero" or kb == "zero":
+        sp = sa ^ sb
+        if kc == "zero":
+            if sp == sc:
+                return sp << sign_shift, 0
+            return ((1 << sign_shift) if rm == RM_RDN else 0), 0
+        return (sc << sign_shift) | (ec << frac_bits) | fc, 0
+
+    def to_frac(s: int, e: int, f: int) -> Fraction:
+        if e == 0:
+            v = Fraction(f, 1 << (frac_bits - min_norm))
+        else:
+            sig = (1 << frac_bits) | f
+            sh = (e - bias) - frac_bits
+            v = Fraction(sig << sh, 1) if sh >= 0 else Fraction(sig, 1 << (-sh))
+        return -v if s else v
+
+    exact = to_frac(sa, ea, fa) * to_frac(sb, eb, fb) + (Fraction(0) if kc == "zero" else to_frac(sc, ec, fc))
+    if exact == 0:
+        return ((1 << sign_shift) if rm == RM_RDN else 0), 0
+
+    sign_neg = exact < 0
+    aval = -exact if sign_neg else exact
+    sign_bit = (1 if sign_neg else 0) << sign_shift
+    n, d = aval.numerator, aval.denominator
+    e = n.bit_length() - d.bit_length()
+    if e >= 0:
+        if n < (d << e):
+            e -= 1
+        elif n >= (d << (e + 1)):
+            e += 1
+    else:
+        if (n << (-e)) < d:
+            e -= 1
+        elif (n << (-e)) >= (d << 1):
+            e += 1
+
+    if e < min_norm:
+        scaled = Fraction(n << (frac_bits - min_norm), d)
+        inex = (scaled.numerator % scaled.denominator) != 0
+        m = _exact_round_int(scaled, sign_neg, rm)
+        if m == (1 << frac_bits):
+            return sign_bit | (1 << frac_bits), (NX if inex else 0)
+        return sign_bit | m, ((UF | NX) if inex else 0)
+
+    sh = frac_bits - e
+    scaled = Fraction(n << sh, d) if sh >= 0 else Fraction(n, d << (-sh))
+    inex = (scaled.numerator % scaled.denominator) != 0
+    m = _exact_round_int(scaled, sign_neg, rm)
+    if m == (1 << (frac_bits + 1)):
+        m >>= 1
+        e += 1
+    biased = e + bias
+    if biased >= max_e:
+        if rm in (RM_RNE, RM_RMM) or (rm == RM_RDN and sign_neg) or (rm == RM_RUP and not sign_neg):
+            return sign_bit | (max_e << frac_bits), OF | NX
+        return sign_bit | ((max_e - 1) << frac_bits) | frac_mask, OF | NX
+    return sign_bit | (biased << frac_bits) | (m & frac_mask), (NX if inex else 0)
+
+
 # =============================================================================
 # RV32F/D Instruction Encoders
 # =============================================================================
@@ -1186,7 +1301,7 @@ class RV32FPSoftTests(unittest.TestCase):
 
     def test_10_fmadd_family_d_and_s(self) -> None:
         r = get_runner()
-        # Test FMADD (0x43), FMSUB (0x47), FNMSUB (0x4B), FNMADD (0x4F) for .D and .S
+        # Test 100% IEEE-754 single-rounded FMADD/FMSUB/FNMSUB/FNMADD (.D and .S) across ALL 5 RMs!
         triples = [
             (2.5, 3.0, 1.25),
             (-1.5, 4.0, -2.5),
@@ -1195,6 +1310,8 @@ class RV32FPSoftTests(unittest.TestCase):
             (math.inf, 0.0, 1.0),
             (1.0, 2.0, math.nan),
             (3.141592653589793, 2.718281828459045, -8.5),
+            (1.0 + 2.0**-27, 1.0 + 2.0**-27, -(1.0 + 2.0**-26)),
+            (1.0 + 2.0**-52, 1.0 + 2.0**-52, -(1.0 + 2.0**-51)),
         ]
         opcodes = [
             (0x43, False, False),  # +(a*b) + c
@@ -1202,35 +1319,24 @@ class RV32FPSoftTests(unittest.TestCase):
             (0x4B, True, False),   # -(a*b) + c
             (0x4F, True, True),    # -(a*b) - c
         ]
-        for a, b, c in triples:
-            da, db, dc = f64_bits(a), f64_bits(b), f64_bits(c)
-            insns = [enc_fmadd(op, 3, 1, 2, 1, RM_RNE, 4 + i) for i, (op, _, _) in enumerate(opcodes)]
-            _, _, f, trapped, _ = r.run_insns(insns, fregs={1: da, 2: db, 3: dc})
-            self.assertFalse(trapped)
-            for i, (op, neg_p, neg_c) in enumerate(opcodes):
-                prod = ref_f64_binop("mul", da, db, RM_RNE)
-                if neg_p and prod != F64_QNAN:
-                    prod ^= 1 << 63
-                c_adj = dc ^ (1 << 63) if (neg_c and dc != F64_QNAN) else dc
-                exp = ref_f64_binop("add", prod, c_adj, RM_RNE)
-                self.assertEqual(f[4 + i], exp, f"fmadd.d op=0x{op:02x} ({a}, {b}, {c})")
+        for rm in (RM_RNE, RM_RTZ, RM_RDN, RM_RUP, RM_RMM):
+            for a, b, c in triples:
+                da, db, dc = f64_bits(a), f64_bits(b), f64_bits(c)
+                insns = [enc_fmadd(op, 3, 1, 2, 1, rm, 4 + i) for i, (op, _, _) in enumerate(opcodes)]
+                _, _, f, trapped, _ = r.run_insns(insns, fregs={1: da, 2: db, 3: dc})
+                self.assertFalse(trapped)
+                for i, (op, neg_p, neg_c) in enumerate(opcodes):
+                    exp, _ = ref_fma_exact(da, db, dc, neg_p, neg_c, rm, is_f64=True)
+                    self.assertEqual(f[4 + i], exp, f"fmadd.d op=0x{op:02x} rm={rm} ({a}, {b}, {c})")
 
-            # Single-precision (.s, fmt=0)
-            sa, sb, sc = box_f32(f32_bits(a)), box_f32(f32_bits(b)), box_f32(f32_bits(c))
-            insns_s = [enc_fmadd(op, 3, 0, 2, 1, RM_RNE, 4 + i) for i, (op, _, _) in enumerate(opcodes)]
-            _, _, fs, trapped, _ = r.run_insns(insns_s, fregs={1: sa, 2: sb, 3: sc})
-            self.assertFalse(trapped)
-            da_s = f64_bits(bits_f32(sa & MASK32))
-            db_s = f64_bits(bits_f32(sb & MASK32))
-            dc_s = f64_bits(bits_f32(sc & MASK32))
-            for i, (op, neg_p, neg_c) in enumerate(opcodes):
-                prod = ref_f64_binop("mul", da_s, db_s, RM_RNE)
-                if neg_p and prod != F64_QNAN:
-                    prod ^= 1 << 63
-                c_adj = dc_s ^ (1 << 63) if (neg_c and dc_s != F64_QNAN) else dc_s
-                sum_d = ref_f64_binop("add", prod, c_adj, RM_RNE)
-                exp_s = box_f32(ref_f64_to_f32(sum_d, RM_RNE))
-                self.assertEqual(fs[4 + i], exp_s, f"fmadd.s op=0x{op:02x} ({a}, {b}, {c})")
+                # Single-precision (.s, fmt=0)
+                sa, sb, sc = box_f32(f32_bits(a)), box_f32(f32_bits(b)), box_f32(f32_bits(c))
+                insns_s = [enc_fmadd(op, 3, 0, 2, 1, rm, 4 + i) for i, (op, _, _) in enumerate(opcodes)]
+                _, _, fs, trapped, _ = r.run_insns(insns_s, fregs={1: sa, 2: sb, 3: sc})
+                self.assertFalse(trapped)
+                for i, (op, neg_p, neg_c) in enumerate(opcodes):
+                    exp_s, _ = ref_fma_exact(sa, sb, sc, neg_p, neg_c, rm, is_f64=False)
+                    self.assertEqual(fs[4 + i], box_f32(exp_s), f"fmadd.s op=0x{op:02x} rm={rm} ({a}, {b}, {c})")
 
     def test_11_illegal_fp_encodings_trap(self) -> None:
         r = get_runner()

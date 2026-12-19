@@ -175,7 +175,7 @@ static void pci_snapshot_bus0(void) {
     for (uint16_t p = 0x8018; p < 0x8020; p++) outb(p, 0xFF);
     volatile uint32_t *acpi_diag = (volatile uint32_t *)(uintptr_t)0x0001FF0CU;
     acpi_diag[0] = ((uint32_t)pm1_pre << 16) | (uint32_t)pm1_post;
-    acpi_diag[1] = ((uint32_t)inw(0x8000) << 16) | (uint32_t)inw(0x8002);
+    acpi_diag[1] = ((uint32_t)inw(0x8004) << 16) | (uint32_t)inw(0x8000);
 
     /* Mask all 8259A IRQs, ensure IRQ 9 is level-triggered in ELCR2 (0x4D1 bit 1),
      * clear any lingering BIOS/GRUB ISR, and leave Slave 8259A in OCW3 IRR-read mode! */

@@ -100,6 +100,7 @@ def build_fdt(
     i8042: bool = False,
     pci: bool = False,
     ram_guest_base: int = 0x01000000,
+    timebase_hz: int = TIMEBASE_HZ,
 ) -> bytes:
     """Build a valid FDT v17 blob matching Dross `platform/riscv32` and RV32 Linux expectations."""
     f = _FdtBuilder()
@@ -129,7 +130,7 @@ def build_fdt(
     f.begin("cpus")
     f.prop_u32("#address-cells", 1)
     f.prop_u32("#size-cells", 0)
-    f.prop_u32("timebase-frequency", TIMEBASE_HZ)
+    f.prop_u32("timebase-frequency", timebase_hz)
     f.begin("cpu@0")
     f.prop_u32("phandle", 1)
     f.prop_str("device_type", "cpu")
@@ -190,6 +191,8 @@ def build_fdt(
         f.begin("i8042@10001000")
         f.prop_str("compatible", "dross,i8042-mmio")
         f.prop_u32("reg", 0, 0x10001000, 0, 0x1000)
+        f.prop_u32("interrupt-parent", 5)
+        f.prop_u32("interrupts", 12)
         f.prop_str("status", "okay")
         f.end()
 

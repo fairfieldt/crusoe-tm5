@@ -121,10 +121,13 @@ def audit_tm5_blob(
                         "after st32_cms (Rule 9: real TM5800 requires >=2 intervening molecules)"
                     )
                 stats["ld_cms"] += 1
-            elif op == 0x040 and x == 16 and k in (1, 2, 3):
-                stats["ld_phys"] += 1
-            elif op == 0x040 and x == 32 and k in (1, 2, 3):
-                stats["ld_guest_va"] += 1  # TM5800 HW-TLB user-space guest VA load (CMS 4.3.0#7)
+            elif op in (0x040, 0x050) and x == 16 and k in (1, 2, 3):
+                stats["ld_phys"] += 1  # (0x40, x=16) or CMIT=0 LDR (0x50, x=16, k=3; stock 0x117218/0x117598)
+            elif op == 0x040 and x in (32, 48) and k in (1, 2, 3):
+                assert x == 48 or (lsu_word & 0x80000000) == 0, (
+                    f"{name}+0x{off:x}: speculative ld_guest_va (x=32) with CMIT=1 (0/37 in stock CMS 4.3.0#7; use x=48!)"
+                )
+                stats["ld_guest_va"] += 1  # TM5800 HW-TLB guest VA load (CMS 4.3.0#7: x=48 for CMIT=1)
             elif op == 0x040 and x == 17 and k in (1, 2, 3):
                 stats["ld_mmio"] += 1
             elif op == 0x040 and x == 18 and k == 1:
@@ -136,17 +139,25 @@ def audit_tm5_blob(
                     f"{name}+0x{off:x}: non-silicon load op=0x{op:03x} x={x} k={k} (lsu=0x{lsu_word:08x}); "
                     "real CMS 4.3.0#7 uses (0x50, x=20) for #p95, (0x40, x=16) for #x86 phys, (0x40, x=32) for HW-TLB VA, and (0x40, x=17) for #86a MMIO"
                 )
-        elif op == 0x043:
-            imm8 = atom & 0xFF
-            assert x == 6 and imm8 in (0x08,), (
-                f"{name}+0x{off:x}: unexpected local load op=0x043 x={x} imm=0x{imm8:02x} (lsu=0x{lsu_word:08x})"
+        elif op == 0x008:
+            assert x == 48 and k == 1, (
+                f"{name}+0x{off:x}: unexpected PROBE op=0x008 x={x} k={k} (lsu=0x{lsu_word:08x})"
             )
             stats["ld_local6"] += 1
+        elif op == 0x043:
+            imm8 = atom & 0xFF
+            if x == 5 and imm8 in (0xC1, 0xC2):
+                stats["local_ld"] += 1  # stock CMS 4.3.0#7 vec1 scratchpad (0x11b0c8..0x11b0d0)
+            else:
+                assert x == 6 and imm8 in (0x02, 0x08, 0x1B, 0x22, 0x59), (
+                    f"{name}+0x{off:x}: unexpected local load op=0x043 x={x} imm=0x{imm8:02x} (lsu=0x{lsu_word:08x})"
+                )
+                stats["ld_local6"] += 1
         elif op == 0x047:
             imm8 = atom & 0xFF
-            if d == 29 and imm8 in (8, 9):
+            if (d == 29 and imm8 in (8, 9)) or (d == 13 and imm8 in (0xC1, 0xC2)):
                 stats["local_st"] += 1
-            elif d == 14 and imm8 in (0x10, 0x18, 0x20, 0x40, 0x48, 0x59):
+            elif d == 14 and imm8 in (0x02, 0x0B, 0x10, 0x13, 0x18, 0x1B, 0x20, 0x40, 0x48, 0x50, 0x59):
                 stats["st_local6"] += 1
             else:
                 raise AssertionError(
@@ -196,8 +207,12 @@ def audit_tm5_blob(
                 stats["st_vga"] += 1
             elif d == 10 and k in (1, 2, 3):
                 stats["out8"] += 1
-            elif d == 40:
-                stats["st_guest_va"] += 1  # guest linear store (Stage-1 mailbox / HW-TLB VA)
+            elif d in (40, 56):
+                if name.startswith("STAGE2") or name.startswith("JIT"):
+                    assert d == 56 or (lsu_word & 0x80000000) == 0, (
+                        f"{name}+0x{off:x}: speculative st_guest_va (d=40) with CMIT=1 (0/73 in stock CMS 4.3.0#7; use d=56!)"
+                    )
+                stats["st_guest_va"] += 1  # guest linear store (Stage-1 mailbox / HW-TLB VA d=56 for CMIT=1)
             else:
                 raise AssertionError(
                     f"{name}+0x{off:x}: non-silicon store op=0x{op:03x} d={d} k={k} (lsu=0x{lsu_word:08x}); "
@@ -443,6 +458,40 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         st2p = audit_tm5_blob("STAGE2_JIT_PCI", stage2_pci_code, allow_vga_sel=(25,), base=rv32_stage2_cms.STAGE2_CODE_BASE)
         self.assertEqual(st2p["ld_mmio"], 3, "Stage-2 PCI passthru must emit 8/16/32-bit #86a MMIO loads (x=17)")
         self.assertEqual(st2p["st_vga"], 8, "Stage-2 PCI passthru must emit d=25 (#86a) stores for VGA + FB + direct PCI MMIO")
+        # Real ALi M7101 PM1_CNT (0x8004, PM_BASE+4) must appear in both MMIO read & write paths
+        # (Sony FADT 0x8086 is an SMM trap via 00:11.0:0xA8=0x8085 that floats 0xFFFF under s49=0).
+        self.assertGreaterEqual(
+            stage2_pci_code.count(struct.pack("<I", 0x8004)),
+            2,
+            "Stage-2 PCI ACPI bridge must map real ALi M7101 PM1_CNT port 0x8004 for read & write",
+        )
+        self.assertIn(
+            struct.pack("<I", 0x0001FF10),
+            stage2_pci_code,
+            "Stage-2 PCI ACPI bridge must expose x86 acpi_diag[1] (0x0001FF10) at +0x20",
+        )
+
+        stage2_pci_hw_code, _ = rv32_stage2_cms.build_rv32_stage2(
+            rv32_stage2_cms.STAGE2_CODE_BASE,
+            i8042_fifo=True,
+            hw_reboot=True,
+            enable_jit=True,
+            enable_hw_tlb=True,
+            ram_guest_base=0x00100000,
+            ram_size=109 << 20,
+            fb_shadow=False,
+            pci_passthru=True,
+            hw_tsc_time=True,
+        )
+        st2ph = audit_tm5_blob(
+            "STAGE2_JIT_PCI_HWTLB_HWTSC",
+            stage2_pci_hw_code,
+            allow_vga_sel=(25,),
+            base=rv32_stage2_cms.STAGE2_CODE_BASE,
+        )
+        self.assertEqual(st2ph["ld_mmio"], 3)
+        self.assertEqual(st2ph["st_vga"], 5, "fb_shadow=False omits 3 shadow-mirror sites, leaving 2 VGA + 3 direct PCI MMIO")
+        self.assertGreater(st2ph["st_local6"], 0)
         self.assertGreaterEqual(st2p["in8"], 6, "Stage-2 PCI passthru must include Slave 8259A IRR in8 polls")
 
     def test_loader_c_pass2_and_reset_invariants(self) -> None:

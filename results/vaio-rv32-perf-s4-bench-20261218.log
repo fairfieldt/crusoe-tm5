@@ -1,0 +1,39 @@
+# Sony VAIO PCG-C1MSX (TM5800 867 MHz) Apples-to-Apples Linux 6.12.20 Benchmark
+# Date: 2026-12-18 12:58 PST
+# Source SHA: 2f5c114 (crusoe-tm5 main)
+# Image: build/vaio-rv32-linux-radeon-fluxbox-perf-s4.elf
+#   Flags: --mode rv32 --rv32-target linux --kernel build/vmlinux-rv32-hw-serio
+#          --initrd build/initramfs-rv32-netfluxbox.cpio.gz --fb --jit --hw-tsc
+#          --pci --ram-mb 109 --no-fb-shadow --no-wdt --bootargs-extra "radeon.modeset=1 radeon.no_wb=1"
+# Binary: build/vaio-bench-rv32 (Clang 19.1.7, -O2 -static, rv32imafdc)
+# Clock: TM5800 hardware 64-bit TSC (860.05 MHz >> 6 = 13,438,281 Hz);
+#        verified against Mac wall clock (5.909 s incl. TCP/shell vs 4.231 s internal).
+
+=== Run 1 (with JIT telemetry delta) ===
+Benchmark            | Time (s) | Throughput/Score |   Checksum
+---------------------+----------+------------------+-----------
+SHA-256 (int/rot)    |    0.514 |      3.89 MiB/s  | 0x2575e4cd
+Sieve (primes)       |    0.516 |     46.51 runs/s | 0x0000561c
+Dhrystone-class      |    0.616 |    138.58 DMIPS  | 0xd5aec27b
+CoreMark-mix (MUL)   |    0.507 |   3864.41 iter/s | 0x0c7ce436
+Quicksort (u32)      |    0.525 |      0.91 Mkeys/s | 0x7fb12dd5
+Mem XOR blit         |    0.560 |    100.04 MiB/s  | 0x43dd7e4d
+FP Mandelbrot (f64)  |    0.501 |     93.58 MFLOPS | 0xd6084e76
+Linux syscalls       |    0.508 |     94.51 kcalls/s | 0x00015fca
+---------------------+----------+------------------+-----------
+Total wall time: 4.247 s
+JIT delta (incl. upload + devmem): dB=65871 dF=17 dFI=12 dSF=10 dFULL=7
+
+=== Run 2 (standalone, Mac wall clock = 5.909 s incl. TCP + shell) ===
+Benchmark            | Time (s) | Throughput/Score |   Checksum
+---------------------+----------+------------------+-----------
+SHA-256 (int/rot)    |    0.502 |      3.99 MiB/s  | 0x2575e4cd
+Sieve (primes)       |    0.511 |     47.00 runs/s | 0x0000561c
+Dhrystone-class      |    0.601 |    141.97 DMIPS  | 0xd5aec27b
+CoreMark-mix (MUL)   |    0.508 |   4016.40 iter/s | 0x0c7ce436
+Quicksort (u32)      |    0.536 |      0.90 Mkeys/s | 0x7fb12dd5
+Mem XOR blit         |    0.555 |    100.91 MiB/s  | 0x43dd7e4d
+FP Mandelbrot (f64)  |    0.501 |     93.48 MFLOPS | 0xd6084e76
+Linux syscalls       |    0.518 |     92.70 kcalls/s | 0x00015fca
+---------------------+----------+------------------+-----------
+Total wall time: 4.231 s
