@@ -117,3 +117,84 @@ PYTHONPATH=tm5 python3 tm5/m68k_stage2_cms.py
 #    (Caches a reusable VAIO MBR snapshot on first run; set M68K_SCREENSHOT_DIR to keep PNG captures.)
 M68K_SCREENSHOT_DIR=/tmp/mac-vaio-shots PYTHONPATH=tm5 python3 -m unittest -v test_m68k_stage2_cms
 ```
+
+## 7. Selectable 68040 CPU model (`cpu_model="68040"`)
+
+`State(cpu_model="68040")` switches `step()/run()/take_exception()/deliver_irq()` to the
+68040 core in `tm5/m68k_040.py` (integer unit, exceptions, MMU) and `tm5/m68k_fpu040.py`
+(FPU). The 68000 path is unchanged. Reference: QEMU `target/m68k` (`-cpu m68040`, which boots
+the Quadra 800 ROM); where real silicon and QEMU differ in ways a boot can observe we follow
+QEMU, except that FPU instructions and data types the 68040 lacks trap to the guest FPSP like
+real hardware.
+
+**API.** New `State` fields: the control registers (`vbr sfc dfc cacr usp isp msp tc itt0/1
+dtt0/1 mmusr urp srp`), `fp[8]` (80-bit extended as ints), `fpcr fpsr fpiar`, `pending_ipl`
+(level-sensitive autovector input, polled before every instruction; level 7 is edge-triggered),
+`decode_cache` and `on_cache_flush(scope, addr)` (called by CINV/CPUSH; scope is
+`"line" | "page" | "all"`). `clone()` copies all of it. `m68k_040.run_for(st, n)` is the batch
+entry point for machine loops; `m68k_040.reset(st)` loads ISP/PC from physical 0/4.
+Bus contract: `read_u8/16/32(paddr, kind)` and `write_u8/16/32(paddr, value, kind)` with `kind`
+in `"instruction" | "load" | "store"`; only physical, naturally aligned accesses reach the bus
+(misaligned data is split). Raise `m68k_frontend.BusError(address, is_write, size)` for an
+access error (vector 2, format $7, restartable). An optional `bus.cpu_reset_instruction()` is
+called by RESET. Decoded instructions are cached per logical PC and kept coherent with CPU
+writes; anything else that changes code (DMA, ROM overlay remaps) must call
+`State.invalidate_code(paddr, length)` (or with no arguments to drop everything).
+
+**Speed** (pure Python 3.14, Apple silicon, ALU/memory loop): ~430k insn/s with the MMU off,
+~375k insn/s with the MMU on (68000 path: ~225k insn/s).
+
+**Tests.** `PYTHONPATH=tm5 python3 -m unittest test_m68k_040` — differential against
+`qemu-system-m68k -M virt -cpu m68040` (integer ALU/shifts/mul/div/bitfields/full-format EAs/
+020+ ops, exception frames, MMU walks/TT/PTEST/access faults, ~5.5k FPU operation/rounding-mode/
+conversion/predicate cases, two `m68k-elf-gcc -m68040 -O2` C workloads) plus model-only unit
+tests. With `M68K_FPSP040_SRC` pointing at Linux's `arch/m68k/fpsp040`, the real Motorola FPSP
+is built and run as the guest trap handler: transcendentals/FINT/FMOD/FREM/FSCALE/FGETEXP/
+FMOVECR, denormal inputs and packed decimal all go through the trap frames and match QEMU's
+native results bit-for-bit (FPSR status bits excepted where noted below).
+
+**Known divergences from QEMU** (model = real 68040 unless stated):
+- Integer: odd branch/jump/RTS targets raise address error (vector 3, format $2); QEMU does not
+  check. Memory ASx/LSx are decoded from the opcode (QEMU picks arithmetic/logical from EA
+  bit 3). PACK/UNPK are implemented (QEMU: address error). Invalid EA encodings raise illegal
+  instruction (QEMU: address error). CHK2/CMP2 C flag is computed from the operands (QEMU's
+  depends on stale lazy flags). DIVS.L 0x80000000/-1 sets V (QEMU: host-undefined).
+- Exceptions: an interrupt sets SR IPL to its level (QEMU ORs it in). RTE of an unknown frame
+  format raises format error (vector 14). A vector containing 0 is not dispatched: the run
+  returns an `Exit` (as in the 68000 model). Trace is T1 only (no T0 change-of-flow trace).
+  Access errors use QEMU's restart model and format-$7 layout (WB3A = fault address, no
+  write-back emulation), so earlier stores of a faulting MOVEM/FMOVEM/MOVE16 are redone.
+- MMU: U/M bits are written to the page descriptor an indirect descriptor points at (QEMU
+  writes the indirect pointer); M is set by the first write even after a read cached the page
+  (QEMU's TLB can miss it). `addr_mask` is ignored (32-bit bus). Caches are not modeled.
+- FPU traps: unimplemented instructions (FINT/FINTRZ, FMOD/FREM, FSCALE, FGETEXP/FGETMAN,
+  transcendentals, FMOVECR, undefined opmodes $00-$3F) raise vector 11 **format $2**, PC = next
+  instruction, address = EA, FPIAR = instruction, then FSAVE returns a $41/$30 UNIMP frame
+  (CMDREG1B, STAG/DTAG, ETEMP, FPTEMP, U flag) — this matches what the FPSP expects (UNIMP_VEC
+  $202C); QEMU executes these instructions natively. Extended denormal/unnormal and single/
+  double denormal inputs, and packed decimal in/out, raise vector 55 (format $0, PC = next
+  instruction; format $3 with the destination EA for FMOVE out) with a $41/$60 BUSY frame;
+  FRESTORE of the frame the FPSP prepared completes the instruction. QEMU computes denormals
+  natively, reads unnormals as if the integer bit were set, and raises vector 55 for packed
+  without a usable frame.
+- FSAVE writes IDLE ($41000000) unless an FP trap left an UNIMP/BUSY frame (QEMU: always IDLE);
+  FRESTORE of a NULL frame resets the FPU, (An)+ advances by the frame size and a bad frame
+  raises format error (QEMU reads and ignores 4 bytes).
+- FPSR: the exception byte is maintained per instruction and the accrued byte follows the 68881
+  rules (QEMU never sets bits 15-8). FCMP does not set IOP for quiet NaNs (QEMU uses a
+  signalling compare). BSUN sets its status bits and, if enabled, raises vector 48 (format $0);
+  other enabled arithmetic exceptions are not taken (status only, same as QEMU).
+- FMOVE out leaves the condition codes alone (QEMU sets them like FTST); .B/.W to Dn write only
+  the low byte/word and out-of-range/NaN/Inf integer results saturate with OPERR (QEMU truncates
+  an int32 conversion and writes all of Dn). FMOVE `<ea>`,FPn rounds to the FPCR precision
+  (QEMU copies unrounded). FMOVEM of several control registers uses the FPCR, FPSR, FPIAR memory
+  order and single-register predecrement stores the named register (QEMU reverses the order and
+  stores FPIAR). FPIAR holds the address of the last FP arithmetic/conditional instruction
+  (QEMU: always 0). FDBcc is implemented (QEMU lacks it). Reserved FPCR/FPSR bits read as 0.
+- Extended results in [2^-16383, 2^-16382) are exponent-0 normals without UNFL (QEMU flags
+  UNFL); tiny results of FSxxx/FDxxx/FSGLMUL/FSGLDIV use 68881 denormal scaling (QEMU applies
+  x87 scaling, off by a factor of two). As in QEMU, FSxxx/FDxxx keep the extended exponent
+  range, default NaN is $7FFF_FFFFFFFF_FFFFFFFF, infinities have a zero integer bit and two-NaN
+  propagation follows QEMU's rule.
+- Not modeled: FP arithmetic exception delivery other than BSUN (and therefore the E3/exceptional
+  operand paths of the BUSY frame), CACR cache behaviour, ATC size limits.
