@@ -253,11 +253,10 @@ def build_layout() -> IOLayout:
     for c in (0, 1):
         F(f"scc{c}_w", 16)
         F(f"scc{c}_r", 16)
-        for n in ("reg", "rxint", "txint", "rx_svc", "tx_svc", "rx", "tx"):
+        for n in ("reg", "rxint", "txint", "rx_svc", "tx_svc", "rx", "tx", "lvl"):
             F(f"scc{c}_{n}")
-    F("scc_irq")
     # ---- SWIM ----
-    for n in ("mode", "iwm_switch", "iwm_latches", "phase", "swim_mode", "status", "pram_idx"):
+    for n in ("mode", "iwm_switch", "iwm_latches", "phase", "swim_mode", "status", "pram_idx", "map"):
         F(f"swim_{n}")
     F("swim_iwmregs", 8)
     F("swim_pram", 16)
@@ -4577,6 +4576,473 @@ def emit_asc(e: E) -> None:
     e.call("asc_fifo_reset1")
     stfi("empty", 1)
     e.leave()
+
+
+# =============================================================================
+# SCC (quadra_periph.ESCC: Z85C30, q800 wiring, no chardev backends)
+# =============================================================================
+
+
+def emit_scc(e: E) -> None:
+    """chn[0] = channel B, chn[1] = channel A (QEMU order); offsets 0..7: bit 1 = channel,
+    bit 2 = data/control (it_shift 1, bit_swap).  No host backend: TX bytes are dropped
+    unless the channel is in local loopback (MISC2_LCL_LOOP)."""
+    a = e.a
+
+    def ldw(d: int, c: int, i: int) -> None:
+        e.ld(d, f"scc{c}_w", i)
+
+    def ldr(d: int, c: int, i: int) -> None:
+        e.ld(d, f"scc{c}_r", i)
+
+    def str_(c: int, i: int, v: int) -> None:
+        e.st(f"scc{c}_r", v, i)
+
+    def stw(c: int, i: int, v: int) -> None:
+        e.st(f"scc{c}_w", v, i)
+
+    def rmw(kind: str, c: int, i: int, and_mask: int | None = None, or_mask: int = 0) -> None:
+        name = f"scc{c}_{kind}"
+        e.ld(R_V5, name, i)
+        if and_mask is not None:
+            e.andi(R_V5, R_V5, and_mask & 0xFF)
+        if or_mask:
+            e.ori(R_V5, R_V5, or_mask)
+        e.st(name, R_V5, i)
+
+    def noint(d: int, c: int) -> None:
+        """d = IVEC_HINOINT if s.wregs[W_MINTR] & MINTR_STATUSHI else IVEC_LONOINT."""
+        hilo(d, c, 0x60, 0x06)
+
+    def hilo(d: int, c: int, hi: int, lo: int) -> None:
+        sk = e.uid("shl")
+        e.li(d, lo)
+        e.ld(R_V5, f"scc{c}_w", 9)
+        e.br_bits(R_V5, 0x10, sk, set_=False)
+        e.li(d, hi)
+        a.label(sk)
+
+    # scc_irq_out: GLUE_IN_ESCC = chn0 line | chn1 line
+    a.label("scc_irq_out")
+    e.ld(R_A1, "scc0_lvl")
+    e.ld(R_V0, "scc1_lvl")
+    a.or_(R_A1, R_A1, R_V0)
+    e.li(R_A0, GLUE_IN_ESCC)
+    a.br("glue_set_irq")
+
+    for c in (0, 1):
+        o = 1 - c
+        is_a = c == 1
+        # scc{c}_chn_irq -> R_V0 (escc_update_irq_chn for channel c; clobbers V0..V2, V5)
+        a.label(f"scc{c}_chn_irq")
+        ldw(R_V1, c, 1)
+        e.li(R_V0, 1)
+        sk = e.uid("sci")
+        e.br_bits(R_V1, 0x02, sk, set_=False)
+        e.ld(R_V2, f"scc{c}_txint")
+        e.br_if(R_V2, "==", 1, f"scc{c}_ci_r")
+        a.label(sk)
+        e.andi(R_V2, R_V1, 0x18)
+        sk2 = e.uid("sci")
+        e.br_if(R_V2, "==", 0x08, sk2)
+        e.br_if(R_V2, "!=", 0x10, f"scc{c}_ci_brk")
+        a.label(sk2)
+        e.ld(R_V2, f"scc{c}_rxint")
+        e.br_if(R_V2, "==", 1, f"scc{c}_ci_r")
+        a.label(f"scc{c}_ci_brk")
+        ldw(R_V1, c, 15)
+        ldr(R_V2, c, 0)
+        a.and_(R_V1, R_V1, R_V2)
+        e.br_bits(R_V1, 0x80, f"scc{c}_ci_r")
+        e.li(R_V0, 0)
+        a.label(f"scc{c}_ci_r")
+        a.ret()
+
+    for c in (0, 1):
+        o = 1 - c
+        is_a = c == 1
+        # scc{c}_upd: escc_update_irq(s) -> s.irq.set(chn(s) | chn(other))
+        a.label(f"scc{c}_upd")
+        e.enter(R_M0)
+        e.call(f"scc{c}_chn_irq")
+        a.mov(R_M0, R_V0)
+        e.call(f"scc{o}_chn_irq")
+        a.or_(R_M0, R_M0, R_V0)
+        e.st(f"scc{c}_lvl", R_M0)
+        e.call("scc_irq_out")
+        e.leave(R_M0)
+
+        # scc{c}_setrx
+        a.label(f"scc{c}_setrx")
+        e.sti(f"scc{c}_rxint", 1)
+        e.sti(f"scc{c}_rx_svc", 1)
+        if is_a:
+            rmw("r", c, 3, or_mask=0x20)
+            hilo(R_V0, c, 0x30, 0x0C)
+            str_(o, 2, R_V0)
+        else:
+            rmw("r", o, 3, or_mask=0x04)
+            hilo(R_V0, c, 0x20, 0x04)
+            str_(c, 2, R_V0)
+        a.br(f"scc{c}_upd")
+
+        # scc{c}_settx
+        a.label(f"scc{c}_settx")
+        e.sti(f"scc{c}_txint", 1)
+        e.ld(R_V0, f"scc{c}_rx_svc")
+        e.br_if(R_V0, "!=", 0, f"scc{c}_stx_r")
+        e.sti(f"scc{c}_tx_svc", 1)
+        ldw(R_V1, c, 1)
+        sk = e.uid("stx")
+        if is_a:
+            e.br_bits(R_V1, 0x02, sk, set_=False)
+            rmw("r", c, 3, or_mask=0x10)
+            a.label(sk)
+            hilo(R_V0, c, 0x10, 0x08)
+            str_(o, 2, R_V0)
+        else:
+            e.li(R_V0, 0)
+            str_(c, 2, R_V0)
+            e.br_bits(R_V1, 0x02, sk, set_=False)
+            rmw("r", o, 3, or_mask=0x02)
+            a.label(sk)
+        a.br(f"scc{c}_upd")
+        a.label(f"scc{c}_stx_r")
+        a.ret()
+
+        # scc{c}_clrrx
+        a.label(f"scc{c}_clrrx")
+        e.sti(f"scc{c}_rxint", 0)
+        e.sti(f"scc{c}_rx_svc", 0)
+        noint(R_V0, c)
+        if is_a:
+            str_(o, 2, R_V0)
+            rmw("r", c, 3, and_mask=~0x20)
+        else:
+            str_(c, 2, R_V0)
+            rmw("r", o, 3, and_mask=~0x04)
+        e.ld(R_V0, f"scc{c}_txint")
+        e.br_if(R_V0, "==", 0, f"scc{c}_upd")
+        e.enter()
+        e.call(f"scc{c}_settx")
+        e.call(f"scc{c}_upd")
+        e.leave()
+
+        # scc{c}_clrtx
+        a.label(f"scc{c}_clrtx")
+        e.sti(f"scc{c}_txint", 0)
+        e.sti(f"scc{c}_tx_svc", 0)
+        noint(R_V0, c)
+        if is_a:
+            str_(o, 2, R_V0)
+            rmw("r", c, 3, and_mask=~0x10)
+        else:
+            rmw("r", o, 3, and_mask=~0x02)
+            str_(c, 2, R_V0)
+        e.ld(R_V0, f"scc{c}_rxint")
+        e.br_if(R_V0, "==", 0, f"scc{c}_upd")
+        e.enter()
+        e.call(f"scc{c}_setrx")
+        e.call(f"scc{c}_upd")
+        e.leave()
+
+        # scc{c}_soft: escc_soft_reset_chn (no IRQ update, as in QEMU)
+        a.label(f"scc{c}_soft")
+        e.li(R_V0, 0)
+        for n in ("reg", "rx", "tx", "rxint", "txint", "rx_svc", "tx_svc"):
+            e.st(f"scc{c}_{n}", R_V0)
+        stw(c, 0, R_V0)
+        rmw("w", c, 1, and_mask=0x24)
+        rmw("w", c, 3, and_mask=~0x01)
+        rmw("w", c, 4, or_mask=0x04)
+        rmw("w", c, 5, and_mask=0x61)
+        rmw("w", c, 9, and_mask=~0x20)
+        rmw("w", c, 10, and_mask=0x60)
+        rmw("w", c, 14, and_mask=0xC3, or_mask=0x20)
+        e.li(R_V0, 0xF8)
+        stw(c, 15, R_V0)
+        rmw("r", c, 0, and_mask=0xB8, or_mask=0x44)
+        rmw("r", c, 1, and_mask=0x01, or_mask=0x06)
+        e.li(R_V0, 0)
+        str_(c, 3, R_V0)
+        rmw("r", c, 10, and_mask=0x40)
+        a.ret()
+
+        # scc{c}_hard: escc_hard_reset_chn
+        a.label(f"scc{c}_hard")
+        e.enter()
+        e.call(f"scc{c}_soft")
+        rmw("w", c, 9, and_mask=0x03, or_mask=0xC0)
+        e.li(R_V0, 0)
+        stw(c, 10, R_V0)
+        e.li(R_V0, 0x08)
+        stw(c, 11, R_V0)
+        rmw("w", c, 14, and_mask=0xC0, or_mask=0x30)
+        e.leave()
+
+    # scc_rd(R_A0 = offset 0..7) -> R_V0
+    a.label("scc_rd")
+    e.br_bits(R_A0, 2, "scc_rd_c1")
+    for c in (0, 1):
+        if c == 1:
+            a.label("scc_rd_c1")
+        e.br_bits(R_A0, 4, f"scc{c}_rd_data")
+        e.ld(R_V1, f"scc{c}_reg")
+        e.ldx(R_V0, f"scc{c}_r", R_V1)
+        e.sti(f"scc{c}_reg", 0)
+        a.ret()
+        a.label(f"scc{c}_rd_data")
+        rmw("r", c, 0, and_mask=~0x01)
+        e.enter()
+        e.call(f"scc{c}_clrrx")
+        e.ld(R_V0, f"scc{c}_rx")
+        e.leave()
+
+    # scc_wr(R_A0 = offset 0..7, R_A1 = value)
+    a.label("scc_wr")
+    a.andl(R_A1, R_A1, 0xFF)
+    e.br_bits(R_A0, 2, "scc_wr_c1")
+    for c in (0, 1):
+        p = f"scc{c}_w_"
+        if c == 1:
+            a.label("scc_wr_c1")
+        e.br_bits(R_A0, 4, p + "data")
+        e.enter(R_M0, R_M1)
+        a.mov(R_M1, R_A1)
+        e.li(R_M0, 0)                               # newreg
+        e.ld(R_V0, f"scc{c}_reg")
+        e.br_if(R_V0, "!=", 0, p + "n0")
+        # W_CMD
+        e.andi(R_M0, R_M1, 0x07)
+        e.andi(R_V1, R_M1, 0x38)
+        e.br_if(R_V1, "!=", 0x08, p + "c1")
+        a.ori(R_M0, R_M0, 0x08)
+        a.br(p + "tail")
+        a.label(p + "c1")
+        e.br_if(R_V1, "!=", 0x28, p + "c2")
+        e.call(f"scc{c}_clrtx")
+        a.br(p + "tail")
+        a.label(p + "c2")
+        e.br_if(R_V1, "!=", 0x38, p + "tail")
+        e.ld(R_V0, f"scc{c}_rx_svc")
+        e.br_if(R_V0, "==", 0, p + "ius2")
+        e.sti(f"scc{c}_rx_svc", 0)
+        e.ld(R_V0, f"scc{c}_txint")
+        e.br_if(R_V0, "==", 0, p + "ius3")
+        e.call(f"scc{c}_settx")
+        a.br(p + "ius3")
+        a.label(p + "ius2")
+        e.sti(f"scc{c}_tx_svc", 0)                 # (no-op when already 0)
+        a.label(p + "ius3")
+        e.call(f"scc{c}_upd")
+        a.br(p + "tail")
+        a.label(p + "n0")
+        e.br_if(R_V0, "!=", 3, p + "n3")
+        stw(c, 3, R_M1)
+        e.br_bits(R_M1, 0x10, p + "tail", set_=False)
+        rmw("r", c, 0, or_mask=0x10)
+        a.br(p + "tail")
+        a.label(p + "n3")
+        e.br_if(R_V0, "!=", 4, p + "n4")
+        stw(c, 4, R_M1)
+        rmw("r", c, 1, or_mask=0x01)
+        a.br(p + "tail")
+        a.label(p + "n4")
+        e.br_if(R_V0, "==", 12, p + "brg")
+        e.br_if(R_V0, "!=", 13, p + "n13")
+        a.label(p + "brg")
+        e.stx(f"scc{c}_w", R_V0, R_M1)
+        e.stx(f"scc{c}_r", R_V0, R_M1)
+        a.br(p + "tail")
+        a.label(p + "n13")
+        e.br_if(R_V0, "!=", 9, p + "plain")
+        e.andi(R_V1, R_M1, 0xC0)
+        e.br_if(R_V1, "==", 0, p + "tail")
+        e.br_if(R_V1, "!=", 0x40, p + "r2")
+        e.call("scc0_soft")
+        e.leave(R_M0, R_M1)
+        a.label(p + "r2")
+        e.br_if(R_V1, "!=", 0x80, p + "r3")
+        e.call("scc1_soft")
+        e.leave(R_M0, R_M1)
+        a.label(p + "r3")
+        e.call("scc0_hard")
+        e.call("scc1_hard")
+        e.leave(R_M0, R_M1)
+        a.label(p + "plain")                         # W_INTR, W_IVEC, 5..8, 10, 11, 14, 15
+        e.stx(f"scc{c}_w", R_V0, R_M1)
+        a.label(p + "tail")
+        e.ld(R_V0, f"scc{c}_reg")
+        e.br_if(R_V0, "==", 0, p + "set")
+        e.li(R_M0, 0)
+        a.label(p + "set")
+        e.st(f"scc{c}_reg", R_M0)
+        e.leave(R_M0, R_M1)
+        # SERIAL_DATA
+        a.label(p + "data")
+        e.enter(R_M0)
+        a.mov(R_M0, R_A1)
+        e.sti(f"scc{c}_txint", 0)
+        e.call(f"scc{c}_upd")
+        e.st(f"scc{c}_tx", R_M0)
+        ldw(R_V0, c, 5)
+        e.br_bits(R_V0, 0x08, p + "dn", set_=False)
+        ldw(R_V0, c, 14)
+        e.br_bits(R_V0, 0x10, p + "dn", set_=False)
+        rmw("r", c, 0, or_mask=0x01)                # serial_receive_byte (local loopback)
+        e.st(f"scc{c}_rx", R_M0)
+        e.call(f"scc{c}_setrx")
+        a.label(p + "dn")
+        rmw("r", c, 0, or_mask=0x04)
+        rmw("r", c, 1, or_mask=0x01)
+        e.call(f"scc{c}_settx")
+        e.leave(R_M0)
+
+    # scc_init: escc_reset (state already zeroed by io_init)
+    a.label("scc_init")
+    for c in (0, 1):
+        e.li(R_V0, 0x04)
+        str_(c, 0, R_V0)
+    a.ret()
+
+
+# =============================================================================
+# SWIM (quadra_periph.SWIM: no drives)
+# =============================================================================
+
+
+def emit_swim(e: E) -> None:
+    """IWM/ISM register personalities; `swim_map` tracks which one is mapped (reset does
+    not remap, as in QEMU)."""
+    a = e.a
+
+    def latch() -> None:
+        """R_V0 = IWM register selected by offset R_A0 (updates iwm_latches; clobbers V1, V2)."""
+        a.shri(R_V1, R_A0, 9)
+        a.shri(R_V2, R_V1, 1)
+        a.andi(R_V2, R_V2, 7)
+        e.li(R_V0, 1)
+        a.sll(R_V2, R_V0, R_V2)                     # 1 << latch
+        e.ld(R_V0, "swim_iwm_latches")
+        st, done = e.uid("swl"), e.uid("swl")
+        e.br_bits(R_V1, 1, st)
+        a.andn(R_V0, R_V0, R_V2)
+        a.br(done)
+        a.label(st)
+        a.or_(R_V0, R_V0, R_V2)
+        a.label(done)
+        e.st("swim_iwm_latches", R_V0)
+        e.andi(R_V1, R_V0, 0x10)
+        a.shri(R_V1, R_V1, 4)
+        e.andi(R_V0, R_V0, 0xC0)
+        a.shri(R_V0, R_V0, 5)
+        a.or_(R_V0, R_V0, R_V1)
+
+    # swim_rd(R_A0 = offset) -> R_V0
+    a.label("swim_rd")
+    e.ld(R_V0, "swim_map")
+    e.br_if(R_V0, "!=", 0, "swr_ism")
+    latch()
+    a.mov(R_V1, R_V0)
+    e.li(R_V0, 0)
+    e.br_if(R_V1, "!=", 0, "swr_ret")              # IWM_READALLONES
+    e.li(R_V0, 0xFF)
+    a.ret()
+    a.label("swr_ism")
+    a.shri(R_V1, R_A0, 9)
+    e.li(R_V0, 0)
+    e.br_if(R_V1, "!=", 12, "swr_n12")             # READ_PHASE
+    e.ld(R_V0, "swim_phase")
+    a.ret()
+    a.label("swr_n12")
+    e.br_if(R_V1, "!=", 15, "swr_n15")             # READ_HANDSHAKE
+    e.ld(R_V1, "swim_phase")
+    e.br_if(R_V1, "!=", 0x77, "swr_ret")
+    e.li(R_V0, 0x08)
+    a.ret()
+    a.label("swr_n15")
+    e.br_if(R_V1, "!=", 11, "swr_n11")             # READ_PARAMETER
+    e.ld(R_V1, "swim_pram_idx")
+    e.ldx(R_V0, "swim_pram", R_V1)
+    a.addi(R_V1, R_V1, 1)
+    e.andi(R_V1, R_V1, 0xF)
+    e.st("swim_pram_idx", R_V1)
+    a.ret()
+    a.label("swr_n11")
+    e.br_if(R_V1, "!=", 14, "swr_ret")             # READ_STATUS
+    e.ld(R_V0, "swim_status")
+    e.clr_bits(R_V0, R_V0, 0x40)
+    e.ld(R_V1, "swim_swim_mode")
+    e.br_if(R_V1, "!=", 1, "swr_ret")
+    a.ori(R_V0, R_V0, 0x40)
+    a.label("swr_ret")
+    a.ret()
+
+    # swim_wr(R_A0 = offset, R_A1 = value)
+    a.label("swim_wr")
+    a.andl(R_A1, R_A1, 0xFF)
+    e.ld(R_V0, "swim_map")
+    e.br_if(R_V0, "!=", 0, "sww_ism")
+    latch()
+    e.stx("swim_iwmregs", R_V0, R_A1)
+    e.br_if(R_V0, "!=", 6, "sww_ret")              # IWM_WRITESETMODE: 1,0,1,1 on bit 6
+    e.ld(R_V1, "swim_iwm_switch")
+    e.andi(R_V2, R_A1, 0x40)
+    e.br_if(R_V1, "==", 1, "sww_s1")
+    e.br_if(R_V1, "==", 3, "sww_s3")
+    e.br_if(R_V1, ">u", 3, "sww_ret")
+    e.br_if(R_V2, "==", 0, "sww_ret")              # states 0, 2: need bit set
+    a.label("sww_inc")
+    a.addi(R_V1, R_V1, 1)
+    e.st("swim_iwm_switch", R_V1)
+    a.ret()
+    a.label("sww_s1")
+    e.br_if(R_V2, "==", 0, "sww_inc")
+    a.ret()
+    a.label("sww_s3")
+    e.br_if(R_V2, "==", 0, "sww_ret")
+    e.sti("swim_mode", 1)
+    e.ld(R_V0, "swim_swim_mode")
+    a.ori(R_V0, R_V0, 0x40)
+    e.st("swim_swim_mode", R_V0)
+    e.sti("swim_iwm_switch", 0)
+    e.sti("swim_map", 1)
+    a.ret()
+    a.label("sww_ism")
+    a.shri(R_V1, R_A0, 9)
+    e.br_if(R_V1, "!=", 4, "sww_n4")               # WRITE_PHASE
+    e.st("swim_phase", R_A1)
+    a.ret()
+    a.label("sww_n4")
+    e.br_if(R_V1, "!=", 6, "sww_n6")               # WRITE_MODE0
+    e.ld(R_V0, "swim_swim_mode")
+    a.andn(R_V0, R_V0, R_A1)
+    e.st("swim_swim_mode", R_V0)
+    e.sti("swim_pram_idx", 0)
+    e.br_bits(R_V0, 0x40, "sww_ret")
+    e.sti("swim_mode", 0)
+    e.sti("swim_iwm_latches", 0)
+    e.sti("swim_map", 0)
+    a.ret()
+    a.label("sww_n6")
+    e.br_if(R_V1, "!=", 7, "sww_n7")               # WRITE_MODE1
+    e.ld(R_V0, "swim_swim_mode")
+    a.or_(R_V0, R_V0, R_A1)
+    e.st("swim_swim_mode", R_V0)
+    a.ret()
+    a.label("sww_n7")
+    e.br_if(R_V1, "!=", 3, "sww_ret")              # WRITE_PARAMETER
+    e.ld(R_V1, "swim_pram_idx")
+    e.stx("swim_pram", R_V1, R_A1)
+    a.addi(R_V1, R_V1, 1)
+    e.andi(R_V1, R_V1, 0xF)
+    e.st("swim_pram_idx", R_V1)
+    a.label("sww_ret")
+    a.ret()
+
+    # swim_init: sysbus_swim_reset on zeroed state (IWM mapped)
+    a.label("swim_init")
+    a.ret()
 
 
 # =============================================================================

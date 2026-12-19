@@ -453,6 +453,91 @@ int main(void) {
 }
 """
 
+IRQ_LIB = r"""
+/* autovector handler: count + remember the vector, return with the IPL mask raised */
+volatile u32 irqcnt, irqvec;
+__asm__(".globl irqh\n"
+        "irqh: move.l %d0,-(%sp)\n"
+        "      move.w 10(%sp),%d0\n"
+        "      and.l #0xfff,%d0\n"
+        "      move.l %d0,irqvec\n"
+        "      addq.l #1,irqcnt\n"
+        "      or.w #0x0700,4(%sp)\n"
+        "      move.l (%sp)+,%d0\n"
+        "      rte\n");
+extern void irqh(void);
+static void irq_setup(void) { u32 v; for (v = 25; v < 32; v++) ((void (**)(void))0)[v] = irqh; }
+/* open the IPL window briefly and log what was taken */
+static void chk(void) {
+    irqcnt = 0; irqvec = 0;
+    __asm__ volatile("move.w #0x2000,%%sr\n nop\n nop\n nop\n nop\n move.w #0x2700,%%sr" ::: "memory");
+    L(irqcnt); L(irqvec >> 2);
+}
+"""
+
+SCC_LIB = r"""
+#define SCC(o) (*(volatile u8 *)(0x5000C000UL + (o)))
+#define BCTL 0
+#define ACTL 2
+#define BDAT 4
+#define ADAT 6
+static void wr(u32 ch, u32 r, u32 v) { if (r) SCC(ch) = r; SCC(ch) = v; }
+static u32 rd(u32 ch, u32 r) { if (r) SCC(ch) = r; return SCC(ch); }
+static void dumpregs(void) { u32 r; for (r = 0; r < 16; r++) { L(rd(BCTL, r)); L(rd(ACTL, r)); } }
+"""
+
+PROG_SCC_SWIM = IRQ_LIB + SCC_LIB + r"""
+#define SWIM(r) (*(volatile u8 *)(0x5001E000UL + ((r) << 9)))
+int main(void) {
+    u32 i;
+    irq_setup();
+    L(0xC0); dumpregs(); chk();
+    wr(ACTL, 9, 0xC0);                     /* hard reset */
+    L(0xC1); dumpregs(); chk();
+    /* channel B: async 8N1, local loopback, RX int on all + TX int */
+    wr(BCTL, 4, 0x44); wr(BCTL, 3, 0xC1); wr(BCTL, 5, 0x68); wr(BCTL, 14, 0x10);
+    wr(BCTL, 12, 0x0A); wr(BCTL, 13, 0x00); wr(BCTL, 15, 0x80); wr(BCTL, 2, 0x50);
+    L(rd(BCTL, 12)); L(rd(BCTL, 13)); L(rd(BCTL, 1)); chk();
+    wr(BCTL, 1, 0x12); L(rd(BCTL, 0)); L(rd(ACTL, 3)); chk();
+    SCC(BDAT) = 0x5A;
+    L(rd(BCTL, 0)); L(rd(ACTL, 3)); L(rd(BCTL, 2)); L(rd(ACTL, 2)); chk();
+    L(SCC(BDAT)); L(rd(BCTL, 0)); L(rd(ACTL, 3)); L(rd(BCTL, 2)); chk();
+    SCC(BCTL) = 0x28;                      /* reset TX int pending */
+    L(rd(ACTL, 3)); L(rd(BCTL, 2)); chk();
+    SCC(BCTL) = 0x38;                      /* reset highest IUS */
+    L(rd(ACTL, 3)); chk();
+    /* channel A without loopback: TX goes nowhere, TX int only */
+    wr(ACTL, 5, 0x68); wr(ACTL, 1, 0x02); wr(ACTL, 3, 0xD1);
+    SCC(ADAT) = 0x41; L(rd(ACTL, 0)); L(rd(ACTL, 3)); L(rd(BCTL, 2)); chk();
+    SCC(ACTL) = 0x28; L(rd(ACTL, 3)); chk();
+    /* both channels pending, then IUS juggling */
+    SCC(BDAT) = 0x11; SCC(ADAT) = 0x22; L(rd(ACTL, 3)); L(rd(BCTL, 2)); L(rd(ACTL, 2)); chk();
+    SCC(BCTL) = 0x38; SCC(ACTL) = 0x38; L(rd(ACTL, 3)); L(rd(BCTL, 2)); chk();
+    L(SCC(BDAT)); L(rd(ACTL, 3)); chk();
+    /* alias window + pointer high bit */
+    L(*(volatile u8 *)0x5000C020UL); SCC(BCTL) = 0x08; L(SCC(BCTL));
+    wr(BCTL, 9, 0x40); L(0xC2); dumpregs(); chk();
+    wr(BCTL, 9, 0x80); L(0xC3); dumpregs(); chk();
+    /* ---- SWIM: IWM latches, IWM->ISM switch, ISM regs, back to IWM ---- */
+    L(0x5E);
+    for (i = 0; i < 16; i++) L(SWIM(i));
+    for (i = 0; i < 16; i++) L(SWIM(i));
+    (void)SWIM(8); (void)SWIM(13);         /* motor off, Q6 on; writes at 15 set Q7 */
+    SWIM(15) = 0x40; SWIM(15) = 0x40; SWIM(15) = 0x00; SWIM(15) = 0x40; SWIM(15) = 0x40;
+    for (i = 0; i < 16; i++) L(SWIM(i));
+    SWIM(4) = 0x77; L(SWIM(12)); L(SWIM(15));
+    SWIM(4) = 0x33; L(SWIM(12)); L(SWIM(15));
+    for (i = 0; i < 20; i++) SWIM(3) = 0x30 + i;
+    for (i = 0; i < 20; i++) L(SWIM(11));
+    SWIM(7) = 0x05; L(SWIM(14)); SWIM(6) = 0x04; L(SWIM(14));
+    SWIM(6) = 0x41; L(SWIM(14));
+    for (i = 0; i < 16; i++) L(SWIM(i));
+    L(*(volatile u16 *)0x5001E000UL); L32(*(volatile u32 *)0x5001E000UL);
+    L(0x5F);
+    return 0x5CC;
+}
+"""
+
 
 @unittest.skipUnless(HAVE_TOOLS and QEMU_TM5.exists(), "m68k-elf toolchain / qemu-system-tm5 missing")
 class QuadraIODifferential(unittest.TestCase):
@@ -484,6 +569,11 @@ class QuadraIODifferential(unittest.TestCase):
     def test_asc_fifo_timing(self) -> None:
         nat, py, diffs = differential(PROG_ASC, max_insns=9_000_000)
         self.assertEqual(py["d"][7], 0xA5C, py["reason"])
+        self.check(nat, py, diffs)
+
+    def test_scc_swim(self) -> None:
+        nat, py, diffs = differential(PROG_SCC_SWIM, max_insns=300_000)
+        self.assertEqual(py["d"][7], 0x5CC, py["reason"])
         self.check(nat, py, diffs)
 
     @unittest.skipUnless(HAVE_PIL, "PIL missing")
