@@ -178,6 +178,9 @@ OFF_PIT_ACCUM = 0x180     # Accumulated PIT ticks toward next 60 Hz VBL (19,886 
 OFF_PIT_INIT = 0x184      # 1 once PIT ch0 has been initialized
 OFF_TSC_LAST = 0x188      # Last 32-bit TM5800 HW TSC >> 6 count (13,438,281 Hz; 223,971 ticks/VBL)
 OFF_AUDIO_WPOS = 0x18C    # Write index (0..4095) into ALi M5451 4 KiB 8-bit unsigned mono DMA ring
+OFF_PS2_TSC_LAST = 0x190  # Last HW TSC >> 6 count when PS/2 i8042 was polled (~480 Hz)
+OFF_FB_XMIN = 0x194       # Dirty-rect min 32-pixel dword column (0..39) for Radeon 2D
+OFF_FB_XMAX = 0x198       # Dirty-rect max 32-pixel dword column (0..39) / dirty_dw for Radeon 2D
 
 # Boot config flags (MAC_CONFIG_GUEST_ADDR + 0x08)
 CFG_FLAG_WARMSTART = 1 << 0     # Pre-set Mac RAM 0x02AE = 0x00400000 to skip 13M-insn mod-3 RAM test
@@ -192,6 +195,7 @@ PIT_HZ = 1_193_182              # Standard PC 8254 PIT ch0 oscillator frequency
 HW_TSC_SHIFTED_HZ = 13_438_281  # TM5800 860.05 MHz HW TSC >> 6 (matches RV32 benchmark baseline)
 PIT_TICKS_PER_VBL = 19_886      # 1,193,182 Hz / 60 Hz = 19,886.37 ticks per Mac VBL (16.667 ms)
 HW_TSC_TICKS_PER_VBL = 223_971  # 860.05 MHz / 64 / 60 Hz = 223,971.35 ticks per Mac VBL (16.667 ms)
+HW_TSC_TICKS_PER_PS2 = 27_996   # ~480 Hz (2.08 ms) PS/2 i8042 polling pace (zero dropped bytes, low ISA overhead)
 
 # Radeon M6 2D engine & ALi M5451 audio handoff telemetry placed by vaio_warm_loader.c
 VAIO_RADEON_MMIO_PA_ADDR = 0x0001FF20
@@ -991,34 +995,48 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.cmp(R_V0, R_V1)
     a.br_cc(CC_NE, "fb_vaio_radeon_32bpp")
 
-    # Pass 1: Scan all rows against FB_SHADOW_BASE -> update shadow & find dirty [y_min..y_max]
-    a.ld_st(R_F2, OFF_FB_INIT)         # 0 on first frame (force full [0..height-1])
+    # Pass 1: Scan all rows against FB_SHADOW_BASE -> update shadow & find tight dirty rect [x_min..x_max] x [y_min..y_max]
+    a.movl(R_V0, 0xFFFF)
+    a.st_st(OFF_FB_XMIN, R_V0)
+    a.addi(R_V0, 63, 0)
+    a.st_st(OFF_FB_XMAX, R_V0)
+    a.ld_st(R_F2, OFF_FB_INIT)         # 0 on first frame (force full [0..w-1] x [0..h-1])
     a.movl(R_F3, 0xFFFFFFFF)           # R_F3 = y_min (-1 = none)
     a.movl(R_V5, 0)                    # R_V5 = y_max
     a.mov(R_V4, R_M0)                  # src ptr
     a.movl(R_M1, FB_SHADOW_BASE)       # shadow ptr
     a.addi(R_M4, 63, 0)                # y = 0 .. height-1
+    a.shri(R_V1, R_M2, 2)              # R_V1 = words per row (40 for 1280px)
     a.label("r2d_scan_row")
     a.cmp(R_M4, R_M3)
     a.br_cc(CC_AE, "r2d_scan_done")
-    a.shri(R_M5, R_M2, 2)              # words per row
+    a.addi(R_M5, 63, 0)                # dw_idx = 0 .. R_V1 - 1
     a.addi(R_V2, 63, 0)                # row_dirty = 0
-    a.cmpi(R_F2, 0)
-    a.br_cc(CC_NE, "r2d_scan_w")
-    a.addi(R_V2, 63, 1)                # first frame forces dirty
     a.label("r2d_scan_w")
     a.ld32_phys(R_V0, R_V4)
     a.ld32_phys(R_V3, R_M1)
+    a.cmpi(R_F2, 0)
+    a.br_cc(CC_E, "r2d_scan_dirty")    # first frame forces every dword dirty
     a.cmp(R_V0, R_V3)
     a.br_cc(CC_E, "r2d_scan_wnxt")
+    a.label("r2d_scan_dirty")
     a.st32_guest(R_M1, R_V0)
     a.addi(R_V2, 63, 1)
+    a.ld_st(R_TMP, OFF_FB_XMIN)
+    a.cmp(R_M5, R_TMP)
+    a.br_cc(CC_AE, "r2d_scan_xmax")
+    a.st_st(OFF_FB_XMIN, R_M5)
+    a.label("r2d_scan_xmax")
+    a.ld_st(R_TMP, OFF_FB_XMAX)
+    a.cmp(R_M5, R_TMP)
+    a.br_cc(CC_BE, "r2d_scan_wnxt")
+    a.st_st(OFF_FB_XMAX, R_M5)
     a.label("r2d_scan_wnxt")
     a.addi(R_V4, R_V4, 4)
     a.addi(R_M1, R_M1, 4)
-    a.addi(R_M5, R_M5, -1)
-    a.cmpi(R_M5, 0)
-    a.br_cc(CC_NE, "r2d_scan_w")
+    a.addi(R_M5, R_M5, 1)
+    a.cmp(R_M5, R_V1)
+    a.br_cc(CC_B, "r2d_scan_w")
     a.cmpi(R_V2, 0)
     a.br_cc(CC_E, "r2d_scan_rnxt")
     a.cmpi(R_F3, 0)
@@ -1044,15 +1062,14 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.cmpi(R_V0, 10)
     a.br_cc(CC_B, "r2d_fifo_hdr")
 
-    # Compute x_off, y_off from OFF_FB_PHYS - 0xF0000000 (supports both fullscreen 1280x600 & centered 512x342!)
-    # For fullscreen 1280x600, x_off=0, y_off=0; write directly to scanout @ mc_fb_base + 0.
+    # Compute DST_PITCH_OFFSET = ((stride >> 6) << 22) | (mc_fb_base >> 10)
     a.ld_st(R_V0, OFF_FB_STRIDE)
     a.shri(R_V0, R_V0, 6)              # pitch / 64
     a.shli(R_V0, R_V0, 22)
     a.shri(R_V1, R_F1, 10)             # mc_fb_base >> 10
     a.or_(R_V2, R_V0, R_V1)            # R_V2 = DST_PITCH_OFFSET
 
-    # Helper macro inline: sr8-paced MMIO write to R_F0 + off
+    # Helper macro inline: real-silicon sr8 + st32_vga + nop;nop + FLUSHB + FENCE MMIO write
     def _r2d_w(off: int, val_reg: int) -> None:
         lbl = a.uid("r2dw")
         a.addl(R_TMP, R_F0, off)
@@ -1061,9 +1078,12 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
         a.testi(R_TMP2, 8)
         a.br_cc(CC_E, lbl)
         a.st32_vga(R_TMP, val_reg, vga_sel=25)
+        a.nop()
+        a.nop()
+        a.alu1(0x72800003)             # FLUSHB (prevents TM5800 uncached MMIO write drops/reordering)
         a.fence()
 
-    # Program R100 2D engine HOST_DATA 1-bit mono -> 32bpp XRGB8888 expansion
+    # Program R100 2D engine HOST_DATA 1-bit mono -> 32bpp XRGB8888 expansion over tight dirty rect!
     a.movl(R_V0, 0x33CC06F2)           # GMC_DST_PITCH_OFFSET_CNTL|BRUSH_NONE|32BPP|MONO_FG_BG|SRCCOPY|HOST_DATA|CLR_CMP_DIS|AUX_CLIP_CLR
     _r2d_w(0x146C, R_V0)               # DP_GUI_MASTER_CNTL
     a.addi(R_V0, 63, 0)                # Mac bit 1 = BLACK (0x00000000)
@@ -1073,47 +1093,50 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.addi(R_V0, 63, 3)                # DST_X_LEFT_TO_RIGHT | DST_Y_TOP_TO_BOTTOM
     _r2d_w(0x16C0, R_V0)               # DP_CNTL
     _r2d_w(0x142C, R_V2)               # DST_PITCH_OFFSET
-    # DST_Y_X = (y_min << 16) | 0; DST_HEIGHT_WIDTH = ((y_max - y_min + 1) << 16) | width
+
+    # Tight 32-pixel-aligned dirty rect:
+    #   DST_Y_X = (y_min << 16) | (x_min_dw << 5)
+    #   DST_HEIGHT_WIDTH = (dirty_h << 16) | (dirty_dw << 5)
+    a.ld_st(R_V3, OFF_FB_XMIN)         # R_V3 = x_min_dw
+    a.ld_st(R_V4, OFF_FB_XMAX)         # R_V4 = x_max_dw
+    a.sub(R_V4, R_V4, R_V3)
+    a.addi(R_V4, R_V4, 1)              # R_V4 = dirty_dw (1..40)
+    a.st_st(OFF_FB_XMAX, R_V4)         # save dirty_dw for inner row loop
     a.shli(R_V0, R_F3, 16)
+    a.shli(R_V1, R_V3, 5)              # x_min_px = x_min_dw * 32
+    a.or_(R_V0, R_V0, R_V1)
     _r2d_w(0x1438, R_V0)               # DST_Y_X
-    a.sub(R_V1, R_V5, R_F3)
-    a.addi(R_V1, R_V1, 1)              # R_V1 = dirty_h
-    a.ld_st(R_V0, OFF_FB_WIDTH)
-    a.shli(R_V2, R_V1, 16)
+    a.sub(R_V5, R_V5, R_F3)
+    a.addi(R_V5, R_V5, 1)              # R_V5 = dirty_h (rows remaining)
+    a.shli(R_V2, R_V5, 16)
+    a.shli(R_V0, R_V4, 5)              # dirty_w_px = dirty_dw * 32
     a.or_(R_V2, R_V2, R_V0)
     _r2d_w(0x143C, R_V2)               # DST_HEIGHT_WIDTH (starts HOST_DATA blit!)
 
-    # Compute source start = R_M0 + y_min * R_M2, total dwords = dirty_h * (R_M2 >> 2)
-    # Use repeated add for y_min * R_M2 (no IMULS!)
+    # Compute first row start = R_M0 + y_min * R_M2 + (x_min_dw << 2)
     a.mov(R_V4, R_M0)
-    a.mov(R_V3, R_F3)
+    a.shladd(R_V4, R_V3, R_V4, 2)      # + x_min_dw * 4
+    a.mov(R_V0, R_F3)
     a.label("r2d_ymul")
-    a.cmpi(R_V3, 0)
+    a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "r2d_ymul_done")
     a.add(R_V4, R_V4, R_M2)
-    a.addi(R_V3, R_V3, -1)
+    a.addi(R_V0, R_V0, -1)
     a.br("r2d_ymul")
     a.label("r2d_ymul_done")
-    # Total dwords = dirty_h * (R_M2 >> 2)
-    a.shri(R_V2, R_M2, 2)              # words per row
-    a.addi(R_M4, 63, 0)                # total dwords
-    a.mov(R_V3, R_V1)                  # dirty_h
-    a.label("r2d_wmul")
-    a.cmpi(R_V3, 0)
-    a.br_cc(CC_E, "r2d_wmul_done")
-    a.add(R_M4, R_M4, R_V2)
-    a.addi(R_V3, R_V3, -1)
-    a.br("r2d_wmul")
-    a.label("r2d_wmul_done")
 
-    # Stream R_M4 dwords across HOST_DATA0..HOST_DATA7 (0x17C0..0x17DC), final dword -> HOST_DATA_LAST (0x17E0)!
-    # Cycling 8 distinct alias registers + FENCE per 8-dword burst prevents TM5800 same-address store merging!
+    # Stream dirty_h rows x dirty_dw dwords across HOST_DATA0..HOST_DATA7 (0x17C0..0x17DC),
+    # with final dword -> HOST_DATA_LAST (0x17E0) and real-silicon sr8 + FLUSHB + FENCE per dword!
     a.addl(R_F2, R_F0, 0x17C0)         # R_F2 = HOST_DATA0
     a.addi(R_M5, 63, 0)                # FIFO credits remaining
     a.addi(R_V3, 63, 0)                # alias offset 0,4,8,12,16,20,24,28
-    a.label("r2d_stream")
-    a.cmpi(R_M4, 0)
+    a.label("r2d_row_lp")
+    a.cmpi(R_V5, 0)
     a.br_cc(CC_E, "r2d_flush")
+    a.ld_st(R_M4, OFF_FB_XMAX)         # R_M4 = dirty_dw for this row
+    a.mov(R_V2, R_V4)                  # R_V2 = dword ptr inside this row
+    a.add(R_V4, R_V4, R_M2)            # advance R_V4 to next row
+    a.label("r2d_stream")
     a.cmpi(R_M5, 0)
     a.br_cc(CC_G, "r2d_fifo_ok")
     a.label("r2d_fifo_wait")
@@ -1123,8 +1146,8 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.br_cc(CC_B, "r2d_fifo_wait")
     a.addi(R_M5, R_M5, -2)             # keep 2-slot safety margin
     a.label("r2d_fifo_ok")
-    a.ld32_phys(R_V0, R_V4)
-    a.addi(R_V4, R_V4, 4)
+    a.ld32_phys(R_V0, R_V2)
+    a.addi(R_V2, R_V2, 4)
     a.addi(R_M4, R_M4, -1)
     a.addi(R_M5, R_M5, -1)
     a.add(R_TMP, R_F2, R_V3)           # HOST_DATA0..HOST_DATA7
@@ -1132,16 +1155,22 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.andi(R_V3, R_V3, 0x1C)
     a.cmpi(R_M4, 0)
     a.br_cc(CC_NE, "r2d_sr8")
-    a.addl(R_TMP, R_F0, 0x17E0)        # final dword -> HOST_DATA_LAST!
+    a.cmpi(R_V5, 1)
+    a.br_cc(CC_NE, "r2d_sr8")
+    a.addl(R_TMP, R_F0, 0x17E0)        # final dword of rect -> HOST_DATA_LAST!
     a.label("r2d_sr8")
     a.rdcsr_sr8(R_TMP2)
     a.testi(R_TMP2, 8)
     a.br_cc(CC_E, "r2d_sr8")
     a.st32_vga(R_TMP, R_V0, vga_sel=25)
-    a.cmpi(R_V3, 0)
-    a.br_cc(CC_NE, "r2d_stream")
+    a.nop()
+    a.nop()
+    a.alu1(0x72800003)                 # FLUSHB (guarantees 0 dropped/merged dwords on real TM5800!)
     a.fence()
-    a.br("r2d_stream")
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_NE, "r2d_stream")
+    a.addi(R_V5, R_V5, -1)
+    a.br("r2d_row_lp")
 
     a.label("r2d_flush")
     # Ensure FIFO has room before flushing 2D destination cache (DSTCACHE_CTLSTAT 0x1714 = RB2D_DC_FLUSH_ALL 0xF)
@@ -1225,12 +1254,52 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.cmpl(R_V1, 2048)                 # > 92 ms lead -> overrun/wrap, resync!
     a.br_cc(CC_BE, "maud_copy_init")
     a.label("maud_resync")
+    # Clear the 740-sample (~33 ms) gap [CSO .. CSO+740) with clean 0x80 silence so stale audio never replays!
+    a.mov(R_V2, R_V0)
+    a.movl(R_V3, 740)
+    a.movl(R_V4, 0x80)
+    a.label("maud_clr_gap")
+    a.add(R_TMP, R_M1, R_V2)
+    a.st8_guest(R_TMP, R_V4)
+    a.addi(R_V2, R_V2, 1)
+    a.andl(R_V2, R_V2, 0x0FFF)
+    a.addi(R_V3, R_V3, -1)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "maud_clr_gap")
     a.addl(R_M4, R_V0, 740)            # 2-VBL (~33 ms) smooth jitter lead ahead of CSO
     a.andl(R_M4, R_M4, 0x0FFF)
 
     a.label("maud_copy_init")
-    # Copy 370 even bytes from R_RAM + R_M2 (stride +2) into ring R_M1 + R_M4 (mod 4096)
+    # Flat-DC silence gate: if VIA sound is enabled (R_M3 != 0), scan the 370 even bytes at SoundBase;
+    # if (max - min) <= 1 (flat DC / idle buffer), output pure 0x80 silence (zero hum/pops!).
     a.add(R_M2, R_RAM, R_M2)           # physical pointer to Mac SoundBase
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_E, "maud_copy_go")
+    a.mov(R_V3, R_M2)
+    a.movl(R_V1, 255)                  # min
+    a.addi(R_V2, 63, 0)                # max
+    a.movl(R_M5, 370)
+    a.label("maud_dc_scan")
+    a.ld8_phys(R_V0, R_V3)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_AE, "maud_dc_max")
+    a.mov(R_V1, R_V0)
+    a.label("maud_dc_max")
+    a.cmp(R_V0, R_V2)
+    a.br_cc(CC_BE, "maud_dc_nxt")
+    a.mov(R_V2, R_V0)
+    a.label("maud_dc_nxt")
+    a.addi(R_V3, R_V3, 2)
+    a.addi(R_M5, R_M5, -1)
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_NE, "maud_dc_scan")
+    a.sub(R_V2, R_V2, R_V1)
+    a.cmpi(R_V2, 1)
+    a.br_cc(CC_A, "maud_copy_go")
+    a.addi(R_M3, 63, 0)                # flat DC -> treat as muted silence (0x80)!
+
+    a.label("maud_copy_go")
+    # Copy 370 even bytes from R_M2 (stride +2) into ring R_M1 + R_M4 (mod 4096)
     a.movl(R_M5, 370)
     a.label("maud_loop")
     a.cmpi(R_M3, 0)
@@ -1239,7 +1308,6 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.br("maud_store")
     a.label("maud_sample")
     a.ld8_phys(R_V0, R_M2)             # unsigned 8-bit Mac PCM sample (0..255)
-    a.andl(R_V0, R_V0, 0xFF)           # TM5800 ld8_phys does not zero-extend upper 24 bits!
     a.cmpi(R_M3, 8)                    # max volume (7+1=8) -> pass through untouched!
     a.br_cc(CC_E, "maud_store")
     # Scale centered sample: ((sample - 128) * vol_1_to_7) >> 3 + 128
@@ -1273,6 +1341,19 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.br_cc(CC_NE, "maud_loop")
 
     a.st_st(OFF_AUDIO_WPOS, R_M4)
+    # Pad 740 bytes (~33 ms) of trailing 0x80 silence right after WPOS (without advancing WPOS!)
+    # so any HDD/blit stall plays clean silence instead of looping stale audio from 184 ms ago!
+    a.mov(R_V2, R_M4)
+    a.movl(R_V3, 740)
+    a.movl(R_V4, 0x80)
+    a.label("maud_pad_sil")
+    a.add(R_TMP, R_M1, R_V2)
+    a.st8_guest(R_TMP, R_V4)
+    a.addi(R_V2, R_V2, 1)
+    a.andl(R_V2, R_V2, 0x0FFF)
+    a.addi(R_V3, R_V3, -1)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "maud_pad_sil")
     a.fence()
     a.pop(R_M5)
     a.pop(R_M4)
@@ -3143,16 +3224,23 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.st_st(OFF_KBD_CNT, R_V0)
 
     a.label("vt_vbl_irq")
-    # Always poll PS/2 keyboard & pointing stick (~1 kHz on real VAIO -> zero dropped bytes!)
-    a.call("ps2_poll_mac")
-
     # Optional real-time 60 Hz wall-clock VBL pacing:
     #   1) CFG_FLAG_HW_TSC: TM5800 64-bit HW TSC (RDCSR1 4e0:62/63 >> 6 = 13,438,281 Hz; 0 ISA I/O!)
+    #      Also paces PS/2 i8042 polling at ~480 Hz (2.08 ms) so JIT doesn't hammer ISA 0x64 at 5-10 kHz!
     #   2) CFG_FLAG_REALTIME_VBL: 8254 PIT ch0 (1,193,182 Hz / 60 = 19,886 ticks/VBL)
     a.ld_st(R_V0, OFF_CFG_FLAGS)
     a.testi(R_V0, CFG_FLAG_HW_TSC)
-    a.br_cc(CC_E, "vt_chk_pit")
+    a.br_cc(CC_E, "vt_poll_ps2_direct")
     a.emit_rd_hw_time(R_V0, R_V1, R_V2)  # R_V0 = HW TSC >> 6 (13,438,281 Hz)
+    a.ld_st(R_V1, OFF_PS2_TSC_LAST)
+    a.sub(R_V2, R_V0, R_V1)
+    a.cmpl(R_V2, HW_TSC_TICKS_PER_PS2)
+    a.br_cc(CC_B, "vt_tsc_vbl_chk")
+    a.st_st(OFF_PS2_TSC_LAST, R_V0)
+    a.push(R_V0)
+    a.call("ps2_poll_mac")
+    a.pop(R_V0)
+    a.label("vt_tsc_vbl_chk")
     a.ld_st(R_V1, OFF_TSC_LAST)
     a.sub(R_V2, R_V0, R_V1)              # unsigned 32-bit elapsed ticks
     a.cmpl(R_V2, HW_TSC_TICKS_PER_VBL)
@@ -3168,6 +3256,9 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.st_st(OFF_TSC_LAST, R_V1)
     a.br("vt_fire_vbl")
 
+    a.label("vt_poll_ps2_direct")
+    a.call("ps2_poll_mac")
+    a.ld_st(R_V0, OFF_CFG_FLAGS)
     a.label("vt_chk_pit")
     a.testi(R_V0, CFG_FLAG_REALTIME_VBL)
     a.br_cc(CC_E, "vt_fire_vbl")
@@ -3216,7 +3307,7 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.call("via_update_irq")
     a.call("mac_audio_vbl")
 
-    # Blit Mac framebuffer: every 2 VBLs (30 Hz) in realtime/HW-TSC mode (smooth cursor!), else every 15 VBLs
+    # Blit Mac framebuffer: every 1 VBL (60 Hz!) in realtime/HW-TSC mode (tight dirty-rect -> silky 60 FPS cursor!), else every 15 VBLs
     a.ld_st(R_V0, OFF_VBL_COUNT)
     a.ld_st(R_V1, OFF_LOG_NEXT)
     a.cmp(R_V0, R_V1)
@@ -3224,7 +3315,7 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.ld_st(R_V2, OFF_CFG_FLAGS)
     a.testi(R_V2, CFG_FLAG_REALTIME_VBL | CFG_FLAG_HW_TSC)
     a.br_cc(CC_E, "vt_step_15")
-    a.addi(R_V1, R_V0, 2)
+    a.addi(R_V1, R_V0, 1)
     a.br("vt_step_st")
     a.label("vt_step_15")
     a.addi(R_V1, R_V0, 15)

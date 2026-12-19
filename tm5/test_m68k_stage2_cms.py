@@ -1519,10 +1519,11 @@ int main(int argc, char **argv) {
         # Mute via VIA_ORB bit 7 (0x80) -> VBL #3 writes ring[740..1109] = 0x80 silence!
         w16(0x13FC, 0x0080); w32(0x00EFE1FE)
         w16(0x7064); w16(0x51C8, 0xFFFE)
-        # Load sample words from each VBL's ring slice into D0, D1, D2
+        # Load sample words from each VBL's ring slice + trailing 740-byte silence cushion into D0..D3
         w16(0x2039); w32(ring_mac_off + 0)    # D0 = vol 7 -> 0xC040C040
         w16(0x2239); w32(ring_mac_off + 370)  # D1 = vol 3 -> 0xA060A060
         w16(0x2439); w32(ring_mac_off + 740)  # D2 = muted -> 0x80808080
+        w16(0x2639); w32(ring_mac_off + 1500) # D3 = trailing silence pad -> 0x80808080
         w16(0x60FE)                           # bra .
 
         stub_rom = bytearray(128 * 1024)
@@ -1554,7 +1555,8 @@ int main(int argc, char **argv) {
         self.assertEqual(rep["d0"], 0xC040C040, f"Vol=7 PCM mismatch: {rep}")
         self.assertEqual(rep["d1"], 0xA060A060, f"Vol=3 scaled PCM mismatch: {rep}")
         self.assertEqual(rep["d2"], 0x80808080, f"Muted silence mismatch: {rep}")
-        print("  [Mac Audio VBL + VIA Volume/Mute -> M5451 Ring] OK: vol7=C040C040 vol3=A060A060 mute=80808080!")
+        self.assertEqual(rep["d3"], 0x80808080, f"Trailing silence pad mismatch: {rep}")
+        print("  [Mac Audio VBL + VIA Volume/Mute + Silence Pad -> M5451 Ring] OK: vol7=C040C040 vol3=A060A060 mute=80808080 pad=80808080!")
 
 
 if __name__ == "__main__":

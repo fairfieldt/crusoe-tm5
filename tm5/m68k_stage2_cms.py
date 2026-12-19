@@ -2828,6 +2828,13 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     # OP F: Line-F Trap
     # =========================================================================
     a.label("op_F")
+    a.emit_com1_lit_str("M68K:LF PC=")
+    a.ld_st(R_A0, OFF_FAULT_PC)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str(" OP=")
+    a.mov(R_A0, R_INSN)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str("\r\n")
     a.addi(R_A0, 63, 11)
     a.ld_st(R_A1, OFF_FAULT_PC)
     a.call("take_exception")
@@ -2955,6 +2962,8 @@ def emit_stage2_entry_and_loop(
     a.label("init_mac_via")
     a.addi(R_V0, 63, 0x10)
     a.st_st(OFF_VIA_ORA, R_V0)
+    a.movl(R_V0, 0x80)                 # sound disabled at reset (VIA_ORB bit 7 = 1)
+    a.st_st(OFF_VIA_ORB, R_V0)
     a.addi(R_V0, 63, 0x08)             # mouse button UP (bit 3 = 1)
     a.st_st(OFF_VIA_IN_B, R_V0)
     a.movl(R_V0, 0xA0000000)

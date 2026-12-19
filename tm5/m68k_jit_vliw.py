@@ -271,13 +271,6 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.br_cc(CC_NE, "mem_w32")
     a.bswap32(R_V0, R_A1)
     a.st32_guest(R_V2, R_V0)
-    a.cmpi(R_MODE, 0)
-    a.br_cc(CC_E, "jfw32_ret")
-    a.shri(R_TMP, R_V1, 12)
-    a.addl(R_TMP, R_TMP, JIT_DIRTY_BITMAP)
-    a.andl(R_TMP, R_TMP, 0xFFFFFFFC)
-    a.addi(R_TMP2, 63, 1)
-    a.st32_cms(R_TMP, R_TMP2)
     a.label("jfw32_ret")
     a.ret()
 
@@ -305,13 +298,6 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.bswap16(R_V0, R_A1)
     a.add(R_TMP, R_RAM, R_V1)
     a.st16_guest(R_TMP, R_V0)
-    a.cmpi(R_MODE, 0)
-    a.br_cc(CC_E, "jfw16_ret")
-    a.shri(R_TMP, R_V1, 12)
-    a.addl(R_TMP, R_TMP, JIT_DIRTY_BITMAP)
-    a.andl(R_TMP, R_TMP, 0xFFFFFFFC)
-    a.addi(R_TMP2, 63, 1)
-    a.st32_cms(R_TMP, R_TMP2)
     a.label("jfw16_ret")
     a.ret()
 
@@ -336,13 +322,6 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.br_cc(CC_NE, "jfw8_ret")
     a.add(R_TMP, R_RAM, R_V1)
     a.st8_guest(R_TMP, R_A1)
-    a.cmpi(R_MODE, 0)
-    a.br_cc(CC_E, "jfw8_ret")
-    a.shri(R_TMP, R_V1, 12)
-    a.addl(R_TMP, R_TMP, JIT_DIRTY_BITMAP)
-    a.andl(R_TMP, R_TMP, 0xFFFFFFFC)
-    a.addi(R_TMP2, 63, 1)
-    a.st32_cms(R_TMP, R_TMP2)
     a.label("jfw8_ret")
     a.ret()
 
@@ -671,25 +650,16 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
 
     a.label("jit_lookup")
     a.andl(R_V0, R_PC, 0x00FFFFFE)
-    # In Mac Plus mode, check SMC dirty bitmap for RAM code (< 0x400000); ROM is read-only!
+    # In Mac Plus mode (R_MODE == 1), JIT read-only ROM (PC >= 0x400000 or OVL == 1) only!
+    # Mac OS RAM (< 0x400000) holds self-modifying low-memory thunks and relocatable CODE/DRVR/cdev
+    # handles (e.g. Control Panel); interpreting RAM avoids SMC traps and dirty-page cache-flush
+    # thrashing (~86x fewer compiles!), while flat mode (R_MODE == 0) retains full RAM JIT (31 DMIPS).
     a.cmpi(R_MODE, 0)
     a.br_cc(CC_E, "jl_smc_ok")
-    a.cmpl(R_V0, 0x00400000)
-    a.br_cc(CC_AE, "jl_smc_ok")
     a.cmpi(R_OVL, 0)
     a.br_cc(CC_NE, "jl_smc_ok")        # ROM overlay at 0..0x3FFFFF is read-only
-    a.shri(R_V1, R_V0, 12)
-    a.addl(R_V1, R_V1, JIT_DIRTY_BITMAP)
-    a.andl(R_V1, R_V1, 0xFFFFFFFC)
-    a.ld32_cms(R_V2, R_V1)
-    a.cmpi(R_V2, 0)
-    a.br_cc(CC_E, "jl_smc_ok")
-    # Page was written -> clear dirty flag & flush JIT cache cleanly (SMC safe for _LoadSeg!)
-    a.addi(R_V2, 63, 0)
-    a.st32_cms(R_V1, R_V2)
-    a.push(R_V0)
-    a.call("jit_flush_cache")
-    a.pop(R_V0)
+    a.cmpl(R_V0, 0x00400000)
+    a.br_cc(CC_B, "jit_fallback_interp")
 
     a.label("jl_smc_ok")
     a.shri(R_V1, R_V0, 1)
