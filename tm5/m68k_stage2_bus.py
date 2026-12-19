@@ -307,6 +307,20 @@ class M68kStage2Asm(RV32Asm):
         assert 0 <= sh <= 31
         self.alu1(_imm(0x0A3, d, x, sh), commit=commit)
 
+    def st8_vga(self, addr_reg: int, val_reg: int, *, vga_sel: int = 25, commit: bool | None = None) -> None:
+        # Uncached 8-bit physical store (#86a, d=25, k=1) — bypasses L1/L2 cache directly to SDRAM for PCI DMA!
+        self.lsu((0x44 << 20) | ((vga_sel & 63) << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
+
+    def in32_r0(self, port_reg: int, port4_reg: int, *, commit: bool | None = None) -> None:
+        # Exact Sony CMS 4.3.0#7 IN EAX, DX pair (0x0990c0..0x0990c8):
+        # FENCE; op=0x50 d=r0 x=18 y=port k=3; op=0x58 d=r0 x=18 y=port+4 k=3
+        self.mov(0, 63, commit=commit)
+        self.fence(commit=commit)
+        self.lsu((0x50 << 20) | (0 << 14) | (18 << 8) | ((port_reg & 63) << 2) | 3, commit=commit)
+        self.lsu((0x58 << 20) | (0 << 14) | (18 << 8) | ((port4_reg & 63) << 2) | 3, commit=commit)
+        self.nop(commit=commit)
+        self.nop(commit=commit)
+
     def ld8_phys(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
         # Real TM5800 silicon LD.B (op=0x40, k=1) leaves upper 24 bits unzeroed!
         super().ld8_phys(d, addr_reg, commit=commit)
@@ -1239,14 +1253,15 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.andl(R_M4, R_M4, 0x0FFF)
     a.cmpl(R_M0, 0xFFFF)               # QEMU SW ring test skips hardware BAR0 I/O
     a.br_cc(CC_E, "maud_copy_init")
-    # Select Ch 0 (BAR0+0xA0 = 0), read CSO = in16(BAR0+0xE2) & 0x0FFF
+    # Select Ch 0 (BAR0+0xA0 = 0), read dword-aligned CSO_ALPHA_FMS (BAR0+0xE0) -> CSO = (r0 >> 16) & 0x0FFF
     a.addl(R_A0, R_M0, 0xA0)
     a.addi(R_A1, 63, 0)
     a.call("port_out8_sync")
-    a.addl(R_A0, R_M0, 0xE2)
-    a.addl(R_A2, R_M0, 0xE6)
-    a.in16_r0(R_A0, R_A2)
-    a.andl(R_V0, 0, 0x0FFF)            # R_V0 = live CSO (0..4095)
+    a.addl(R_A0, R_M0, 0xE0)
+    a.addl(R_A2, R_M0, 0xE4)
+    a.in32_r0(R_A0, R_A2)
+    a.shri(R_V0, 0, 16)
+    a.andl(R_V0, R_V0, 0x0FFF)         # R_V0 = live CSO (0..4095)
     a.sub(R_V1, R_M4, R_V0)
     a.andl(R_V1, R_V1, 0x0FFF)         # R_V1 = current lead in frames
     a.cmpl(R_V1, 185)                  # < 8.3 ms lead -> underrun/startup, resync!
@@ -1254,18 +1269,24 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.cmpl(R_V1, 2048)                 # > 92 ms lead -> overrun/wrap, resync!
     a.br_cc(CC_BE, "maud_copy_init")
     a.label("maud_resync")
-    # Clear the 740-sample (~33 ms) gap [CSO .. CSO+740) with clean 0x80 silence so stale audio never replays!
+    # Clear the 740-sample (~33 ms) gap [CSO .. CSO+740) with clean 0x80 silence (uncached #86a -> SDRAM!)
     a.mov(R_V2, R_V0)
     a.movl(R_V3, 740)
     a.movl(R_V4, 0x80)
     a.label("maud_clr_gap")
     a.add(R_TMP, R_M1, R_V2)
-    a.st8_guest(R_TMP, R_V4)
+    a.label("maud_cg_sr8")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "maud_cg_sr8")
+    a.st8_vga(R_TMP, R_V4, vga_sel=25)
     a.addi(R_V2, R_V2, 1)
     a.andl(R_V2, R_V2, 0x0FFF)
     a.addi(R_V3, R_V3, -1)
     a.cmpi(R_V3, 0)
     a.br_cc(CC_NE, "maud_clr_gap")
+    a.alu1(0x72800003)                 # FLUSHB
+    a.fence()
     a.addl(R_M4, R_V0, 740)            # 2-VBL (~33 ms) smooth jitter lead ahead of CSO
     a.andl(R_M4, R_M4, 0x0FFF)
 
@@ -1332,7 +1353,11 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.andl(R_V0, R_V0, 0xFF)
     a.label("maud_store")
     a.add(R_TMP, R_M1, R_M4)
-    a.st8_guest(R_TMP, R_V0)
+    a.label("maud_st_sr8")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "maud_st_sr8")
+    a.st8_vga(R_TMP, R_V0, vga_sel=25) # uncached #86a write -> immediately visible to M5451 PCI DMA!
     a.addi(R_M2, R_M2, 2)              # Mac Plus sound buffer uses even bytes!
     a.addi(R_M4, R_M4, 1)
     a.andl(R_M4, R_M4, 0x0FFF)
@@ -1348,12 +1373,17 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.movl(R_V4, 0x80)
     a.label("maud_pad_sil")
     a.add(R_TMP, R_M1, R_V2)
-    a.st8_guest(R_TMP, R_V4)
+    a.label("maud_ps_sr8")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "maud_ps_sr8")
+    a.st8_vga(R_TMP, R_V4, vga_sel=25)
     a.addi(R_V2, R_V2, 1)
     a.andl(R_V2, R_V2, 0x0FFF)
     a.addi(R_V3, R_V3, -1)
     a.cmpi(R_V3, 0)
     a.br_cc(CC_NE, "maud_pad_sil")
+    a.alu1(0x72800003)                 # FLUSHB
     a.fence()
     a.pop(R_M5)
     a.pop(R_M4)
