@@ -66,6 +66,7 @@ class Exc(Trap):
         self.spc = pc if spc is None else spc   # stacked PC
         self.addr = addr & M32                  # format $2/$3/$4 address field
         self.pc2 = 0                            # format $4 second long (PC of faulted insn)
+        self.ccr = None                         # CCR left by the instruction (CHK/DIV0)
 
 
 class AccessFault(Exception):
@@ -316,25 +317,25 @@ class Engine:
             atc = self.atc
             walk = self.walk
 
-            def xr(a):
+            def xr(a, n):
                 key = ((a >> 12) << 3) | ((st.sr >> 11) & 4)
                 p = atc.get(key)
                 if p is None:
-                    p = walk(a, 0, 0, (st.sr >> 13) & 1, key, 1)
+                    p = walk(a, 0, 0, (st.sr >> 13) & 1, key, n)
                 return p | (a & 0xFFF)
 
-            def xw(a):
+            def xw(a, n):
                 key = ((a >> 12) << 3) | ((st.sr >> 11) & 4) | 1
                 p = atc.get(key)
                 if p is None:
-                    p = walk(a, 1, 0, (st.sr >> 13) & 1, key, 1)
+                    p = walk(a, 1, 0, (st.sr >> 13) & 1, key, n)
                 return p | (a & 0xFFF)
 
             def berr(a, w, n):
                 return AccessFault(a, _ssw(w, n, bool(st.sr & S_BIT), False, False))
 
             def r8(a):
-                p = xr(a)
+                p = xr(a, 1)
                 try:
                     return br8(p, "load")
                 except BusError:
@@ -343,7 +344,7 @@ class Engine:
             def r16(a):
                 if a & 1:
                     return (r8(a) << 8) | r8((a + 1) & M32)
-                p = xr(a)
+                p = xr(a, 2)
                 try:
                     return br16(p, "load")
                 except BusError:
@@ -354,14 +355,14 @@ class Engine:
                     if a & 1:
                         return (r8(a) << 24) | (r16((a + 1) & M32) << 8) | r8((a + 3) & M32)
                     return (r16(a) << 16) | r16((a + 2) & M32)
-                p = xr(a)
+                p = xr(a, 4)
                 try:
                     return br32(p, "load")
                 except BusError:
                     raise berr(a, False, 4) from None
 
             def w8(a, v):
-                p = xw(a)
+                p = xw(a, 1)
                 if (p >> 8) in lines:
                     inval(p >> 8)
                 try:
@@ -374,7 +375,7 @@ class Engine:
                     w8(a, v >> 8)
                     w8((a + 1) & M32, v)
                     return
-                p = xw(a)
+                p = xw(a, 2)
                 if (p >> 8) in lines:
                     inval(p >> 8)
                 try:
@@ -392,7 +393,7 @@ class Engine:
                         w16(a, v >> 16)
                         w16((a + 2) & M32, v)
                     return
-                p = xw(a)
+                p = xw(a, 4)
                 if (p >> 8) in lines:
                     inval(p >> 8)
                 try:
@@ -405,7 +406,7 @@ class Engine:
                 key = ((a >> 12) << 3) | (sup << 2) | 2
                 p = atc.get(key)
                 if p is None:
-                    p = walk(a, 0, 1, sup, key, 1)
+                    p = walk(a, 0, 1, sup, key, 2)
                 p |= a & 0xFFF
                 try:
                     return br16(p, "instruction"), p
@@ -428,7 +429,7 @@ class Engine:
         key = ((a >> 12) << 3) | (sup << 2) | (code << 1) | write
         p = self.atc.get(key)
         if p is None:
-            p = self.walk(a, write, code, sup, key, 1)
+            p = self.walk(a, write, code, sup, key, 4)
         return p | (a & 0xFFF)
 
     def read_fc(self, a: int, n: int, fc: int) -> int:
@@ -583,7 +584,7 @@ class Engine:
         try:
             self.walk(a, 1 if write else 0, 1 if (dfc & 3) == 2 else 0, 1 if dfc & 4 else 0, None, 4, ptest=True)
         except AccessFault:
-            st.mmusr &= ~1 & M32
+            pass  # MMUSR keeps the bits found so far (R stays set for WP/S violations, like QEMU)
 
     # -- SR / stack pointers ---------------------------------------------------
 
@@ -781,6 +782,8 @@ class Engine:
                 a[:] = sa
                 st.sr = ssr
                 st.pc = pc
+                if type(exc) is Exc and exc.ccr is not None:
+                    st.sr = (ssr & 0xFFE0) | exc.ccr
                 ex = self.handle(exc, pc, ins)
                 icache = self.icache
                 done += 1
@@ -1940,8 +1943,10 @@ def h_mulw(st, i, m):
     st.pc = i.npc
 
 
-def _div0(i):
-    raise Exc("zero-divide", 5, i.pc, fmt=2, addr=i.pc, spc=i.npc)
+def _div0(st, i):
+    e = Exc("zero-divide", 5, i.pc, fmt=2, addr=i.pc, spc=i.npc)
+    e.ccr = st.sr & 0x1F
+    raise e
 
 
 def h_divw(st, i, m):
@@ -1950,7 +1955,7 @@ def h_divw(st, i, m):
     r = i.r
     st.sr &= ~1 & 0xFFFF
     if sv == 0:
-        _div0(i)
+        _div0(st, i)
     if i.x:  # divs
         num = _s32(d[r])
         den = _s16(sv)
@@ -2010,7 +2015,7 @@ def h_divl(st, i, m):
     signed = bool(ext & 0x800)
     st.sr &= ~1 & 0xFFFF
     if sv == 0:
-        _div0(i)
+        _div0(st, i)
     if ext & 0x400:
         num = (d[dr] << 32) | d[dq]
         if signed:
@@ -2046,7 +2051,9 @@ def h_chk(st, i, m):
     c = (val < 0 or val > ub) if 0 <= ub else (ub < val < 0)
     st.sr = (st.sr & 0xFFF6) | (8 if val < 0 else 0) | (1 if c else 0)
     if val < 0 or val > ub:
-        raise Exc("chk", 6, i.pc, fmt=2, addr=i.pc, spc=i.npc)
+        e = Exc("chk", 6, i.pc, fmt=2, addr=i.pc, spc=i.npc)
+        e.ccr = st.sr & 0x1F
+        raise e
     st.pc = i.npc
 
 
@@ -2068,7 +2075,9 @@ def h_chk2(st, i, m):
     c = (val < lb or val > ub) if lb <= ub else (ub < val < lb)
     st.sr = (st.sr & 0xFFFA) | (4 if z else 0) | (1 if c else 0)
     if c and (ext & 0x0800):
-        raise Exc("chk", 6, i.pc, fmt=2, addr=i.pc, spc=i.npc)
+        e = Exc("chk", 6, i.pc, fmt=2, addr=i.pc, spc=i.npc)
+        e.ccr = st.sr & 0x1F
+        raise e
     st.pc = i.npc
 
 

@@ -632,3 +632,243 @@ sub2:
                 "    .align 16\nsrc16: .long " + ",".join(hex(0x01010101 * k) for k in range(1, 17)) + "\n"
                 "    .align 16\ndst16: .space 80\n")
         self.diff(body, data=data, log_len=0x1000)
+
+
+# Generic exception handler: logs SR/PC/format(+addr), the handler SR and SP,
+# skips 2-byte faulting instructions (illegal/privilege/line-A/line-F) and
+# lets TRAP #15 return to supervisor mode.
+EXC_HANDLER = r"""
+handler:
+    movem.l %d0/%a0,-(%sp)
+    lea 8(%sp),%a0
+    move.l (%a0),(%a6)+
+    move.l 4(%a0),(%a6)+
+    move.w 6(%a0),%d0
+    lsr.w #8,%d0
+    lsr.w #4,%d0
+    cmp.w #2,%d0
+    bne.s 1f
+    move.l 8(%a0),(%a6)+
+1:  move.w %sr,(%a6)+
+    move.l %a0,(%a6)+
+    move.w 6(%a0),%d0
+    and.w #0xfff,%d0
+    cmp.w #0x10,%d0
+    beq.s 2f
+    cmp.w #0x20,%d0
+    beq.s 2f
+    cmp.w #0x28,%d0
+    beq.s 2f
+    cmp.w #0x2c,%d0
+    beq.s 2f
+    cmp.w #0xbc,%d0
+    bne.s 3f
+    move.w #0x2700,(%a0)
+    bra.s 3f
+2:  addq.l #2,2(%a0)
+3:  movem.l (%sp)+,%d0/%a0
+    rte
+"""
+
+
+def _vector_table(base: int, handler: int) -> bytes:
+    return b"".join(struct.pack(">I", handler) for _ in range(256))
+
+
+class TestExceptionsDiff(DiffBase):
+    def test_exception_frames_vbr_and_stacks(self):
+        body = r"""
+    move.l #0x800,%d0
+    movec %d0,%vbr
+    trap #3
+    SNAP
+    move #2,%ccr
+    trapv
+    SNAP
+    moveq #-5,%d1
+    moveq #10,%d2
+    chk.w %d2,%d1
+    SNAP
+    move.l #100,%d1
+    chk.l %d2,%d1
+    SNAP
+    moveq #0,%d3
+    moveq #7,%d4
+    divu.w %d3,%d4
+    SNAP
+    divs.l %d3,%d4
+    SNAP
+    move #4,%ccr
+    trapeq.w #1
+    SNAP
+    illegal
+    SNAP
+    .word 0xa123
+    SNAP
+    .word 0xf800
+    SNAP
+    lea bnd,%a0
+    moveq #50,%d2
+    move #0,%ccr
+    chk2.b (%a0),%d2
+    SNAP
+    move.l #0x7000,%a0
+    move.l %a0,%usp
+    move #0x0010,%sr
+    move.l %usp,%a0
+    SNAP
+    trap #15
+    SNAP
+    move.l #0x6000,%d0
+    movec %d0,%msp
+    move #0x3700,%sr
+    move.l %sp,%d5
+    trap #2
+    move.l %sp,%d6
+    SNAP
+    move #0x2700,%sr
+    move.l %sp,%d7
+    movec %msp,%d5
+    movec %isp,%d6
+    SNAP
+""" + "    bra.w done\n" + EXC_HANDLER
+        code, syms = assemble(PRELUDE + "main:\n" + body + EPILOGUE + "bnd: .byte 1,10\n")
+        blobs = [(ORG, code), (0x800, _vector_table(0x800, syms["handler"]))]
+        q, qmem = run_qemu(blobs, ORG, syms["done"], [(LOG, 0x800)])
+        st = run_model(blobs, ORG, syms["done"])
+        self.assertEqual(bytes(st.ram[LOG:LOG + 0x800]).hex(), qmem[LOG].hex())
+        self.assertEqual([hex(x) for x in st.d], [hex(x) for x in q["d"]])
+        self.assertEqual([hex(x) for x in st.a], [hex(x) for x in q["a"]])
+        self.assertEqual(hex(st.sr), hex(q["sr"]))
+
+    def test_mmu_tables_tt_ptest_and_access_faults(self):
+        # Page tables: root @0x80000, pointer @0x80200, page tables @0x81000 (identity 0..1M, 4K pages)
+        # plus a special page table for logical 0x10000000.. at 0x82000.
+        body = r"""
+    move.l #0x800,%d0
+    movec %d0,%vbr
+    lea 0x80000,%a0
+    moveq #127,%d0
+1:  clr.l (%a0)+
+    dbra %d0,1b
+    move.l #0x80203,0x80000         | root[0] -> pointer table (UDT=3)
+    move.l #0x80403,0x80000+0x20    | root[8] (0x10000000) -> pointer table 2
+    lea 0x80200,%a0
+    moveq #127,%d0
+2:  clr.l (%a0)+
+    dbra %d0,2b
+    lea 0x80400,%a0
+    moveq #127,%d0
+3:  clr.l (%a0)+
+    dbra %d0,3b
+    move.l #0x81003,0x80200
+    move.l #0x81103,0x80204
+    move.l #0x81203,0x80208
+    move.l #0x81303,0x8020c
+    move.l #0x82003,0x80400
+    lea 0x81000,%a0
+    move.l #0x00000001,%d1
+    move.w #255,%d0
+4:  move.l %d1,(%a0)+
+    add.l #0x1000,%d1
+    dbra %d0,4b
+    lea 0x82000,%a0
+    moveq #63,%d0
+5:  clr.l (%a0)+
+    dbra %d0,5b
+    move.l #0x00050001,0x82000      | 0x10000000 -> 0x50000 RW
+    move.l #0x00051005,0x82004      | 0x10001000 -> 0x51000 WP
+    move.l #0x00052081,0x82008      | 0x10002000 -> 0x52000 supervisor-only
+    move.l #0x00083002,0x8200c      | 0x10003000 -> indirect -> desc @0x83000
+    move.l #0x00053019,0x83000      | page 0x53000, U|M preset
+    move.l #0x00000000,0x82010      | 0x10004000 invalid
+    move.l #0x80000,%d0
+    movec %d0,%urp
+    movec %d0,%srp
+    move.l #0x0000c000,%d0          | ITT0: 0x00xxxxxx transparent, both modes
+    movec %d0,%itt0
+    moveq #0,%d0
+    movec %d0,%dtt0
+    move.l #0x4000c004,%d0          | DTT1: 0x40xxxxxx transparent, write-protected
+    movec %d0,%dtt1
+    move.l #0xa1a2a3a4,0x50000
+    move.l #0xb1b2b3b4,0x51000
+    move.l #0xc1c2c3c4,0x52000
+    move.l #0xd1d2d3d4,0x53000
+    move.w #0x8000,%d0
+    movec %d0,%tc
+    pflusha
+    move.l #0x11111111,0x10000004   | write first (sets U|M)
+    move.l 0x10000000,%d1
+    move.l 0x10001000,%d2
+    move.l 0x10002000,%d3
+    move.l 0x10003000,%d4
+    move.l 0x10003004,%d5
+    SNAP
+    moveq #5,%d0
+    movec %d0,%dfc
+    lea 0x10001000,%a0
+    ptestr (%a0)
+    movec %mmusr,%d1
+    ptestw (%a0)
+    movec %mmusr,%d2
+    lea 0x10004000,%a0
+    ptestr (%a0)
+    movec %mmusr,%d3
+    lea 0x10003000,%a0
+    ptestr (%a0)
+    movec %mmusr,%d4
+    lea 0x40001234,%a0
+    ptestr (%a0)
+    movec %mmusr,%d5
+    moveq #1,%d0
+    movec %d0,%dfc
+    lea 0x10002000,%a0
+    ptestr (%a0)
+    movec %mmusr,%d6
+    SNAP
+    lea fixup,%a5
+    move.l #0x99,0x10001008         | WP fault -> handler clears WP, retries
+    move.l 0x10001008,%d1
+    move.l 0x10004010,%d2           | invalid -> handler maps it
+    move.l 0x4000000c,%d3           | TT read ok (phys 0x4000000c is outside RAM? -> no, use low addr)
+    SNAP
+    moveq #0,%d0
+    movec %d0,%tc
+    pflusha
+    movem.l 0x80200,%d0-%d3
+    movem.l 0x82000,%d4-%d7
+    SNAP
+    move.l 0x83000,%d0
+    move.l 0x81050,%d1
+    SNAP
+    bra.w done
+fixup:
+    | access fault handler: log SSW/FA, then fix the mapping and retry
+    movem.l %d0/%a0,-(%sp)
+    lea 8(%sp),%a0
+    move.w 6(%a0),(%a6)+            | format/vector
+    move.l 2(%a0),(%a6)+            | PC
+    move.w 12(%a0),(%a6)+           | SSW
+    move.l 20(%a0),(%a6)+           | FA
+    move.l 20(%a0),%d0
+    and.l #0xfffff000,%d0
+    cmp.l #0x10001000,%d0
+    bne.s 1f
+    and.l #0xfffffffb,0x82004
+    bra.s 2f
+1:  move.l #0x00054001,0x82010
+2:  pflusha
+    movem.l (%sp)+,%d0/%a0
+    rte
+"""
+        body = body.replace("    move.l 0x4000000c,%d3           | TT read ok (phys 0x4000000c is outside RAM? -> no, use low addr)\n",
+                            "")
+        code, syms = assemble(PRELUDE + "main:\n" + body + EPILOGUE)
+        vt = b"".join(struct.pack(">I", syms["fixup"] if k == 2 else 0) for k in range(256))
+        blobs = [(ORG, code), (0x800, vt)]
+        q, qmem = run_qemu(blobs, ORG, syms["done"], [(LOG, 0x400), (0x50000, 0x5000)])
+        st = run_model(blobs, ORG, syms["done"])
+        self.assertEqual(bytes(st.ram[LOG:LOG + 0x400]).hex(), qmem[LOG].hex())
+        self.assertEqual(bytes(st.ram[0x50000:0x55000]), qmem[0x50000])
+        self.assertEqual([hex(x) for x in st.d], [hex(x) for x in q["d"]])
