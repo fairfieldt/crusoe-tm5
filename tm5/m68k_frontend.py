@@ -113,6 +113,23 @@ def eval_cc(cc: int, sr: int) -> bool:
     raise ValueError(f"bad cc {cc}")
 
 
+class BusError(Exception):
+    """Raised by a physical bus for an unanswered/erroring access.
+
+    In 68040 mode the CPU converts it into an access-error exception (vector 2,
+    format $7); in 68000 mode it propagates unchanged (legacy behavior)."""
+
+    def __init__(self, address: int, is_write: bool = False, size: int = 4):
+        super().__init__(f"bus error at {address & MASK32:#010x} ({'write' if is_write else 'read'}, {size}B)")
+        self.address = address & MASK32
+        self.is_write = is_write
+        self.size = size
+
+
+# Default FP register contents after reset (QEMU: default NaN 7fff ffffffffffffffff)
+FP_RESET_NAN = (0x7FFF << 64) | 0xFFFFFFFFFFFFFFFF
+
+
 class Trap(Exception):
     def __init__(self, reason: str, detail: int = 0, vector: int | None = None):
         super().__init__(reason)
@@ -203,6 +220,30 @@ class State:
     addr_mask: int = MASK32     # Use 0x00FFFFFF for strict 24-bit original Mac 68000 bus
     dispatch_exceptions: bool = False  # If True & vector != 0, push 68000 frame and vector
     bus: object | None = None   # Optional MacPlusBus / MMIO bus overriding flat RAM
+    # --- 68040 model (cpu_model="68040"; see m68k_040.py). Ignored in 68000 mode. ---
+    cpu_model: str = "68000"    # "68000" (default, legacy) or "68040"
+    pending_ipl: int = 0        # 040: level-sensitive autovectored IRQ input, polled every insn
+    vbr: int = 0
+    sfc: int = 0
+    dfc: int = 0
+    cacr: int = 0
+    usp: int = 0                # 040: inactive stack pointers (active one lives in a[7])
+    isp: int = 0
+    msp: int = 0
+    tc: int = 0
+    itt0: int = 0
+    itt1: int = 0
+    dtt0: int = 0
+    dtt1: int = 0
+    mmusr: int = 0
+    urp: int = 0
+    srp: int = 0
+    fp: list[int] = field(default_factory=lambda: [FP_RESET_NAN] * 8)  # 80-bit extended
+    fpcr: int = 0
+    fpsr: int = 0
+    fpiar: int = 0
+    decode_cache: bool = True   # 040: cache decoded instructions (coherent with CPU writes)
+    on_cache_flush: Callable[[str, int], None] | None = None  # 040 CINV/CPUSH hook
 
     def clone(self) -> State:
         return State(
@@ -218,7 +259,38 @@ class State:
             addr_mask=self.addr_mask,
             dispatch_exceptions=self.dispatch_exceptions,
             bus=self.bus,
+            cpu_model=self.cpu_model,
+            pending_ipl=self.pending_ipl,
+            vbr=self.vbr,
+            sfc=self.sfc,
+            dfc=self.dfc,
+            cacr=self.cacr,
+            usp=self.usp,
+            isp=self.isp,
+            msp=self.msp,
+            tc=self.tc,
+            itt0=self.itt0,
+            itt1=self.itt1,
+            dtt0=self.dtt0,
+            dtt1=self.dtt1,
+            mmusr=self.mmusr,
+            urp=self.urp,
+            srp=self.srp,
+            fp=list(self.fp),
+            fpcr=self.fpcr,
+            fpsr=self.fpsr,
+            fpiar=self.fpiar,
+            decode_cache=self.decode_cache,
+            on_cache_flush=self.on_cache_flush,
         )
+
+    def invalidate_code(self, paddr: int | None = None, length: int = 1) -> None:
+        """040: drop cached decodes for physical [paddr, paddr+length) (all if None).
+
+        Call after writes the CPU did not perform (DMA) or bus remaps (ROM overlay)."""
+        eng = self.__dict__.get("_m040")
+        if eng is not None:
+            eng.invalidate_code(paddr, length)
 
     def supervisor(self) -> bool:
         return bool(self.sr & SR_S)
@@ -357,6 +429,13 @@ class State:
 
     def take_exception(self, vector: int, saved_pc: int, *, new_ipl: int | None = None) -> bool:
         """Dispatch a 68000 exception through vector table if enabled and vector != 0."""
+        if self.cpu_model != "68000":
+            m040 = _m040()
+            self.pc = saved_pc
+            try:
+                return m040.engine(self).exception(vector, 0, saved_pc, ipl=new_ipl)
+            except m040.DoubleFault:
+                return False
         if not self.dispatch_exceptions:
             return False
         vec_addr = vector * 4
@@ -381,6 +460,12 @@ class State:
         """Deliver an autovector external interrupt (level 1..7) if unmasked."""
         if ipl <= 0:
             return False
+        if self.cpu_model != "68000":
+            m040 = _m040()
+            cur = (self.sr >> 8) & 7
+            if ipl < 7 and ipl <= cur:
+                return False
+            return m040.engine(self).take_irq(ipl)
         cur_ipl = (self.sr >> 8) & 7
         if ipl < 7 and ipl <= cur_ipl:
             return False
@@ -1639,8 +1724,22 @@ class Reference:
         return Exit(pc, next_pc, name)
 
 
+_M040_MODULE = None
+
+
+def _m040():
+    """Lazily import the 68040 core (keeps the 68000 path free of it)."""
+    global _M040_MODULE
+    if _M040_MODULE is None:
+        import m68k_040
+        _M040_MODULE = m68k_040
+    return _M040_MODULE
+
+
 def step(state: State, backend: Backend) -> Exit:
     """Execute one Motorola 68000 instruction with precise fault & exception semantics."""
+    if state.cpu_model != "68000":
+        return _m040().step(state)
     pc = state.pc
     snap_d = list(state.d)
     snap_a = list(state.a)
@@ -1665,6 +1764,8 @@ def step(state: State, backend: Backend) -> Exit:
 
 def run(state: State, backend: Backend, *, budget: int) -> Exit:
     """Run Motorola 68000 instructions until a trap/STOP or `budget` instructions retire."""
+    if state.cpu_model != "68000":
+        return _m040().run(state, budget)
     for _ in range(budget):
         ex = step(state, backend)
         if ex.trap:
