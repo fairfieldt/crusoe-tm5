@@ -1,21 +1,34 @@
 #!/usr/bin/env python3
-"""Stage-2 Native TM5800 VLIW Dynamic Binary Translator for Motorola 68000.
+"""Stage-2 Native TM5800 VLIW Dynamic Binary Translator for Motorola 68000 (JIT v2).
 
 Translates hot Motorola 68000 basic blocks on-the-fly inside Transmeta Crusoe
-TM5800 CMS RAM (`JIT_CODE_BASE = 0x00480000..0x007FFFFF`, 3.5 MiB code cache)
+TM5800 CMS RAM (`JIT_CODE_BASE = 0x00490000..0x00C00000`, 7.44 MiB code cache)
 with all 16 architectural 68000 registers (`D0..D7` -> `r1..r8`, `A0..A7` ->
 `r9..r16`) hardware-pinned in TM5800 registers across translated blocks!
 
-Enforces all 9 real-silicon Sony VAIO PCG-C1MSX TM5800 microarchitecture rules
+Enforces all real-silicon Sony VAIO PCG-C1MSX TM5800 microarchitecture rules
 for both the JIT compiler and every dynamically emitted VLIW bundle:
-  - ALU1-only shifters (`0x083/0x08B/0x093/0x09B/0x0A3`)
+  - ALU1-only shifters (`0x080/0x083/0x088/0x08B/0x090/0x093/0x098/0x09B/0x0A3`)
   - `lsu_delay=2`, `load_delay=2`, `st_cms_delay=2`
   - Rule-7 code publication (`FENCE -> FLUSHC(line) -> FLUSHC(line+32) -> FENCE
     -> MTLR(line) + 3 NOPs + FENCE -> INVAL -> FENCE`)
-  - O(1) generation-based SMC invalidation via `JIT_DIRTY_BITMAP` for Mac OS
-    `_LoadSeg` and System 6 trap patches (ROM `>= 0x400000` is read-only).
-  - Tight self-looping compilation for hot `Bcc` / `BRA` / `DBRA` loops (such as
-    Mac Plus 4 MiB RAM clear `0x40035A`, ROM checksum, and QuickDraw blits!).
+  - O(1) page-dirty SMC invalidation via `JIT_DIRTY_BITMAP` (covers both Mac ROM
+    and System 6 / `_LoadSeg` RAM code!).
+  - Full JIT v2 coverage:
+    * Unified 11-mode EA resolver: `Dn`, `An`, `(An)`, `(An)+`, `-(An)`,
+      `(d16,An)`, `(d8,An,Xn.W/L)`, `(xxx).W`, `(xxx).L`, `(d16,PC)`, `#imm`
+    * `MOVE.B/W/L`, `MOVEA.W/L`, `MOVEQ`
+    * `OP 0`: `ORI/ANDI/SUBI/ADDI/EORI/CMPI` (`.B/.W/.L` on `Dn` & memory EAs)
+    * `OP 4`: `NOP`, `RTS`, `LEA`, `PEA`, `JSR`, `JMP`, `CLR.B/W/L`, `TST.B/W/L`,
+      `SWAP`, `EXT.W/L`, `NOT.B/W/L`, `NEG.B/W/L`, `LINK`, `UNLK`,
+      `MOVEM.L <list>,-(An)` & `MOVEM.L (An)+,<list>`
+    * `OP 5`: `ADDQ/SUBQ` (`.B/.W/.L` on `Dn`, `An`, memory EAs), `DBRA`
+    * `OP 6`: `BRA` (tight self-loop!), `BSR`, all 14 `Bcc` with inline CCR checks
+      and tight self-looping
+    * `OP 8/9/B/C/D`: `OR/SUB/CMP/EOR/AND/ADD` (`.B/.W/.L`, all EAs, both dirs),
+      `ADDA/SUBA/CMPA` (`.W/.L`), `MULU.W/MULS.W`, `EXG`
+    * `OP E`: register & immediate `ASL/ASR/LSL/LSR/ROL/ROR` (`.B/.W/.L`) with
+      fast hardware ALU1 32-bit path for `LSL/LSR/ROL/ROR`!
 """
 
 from __future__ import annotations
@@ -101,24 +114,14 @@ from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE
 #   R_M5 = current 16-bit guest opcode word being compiled
 #   R_F0 = block start page (start_pc >> 12) for SMC page-boundary termination
 
-TB_MASK = 32767  # 32768 direct-mapped TB slots x 8 bytes = 256 KiB @ JIT_TB_BASE (zero ROM collisions!)
-MAX_BLOCK_INSNS = 24
+TB_MASK = 32767  # 32768 direct-mapped TB slots x 8 bytes = 256 KiB @ JIT_TB_BASE
+MAX_BLOCK_INSNS = 48
 
 # Fixed TM5800 bundle bit masks (commit=1)
 W1_ALU0 = 0xC0000000
 W1_ALU1 = 0xC0000000 | TM5_NOP
 W1_LSU = 0xA0000000
 W1_BR = 0xE0000000 | TM5_NOP
-
-
-def _emit_sym_addr(a: M68kStage2Asm, dst: int, label: str) -> None:
-    """Emit a `movl dst, <symbol_address>` resolved by `finalize()`."""
-    # Use a tiny runtime patch entry via `_patches`? Even simpler: `TM5Asm` patches
-    # branches only, whereas we can compute symbol addresses or emit a helper call!
-    # For calls/branches emitted dynamically by the JIT, we pass the symbol address
-    # via a 1-instruction `movl` patched cleanly by `M68kStage2Asm`? Wait:
-    # Let's check if we can emit a tiny lookup table or patch `movl` cleanly!
-    raise NotImplementedError
 
 
 def _emit_j_bundle_const(a: M68kStage2Asm, w0: int, w1: int) -> None:
@@ -163,7 +166,7 @@ def _emit_j_br_target(a: M68kStage2Asm, target_reg: int) -> None:
 
 
 def _emit_j_brcc_target(a: M68kStage2Asm, cc: int, target_reg: int) -> None:
-    """Emit code that writes a conditional TM5800 BR_CC bundle to host addr in `target_reg`."""
+    """Emit code that writes a conditional TM5800 BR.cc bundle to host addr in `target_reg`."""
     a.shri(R_A0, target_reg, 3)
     a.andl(R_A0, R_A0, 0x007FFFFF)
     a.orl(R_A0, R_A0, (5 << 29) | ((cc & 15) << 25))
@@ -171,16 +174,37 @@ def _emit_j_brcc_target(a: M68kStage2Asm, cc: int, target_reg: int) -> None:
     a.call("j_emit")
 
 
-def emit_m68k_jit(a: M68kStage2Asm) -> None:
-    """Emit the complete Stage-2 native TM5800 68000 VLIW JIT runtime & compiler."""
+def _emit_j_mov_from_reg(a: M68kStage2Asm, dst_const: int, src_host_reg: int) -> None:
+    """Emit code writing `mov dst_const, <reg held in src_host_reg>` (clobbers R_A0, R_A1)."""
+    a.shli(R_A1, src_host_reg, 8)
+    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, dst_const, 0, 63))
+    a.movl(R_A0, TM5_NOP)
+    a.call("j_emit")
 
-    # =========================================================================
-    # Runtime Helper Address Table (self-locating via CALL + MFLR trick!)
-    # =========================================================================
-    # Instead of extending TM5Asm with data relocations, each helper stub is a
-    # 1-bundle direct branch trampoline at a known fixed stride (8 bytes each)
-    # right after `jit_tramp_base`, and `jit_init` discovers `jit_tramp_base`
-    # once via `call + mflr` and stores it in `OFF_JIT_TRAMP_BASE` (at +0x220)!
+
+def _emit_j_mov_to_reg(a: M68kStage2Asm, dst_host_reg: int, src_const: int) -> None:
+    """Emit code writing `mov <reg held in dst_host_reg>, src_const` (clobbers R_A0, R_A1)."""
+    a.shli(R_A1, dst_host_reg, 14)
+    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, 0, src_const, 63))
+    a.movl(R_A0, TM5_NOP)
+    a.call("j_emit")
+
+
+def _emit_j_addi_self(a: M68kStage2Asm, reg_var: int, imm_reg: int) -> None:
+    """Emit code writing `addi <reg_var>, <reg_var>, <imm_reg & 0xFF>` (clobbers R_A0, R_A1, R_V0)."""
+    a.shli(R_A1, reg_var, 14)
+    a.shli(R_V0, reg_var, 8)
+    a.or_(R_A1, R_A1, R_V0)
+    a.andl(R_V0, imm_reg, 0xFF)
+    a.or_(R_A1, R_A1, R_V0)
+    a.orl(R_A1, R_A1, W1_ALU0 | (0x103 << 20))
+    a.movl(R_A0, TM5_NOP)
+    a.call("j_emit")
+
+
+def emit_m68k_jit(a: M68kStage2Asm) -> None:
+    """Emit the complete Stage-2 native TM5800 68000 VLIW JIT v2 runtime & compiler."""
+
     OFF_JIT_TRAMP_BASE = 0x220
     TRAMP_NAMES = [
         "jit_dispatch_fast",  # 0
@@ -200,6 +224,13 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
         "j_fast_ram_r32",     # 14
         "j_fast_ram_w16",     # 15
         "j_fast_ram_r16",     # 16
+        "j_fast_ram_w8",      # 17
+        "j_fast_ram_r8",      # 18
+        "j_flags_add32",      # 19
+        "j_flags_sub32",      # 20
+        "j_flags_cmp32",      # 21
+        "do_mul16",           # 22
+        "j_shift_fast",       # 23
     ]
     TRAMP_IDX = {name: i for i, name in enumerate(TRAMP_NAMES)}
 
@@ -220,33 +251,15 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
         load_tramp(R_V5, name)
         _emit_j_br_target(a, R_V5)
 
-    # Trampoline jump table (1 bundle = 8 bytes per entry!)
-    a.label("jit_get_tramp_base")
-    a.call("jit_tramp_anchor")
-    a.label("jit_tramp_anchor")
-    # Rule 8: never MFLR at molecule 0 of a CALL target! Put a harmless addi first.
-    a.addi(R_V0, 63, 0)
-    a.mflr(R_V0)                       # R_V0 = addr of `jit_tramp_anchor`
-    a.addi(R_V0, R_V0, 32)             # 4 bundles later = `jit_tramp_table`!
-    a.st_st(OFF_JIT_TRAMP_BASE, R_V0)
-    a.br("jit_tramp_done")
-    # Pad to exact 4 bundles from `jit_tramp_anchor` (+0: addi, +8: mflr, +16: addi, +24: st_st -> wait:
-    # st_st is 2 bundles (addi+st32_cms)! So let's compute dynamically without guessing bundle count:
-    # `call jit_tramp_ret` right before `jit_tramp_table`! Clean & exact!)
-
-    a.label("jit_tramp_done")
-
-    # Even cleaner: `jit_capture_tramp` calls `jit_tramp_probe` right before `jit_tramp_table`!
-    # The return address pushed into LR IS the exact address of `jit_tramp_table`!
     a.label("jit_tramp_probe")
     a.addi(R_TMP, 63, 0)               # molecule 0 (Rule 8!)
-    a.mflr(R_V0)                       # R_V0 = exact address of instruction right after `call`!
+    a.mflr(R_V0)
     a.ret()
 
     # =========================================================================
-    # Fast RAM Read/Write Helpers for Compiled JIT Blocks (preserve r1..r16!)
+    # Fast Leaf RAM Read/Write Helpers for Compiled JIT Blocks (preserve r1..r16 & R_T0..R_T5!)
     # =========================================================================
-    # j_fast_ram_w32(R_A0 = mac_addr, R_A1 = val): direct 4B big-endian RAM fast-path!
+    # j_fast_ram_w32(R_A0 = addr, R_A1 = val)
     a.label("j_fast_ram_w32")
     a.andl(R_V1, R_A0, 0x00FFFFFE)
     a.cmpl(R_V1, 0x00400000)
@@ -258,10 +271,17 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.br_cc(CC_NE, "mem_w32")
     a.bswap32(R_V0, R_A1)
     a.st32_guest(R_V2, R_V0)
+    a.cmpi(R_MODE, 0)
+    a.br_cc(CC_E, "jfw32_ret")
+    a.shri(R_TMP, R_V1, 12)
+    a.addl(R_TMP, R_TMP, JIT_DIRTY_BITMAP)
+    a.andl(R_TMP, R_TMP, 0xFFFFFFFC)
+    a.addi(R_TMP2, 63, 1)
+    a.st32_cms(R_TMP, R_TMP2)
     a.label("jfw32_ret")
     a.ret()
 
-    # j_fast_ram_r32(R_A0 = mac_addr) -> R_V0
+    # j_fast_ram_r32(R_A0 = addr) -> R_V0
     a.label("j_fast_ram_r32")
     a.andl(R_V1, R_A0, 0x00FFFFFE)
     a.cmpl(R_V1, 0x00400000)
@@ -275,7 +295,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.bswap32(R_V0, R_V0)
     a.ret()
 
-    # j_fast_ram_w16(R_A0 = mac_addr, R_A1 = val)
+    # j_fast_ram_w16(R_A0 = addr, R_A1 = val)
     a.label("j_fast_ram_w16")
     a.andl(R_V1, R_A0, 0x00FFFFFE)
     a.cmpl(R_V1, 0x00400000)
@@ -285,10 +305,17 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.bswap16(R_V0, R_A1)
     a.add(R_TMP, R_RAM, R_V1)
     a.st16_guest(R_TMP, R_V0)
+    a.cmpi(R_MODE, 0)
+    a.br_cc(CC_E, "jfw16_ret")
+    a.shri(R_TMP, R_V1, 12)
+    a.addl(R_TMP, R_TMP, JIT_DIRTY_BITMAP)
+    a.andl(R_TMP, R_TMP, 0xFFFFFFFC)
+    a.addi(R_TMP2, 63, 1)
+    a.st32_cms(R_TMP, R_TMP2)
     a.label("jfw16_ret")
     a.ret()
 
-    # j_fast_ram_r16(R_A0 = mac_addr) -> R_V0
+    # j_fast_ram_r16(R_A0 = addr) -> R_V0
     a.label("j_fast_ram_r16")
     a.andl(R_V1, R_A0, 0x00FFFFFE)
     a.cmpl(R_V1, 0x00400000)
@@ -300,21 +327,215 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.bswap16(R_V0, R_V0)
     a.ret()
 
+    # j_fast_ram_w8(R_A0 = addr, R_A1 = val)
+    a.label("j_fast_ram_w8")
+    a.andl(R_V1, R_A0, 0x00FFFFFF)
+    a.cmpl(R_V1, 0x00400000)
+    a.br_cc(CC_AE, "mem_w8")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "jfw8_ret")
+    a.add(R_TMP, R_RAM, R_V1)
+    a.st8_guest(R_TMP, R_A1)
+    a.cmpi(R_MODE, 0)
+    a.br_cc(CC_E, "jfw8_ret")
+    a.shri(R_TMP, R_V1, 12)
+    a.addl(R_TMP, R_TMP, JIT_DIRTY_BITMAP)
+    a.andl(R_TMP, R_TMP, 0xFFFFFFFC)
+    a.addi(R_TMP2, 63, 1)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.label("jfw8_ret")
+    a.ret()
+
+    # j_fast_ram_r8(R_A0 = addr) -> R_V0
+    a.label("j_fast_ram_r8")
+    a.andl(R_V1, R_A0, 0x00FFFFFF)
+    a.cmpl(R_V1, 0x00400000)
+    a.br_cc(CC_AE, "mem_r8")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "mem_r8")
+    a.add(R_TMP, R_RAM, R_V1)
+    a.ld8_phys(R_V0, R_TMP)
+    a.ret()
+
+    # =========================================================================
+    # Fast Leaf 32-bit Flag & Shift Helpers (preserve r1..r16 & R_T0..R_T5!)
+    # =========================================================================
+    # j_flags_add32(R_A0 = dst, R_A1 = src) -> R_V0 = dst + src, sets X,N,Z,V,C
+    a.label("j_flags_add32")
+    a.add(R_V0, R_A0, R_A1)
+    a.andl(R_SR, R_SR, 0xFFE0)
+    a.cmp(R_V0, R_A0)
+    a.br_cc(CC_AE, "jfa32_v")
+    a.ori(R_SR, R_SR, 0x11)            # X | C
+    a.label("jfa32_v")
+    a.xor(R_V1, R_A0, R_A1)
+    a.xor(R_V2, R_A0, R_V0)
+    a.andn(R_V1, R_V2, R_V1)
+    a.testl(R_V1, 0x80000000)
+    a.br_cc(CC_E, "jfa32_nz")
+    a.ori(R_SR, R_SR, 2)               # V
+    a.label("jfa32_nz")
+    a.testl(R_V0, 0x80000000)
+    a.br_cc(CC_E, "jfa32_z")
+    a.ori(R_SR, R_SR, 8)               # N
+    a.ret()
+    a.label("jfa32_z")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "jfa32_ret")
+    a.ori(R_SR, R_SR, 4)               # Z
+    a.label("jfa32_ret")
+    a.ret()
+
+    # j_flags_sub32(R_A0 = dst, R_A1 = src) -> R_V0 = dst - src, sets X,N,Z,V,C
+    a.label("j_flags_sub32")
+    a.sub(R_V0, R_A0, R_A1)
+    a.andl(R_SR, R_SR, 0xFFE0)
+    a.cmp(R_A0, R_A1)
+    a.br_cc(CC_AE, "jfs32_v")
+    a.ori(R_SR, R_SR, 0x11)            # X | C
+    a.label("jfs32_v")
+    a.xor(R_V1, R_A0, R_A1)
+    a.xor(R_V2, R_A0, R_V0)
+    a.and_(R_V1, R_V1, R_V2)
+    a.testl(R_V1, 0x80000000)
+    a.br_cc(CC_E, "jfa32_nz")
+    a.ori(R_SR, R_SR, 2)               # V
+    a.br("jfa32_nz")
+
+    # j_flags_cmp32(R_A0 = dst, R_A1 = src) -> sets N,Z,V,C (preserves X!)
+    a.label("j_flags_cmp32")
+    a.sub(R_V0, R_A0, R_A1)
+    a.andl(R_SR, R_SR, 0xFFF0)
+    a.cmp(R_A0, R_A1)
+    a.br_cc(CC_AE, "jfc32_v")
+    a.ori(R_SR, R_SR, 1)               # C only
+    a.label("jfc32_v")
+    a.xor(R_V1, R_A0, R_A1)
+    a.xor(R_V2, R_A0, R_V0)
+    a.and_(R_V1, R_V1, R_V2)
+    a.testl(R_V1, 0x80000000)
+    a.br_cc(CC_E, "jfa32_nz")
+    a.ori(R_SR, R_SR, 2)               # V
+    a.br("jfa32_nz")
+
+    # j_shift_fast(R_A0 = val, R_A1 = cnt & 63, R_A2 = (kind<<4)|(dir<<3)|sz) -> R_V0
+    # Hardware 1-cycle TM5800 ALU1 fast-path for 32-bit LSL/LSR/ROL/ROR (huge for SHA-256!),
+    # falling back transparently to `do_shift` for .B/.W/ASL/ASR/ROX.
+    a.label("j_shift_fast")
+    a.andi(R_V1, R_A2, 7)              # size
+    a.cmpi(R_V1, 4)
+    a.br_cc(CC_NE, "do_shift")
+    a.shri(R_V2, R_A2, 4)
+    a.andi(R_V2, R_V2, 3)              # kind: 1=LS, 3=RO
+    a.cmpi(R_V2, 3)
+    a.br_cc(CC_E, "jsf_ro32")
+    a.cmpi(R_V2, 1)
+    a.br_cc(CC_NE, "do_shift")
+
+    # 32-bit LSL.L / LSR.L
+    a.andl(R_SR, R_SR, 0xFFF0)         # clear N,Z,V,C (preserve X if cnt==0!)
+    a.cmpi(R_A1, 0)
+    a.br_cc(CC_NE, "jsf_ls_nz")
+    a.mov(R_V0, R_A0)
+    a.br("jfa32_nz")
+    a.label("jsf_ls_nz")
+    a.andl(R_SR, R_SR, 0xFFE0)         # cnt > 0: clear X too
+    a.testi(R_A2, 8)                   # dir: 0=R, 1=L
+    a.br_cc(CC_NE, "jsf_lsl32")
+    # LSR.L
+    a.cmpi(R_A1, 32)
+    a.br_cc(CC_AE, "jsf_lsr_ge32")
+    a.addi(R_V1, R_A1, -1)
+    a.srl(R_V2, R_A0, R_V1)            # bit (cnt-1) -> bit 0
+    a.srl(R_V0, R_A0, R_A1)
+    a.testi(R_V2, 1)
+    a.br_cc(CC_E, "jfa32_nz")
+    a.ori(R_SR, R_SR, 0x11)
+    a.br("jfa32_nz")
+    a.label("jsf_lsr_ge32")
+    a.addi(R_V0, 63, 0)
+    a.ori(R_SR, R_SR, 4)               # Z = 1
+    a.cmpi(R_A1, 32)
+    a.br_cc(CC_NE, "jsf_ret")
+    a.testl(R_A0, 0x80000000)
+    a.br_cc(CC_E, "jsf_ret")
+    a.ori(R_SR, R_SR, 0x11)
+    a.label("jsf_ret")
+    a.ret()
+    # LSL.L
+    a.label("jsf_lsl32")
+    a.cmpi(R_A1, 32)
+    a.br_cc(CC_AE, "jsf_lsl_ge32")
+    a.addi(R_V1, 63, 32)
+    a.sub(R_V1, R_V1, R_A1)            # 32 - cnt
+    a.srl(R_V2, R_A0, R_V1)
+    a.sll(R_V0, R_A0, R_A1)
+    a.testi(R_V2, 1)
+    a.br_cc(CC_E, "jfa32_nz")
+    a.ori(R_SR, R_SR, 0x11)
+    a.br("jfa32_nz")
+    a.label("jsf_lsl_ge32")
+    a.addi(R_V0, 63, 0)
+    a.ori(R_SR, R_SR, 4)
+    a.cmpi(R_A1, 32)
+    a.br_cc(CC_NE, "jsf_ret")
+    a.testi(R_A0, 1)
+    a.br_cc(CC_E, "jsf_ret")
+    a.ori(R_SR, R_SR, 0x11)
+    a.ret()
+
+    # 32-bit ROL.L / ROR.L (preserves X!)
+    a.label("jsf_ro32")
+    a.andl(R_SR, R_SR, 0xFFF0)
+    a.cmpi(R_A1, 0)
+    a.br_cc(CC_NE, "jsf_ro_nz")
+    a.mov(R_V0, R_A0)
+    a.br("jfa32_nz")
+    a.label("jsf_ro_nz")
+    a.andi(R_V1, R_A1, 31)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jsf_ro_rot")
+    a.mov(R_V0, R_A0)
+    a.br("jsf_ro_c")
+    a.label("jsf_ro_rot")
+    a.addi(R_V2, 63, 32)
+    a.sub(R_V2, R_V2, R_V1)            # 32 - r
+    a.testi(R_A2, 8)                   # dir: 0=ROR, 1=ROL
+    a.br_cc(CC_NE, "jsf_rol_do")
+    a.srl(R_V0, R_A0, R_V1)
+    a.sll(R_V3, R_A0, R_V2)
+    a.or_(R_V0, R_V0, R_V3)
+    a.br("jsf_ro_c")
+    a.label("jsf_rol_do")
+    a.sll(R_V0, R_A0, R_V1)
+    a.srl(R_V3, R_A0, R_V2)
+    a.or_(R_V0, R_V0, R_V3)
+    a.label("jsf_ro_c")
+    a.testi(R_A2, 8)
+    a.br_cc(CC_NE, "jsf_rol_c")
+    # ROR: C = bit 31 of result
+    a.testl(R_V0, 0x80000000)
+    a.br_cc(CC_E, "jfa32_nz")
+    a.ori(R_SR, R_SR, 1)
+    a.br("jfa32_nz")
+    a.label("jsf_rol_c")
+    # ROL: C = bit 0 of result
+    a.testi(R_V0, 1)
+    a.br_cc(CC_E, "jfa32_nz")
+    a.ori(R_SR, R_SR, 1)
+    a.br("jfa32_nz")
+
     # =========================================================================
     # JIT Initialization, Register Sync, Code Publication, and TB Flush
     # =========================================================================
     a.label("jit_init")
     a.push_lr(R_LR)
-    # Capture exact runtime address of `jit_tramp_table`!
     a.call("jit_tramp_probe")
-    # --- IMMEDIATELY HERE is `jit_tramp_table` (R_V0 points right here!) ---
-    # Jump over the trampoline table during `jit_init`!
     a.br("jit_init_after_tramp")
     a.label("jit_tramp_table")
     for name in TRAMP_NAMES:
         a.br(name)
     a.label("jit_init_after_tramp")
-    # R_V0 points to `br jit_init_after_tramp`; `jit_tramp_table` is R_V0 + 8!
     a.addi(R_V0, R_V0, 8)
     a.st_st(OFF_JIT_TRAMP_BASE, R_V0)
 
@@ -329,7 +550,6 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.st_st(OFF_JIT_FLUSHES, R_V0)
     a.st_st(OFF_JIT_IN_SYNC, R_V0)
 
-    # Clear 1024-byte JIT_DIRTY_BITMAP (256 words)
     a.movl(R_V1, JIT_DIRTY_BITMAP)
     a.movl(R_V2, 256)
     a.label("ji_clr_dirty")
@@ -339,7 +559,6 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.cmpi(R_V2, 0)
     a.br_cc(CC_NE, "ji_clr_dirty")
 
-    # Clear 32768 TB slots (zero tag word +0x00 of each 8B entry)
     a.movl(R_V1, JIT_TB_BASE)
     a.movl(R_V2, 32768)
     a.label("ji_clr_tb")
@@ -350,7 +569,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.br_cc(CC_NE, "ji_clr_tb")
     a.pop_lr_ret()
 
-    # --- jit_sync_from_mem() — load D0..D7 -> r1..r8, A0..A7 -> r9..r16 ---
+    # --- jit_sync_from_mem() / jit_sync_to_mem() ---
     a.label("jit_sync_from_mem")
     for i in range(8):
         a.ld_st(1 + i, OFF_D0 + i * 4)
@@ -360,7 +579,6 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.st_st(OFF_JIT_IN_SYNC, R_V0)
     a.ret()
 
-    # --- jit_sync_to_mem() — store r1..r8 -> D0..D7, r9..r16 -> A0..A7 ---
     a.label("jit_sync_to_mem")
     for i in range(8):
         a.st_st(OFF_D0 + i * 4, 1 + i)
@@ -384,7 +602,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.addi(R_V2, R_V0, 32)
     a.flushc(R_V2)
     a.fence()
-    a.mtlr(R_V0)                       # MTLR + 3 NOPs + FENCE
+    a.mtlr(R_V0)
     a.inval()
     a.fence()
     a.addi(R_V0, R_V0, 64)
@@ -393,7 +611,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.fence()
     a.pop_lr_ret()
 
-    # --- j_emit(R_A0 = w0, R_A1 = w1) — append 8-byte VLIW bundle at R_M0, R_M0 += 8 ---
+    # --- j_emit(R_A0 = w0, R_A1 = w1) ---
     a.label("j_emit")
     a.st32_cms(R_M0, R_A0)
     a.addi(R_TMP, R_M0, 4)
@@ -401,7 +619,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.addi(R_M0, R_M0, 8)
     a.ret()
 
-    # --- jit_flush_cache() — reset cursor to JIT_CODE_BASE and clear TB tags ---
+    # --- jit_flush_cache() ---
     a.label("jit_flush_cache")
     a.ld_st(R_V0, OFF_JIT_GEN)
     a.addi(R_V0, R_V0, 1)
@@ -423,9 +641,8 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.ret()
 
     # =========================================================================
-    # JIT Entry & Fast Block-to-Block Dispatch
+    # JIT Entry & Fast Block-to-Block Dispatch (with SMC-safe RAM JIT!)
     # =========================================================================
-    # Entered from `main_loop` (when R_JIT_EN != 0)
     a.label("jit_dispatch")
     a.ld_st(R_V0, OFF_JIT_IN_SYNC)
     a.cmpi(R_V0, 0)
@@ -433,9 +650,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.call("jit_sync_from_mem")
     a.br("jit_lookup")
 
-    # Re-entered directly from compiled JIT blocks (r1..r16 ALREADY live in HW regs!)
     a.label("jit_dispatch_fast")
-    # Fast check: max_insns, pending IRQ, or VBL tick due?
     a.ld_st(R_V0, OFF_MAX_INSNS)
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "jdf_irq")
@@ -454,26 +669,36 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.cmpi(R_TICK, 0)
     a.br_cc(CC_LE, "jit_exit_to_main")
 
-    # Direct-mapped TB lookup for current R_PC (masked to 24 bits)
     a.label("jit_lookup")
     a.andl(R_V0, R_PC, 0x00FFFFFE)
-    # In Mac Plus mode, check SMC for RAM (< 0x400000) — first test ROM-only vs RAM!
+    # In Mac Plus mode, check SMC dirty bitmap for RAM code (< 0x400000); ROM is read-only!
     a.cmpi(R_MODE, 0)
     a.br_cc(CC_E, "jl_smc_ok")
     a.cmpl(R_V0, 0x00400000)
-    a.br_cc(CC_B, "jit_fallback_interp")
-    a.br("jl_smc_ok")
+    a.br_cc(CC_AE, "jl_smc_ok")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "jl_smc_ok")        # ROM overlay at 0..0x3FFFFF is read-only
+    a.shri(R_V1, R_V0, 12)
+    a.addl(R_V1, R_V1, JIT_DIRTY_BITMAP)
+    a.andl(R_V1, R_V1, 0xFFFFFFFC)
+    a.ld32_cms(R_V2, R_V1)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_E, "jl_smc_ok")
+    # Page was written -> clear dirty flag & flush JIT cache cleanly (SMC safe for _LoadSeg!)
+    a.addi(R_V2, 63, 0)
+    a.st32_cms(R_V1, R_V2)
+    a.push(R_V0)
+    a.call("jit_flush_cache")
+    a.pop(R_V0)
 
     a.label("jl_smc_ok")
-    # Compute 8-byte TB slot = ((pc >> 1) ^ (pc >> 16)) & 32767 (zero collisions across 128 KiB ROM!)
     a.shri(R_V1, R_V0, 1)
     a.shri(R_V2, R_V0, 16)
     a.xor(R_V1, R_V1, R_V2)
     a.andl(R_V1, R_V1, TB_MASK)
     a.shli(R_V1, R_V1, 3)
-    a.addl(R_V1, R_V1, JIT_TB_BASE)    # R_V1 = TB entry ptr (8B: +0 tag_pc|ovl, +4 host_pc)
+    a.addl(R_V1, R_V1, JIT_TB_BASE)
 
-    # Compare tag == (R_V0 | 1 | (R_OVL << 24))
     a.ld32_cms(R_V2, R_V1)
     a.shli(R_V3, R_OVL, 24)
     a.or_(R_V3, R_V3, R_V0)
@@ -483,76 +708,398 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
 
     a.label("jl_do_hit")
     a.addi(R_TMP, R_V1, 4)
-    a.ld32_cms(R_V2, R_TMP)            # +0x04: host_pc (0 = uncompilable sentinel -> interp!)
+    a.ld32_cms(R_V2, R_TMP)
     a.cmpi(R_V2, 0)
     a.br_cc(CC_E, "jit_fallback_interp")
     a.mtlr(R_V2)
-    a.ret()                            # Jump straight into compiled VLIW basic block!
+    a.ret()
 
-    # Exit back to `main_loop` (syncing r1..r16 -> CMS memory)
     a.label("jit_exit_to_main")
     a.call("jit_sync_to_mem")
     a.br("main_loop")
 
-    # Fallback single-instruction interpret (syncs regs -> mem, runs 1 interpreter step)
     a.label("jit_fallback_interp")
     a.call("jit_sync_to_mem")
     a.br("ml_interp_step")
 
     # =========================================================================
+    # Reusable Compile-Time EA Helpers (preserve R_M0..R_M5, R_F0!)
+    # =========================================================================
+    # jc_ea_supported(R_F1 = mode, R_F2 = reg, R_F3 = allow_flags) -> R_V0 = 1 if OK else 0
+    # allow_flags bit 0 = allow An (mode 1), bit 1 = allow imm/PC (7/2, 7/4), bit 2 = mem only (no 0/1/7:4)
+    a.label("jc_ea_supported")
+    a.cmpi(R_F1, 0)
+    a.br_cc(CC_NE, "jeas_1")
+    a.testi(R_F3, 4)
+    a.br_cc(CC_NE, "jeas_no")
+    a.br("jeas_yes")
+    a.label("jeas_1")
+    a.cmpi(R_F1, 1)
+    a.br_cc(CC_NE, "jeas_26")
+    a.testi(R_F3, 1)
+    a.br_cc(CC_E, "jeas_no")
+    a.br("jeas_yes")
+    a.label("jeas_26")
+    a.cmpi(R_F1, 7)
+    a.br_cc(CC_B, "jeas_yes")          # modes 2..6 always supported!
+    # mode 7: 0=abs.w, 1=abs.l, 2=(d16,PC), 4=#imm
+    a.cmpi(R_F2, 0)
+    a.br_cc(CC_E, "jeas_yes")
+    a.cmpi(R_F2, 1)
+    a.br_cc(CC_E, "jeas_yes")
+    a.cmpi(R_F2, 2)
+    a.br_cc(CC_NE, "jeas_74")
+    a.testi(R_F3, 2)
+    a.br_cc(CC_NE, "jeas_yes")
+    a.br("jeas_no")
+    a.label("jeas_74")
+    a.cmpi(R_F2, 4)
+    a.br_cc(CC_NE, "jeas_no")
+    a.testi(R_F3, 4)
+    a.br_cc(CC_NE, "jeas_no")
+    a.testi(R_F3, 2)
+    a.br_cc(CC_NE, "jeas_yes")
+    a.label("jeas_no")
+    a.addi(R_V0, 63, 0)
+    a.ret()
+    a.label("jeas_yes")
+    a.addi(R_V0, 63, 1)
+    a.ret()
+
+    # jc_emit_ea_addr(R_F1 = mode (2..7), R_F2 = reg, R_F3 = size (1/2/4))
+    # Emits code that computes memory EA into runtime reg `R_T2`, handles -(An)/(An)+
+    # (including A7 byte-step = 2!), and advances compile cursor `R_M2` past extension words.
+    a.label("jc_emit_ea_addr")
+    a.push_lr(R_LR)
+    a.cmpi(R_F1, 2)                    # (An)
+    a.br_cc(CC_NE, "jea_m3")
+    a.addi(R_V1, R_F2, 9)
+    _emit_j_mov_from_reg(a, R_T2, R_V1)
+    a.pop_lr_ret()
+
+    a.label("jea_m3")
+    a.cmpi(R_F1, 3)                    # (An)+
+    a.br_cc(CC_NE, "jea_m4")
+    a.addi(R_V1, R_F2, 9)
+    _emit_j_mov_from_reg(a, R_T2, R_V1)
+    a.mov(R_V2, R_F3)
+    a.cmpi(R_V2, 1)
+    a.br_cc(CC_NE, "jea_m3_step")
+    a.cmpi(R_F2, 7)
+    a.br_cc(CC_NE, "jea_m3_step")
+    a.addi(R_V2, 63, 2)                # A7 byte post-inc = +2!
+    a.label("jea_m3_step")
+    _emit_j_addi_self(a, R_V1, R_V2)
+    a.pop_lr_ret()
+
+    a.label("jea_m4")
+    a.cmpi(R_F1, 4)                    # -(An)
+    a.br_cc(CC_NE, "jea_m5")
+    a.addi(R_V1, R_F2, 9)
+    a.mov(R_V2, R_F3)
+    a.cmpi(R_V2, 1)
+    a.br_cc(CC_NE, "jea_m4_step")
+    a.cmpi(R_F2, 7)
+    a.br_cc(CC_NE, "jea_m4_step")
+    a.addi(R_V2, 63, 2)                # A7 byte pre-dec = -2!
+    a.label("jea_m4_step")
+    a.sub(R_V2, 63, R_V2)
+    _emit_j_addi_self(a, R_V1, R_V2)
+    _emit_j_mov_from_reg(a, R_T2, R_V1)
+    a.pop_lr_ret()
+
+    a.label("jea_m5")
+    a.cmpi(R_F1, 5)                    # (d16, An)
+    a.br_cc(CC_NE, "jea_m6")
+    a.mov(R_A0, R_M2)
+    a.call("mem_r16")
+    a.sext16(R_V2, R_V0)
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_V1, R_F2, 9)
+    # addl R_T2, An, d16
+    a.shli(R_A1, R_V1, 8)
+    a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x183, R_T2, 0, 0))
+    a.mov(R_A0, R_V2)
+    a.call("j_emit")
+    a.pop_lr_ret()
+
+    a.label("jea_m6")
+    a.cmpi(R_F1, 6)                    # (d8, An, Xn.W/L)
+    a.br_cc(CC_NE, "jea_m7")
+    a.mov(R_A0, R_M2)
+    a.call("mem_r16")
+    a.mov(R_V4, R_V0)                  # brief extension word
+    a.addi(R_M2, R_M2, 2)
+    a.sext8(R_V2, R_V4)                # disp8
+    # Index host reg: bit 15 = D/A (0=D->1..8, 1=A->9..16), bits [14:12] = reg 0..7
+    a.shri(R_V1, R_V4, 12)
+    a.andi(R_V1, R_V1, 7)
+    a.addi(R_V1, R_V1, 1)
+    a.testl(R_V4, 0x8000)
+    a.br_cc(CC_E, "jea_m6_xreg")
+    a.addi(R_V1, R_V1, 8)
+    a.label("jea_m6_xreg")
+    # Load index into runtime R_T3; if bit 11 == 0 (.W), sign-extend 16->32!
+    _emit_j_mov_from_reg(a, R_T3, R_V1)
+    a.testl(R_V4, 0x0800)
+    a.br_cc(CC_NE, "jea_m6_add")
+    _emit_j_alu1_const(a, _imm(0x093, R_T3, R_T3, 16))
+    _emit_j_alu1_const(a, _imm(0x08B, R_T3, R_T3, 16))
+    a.label("jea_m6_add")
+    # R_T2 = An + R_T3; if disp8 != 0: R_T2 += disp8
+    a.addi(R_V1, R_F2, 9)
+    a.shli(R_A1, R_V1, 8)
+    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x100, R_T2, 0, R_T3))
+    a.movl(R_A0, TM5_NOP)
+    a.call("j_emit")
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_E, "jea_m6_done")
+    a.mov(R_A0, R_V2)
+    a.movl(R_A1, W1_ALU0 | _imm(0x183, R_T2, R_T2, 0))
+    a.call("j_emit")
+    a.label("jea_m6_done")
+    a.pop_lr_ret()
+
+    a.label("jea_m7")
+    a.cmpi(R_F2, 0)                    # (xxx).W
+    a.br_cc(CC_NE, "jea_m7_1")
+    a.mov(R_A0, R_M2)
+    a.call("mem_r16")
+    a.sext16(R_V2, R_V0)
+    a.addi(R_M2, R_M2, 2)
+    a.mov(R_A0, R_V2)
+    a.movl(R_A1, W1_ALU0 | _imm(0x183, R_T2, 63, 0))
+    a.call("j_emit")
+    a.pop_lr_ret()
+
+    a.label("jea_m7_1")
+    a.cmpi(R_F2, 1)                    # (xxx).L
+    a.br_cc(CC_NE, "jea_m7_2")
+    a.mov(R_A0, R_M2)
+    a.call("mem_r32")
+    a.mov(R_V2, R_V0)
+    a.addi(R_M2, R_M2, 4)
+    a.mov(R_A0, R_V2)
+    a.movl(R_A1, W1_ALU0 | _imm(0x183, R_T2, 63, 0))
+    a.call("j_emit")
+    a.pop_lr_ret()
+
+    a.label("jea_m7_2")                # (d16, PC)
+    a.mov(R_A0, R_M2)
+    a.call("mem_r16")
+    a.sext16(R_V2, R_V0)
+    a.add(R_V2, R_V2, R_M2)            # base = address of extension word!
+    a.addi(R_M2, R_M2, 2)
+    a.mov(R_A0, R_V2)
+    a.movl(R_A1, W1_ALU0 | _imm(0x183, R_T2, 63, 0))
+    a.call("j_emit")
+    a.pop_lr_ret()
+
+    # jc_emit_mem_load(R_F3 = size 1/2/4): emits load from runtime R_T2 -> runtime R_T0
+    a.label("jc_emit_mem_load")
+    a.push_lr(R_LR)
+    _emit_j_alu0_const(a, _rr(0x138, R_A0, R_T2, 63))
+    a.cmpi(R_F3, 4)
+    a.br_cc(CC_NE, "jeml_2")
+    emit_j_call_helper("j_fast_ram_r32")
+    a.br("jeml_mv")
+    a.label("jeml_2")
+    a.cmpi(R_F3, 2)
+    a.br_cc(CC_NE, "jeml_1")
+    emit_j_call_helper("j_fast_ram_r16")
+    a.br("jeml_mv")
+    a.label("jeml_1")
+    emit_j_call_helper("j_fast_ram_r8")
+    a.label("jeml_mv")
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_V0, 63))
+    a.pop_lr_ret()
+
+    # jc_emit_mem_store(R_F3 = size 1/2/4): emits store runtime R_T0 -> runtime [R_T2]
+    a.label("jc_emit_mem_store")
+    a.push_lr(R_LR)
+    _emit_j_alu0_const(a, _rr(0x138, R_A0, R_T2, 63))
+    _emit_j_alu0_const(a, _rr(0x138, R_A1, R_T0, 63))
+    a.cmpi(R_F3, 4)
+    a.br_cc(CC_NE, "jems_2")
+    emit_j_call_helper("j_fast_ram_w32")
+    a.pop_lr_ret()
+    a.label("jems_2")
+    a.cmpi(R_F3, 2)
+    a.br_cc(CC_NE, "jems_1")
+    emit_j_call_helper("j_fast_ram_w16")
+    a.pop_lr_ret()
+    a.label("jems_1")
+    emit_j_call_helper("j_fast_ram_w8")
+    a.pop_lr_ret()
+
+    # jc_emit_ea_load(R_F1 = mode, R_F2 = reg, R_F3 = size 1/2/4):
+    # Emits load of operand into runtime `R_T0` (masked to size for .B/.W on Dn/An!).
+    # For memory EAs, also leaves EA in runtime `R_T2`!
+    a.label("jc_emit_ea_load")
+    a.push_lr(R_LR)
+    a.cmpi(R_F1, 0)                    # Dn
+    a.br_cc(CC_NE, "jeal_1")
+    a.addi(R_V1, R_F2, 1)
+    _emit_j_mov_from_reg(a, R_T0, R_V1)
+    a.br("jeal_mask")
+    a.label("jeal_1")
+    a.cmpi(R_F1, 1)                    # An
+    a.br_cc(CC_NE, "jeal_imm")
+    a.addi(R_V1, R_F2, 9)
+    _emit_j_mov_from_reg(a, R_T0, R_V1)
+    a.br("jeal_mask")
+    a.label("jeal_imm")
+    a.cmpi(R_F1, 7)
+    a.br_cc(CC_NE, "jeal_mem")
+    a.cmpi(R_F2, 4)                    # #imm
+    a.br_cc(CC_NE, "jeal_mem")
+    a.cmpi(R_F3, 4)
+    a.br_cc(CC_NE, "jeal_imm16")
+    a.mov(R_A0, R_M2)
+    a.call("mem_r32")
+    a.mov(R_V2, R_V0)
+    a.addi(R_M2, R_M2, 4)
+    a.br("jeal_imm_emit")
+    a.label("jeal_imm16")
+    a.mov(R_A0, R_M2)
+    a.call("mem_r16")
+    a.mov(R_V2, R_V0)
+    a.addi(R_M2, R_M2, 2)
+    a.cmpi(R_F3, 1)
+    a.br_cc(CC_NE, "jeal_imm_emit")
+    a.andl(R_V2, R_V2, 0xFF)
+    a.label("jeal_imm_emit")
+    a.mov(R_A0, R_V2)
+    a.movl(R_A1, W1_ALU0 | _imm(0x183, R_T0, 63, 0))
+    a.call("j_emit")
+    a.pop_lr_ret()
+    a.label("jeal_mem")
+    a.call("jc_emit_ea_addr")
+    a.call("jc_emit_mem_load")
+    a.pop_lr_ret()
+    a.label("jeal_mask")
+    a.cmpi(R_F3, 4)
+    a.br_cc(CC_E, "jeal_done")
+    a.cmpi(R_F3, 2)
+    a.br_cc(CC_NE, "jeal_m1")
+    _emit_j_alu0_lit_const(a, _imm(0x1A3, R_T0, R_T0, 0), 0xFFFF)
+    a.pop_lr_ret()
+    a.label("jeal_m1")
+    _emit_j_alu0_lit_const(a, _imm(0x1A3, R_T0, R_T0, 0), 0xFF)
+    a.label("jeal_done")
+    a.pop_lr_ret()
+
+    # jc_emit_write_dn(R_F2 = dn 0..7, R_F3 = size 1/2/4): writes runtime R_T0 -> Dn preserving upper bits
+    a.label("jc_emit_write_dn")
+    a.push_lr(R_LR)
+    a.addi(R_V1, R_F2, 1)
+    a.cmpi(R_F3, 4)
+    a.br_cc(CC_NE, "jwdn_2")
+    _emit_j_mov_to_reg(a, R_V1, R_T0)
+    a.pop_lr_ret()
+    a.label("jwdn_2")
+    a.cmpi(R_F3, 2)
+    a.br_cc(CC_NE, "jwdn_1")
+    # Dn = (Dn & 0xFFFF0000) | (R_T0 & 0xFFFF)
+    _emit_j_alu0_lit_const(a, _imm(0x1A3, R_T1, R_T0, 0), 0xFFFF)
+    a.shli(R_A1, R_V1, 14)
+    a.shli(R_V2, R_V1, 8)
+    a.or_(R_A1, R_A1, R_V2)
+    a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x1A3, 0, 0, 0))
+    a.movl(R_A0, 0xFFFF0000)
+    a.call("j_emit")
+    a.shli(R_A1, R_V1, 14)
+    a.shli(R_V2, R_V1, 8)
+    a.or_(R_A1, R_A1, R_V2)
+    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, 0, 0, R_T1))
+    a.movl(R_A0, TM5_NOP)
+    a.call("j_emit")
+    a.pop_lr_ret()
+    a.label("jwdn_1")
+    # Dn = (Dn & 0xFFFFFF00) | (R_T0 & 0xFF)
+    _emit_j_alu0_lit_const(a, _imm(0x1A3, R_T1, R_T0, 0), 0xFF)
+    a.shli(R_A1, R_V1, 14)
+    a.shli(R_V2, R_V1, 8)
+    a.or_(R_A1, R_A1, R_V2)
+    a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x1A3, 0, 0, 0))
+    a.movl(R_A0, 0xFFFFFF00)
+    a.call("j_emit")
+    a.shli(R_A1, R_V1, 14)
+    a.shli(R_V2, R_V1, 8)
+    a.or_(R_A1, R_A1, R_V2)
+    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, 0, 0, R_T1))
+    a.movl(R_A0, TM5_NOP)
+    a.call("j_emit")
+    a.pop_lr_ret()
+
+    # jc_emit_flags_logic_sz(R_F3 = size 1/2/4) on runtime `R_T0` (inline N,Z,V=0,C=0!)
+    a.label("jc_emit_flags_logic_sz")
+    a.push_lr(R_LR)
+    a.cmpi(R_F3, 4)
+    a.br_cc(CC_NE, "jfl_2")
+    a.addi(R_V4, 63, R_T0)
+    a.call("j_emit_flags_logic32")
+    a.pop_lr_ret()
+    a.label("jfl_2")
+    a.cmpi(R_F3, 2)
+    a.br_cc(CC_NE, "jfl_1")
+    _emit_j_alu1_const(a, _imm(0x093, R_T1, R_T0, 16))
+    a.addi(R_V4, 63, R_T1)
+    a.call("j_emit_flags_logic32")
+    a.pop_lr_ret()
+    a.label("jfl_1")
+    _emit_j_alu1_const(a, _imm(0x093, R_T1, R_T0, 24))
+    a.addi(R_V4, 63, R_T1)
+    a.call("j_emit_flags_logic32")
+    a.pop_lr_ret()
+
+    # =========================================================================
     # JIT Miss -> Compile 68000 Basic Block into Native TM5800 VLIW Bundles
     # =========================================================================
     a.label("jit_miss")
-    a.push(R_V1)                       # save TB slot ptr on stack
-    # Check code cache watermark -> flush if full
+    a.push(R_V1)
     a.ld_st(R_M0, OFF_JIT_CURSOR)
     a.cmpl(R_M0, JIT_CODE_WATERMARK)
     a.br_cc(CC_B, "jc_room_ok")
     a.call("jit_flush_cache")
     a.ld_st(R_M0, OFF_JIT_CURSOR)
     a.label("jc_room_ok")
-    a.mov(R_M1, R_M0)                  # R_M1 = block start host addr
-    a.andl(R_M3, R_PC, 0x00FFFFFE)     # R_M3 = block start guest PC
-    a.mov(R_M2, R_M3)                  # R_M2 = current compile guest PC
-    a.shri(R_F0, R_M3, 12)             # R_F0 = start 4 KiB page
-    a.addi(R_M4, 63, 0)                # R_M4 = compiled guest insn count
+    a.mov(R_M1, R_M0)
+    a.andl(R_M3, R_PC, 0x00FFFFFE)
+    a.mov(R_M2, R_M3)
+    a.shri(R_F0, R_M3, 12)
+    a.addi(R_M4, 63, 0)
 
     # --- Compile Instruction Loop ---
     a.label("jc_loop")
     a.cmpi(R_M4, MAX_BLOCK_INSNS)
     a.br_cc(CC_AE, "jc_finish_fallthrough")
-    # Stop at 4 KiB page boundary for exact SMC isolation
     a.shri(R_V0, R_M2, 12)
     a.cmp(R_V0, R_F0)
     a.br_cc(CC_NE, "jc_finish_fallthrough")
 
-    # Fetch 16-bit guest opcode at R_M2
     a.mov(R_A0, R_M2)
     a.call("mem_r16")
-    a.mov(R_M5, R_V0)                  # R_M5 = 16-bit opcode word
-
-    # Dispatch on top nibble (R_M5 >> 12) for fast supported opcodes!
+    a.mov(R_M5, R_V0)
     a.shri(R_T0, R_M5, 12)
 
-    # --- 1. MOVEQ #imm8, Dn (0x7***, bit 8 == 0) ---
+    # =========================================================================
+    # 1. OP 7: MOVEQ #imm8, Dn
+    # =========================================================================
     a.cmpi(R_T0, 7)
-    a.br_cc(CC_NE, "jc_chk_nop")
+    a.br_cc(CC_NE, "jc_chk_move")
     a.testl(R_M5, 0x0100)
     a.br_cc(CC_NE, "jc_unsupported")
     a.addi(R_M2, R_M2, 2)
     a.addi(R_M4, R_M4, 1)
-    # dst reg = 1 + ((R_M5 >> 9) & 7), val = sext8(R_M5)
     a.shri(R_T1, R_M5, 9)
     a.andi(R_T1, R_T1, 7)
-    a.addi(R_T1, R_T1, 1)              # host reg 1..8 (D0..D7)
-    a.sext8(R_T2, R_M5)                # sign-extended 32-bit imm
-    # Emit: movl host_reg, imm32
+    a.addi(R_T1, R_T1, 1)
+    a.sext8(R_T2, R_M5)
     a.shli(R_A1, R_T1, 14)
     a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x183, 0, 63, 0))
     a.mov(R_A0, R_T2)
     a.call("j_emit")
-    # Emit inline constant flags_logic for known compile-time imm!
-    # Clear N,Z,V,C -> R_SR &= 0xFFF0; if imm < 0 -> R_SR |= 8; if imm == 0 -> R_SR |= 4
     _emit_j_alu0_lit_const(a, _imm(0x1A3, R_SR, R_SR, 0), 0xFFF0)
     a.cmpi(R_T2, 0)
     a.br_cc(CC_NE, "jc_mq_nz")
@@ -564,163 +1111,638 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     _emit_j_alu0_const(a, _imm(0x13B, R_SR, R_SR, 8))
     a.br("jc_loop")
 
-    # --- 2. NOP (0x4E71) and RTS (0x4E75) and SWAP/EXT/CLR/TST/LEA ---
-    a.label("jc_chk_nop")
+    # =========================================================================
+    # 2. OP 1/2/3: MOVE.B, MOVE.L/MOVEA.L, MOVE.W/MOVEA.W (ALL 11 EAs!)
+    # =========================================================================
+    a.label("jc_chk_move")
+    a.cmpi(R_T0, 1)
+    a.br_cc(CC_E, "jc_mv_sz1")
+    a.cmpi(R_T0, 3)
+    a.br_cc(CC_E, "jc_mv_sz2")
+    a.cmpi(R_T0, 2)
+    a.br_cc(CC_NE, "jc_chk_0")
+    a.addi(R_T5, 63, 4)                # size = 4
+    a.br("jc_mv_chk_eas")
+    a.label("jc_mv_sz1")
+    a.addi(R_T5, 63, 1)
+    a.br("jc_mv_chk_eas")
+    a.label("jc_mv_sz2")
+    a.addi(R_T5, 63, 2)
+
+    a.label("jc_mv_chk_eas")
+    # Check src EA (bits [5:0]): allow An (unless size==1) + imm/PC
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.addi(R_F3, 63, 3)                # allow An + imm/PC
+    a.cmpi(R_T5, 1)
+    a.br_cc(CC_NE, "jc_mv_chk_s")
+    a.addi(R_F3, 63, 2)                # byte MOVE cannot use An
+    a.label("jc_mv_chk_s")
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    # Check dst EA (mode = [8:6], reg = [11:9]): allow An (MOVEA, if size!=1), NO imm/PC
+    a.shri(R_F1, R_M5, 6)
+    a.andi(R_F1, R_F1, 7)
+    a.shri(R_F2, R_M5, 9)
+    a.andi(R_F2, R_F2, 7)
+    a.addi(R_F3, 63, 1)
+    a.cmpi(R_T5, 1)
+    a.br_cc(CC_NE, "jc_mv_chk_d")
+    a.addi(R_F3, 63, 0)
+    a.label("jc_mv_chk_d")
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+
+    # Both EAs validated! Advance past opcode word and compile!
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_ea_load")          # runtime R_T0 = src value
+
+    # Store to dst EA
+    a.shri(R_F1, R_M5, 6)
+    a.andi(R_F1, R_F1, 7)
+    a.shri(R_F2, R_M5, 9)
+    a.andi(R_F2, R_F2, 7)
+    a.mov(R_F3, R_T5)
+    a.cmpi(R_F1, 1)                    # MOVEA.W/L: sign-extend .W, NO flags!
+    a.br_cc(CC_NE, "jc_mv_not_an")
+    a.cmpi(R_F3, 2)
+    a.br_cc(CC_NE, "jc_mv_an_st")
+    _emit_j_alu1_const(a, _imm(0x093, R_T0, R_T0, 16))
+    _emit_j_alu1_const(a, _imm(0x08B, R_T0, R_T0, 16))
+    a.label("jc_mv_an_st")
+    a.addi(R_V1, R_F2, 9)
+    _emit_j_mov_to_reg(a, R_V1, R_T0)
+    a.br("jc_loop")
+
+    a.label("jc_mv_not_an")
+    a.cmpi(R_F1, 0)                    # dst = Dn
+    a.br_cc(CC_NE, "jc_mv_dmem")
+    a.call("jc_emit_write_dn")
+    a.call("jc_emit_flags_logic_sz")
+    a.br("jc_loop")
+
+    a.label("jc_mv_dmem")
+    a.call("jc_emit_ea_addr")          # runtime R_T2 = dst addr
+    a.call("jc_emit_mem_store")        # writes runtime R_T0 -> [R_T2]
+    a.call("jc_emit_flags_logic_sz")
+    a.br("jc_loop")
+
+    # =========================================================================
+    # 3. OP 0: ORI / ANDI / SUBI / ADDI / EORI / CMPI (.B/.W/.L to Dn or mem EA)
+    # =========================================================================
+    a.label("jc_chk_0")
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "jc_chk_4")
+    # Bit 8 must be 0 (else dynamic bitop / MOVEP); bits [11:9] in {0,1,2,3,5,6}
+    a.testl(R_M5, 0x0100)
+    a.br_cc(CC_NE, "jc_unsupported")
+    a.shri(R_T1, R_M5, 9)
+    a.andi(R_T1, R_T1, 7)              # 0=ORI, 1=ANDI, 2=SUBI, 3=ADDI, 5=EORI, 6=CMPI
+    a.cmpi(R_T1, 4)
+    a.br_cc(CC_E, "jc_unsupported")    # static BTST/BCHG/BCLR/BSET
+    a.cmpi(R_T1, 7)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.shri(R_T2, R_M5, 6)
+    a.andi(R_T2, R_T2, 3)              # 0=.B, 1=.W, 2=.L
+    a.cmpi(R_T2, 3)
+    a.br_cc(CC_E, "jc_unsupported")
+    # Reject to-CCR / to-SR (mode=7, reg=4) and check writable EA
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.addi(R_F3, 63, 0)                # no An, no imm/PC
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    # Size in R_T5: 1 << R_T2 (1, 2, 4)
+    a.addi(R_T5, 63, 1)
+    a.sll(R_T5, R_T5, R_T2)
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    # Fetch immediate into compile-time R_T4
+    a.cmpi(R_T5, 4)
+    a.br_cc(CC_NE, "jc0_imm16")
+    a.mov(R_A0, R_M2)
+    a.call("mem_r32")
+    a.mov(R_T4, R_V0)
+    a.addi(R_M2, R_M2, 4)
+    a.br("jc0_ld_dst")
+    a.label("jc0_imm16")
+    a.mov(R_A0, R_M2)
+    a.call("mem_r16")
+    a.mov(R_T4, R_V0)
+    a.addi(R_M2, R_M2, 2)
+    a.cmpi(R_T5, 1)
+    a.br_cc(CC_NE, "jc0_ld_dst")
+    a.andl(R_T4, R_T4, 0xFF)
+
+    a.label("jc0_ld_dst")
+    # Load destination operand into runtime R_T0 (and EA in R_T2 if memory!)
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_ea_load")
+    # Put immediate into runtime R_A1
+    a.mov(R_A0, R_T4)
+    a.movl(R_A1, W1_ALU0 | _imm(0x183, R_A1, 63, 0))
+    a.call("j_emit")
+    # Dispatch on R_T1: 0=ORI, 1=ANDI, 5=EORI vs 2=SUBI, 3=ADDI, 6=CMPI
+    a.cmpi(R_T1, 0)
+    a.br_cc(CC_E, "jc0_or")
+    a.cmpi(R_T1, 1)
+    a.br_cc(CC_E, "jc0_and")
+    a.cmpi(R_T1, 5)
+    a.br_cc(CC_E, "jc0_eor")
+    # Arithmetic: R_A0 = R_T0 (dst), R_A1 = imm (src)
+    _emit_j_alu0_const(a, _rr(0x138, R_A0, R_T0, 63))
+    a.cmpi(R_T5, 4)
+    a.br_cc(CC_NE, "jc0_arith_gen")
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_NE, "jc0_a32_sc")
+    emit_j_call_helper("j_flags_add32")
+    a.br("jc0_arith_wb")
+    a.label("jc0_a32_sc")
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_NE, "jc0_a32_cmp")
+    emit_j_call_helper("j_flags_sub32")
+    a.br("jc0_arith_wb")
+    a.label("jc0_a32_cmp")
+    emit_j_call_helper("j_flags_cmp32")
+    a.br("jc_loop")
+
+    a.label("jc0_arith_gen")
+    a.movl(R_A0, TM5_NOP)
+    a.movl(R_A1, W1_ALU0 | _imm(0x103, R_A2, 63, 0))
+    a.or_(R_A1, R_A1, R_T5)
+    a.call("j_emit")
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_NE, "jc0_ag_sc")
+    emit_j_call_helper("flags_add")
+    a.br("jc0_arith_wb")
+    a.label("jc0_ag_sc")
+    a.cmpi(R_T1, 2)
+    a.br_cc(CC_NE, "jc0_ag_cmp")
+    emit_j_call_helper("flags_sub")
+    a.br("jc0_arith_wb")
+    a.label("jc0_ag_cmp")
+    emit_j_call_helper("flags_cmp")
+    a.br("jc_loop")
+
+    a.label("jc0_arith_wb")
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_V0, 63))
+    a.br("jc0_store")
+
+    a.label("jc0_or")
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_T0, R_A1))
+    a.br("jc0_log_fl")
+    a.label("jc0_and")
+    _emit_j_alu0_const(a, _rr(0x120, R_T0, R_T0, R_A1))
+    a.br("jc0_log_fl")
+    a.label("jc0_eor")
+    _emit_j_alu0_const(a, _rr(0x118, R_T0, R_T0, R_A1))
+    a.label("jc0_log_fl")
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_flags_logic_sz")
+
+    a.label("jc0_store")
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.mov(R_F3, R_T5)
+    a.cmpi(R_F1, 0)
+    a.br_cc(CC_NE, "jc0_st_mem")
+    a.call("jc_emit_write_dn")
+    a.br("jc_loop")
+    a.label("jc0_st_mem")
+    a.call("jc_emit_mem_store")
+    a.br("jc_loop")
+
+    # =========================================================================
+    # 4. OP 4: NOP, RTS, LEA, PEA, JSR, JMP, CLR, TST, SWAP, EXT, NOT, NEG, LINK, UNLK, MOVEM.L
+    # =========================================================================
+    a.label("jc_chk_4")
     a.cmpi(R_T0, 4)
     a.br_cc(CC_NE, "jc_chk_5")
-    a.cmpl(R_M5, 0x4E71)               # NOP
-    a.br_cc(CC_NE, "jc_chk_rts")
+
+    # NOP (0x4E71)
+    a.cmpl(R_M5, 0x4E71)
+    a.br_cc(CC_NE, "jc4_rts")
     a.addi(R_M2, R_M2, 2)
     a.addi(R_M4, R_M4, 1)
     a.br("jc_loop")
 
-    a.label("jc_chk_rts")
-    a.cmpl(R_M5, 0x4E75)               # RTS
-    a.br_cc(CC_NE, "jc_chk_lea")
+    # RTS (0x4E75)
+    a.label("jc4_rts")
+    a.cmpl(R_M5, 0x4E75)
+    a.br_cc(CC_NE, "jc4_link")
     a.addi(R_M2, R_M2, 2)
     a.addi(R_M4, R_M4, 1)
-    # Emit: mov R_A0, r16 (A7); addi r16, r16, 4; call j_fast_ram_r32; mov R_PC, R_V0
     _emit_j_alu0_const(a, _rr(0x138, R_A0, 16, 63))
     _emit_j_alu0_const(a, _imm(0x103, 16, 16, 4))
     emit_j_call_helper("j_fast_ram_r32")
     _emit_j_alu0_const(a, _rr(0x138, R_PC, R_V0, 63))
     a.br("jc_emit_tail_dynpc")
 
-    # LEA (d16, An), Am  [0100 mmm 111 101 nnn] or LEA (d16, PC), Am [0100 mmm 111 111 010]
-    a.label("jc_chk_lea")
-    a.andl(R_T1, R_M5, 0xF1F8)
-    a.cmpl(R_T1, 0x41E8)               # LEA (d16, An), Am
-    a.br_cc(CC_NE, "jc_chk_leapc")
-    a.addi(R_A0, R_M2, 2)
-    a.call("mem_r16")
-    a.sext16(R_T2, R_V0)               # d16
-    a.addi(R_M2, R_M2, 4)
-    a.addi(R_M4, R_M4, 1)
-    a.shri(R_T1, R_M5, 9)
-    a.andi(R_T1, R_T1, 7)
-    a.addi(R_T1, R_T1, 9)              # dst Am (9..16)
-    a.andi(R_T3, R_M5, 7)
-    a.addi(R_T3, R_T3, 9)              # src An (9..16)
-    # Emit: addl dst, src, d16
-    a.shli(R_A1, R_T1, 14)
-    a.shli(R_V0, R_T3, 8)
-    a.or_(R_A1, R_A1, R_V0)
-    a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x183, 0, 0, 0))
-    a.mov(R_A0, R_T2)
-    a.call("j_emit")
-    a.br("jc_loop")
-
-    a.label("jc_chk_leapc")
-    a.andl(R_T1, R_M5, 0xF1FF)
-    a.cmpl(R_T1, 0x41FA)               # LEA (d16, PC), Am
-    a.br_cc(CC_NE, "jc_chk_clr_dn")
+    # LINK An, #d16 (0x4E50..0x4E57) & UNLK An (0x4E58..0x4E5F)
+    a.label("jc4_link")
+    a.andl(R_T1, R_M5, 0xFFF8)
+    a.cmpl(R_T1, 0x4E50)
+    a.br_cc(CC_NE, "jc4_unlk")
     a.addi(R_A0, R_M2, 2)
     a.call("mem_r16")
     a.sext16(R_T2, R_V0)
-    a.addi(R_T2, R_T2, 2)
-    a.add(R_T2, R_T2, R_M2)            # target = (cur_pc + 2) + d16
     a.addi(R_M2, R_M2, 4)
     a.addi(R_M4, R_M4, 1)
-    a.shri(R_T1, R_M5, 9)
-    a.andi(R_T1, R_T1, 7)
-    a.addi(R_T1, R_T1, 9)
-    a.shli(R_A1, R_T1, 14)
-    a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x183, 0, 63, 0))
+    a.andi(R_T3, R_M5, 7)
+    a.addi(R_T3, R_T3, 9)              # host reg An (9..16)
+    # SP -= 4; [SP] = An; An = SP; SP += d16
+    _emit_j_alu0_const(a, _imm(0x103, 16, 16, -4))
+    _emit_j_alu0_const(a, _rr(0x138, R_A0, 16, 63))
+    _emit_j_mov_from_reg(a, R_A1, R_T3)
+    emit_j_call_helper("j_fast_ram_w32")
+    _emit_j_mov_to_reg(a, R_T3, 16)
     a.mov(R_A0, R_T2)
+    a.movl(R_A1, W1_ALU0 | _imm(0x183, 16, 16, 0))
     a.call("j_emit")
     a.br("jc_loop")
 
-    # CLR.L Dn (0x4280..0x4287) and TST.L Dn (0x4A80..0x4A87)
-    a.label("jc_chk_clr_dn")
-    a.andl(R_T1, R_M5, 0xFFF8)
-    a.cmpl(R_T1, 0x4280)
-    a.br_cc(CC_NE, "jc_chk_tst_dn")
+    a.label("jc4_unlk")
+    a.cmpl(R_T1, 0x4E58)
+    a.br_cc(CC_NE, "jc4_swap")
     a.addi(R_M2, R_M2, 2)
     a.addi(R_M4, R_M4, 1)
-    a.andi(R_T2, R_M5, 7)
-    a.addi(R_T2, R_T2, 1)
-    # Emit: mov Dn, r63; andl R_SR, R_SR, 0xFFF0; ori R_SR, R_SR, 4
-    a.shli(R_A1, R_T2, 14)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, 0, 63, 63))
-    a.movl(R_A0, TM5_NOP)
+    a.andi(R_T3, R_M5, 7)
+    a.addi(R_T3, R_T3, 9)
+    # SP = An; An = [SP]; SP += 4
+    _emit_j_mov_from_reg(a, 16, R_T3)
+    _emit_j_alu0_const(a, _rr(0x138, R_A0, 16, 63))
+    _emit_j_alu0_const(a, _imm(0x103, 16, 16, 4))
+    emit_j_call_helper("j_fast_ram_r32")
+    _emit_j_mov_to_reg(a, R_T3, R_V0)
+    a.br("jc_loop")
+
+    # SWAP Dn (0x4840..0x4847)
+    a.label("jc4_swap")
+    a.cmpl(R_T1, 0x4840)
+    a.br_cc(CC_NE, "jc4_extw")
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.andi(R_T3, R_M5, 7)
+    a.addi(R_T3, R_T3, 1)
+    # ALU1: roli Dn, Dn, 16
+    a.shli(R_A0, R_T3, 14)
+    a.shli(R_V0, R_T3, 8)
+    a.or_(R_A0, R_A0, R_V0)
+    a.orl(R_A0, R_A0, _imm(0x0A3, 0, 0, 16))
+    a.movl(R_A1, W1_ALU1)
     a.call("j_emit")
+    a.mov(R_V4, R_T3)
+    a.call("j_emit_flags_logic32")
+    a.br("jc_loop")
+
+    # EXT.W Dn (0x4880..0x4887) & EXT.L Dn (0x48C0..0x48C7)
+    a.label("jc4_extw")
+    a.cmpl(R_T1, 0x4880)
+    a.br_cc(CC_NE, "jc4_extl")
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.andi(R_F2, R_M5, 7)
+    a.addi(R_T3, R_F2, 1)
+    _emit_j_mov_from_reg(a, R_T0, R_T3)
+    _emit_j_alu1_const(a, _imm(0x093, R_T0, R_T0, 24))
+    _emit_j_alu1_const(a, _imm(0x08B, R_T0, R_T0, 24))
+    a.addi(R_F3, 63, 2)
+    a.call("jc_emit_write_dn")
+    a.call("jc_emit_flags_logic_sz")
+    a.br("jc_loop")
+
+    a.label("jc4_extl")
+    a.cmpl(R_T1, 0x48C0)
+    a.br_cc(CC_NE, "jc4_lea")
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.andi(R_T3, R_M5, 7)
+    a.addi(R_T3, R_T3, 1)
+    _emit_j_mov_from_reg(a, R_T0, R_T3)
+    _emit_j_alu1_const(a, _imm(0x093, R_T0, R_T0, 16))
+    _emit_j_alu1_const(a, _imm(0x08B, R_T0, R_T0, 16))
+    _emit_j_mov_to_reg(a, R_T3, R_T0)
+    a.addi(R_V4, 63, R_T0)
+    a.call("j_emit_flags_logic32")
+    a.br("jc_loop")
+
+    # LEA <mem_ea>, Am (0100 mmm 111 eee rrr)
+    a.label("jc4_lea")
+    a.andl(R_T2, R_M5, 0xF1C0)
+    a.cmpl(R_T2, 0x41C0)
+    a.br_cc(CC_NE, "jc4_pea")
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.cmpi(R_F1, 3)                    # LEA rejects (An)+ / -(An)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.cmpi(R_F1, 4)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_F3, 63, 6)                # mem only + PC-rel
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.addi(R_F3, 63, 4)
+    a.call("jc_emit_ea_addr")          # runtime R_T2 = EA
+    a.shri(R_T3, R_M5, 9)
+    a.andi(R_T3, R_T3, 7)
+    a.addi(R_T3, R_T3, 9)
+    _emit_j_mov_to_reg(a, R_T3, R_T2)
+    a.br("jc_loop")
+
+    # PEA <mem_ea> (0100 1000 01 eee rrr)
+    a.label("jc4_pea")
+    a.andl(R_T2, R_M5, 0xFFC0)
+    a.cmpl(R_T2, 0x4840)
+    a.br_cc(CC_NE, "jc4_jsr_jmp")
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.cmpi(R_F1, 3)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.cmpi(R_F1, 4)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_F3, 63, 6)
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.addi(R_F3, 63, 4)
+    a.call("jc_emit_ea_addr")
+    _emit_j_alu0_const(a, _imm(0x103, 16, 16, -4))
+    _emit_j_alu0_const(a, _rr(0x138, R_A0, 16, 63))
+    _emit_j_alu0_const(a, _rr(0x138, R_A1, R_T2, 63))
+    emit_j_call_helper("j_fast_ram_w32")
+    a.br("jc_loop")
+
+    # JSR (0x4E80..0x4EBF) & JMP (0x4EC0..0x4EFF)
+    a.label("jc4_jsr_jmp")
+    a.cmpl(R_T2, 0x4E80)
+    a.br_cc(CC_E, "jc4_jj_go")
+    a.cmpl(R_T2, 0x4EC0)
+    a.br_cc(CC_NE, "jc4_movem_save")
+    a.label("jc4_jj_go")
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.cmpi(R_F1, 3)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.cmpi(R_F1, 4)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_F3, 63, 6)
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.addi(R_F3, 63, 4)
+    a.call("jc_emit_ea_addr")          # runtime R_T2 = target PC
+    a.testi(R_M5, 0x40)                # bit 6 == 0 -> JSR, bit 6 == 1 -> JMP
+    a.br_cc(CC_NE, "jc4_jmp_end")
+    # JSR: push return PC (R_M2)
+    _emit_j_alu0_const(a, _imm(0x103, 16, 16, -4))
+    _emit_j_alu0_const(a, _rr(0x138, R_A0, 16, 63))
+    a.mov(R_A0, R_M2)
+    a.movl(R_A1, W1_ALU0 | _imm(0x183, R_A1, 63, 0))
+    a.call("j_emit")
+    emit_j_call_helper("j_fast_ram_w32")
+    a.label("jc4_jmp_end")
+    _emit_j_alu0_const(a, _rr(0x138, R_PC, R_T2, 63))
+    a.br("jc_emit_tail_dynpc")
+
+    # MOVEM.L <list>, -(An) (0x48E0..0x48E7) — every GCC / Toolbox prologue!
+    a.label("jc4_movem_save")
+    a.cmpl(R_T1, 0x48E0)
+    a.br_cc(CC_NE, "jc4_movem_load")
+    a.addi(R_A0, R_M2, 2)
+    a.call("mem_r16")
+    a.mov(R_T2, R_V0)                  # mask (bit 0 = A7 .. bit 15 = D0 in pre-dec order!)
+    a.addi(R_M2, R_M2, 4)
+    a.addi(R_M4, R_M4, 1)
+    a.andi(R_T3, R_M5, 7)
+    a.addi(R_T3, R_T3, 9)              # host reg An (9..16)
+    a.addi(R_T4, 63, 0)                # bit index 0..15 -> host reg = 16 - bit_idx
+    a.label("jc4_ms_lp")
+    a.cmpi(R_T4, 16)
+    a.br_cc(CC_AE, "jc_loop")
+    a.addi(R_V0, 63, 1)
+    a.sll(R_V0, R_V0, R_T4)
+    a.and_(R_V0, R_T2, R_V0)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc4_ms_nxt")
+    # Pre-decrement An by 4 and store host reg (16 - R_T4)
+    a.addi(R_V2, 63, -4)
+    _emit_j_addi_self(a, R_T3, R_V2)
+    _emit_j_mov_from_reg(a, R_A0, R_T3)
+    a.addi(R_V1, 63, 16)
+    a.sub(R_V1, R_V1, R_T4)
+    _emit_j_mov_from_reg(a, R_A1, R_V1)
+    emit_j_call_helper("j_fast_ram_w32")
+    a.label("jc4_ms_nxt")
+    a.addi(R_T4, R_T4, 1)
+    a.br("jc4_ms_lp")
+
+    # MOVEM.L (An)+, <list> (0x4CD8..0x4CDF) — every GCC / Toolbox epilogue!
+    a.label("jc4_movem_load")
+    a.cmpl(R_T1, 0x4CD8)
+    a.br_cc(CC_NE, "jc4_clr")
+    a.addi(R_A0, R_M2, 2)
+    a.call("mem_r16")
+    a.mov(R_T2, R_V0)                  # mask (bit 0 = D0 .. bit 15 = A7!)
+    a.addi(R_M2, R_M2, 4)
+    a.addi(R_M4, R_M4, 1)
+    a.andi(R_T3, R_M5, 7)
+    a.addi(R_T3, R_T3, 9)              # host reg An (9..16)
+    a.addi(R_T4, 63, 0)                # bit index 0..15 -> host reg = 1 + bit_idx
+    a.label("jc4_ml_lp")
+    a.cmpi(R_T4, 16)
+    a.br_cc(CC_AE, "jc_loop")
+    a.addi(R_V0, 63, 1)
+    a.sll(R_V0, R_V0, R_T4)
+    a.and_(R_V0, R_T2, R_V0)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc4_ml_nxt")
+    _emit_j_mov_from_reg(a, R_A0, R_T3)
+    a.addi(R_V2, 63, 4)
+    _emit_j_addi_self(a, R_T3, R_V2)
+    emit_j_call_helper("j_fast_ram_r32")
+    a.addi(R_V1, R_T4, 1)
+    _emit_j_mov_to_reg(a, R_V1, R_V0)
+    a.label("jc4_ml_nxt")
+    a.addi(R_T4, R_T4, 1)
+    a.br("jc4_ml_lp")
+
+    # CLR.B/W/L <ea> (0x4200..0x42BF) — unlocks `clr.b (a2,d0.l)` in Sieve!
+    a.label("jc4_clr")
+    a.andl(R_T2, R_M5, 0xFF00)
+    a.cmpl(R_T2, 0x4200)
+    a.br_cc(CC_NE, "jc4_tst")
+    a.shri(R_T3, R_M5, 6)
+    a.andi(R_T3, R_T3, 3)
+    a.cmpi(R_T3, 3)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.addi(R_F3, 63, 0)                # writable, no An/imm/PC
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_T5, 63, 1)
+    a.sll(R_T5, R_T5, R_T3)            # size 1/2/4
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, 63, 63))  # R_T0 = 0
+    a.mov(R_F3, R_T5)
+    a.cmpi(R_F1, 0)
+    a.br_cc(CC_NE, "jc4_clr_mem")
+    a.call("jc_emit_write_dn")
+    a.br("jc4_clr_fl")
+    a.label("jc4_clr_mem")
+    a.call("jc_emit_ea_addr")
+    a.call("jc_emit_mem_store")
+    a.label("jc4_clr_fl")
     _emit_j_alu0_lit_const(a, _imm(0x1A3, R_SR, R_SR, 0), 0xFFF0)
     _emit_j_alu0_const(a, _imm(0x13B, R_SR, R_SR, 4))
     a.br("jc_loop")
 
-    a.label("jc_chk_tst_dn")
-    a.cmpl(R_T1, 0x4A80)               # TST.L Dn
-    a.br_cc(CC_NE, "jc_unsupported")
+    # TST.B/W/L <ea> (0x4A00..0x4ABF) — unlocks `tst.b (a2,d2.l)` in Sieve!
+    a.label("jc4_tst")
+    a.cmpl(R_T2, 0x4A00)
+    a.br_cc(CC_NE, "jc4_not_neg")
+    a.shri(R_T3, R_M5, 6)
+    a.andi(R_T3, R_T3, 3)
+    a.cmpi(R_T3, 3)
+    a.br_cc(CC_E, "jc_unsupported")    # TAS
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.addi(R_F3, 63, 0)
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_T5, 63, 1)
+    a.sll(R_T5, R_T5, R_T3)
     a.addi(R_M2, R_M2, 2)
     a.addi(R_M4, R_M4, 1)
-    a.andi(R_T2, R_M5, 7)
-    a.addi(R_T2, R_T2, 1)
-    a.shli(R_A1, R_T2, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, R_A0, 0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    _emit_j_alu0_const(a, _imm(0x103, R_A1, 63, 4))
-    emit_j_call_helper("flags_logic")
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_ea_load")
+    a.call("jc_emit_flags_logic_sz")
     a.br("jc_loop")
 
-    # --- 3. OP 5: ADDQ/SUBQ (Dn & An) and DBRA Dn, d16 (0x51C8..0x51CF) ---
+    # NOT.B/W/L Dn (0x4600..0x4687) & NEG.B/W/L Dn (0x4400..0x4487)
+    a.label("jc4_not_neg")
+    a.cmpl(R_T2, 0x4600)
+    a.br_cc(CC_E, "jc4_nn_go")
+    a.cmpl(R_T2, 0x4400)
+    a.br_cc(CC_NE, "jc_unsupported")
+    a.label("jc4_nn_go")
+    a.shri(R_T3, R_M5, 6)
+    a.andi(R_T3, R_T3, 3)
+    a.cmpi(R_T3, 3)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.cmpi(R_F1, 0)
+    a.br_cc(CC_NE, "jc_unsupported")   # Dn fast path
+    a.andi(R_F2, R_M5, 7)
+    a.addi(R_T5, 63, 1)
+    a.sll(R_T5, R_T5, R_T3)
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_ea_load")          # R_T0 = masked Dn
+    a.cmpl(R_T2, 0x4600)
+    a.br_cc(CC_NE, "jc4_neg_do")
+    _emit_j_alu0_lit_const(a, _imm(0x183, R_T1, 63, 0), 0xFFFFFFFF)
+    _emit_j_alu0_const(a, _rr(0x118, R_T0, R_T0, R_T1))
+    a.call("jc_emit_write_dn")
+    a.call("jc_emit_flags_logic_sz")
+    a.br("jc_loop")
+    a.label("jc4_neg_do")
+    _emit_j_alu0_const(a, _rr(0x138, R_A0, 63, 63))
+    _emit_j_alu0_const(a, _rr(0x138, R_A1, R_T0, 63))
+    a.cmpi(R_T5, 4)
+    a.br_cc(CC_NE, "jc4_neg_gen")
+    emit_j_call_helper("j_flags_sub32")
+    a.br("jc4_neg_wb")
+    a.label("jc4_neg_gen")
+    a.movl(R_A0, TM5_NOP)
+    a.movl(R_A1, W1_ALU0 | _imm(0x103, R_A2, 63, 0))
+    a.or_(R_A1, R_A1, R_T5)
+    a.call("j_emit")
+    emit_j_call_helper("flags_sub")
+    a.label("jc4_neg_wb")
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_V0, 63))
+    a.call("jc_emit_write_dn")
+    a.br("jc_loop")
+
+    # =========================================================================
+    # 5. OP 5: ADDQ/SUBQ (.B/.W/.L on Dn, An, memory EAs) and DBRA Dn, d16
+    # =========================================================================
     a.label("jc_chk_5")
     a.cmpi(R_T0, 5)
     a.br_cc(CC_NE, "jc_chk_6")
-    # Check DBRA Dn, d16 (0x51C8..0x51CF) — HUGE hotspot in Mac Plus ROM & QuickDraw!
     a.andl(R_T1, R_M5, 0xFFF8)
-    a.cmpl(R_T1, 0x51C8)
+    a.cmpl(R_T1, 0x51C8)               # DBRA Dn, d16
     a.br_cc(CC_NE, "jc_chk_addq")
     a.addi(R_A0, R_M2, 2)
     a.call("mem_r16")
     a.sext16(R_T2, R_V0)
     a.addi(R_T3, R_M2, 2)
-    a.add(R_T3, R_T3, R_T2)            # R_T3 = branch target PC
-    a.addi(R_M2, R_M2, 4)              # R_M2 = fallthrough PC
+    a.add(R_T3, R_T3, R_T2)
+    a.addi(R_M2, R_M2, 4)
     a.addi(R_M4, R_M4, 1)
     a.andi(R_T1, R_M5, 7)
-    a.addi(R_T1, R_T1, 1)              # host reg Dn (1..8)
-    # Emit: low16 = (Dn - 1) & 0xFFFF; Dn = (Dn & 0xFFFF0000) | low16; cmp low16, 0xFFFF
-    # R_T0 = Dn - 1
+    a.addi(R_T1, R_T1, 1)
     a.shli(R_A1, R_T1, 8)
     a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x103, R_T0, 0, -1))
     a.movl(R_A0, TM5_NOP)
     a.call("j_emit")
     _emit_j_alu0_lit_const(a, _imm(0x1A3, R_T0, R_T0, 0), 0xFFFF)
-    # R_T2 = Dn & 0xFFFF0000
     a.shli(R_A1, R_T1, 8)
     a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x1A3, R_T2, 0, 0))
     a.movl(R_A0, 0xFFFF0000)
     a.call("j_emit")
-    # Dn = R_T2 | R_T0
     a.shli(R_A1, R_T1, 14)
     a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, 0, R_T2, R_T0))
     a.movl(R_A0, TM5_NOP)
     a.call("j_emit")
-    # Emit block accounting (R_RET_LO += cnt, R_TICK -= cnt)
     a.call("jc_emit_accounting")
-    # If R_T0 == 0xFFFF -> fallthrough! Else -> taken (or tight self-loop if target == R_M3!)
     _emit_j_alu0_lit_const(a, _imm(0x1F3, 62, R_T0, 0), 0xFFFF)
-    # Branch to fallthrough stub if equal (patch forward!)
-    a.mov(R_T4, R_M0)                  # save patch site for br_cc CC_E -> fallthrough
-    _emit_j_nop(a)                     # placeholder for br_cc CC_E
-    # Taken path: if target == R_M3 (tight self-loop!), loop directly to R_M1 while R_TICK > 0 && R_IRQ == 0!
+    a.mov(R_T4, R_M0)
+    _emit_j_nop(a)
     a.cmp(R_T3, R_M3)
     a.br_cc(CC_NE, "jc_dbra_ext")
     _emit_j_alu0_const(a, _imm(0x173, 62, R_TICK, 0))
-    a.addi(R_V5, R_M0, 32)             # +4 bundles -> jc_dbra_ext
+    a.addi(R_V5, R_M0, 32)
     _emit_j_brcc_target(a, CC_LE, R_V5)
     _emit_j_alu0_const(a, _imm(0x173, 62, R_IRQ, 0))
-    a.addi(R_V5, R_M0, 16)             # +2 bundles -> jc_dbra_ext
+    a.addi(R_V5, R_M0, 16)
     _emit_j_brcc_target(a, CC_NE, R_V5)
-    _emit_j_br_target(a, R_M1)         # TIGHT SELF-LOOP -> R_M1!!
+    _emit_j_br_target(a, R_M1)
     a.label("jc_dbra_ext")
-    # Taken external exit: R_PC = R_T3; br jit_dispatch_fast
     a.mov(R_A0, R_T3)
     a.movl(R_A1, W1_ALU0 | _imm(0x183, R_PC, 63, 0))
     a.call("j_emit")
     emit_j_br_helper("jit_dispatch_fast")
-    # Patch CC_E -> here (fallthrough)!
     a.shri(R_V0, R_M0, 3)
     a.andl(R_V0, R_V0, 0x007FFFFF)
     a.orl(R_V0, R_V0, (5 << 29) | (CC_E << 25))
@@ -728,156 +1750,127 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.addi(R_TMP, R_T4, 4)
     a.movl(R_V1, W1_BR)
     a.st32_cms(R_TMP, R_V1)
-    # Fallthrough exit: R_PC = R_M2; br jit_dispatch_fast
     a.mov(R_A0, R_M2)
     a.movl(R_A1, W1_ALU0 | _imm(0x183, R_PC, 63, 0))
     a.call("j_emit")
     emit_j_br_helper("jit_dispatch_fast")
     a.br("jc_commit_tb")
 
-    # ADDQ / SUBQ to Dn (long/word/byte) or An (always 32-bit, no flags!)
+    # ADDQ / SUBQ (.B/.W/.L on Dn, An, memory EAs!)
     a.label("jc_chk_addq")
     a.shri(R_T1, R_M5, 6)
     a.andi(R_T1, R_T1, 3)
     a.cmpi(R_T1, 3)
-    a.br_cc(CC_E, "jc_unsupported")    # Scc/DBcc (non-DBRA)
-    a.shri(R_T2, R_M5, 3)
-    a.andi(R_T2, R_T2, 7)              # EA mode
+    a.br_cc(CC_E, "jc_unsupported")    # Scc / non-DBRA DBcc
     a.shri(R_T3, R_M5, 9)
     a.andi(R_T3, R_T3, 7)
     a.cmpi(R_T3, 0)
     a.br_cc(CC_NE, "jc_aq_qok")
-    a.addi(R_T3, 63, 8)                # quick imm 1..8
+    a.addi(R_T3, 63, 8)
     a.label("jc_aq_qok")
-    a.cmpi(R_T2, 1)
-    a.br_cc(CC_NE, "jc_aq_dn")
-    # ADDQ / SUBQ #q, An -> 1 SINGLE BUNDLE (`addi An, An, ±q`)!
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.cmpi(R_F1, 1)
+    a.br_cc(CC_NE, "jc_aq_ea")
+    # ADDQ / SUBQ #q, An -> 1 SINGLE BUNDLE!
     a.addi(R_M2, R_M2, 2)
     a.addi(R_M4, R_M4, 1)
-    a.andi(R_T4, R_M5, 7)
-    a.addi(R_T4, R_T4, 9)              # host reg An (9..16)
+    a.addi(R_T4, R_F2, 9)
     a.testl(R_M5, 0x0100)
     a.br_cc(CC_E, "jc_aq_an_add")
-    a.sub(R_T3, 63, R_T3)              # -q
+    a.sub(R_T3, 63, R_T3)
     a.label("jc_aq_an_add")
-    a.andl(R_T3, R_T3, 0xFF)
-    a.shli(R_A1, R_T4, 14)
-    a.shli(R_V0, R_T4, 8)
-    a.or_(R_A1, R_A1, R_V0)
-    a.or_(R_A1, R_A1, R_T3)
-    a.orl(R_A1, R_A1, W1_ALU0 | (0x103 << 20))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
+    _emit_j_addi_self(a, R_T4, R_T3)
     a.br("jc_loop")
 
-    a.label("jc_aq_dn")
-    a.cmpi(R_T2, 0)                    # mode 0 = Dn only
-    a.br_cc(CC_NE, "jc_unsupported")
-    a.cmpi(R_T1, 2)                    # size == long (2) -> inline fast path!
-    a.br_cc(CC_NE, "jc_unsupported")
+    a.label("jc_aq_ea")
+    a.addi(R_F3, 63, 0)                # writable Dn or memory EA
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_T5, 63, 1)
+    a.sll(R_T5, R_T5, R_T1)            # size 1/2/4
     a.addi(R_M2, R_M2, 2)
     a.addi(R_M4, R_M4, 1)
-    a.andi(R_T4, R_M5, 7)
-    a.addi(R_T4, R_T4, 1)              # host reg Dn (1..8)
-    a.testl(R_M5, 0x0100)
-    a.br_cc(CC_E, "jc_aq_add_call")
-    # Inline SUBQ.L #q, Dn (exact X, N, Z, V, C with ZERO call/ret!):
-    # R_V1 = Dn; Dn = Dn - q; R_SR &= 0xFFE0;
-    # if (unsigned)R_V1 < q -> R_SR |= 0x11;
-    # if (R_V1 & ~Dn & 0x80000000) -> R_SR |= 2;
-    # if (Dn & 0x80000000) -> R_SR |= 8; if (Dn == 0) -> R_SR |= 4.
-    _emit_j_alu0_lit_const(a, _imm(0x1A3, R_SR, R_SR, 0), 0xFFE0)
-    a.shli(R_A1, R_T4, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, R_V1, 0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    # Dn = Dn + (-q)
-    a.sub(R_V0, 63, R_T3)
-    a.andl(R_V0, R_V0, 0xFF)
-    a.shli(R_A1, R_T4, 14)
-    a.shli(R_V2, R_T4, 8)
-    a.or_(R_A1, R_A1, R_V2)
-    a.or_(R_A1, R_A1, R_V0)
-    a.orl(R_A1, R_A1, W1_ALU0 | (0x103 << 20))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    # Borrow: cmpi R_V1, q -> CC_AE skips ori 0x11
-    a.movl(R_A0, TM5_NOP)
-    a.movl(R_A1, W1_ALU0 | _imm(0x173, 62, R_V1, 0))
-    a.or_(R_A1, R_A1, R_T3)
-    a.call("j_emit")
-    a.addi(R_V5, R_M0, 16)
-    _emit_j_brcc_target(a, CC_AE, R_V5)
-    _emit_j_alu0_const(a, _imm(0x13B, R_SR, R_SR, 0x11))
-    # Signed overflow (dst - pos_q): andn R_V2, R_V1, Dn; testl R_V2, 0x80000000
-    a.shli(R_A1, R_T4, 2)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x110, R_V2, R_V1, 0))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    _emit_j_alu0_lit_const(a, _imm(0x1E3, 62, R_V2, 0), 0x80000000)
-    a.addi(R_V5, R_M0, 16)
-    _emit_j_brcc_target(a, CC_E, R_V5)
-    _emit_j_alu0_const(a, _imm(0x13B, R_SR, R_SR, 2))
-    # N & Z on Dn
-    a.shli(R_A1, R_T4, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x1E3, 62, 0, 0))
-    a.movl(R_A0, 0x80000000)
-    a.call("j_emit")
-    a.addi(R_V5, R_M0, 16)
-    _emit_j_brcc_target(a, CC_E, R_V5)
-    _emit_j_alu0_const(a, _imm(0x13B, R_SR, R_SR, 8))
-    a.shli(R_A1, R_T4, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x173, 62, 0, 0))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    a.addi(R_V5, R_M0, 16)
-    _emit_j_brcc_target(a, CC_NE, R_V5)
-    _emit_j_alu0_const(a, _imm(0x13B, R_SR, R_SR, 4))
-    a.br("jc_loop")
-
-    a.label("jc_aq_add_call")
-    # ADDQ.L #q, Dn via flags_add
-    a.shli(R_A1, R_T4, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, R_A0, 0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_ea_load")          # runtime R_T0 = dst (R_T2 = EA if mem)
+    _emit_j_alu0_const(a, _rr(0x138, R_A0, R_T0, 63))
     a.movl(R_A0, TM5_NOP)
     a.movl(R_A1, W1_ALU0 | _imm(0x103, R_A1, 63, 0))
     a.or_(R_A1, R_A1, R_T3)
     a.call("j_emit")
-    _emit_j_alu0_const(a, _imm(0x103, R_A2, 63, 4))
-    emit_j_call_helper("flags_add")
-    a.shli(R_A1, R_T4, 14)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, 0, R_V0, 63))
+    a.cmpi(R_T5, 4)
+    a.br_cc(CC_NE, "jc_aq_gen")
+    a.testl(R_M5, 0x0100)
+    a.br_cc(CC_NE, "jc_aq_sub32")
+    emit_j_call_helper("j_flags_add32")
+    a.br("jc_aq_wb")
+    a.label("jc_aq_sub32")
+    emit_j_call_helper("j_flags_sub32")
+    a.br("jc_aq_wb")
+    a.label("jc_aq_gen")
     a.movl(R_A0, TM5_NOP)
+    a.movl(R_A1, W1_ALU0 | _imm(0x103, R_A2, 63, 0))
+    a.or_(R_A1, R_A1, R_T5)
     a.call("j_emit")
+    a.testl(R_M5, 0x0100)
+    a.br_cc(CC_NE, "jc_aq_subg")
+    emit_j_call_helper("flags_add")
+    a.br("jc_aq_wb")
+    a.label("jc_aq_subg")
+    emit_j_call_helper("flags_sub")
+    a.label("jc_aq_wb")
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_V0, 63))
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.mov(R_F3, R_T5)
+    a.cmpi(R_F1, 0)
+    a.br_cc(CC_NE, "jc_aq_wmem")
+    a.call("jc_emit_write_dn")
+    a.br("jc_loop")
+    a.label("jc_aq_wmem")
+    a.call("jc_emit_mem_store")
     a.br("jc_loop")
 
-    # --- 4. OP 6: BRA, BSR, Bcc (with tight self-loop optimization for BEQ/BNE!) ---
+    # =========================================================================
+    # 6. OP 6: BRA (tight self-loop!), BSR, ALL 14 Bcc (inline CCR checks!)
+    # =========================================================================
     a.label("jc_chk_6")
     a.cmpi(R_T0, 6)
-    a.br_cc(CC_NE, "jc_chk_move")
-    a.sext8(R_T2, R_M5)                # disp8
-    a.addi(R_T3, R_M2, 2)              # base_pc
+    a.br_cc(CC_NE, "jc_chk_alu")
+    a.sext8(R_T2, R_M5)
+    a.addi(R_T3, R_M2, 2)
     a.cmpi(R_T2, 0)
     a.br_cc(CC_NE, "jc_b_short")
     a.mov(R_A0, R_T3)
     a.call("mem_r16")
     a.sext16(R_T2, R_V0)
-    a.addi(R_M2, R_M2, 4)              # fallthrough after disp16
+    a.addi(R_M2, R_M2, 4)
     a.br("jc_b_disp_ok")
     a.label("jc_b_short")
-    a.addi(R_M2, R_M2, 2)              # fallthrough after disp8
+    a.addi(R_M2, R_M2, 2)
     a.label("jc_b_disp_ok")
-    a.add(R_T3, R_T3, R_T2)            # R_T3 = branch target PC
+    a.add(R_T3, R_T3, R_T2)
     a.addi(R_M4, R_M4, 1)
     a.shri(R_T1, R_M5, 8)
-    a.andi(R_T1, R_T1, 15)             # cond 0..15
+    a.andi(R_T1, R_T1, 15)
 
-    # BRA (cond == 0)
+    # BRA (cond == 0) — with tight self-loop optimization (huge for `sieve_once`!)
     a.cmpi(R_T1, 0)
     a.br_cc(CC_NE, "jc_b_bsr")
     a.call("jc_emit_accounting")
+    a.cmp(R_T3, R_M3)
+    a.br_cc(CC_NE, "jc_bra_ext")
+    _emit_j_alu0_const(a, _imm(0x173, 62, R_TICK, 0))
+    a.addi(R_V5, R_M0, 32)
+    _emit_j_brcc_target(a, CC_LE, R_V5)
+    _emit_j_alu0_const(a, _imm(0x173, 62, R_IRQ, 0))
+    a.addi(R_V5, R_M0, 16)
+    _emit_j_brcc_target(a, CC_NE, R_V5)
+    _emit_j_br_target(a, R_M1)
+    a.label("jc_bra_ext")
     a.mov(R_A0, R_T3)
     a.movl(R_A1, W1_ALU0 | _imm(0x183, R_PC, 63, 0))
     a.call("j_emit")
@@ -888,7 +1881,6 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.label("jc_b_bsr")
     a.cmpi(R_T1, 1)
     a.br_cc(CC_NE, "jc_b_bcc")
-    # Emit: addi r16, r16, -4; mov R_A0, r16; movl R_A1, ret_pc (R_M2); call j_fast_ram_w32
     _emit_j_alu0_const(a, _imm(0x103, 16, 16, -4))
     _emit_j_alu0_const(a, _rr(0x138, R_A0, 16, 63))
     a.mov(R_A0, R_M2)
@@ -902,52 +1894,79 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     emit_j_br_helper("jit_dispatch_fast")
     a.br("jc_commit_tb")
 
-    # Bcc (cond == 2..15)
+    # Bcc (cond == 2..15) — ALL 14 conditions inline (ZERO `eval_cc` call!)
+    # Sets R_T5 = TM5800 CC that branches to FALLTHROUGH (NOT taken)!
     a.label("jc_b_bcc")
     a.call("jc_emit_accounting")
-    # Fast inline Z check for BNE (6) and BEQ (7)!
+    # Even conds (HI=2, CC=4, NE=6, VC=8, PL=10): single `testi R_SR, mask` -> NOT taken if NE!
+    # Odd  conds (LS=3, CS=5, EQ=7, VS=9, MI=11): single `testi R_SR, mask` -> NOT taken if E!
+    a.cmpi(R_T1, 12)
+    a.br_cc(CC_AE, "jc_bcc_signed")
+    a.addi(R_V2, 63, 5)                # HI/LS: C|Z = 5
+    a.cmpi(R_T1, 4)
+    a.br_cc(CC_B, "jc_bcc_mask_ok")
+    a.addi(R_V2, 63, 1)                # CC/CS: C = 1
     a.cmpi(R_T1, 6)
-    a.br_cc(CC_E, "jc_bcc_z")
-    a.cmpi(R_T1, 7)
-    a.br_cc(CC_E, "jc_bcc_z")
-    # General cond: addi R_A0, r63, cond; call eval_cc; cmpi R_V0, 0
+    a.br_cc(CC_B, "jc_bcc_mask_ok")
+    a.addi(R_V2, 63, 4)                # NE/EQ: Z = 4
+    a.cmpi(R_T1, 8)
+    a.br_cc(CC_B, "jc_bcc_mask_ok")
+    a.addi(R_V2, 63, 2)                # VC/VS: V = 2
+    a.cmpi(R_T1, 10)
+    a.br_cc(CC_B, "jc_bcc_mask_ok")
+    a.addi(R_V2, 63, 8)                # PL/MI: N = 8
+    a.label("jc_bcc_mask_ok")
     a.movl(R_A0, TM5_NOP)
-    a.movl(R_A1, W1_ALU0 | _imm(0x103, R_A0, 63, 0))
-    a.or_(R_A1, R_A1, R_T1)
+    a.movl(R_A1, W1_ALU0 | _imm(0x163, 62, R_SR, 0))
+    a.or_(R_A1, R_A1, R_V2)
     a.call("j_emit")
-    emit_j_call_helper("eval_cc")
-    _emit_j_alu0_const(a, _imm(0x173, 62, R_V0, 0))
-    a.addi(R_T5, 63, CC_E)             # CC_E -> NOT taken -> fallthrough!
+    a.addi(R_T5, 63, CC_NE)            # even: taken iff (SR & mask) == 0 -> not-taken iff NE
+    a.testi(R_T1, 1)
+    a.br_cc(CC_E, "jc_bcc_branch")
+    a.addi(R_T5, 63, CC_E)             # odd:  taken iff (SR & mask) != 0 -> not-taken iff E
     a.br("jc_bcc_branch")
 
-    a.label("jc_bcc_z")
-    # testi R_SR, 4 -> for BNE (6): not taken if NE (Z=1); for BEQ (7): not taken if E (Z=0)
-    _emit_j_alu0_const(a, _imm(0x163, 62, R_SR, 4))
+    a.label("jc_bcc_signed")
+    # Signed GE(12)/LT(13)/GT(14)/LE(15): R_T0 = ((R_SR >> 2) ^ R_SR) & 2 (0 iff N==V, 2 iff N!=V)
+    _emit_j_alu1_const(a, _imm(0x09B, R_T0, R_SR, 2))
+    _emit_j_alu0_const(a, _rr(0x118, R_T0, R_T0, R_SR))
+    a.cmpi(R_T1, 14)
+    a.br_cc(CC_AE, "jc_bcc_gtle")
+    # GE (12): taken iff (R_T0 & 2) == 0 -> not-taken iff NE; LT (13): not-taken iff E
+    _emit_j_alu0_const(a, _imm(0x163, 62, R_T0, 2))
     a.addi(R_T5, 63, CC_NE)
-    a.cmpi(R_T1, 6)
+    a.cmpi(R_T1, 12)
+    a.br_cc(CC_E, "jc_bcc_branch")
+    a.addi(R_T5, 63, CC_E)
+    a.br("jc_bcc_branch")
+    a.label("jc_bcc_gtle")
+    # GT (14): taken iff ((R_T0 & 2) | (R_SR & 4)) == 0 -> not-taken iff NE; LE (15): not-taken iff E
+    _emit_j_alu0_const(a, _imm(0x123, R_T0, R_T0, 2))
+    _emit_j_alu0_const(a, _imm(0x123, R_T1, R_SR, 4))
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_T0, R_T1))
+    _emit_j_alu0_const(a, _imm(0x173, 62, R_T0, 0))
+    a.addi(R_T5, 63, CC_NE)
+    a.cmpi(R_T1, 14)
     a.br_cc(CC_E, "jc_bcc_branch")
     a.addi(R_T5, 63, CC_E)
 
     a.label("jc_bcc_branch")
-    # Save forward-branch patch site for NOT-taken -> fallthrough
     a.mov(R_T4, R_M0)
     _emit_j_nop(a)
-    # Taken path: if target == R_M3 (tight self-loop like 0x40035A!), loop to R_M1 while R_TICK > 0 && R_IRQ == 0!
     a.cmp(R_T3, R_M3)
     a.br_cc(CC_NE, "jc_bcc_ext")
     _emit_j_alu0_const(a, _imm(0x173, 62, R_TICK, 0))
-    a.addi(R_V5, R_M0, 32)             # +4 bundles -> jc_bcc_ext (skip cmpi, brcc, br_self)
+    a.addi(R_V5, R_M0, 32)
     _emit_j_brcc_target(a, CC_LE, R_V5)
     _emit_j_alu0_const(a, _imm(0x173, 62, R_IRQ, 0))
-    a.addi(R_V5, R_M0, 16)             # +2 bundles -> jc_bcc_ext (skip br_self)
+    a.addi(R_V5, R_M0, 16)
     _emit_j_brcc_target(a, CC_NE, R_V5)
-    _emit_j_br_target(a, R_M1)         # TIGHT SELF-LOOP -> R_M1!!
+    _emit_j_br_target(a, R_M1)
     a.label("jc_bcc_ext")
     a.mov(R_A0, R_T3)
     a.movl(R_A1, W1_ALU0 | _imm(0x183, R_PC, 63, 0))
     a.call("j_emit")
     emit_j_br_helper("jit_dispatch_fast")
-    # Patch forward NOT-taken branch -> here (fallthrough)
     a.shri(R_V0, R_M0, 3)
     a.andl(R_V0, R_V0, 0x007FFFFF)
     a.shli(R_V1, R_T5, 25)
@@ -957,203 +1976,411 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.addi(R_TMP, R_T4, 4)
     a.movl(R_V1, W1_BR)
     a.st32_cms(R_TMP, R_V1)
-    # Fallthrough exit
     a.mov(R_A0, R_M2)
     a.movl(R_A1, W1_ALU0 | _imm(0x183, R_PC, 63, 0))
     a.call("j_emit")
     emit_j_br_helper("jit_dispatch_fast")
     a.br("jc_commit_tb")
 
-    # --- 5. OP 2 (MOVE.L / MOVEA.L): Dn/An/(An)/(An)+ <-> Dn/An/(An)/(An)+ ---
-    a.label("jc_chk_move")
-    a.cmpi(R_T0, 2)
-    a.br_cc(CC_NE, "jc_chk_alu")
-    a.shri(R_T1, R_M5, 3)
-    a.andi(R_T1, R_T1, 7)              # src mode
-    a.shri(R_T2, R_M5, 6)
-    a.andi(R_T2, R_T2, 7)              # dst mode
-    # Support src mode in {0=Dn, 1=An, 2=(An), 3=(An)+} and dst mode in {0=Dn, 1=An, 2=(An), 3=(An)+}
+    # =========================================================================
+    # 7. OP 8/9/B/C/D: OR, SUB/SUBA, CMP/CMPA/EOR, AND/MULU/MULS/EXG, ADD/ADDA
+    # =========================================================================
+    a.label("jc_chk_alu")
+    a.cmpi(R_T0, 0xE)
+    a.br_cc(CC_E, "jc_chk_shift")
+    a.cmpi(R_T0, 8)
+    a.br_cc(CC_E, "jc_alu_go")
+    a.cmpi(R_T0, 9)
+    a.br_cc(CC_E, "jc_alu_go")
+    a.cmpi(R_T0, 0xB)
+    a.br_cc(CC_E, "jc_alu_go")
+    a.cmpi(R_T0, 0xC)
+    a.br_cc(CC_E, "jc_alu_go")
+    a.cmpi(R_T0, 0xD)
+    a.br_cc(CC_NE, "jc_unsupported")
+
+    a.label("jc_alu_go")
+    a.shri(R_T1, R_M5, 6)
+    a.andi(R_T1, R_T1, 7)              # opmode 0..7
+    a.shri(R_T4, R_M5, 9)
+    a.andi(R_T4, R_T4, 7)              # Rx 0..7
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)              # EA mode
+    a.andi(R_F2, R_M5, 7)              # EA reg
+
+    # Special cases first:
+    # (a) OP C: MULU.W (opmode 3), MULS.W (opmode 7), EXG (bit8=1 & op5 in {8,9,0x11}), ABCD (opmode 4 & (m5&0x30)==0)
+    a.cmpi(R_T0, 0xC)
+    a.br_cc(CC_NE, "jc_alu_notC")
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_E, "jc_alu_mul")
+    a.cmpi(R_T1, 7)
+    a.br_cc(CC_E, "jc_alu_mul")
+    a.testl(R_M5, 0x0100)
+    a.br_cc(CC_E, "jc_alu_std")
+    a.shri(R_V0, R_M5, 3)
+    a.andi(R_V0, R_V0, 0x1F)
+    a.cmpi(R_V0, 0x08)                 # EXG Dx, Dy
+    a.br_cc(CC_E, "jc_exg_dd")
+    a.cmpi(R_V0, 0x09)                 # EXG Ax, Ay
+    a.br_cc(CC_E, "jc_exg_aa")
+    a.cmpi(R_V0, 0x11)                 # EXG Dx, Ay
+    a.br_cc(CC_E, "jc_exg_da")
     a.cmpi(R_T1, 4)
-    a.br_cc(CC_AE, "jc_unsupported")
-    a.cmpi(R_T2, 4)
-    a.br_cc(CC_AE, "jc_unsupported")
+    a.br_cc(CC_NE, "jc_alu_std")
+    a.testi(R_M5, 0x30)                # ABCD -> interp
+    a.br_cc(CC_E, "jc_unsupported")
+    a.br("jc_alu_std")
+
+    a.label("jc_exg_dd")
+    a.addi(R_V1, R_T4, 1)
+    a.addi(R_V2, R_F2, 1)
+    a.br("jc_exg_emit")
+    a.label("jc_exg_aa")
+    a.addi(R_V1, R_T4, 9)
+    a.addi(R_V2, R_F2, 9)
+    a.br("jc_exg_emit")
+    a.label("jc_exg_da")
+    a.addi(R_V1, R_T4, 1)
+    a.addi(R_V2, R_F2, 9)
+    a.label("jc_exg_emit")
     a.addi(R_M2, R_M2, 2)
     a.addi(R_M4, R_M4, 1)
-    a.andi(R_T3, R_M5, 7)              # src reg 0..7
-    a.shri(R_T4, R_M5, 9)
-    a.andi(R_T4, R_T4, 7)              # dst reg 0..7
-
-    # Emit load src into R_T0 (compiled runtime temp!)
-    a.cmpi(R_T1, 0)
-    a.br_cc(CC_NE, "jc_mv_s1")
-    # src = Dn (1+R_T3)
-    a.addi(R_V0, R_T3, 1)
-    a.shli(R_A1, R_V0, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, R_T0, 0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    a.br("jc_mv_dst")
-    a.label("jc_mv_s1")
-    a.cmpi(R_T1, 1)
-    a.br_cc(CC_NE, "jc_mv_smem")
-    # src = An (9+R_T3)
-    a.addi(R_V0, R_T3, 9)
-    a.shli(R_A1, R_V0, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, R_T0, 0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    a.br("jc_mv_dst")
-    a.label("jc_mv_smem")
-    # src = (An) or (An)+ -> mov R_A0, An; [if mode==3: addi An, An, 4]; call j_fast_ram_r32; mov R_T0, R_V0
-    a.addi(R_V0, R_T3, 9)
-    a.shli(R_A1, R_V0, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, R_A0, 0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    a.cmpi(R_T1, 3)
-    a.br_cc(CC_NE, "jc_mv_srd")
-    a.shli(R_A1, R_V0, 14)
-    a.shli(R_V1, R_V0, 8)
-    a.or_(R_A1, R_A1, R_V1)
-    a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x103, 0, 0, 4))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    a.label("jc_mv_srd")
-    emit_j_call_helper("j_fast_ram_r32")
-    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_V0, 63))
-
-    # Emit store R_T0 to dst
-    a.label("jc_mv_dst")
-    a.cmpi(R_T2, 1)
-    a.br_cc(CC_NE, "jc_mv_d0")
-    # MOVEA.L: write An (9+R_T4), NO flags!
-    a.addi(R_V0, R_T4, 9)
-    a.shli(R_A1, R_V0, 14)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, 0, R_T0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
+    _emit_j_mov_from_reg(a, R_T0, R_V1)
+    _emit_j_mov_from_reg(a, R_T1, R_V2)
+    _emit_j_mov_to_reg(a, R_V1, R_T1)
+    _emit_j_mov_to_reg(a, R_V2, R_T0)
     a.br("jc_loop")
 
-    a.label("jc_mv_d0")
-    a.cmpi(R_T2, 0)
-    a.br_cc(CC_NE, "jc_mv_dmem")
-    # dst = Dn (1+R_T4)
-    a.addi(R_V0, R_T4, 1)
-    a.shli(R_A1, R_V0, 14)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, 0, R_T0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    a.br("jc_mv_fl")
-
-    a.label("jc_mv_dmem")
-    # dst = (An) or (An)+ -> mov R_A0, An; [if mode==3: addi An, An, 4]; mov R_A1, R_T0; call j_fast_ram_w32
-    a.addi(R_V0, R_T4, 9)
-    a.shli(R_A1, R_V0, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, R_A0, 0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    a.cmpi(R_T2, 3)
-    a.br_cc(CC_NE, "jc_mv_dwr")
-    a.shli(R_A1, R_V0, 14)
-    a.shli(R_V1, R_V0, 8)
-    a.or_(R_A1, R_A1, R_V1)
-    a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x103, 0, 0, 4))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    a.label("jc_mv_dwr")
+    # MULU.W / MULS.W <ea>, Dn
+    a.label("jc_alu_mul")
+    a.addi(R_F3, 63, 2)                # no An, allow imm/PC
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.addi(R_F3, 63, 2)
+    a.call("jc_emit_ea_load")          # R_T0 = src16
+    a.addi(R_V1, R_T4, 1)
+    _emit_j_mov_from_reg(a, R_A0, R_V1)
     _emit_j_alu0_const(a, _rr(0x138, R_A1, R_T0, 63))
-    emit_j_call_helper("j_fast_ram_w32")
-
-    a.label("jc_mv_fl")
-    a.addi(R_V4, 63, R_T0)
+    a.addi(R_V2, 63, 0)
+    a.cmpi(R_T1, 7)
+    a.br_cc(CC_NE, "jc_mul_sg")
+    a.addi(R_V2, 63, 1)
+    a.label("jc_mul_sg")
+    a.movl(R_A0, TM5_NOP)
+    a.movl(R_A1, W1_ALU0 | _imm(0x103, R_A2, 63, 0))
+    a.or_(R_A1, R_A1, R_V2)
+    a.call("j_emit")
+    emit_j_call_helper("do_mul16")
+    a.addi(R_V1, R_T4, 1)
+    _emit_j_mov_to_reg(a, R_V1, R_V0)
+    a.addi(R_V4, 63, R_V0)
     a.call("j_emit_flags_logic32")
     a.br("jc_loop")
 
-    # --- 6. OP 9/B/C/D/8: Register-to-register 32-bit ADD/SUB/CMP/AND/OR/ADDA/SUBA/CMPA ---
-    a.label("jc_chk_alu")
-    # Only compile clean long reg-to-reg (opmode == 2 for Dn->Dn, or opmode == 7 for An/Dn->An)
-    a.shri(R_T1, R_M5, 6)
-    a.andi(R_T1, R_T1, 7)              # opmode
-    a.shri(R_T2, R_M5, 3)
-    a.andi(R_T2, R_T2, 7)              # src mode
-    a.cmpi(R_T2, 0)
-    a.br_cc(CC_NE, "jc_unsupported")   # src must be Dn for now
-    a.cmpi(R_T1, 2)
-    a.br_cc(CC_NE, "jc_unsupported")
-    # Check nibble in {8=OR.L, 9=SUB.L, B=CMP.L, C=AND.L, D=ADD.L}
-    a.andi(R_T3, R_M5, 7)
-    a.addi(R_T3, R_T3, 1)              # src Dn (1..8)
-    a.shri(R_T4, R_M5, 9)
-    a.andi(R_T4, R_T4, 7)
-    a.addi(R_T4, R_T4, 1)              # dst Dn (1..8)
+    # (b) OP 8: DIVU/DIVS (opmode 3/7), SBCD (opmode 4 & (m5&0x30)==0) -> interp
+    a.label("jc_alu_notC")
+    a.cmpi(R_T0, 8)
+    a.br_cc(CC_NE, "jc_alu_not8")
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.cmpi(R_T1, 7)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.cmpi(R_T1, 4)
+    a.br_cc(CC_NE, "jc_alu_std")
+    a.testi(R_M5, 0x30)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.br("jc_alu_std")
 
-    a.cmpi(R_T0, 0xD)                  # ADD.L Dy, Dx
-    a.br_cc(CC_E, "jc_alu_addsubcmp")
-    a.cmpi(R_T0, 0x9)                  # SUB.L Dy, Dx
-    a.br_cc(CC_E, "jc_alu_addsubcmp")
-    a.cmpi(R_T0, 0xB)                  # CMP.L Dy, Dx
-    a.br_cc(CC_E, "jc_alu_addsubcmp")
-    a.cmpi(R_T0, 0xC)                  # AND.L Dy, Dx
-    a.br_cc(CC_E, "jc_alu_logic")
-    a.cmpi(R_T0, 0x8)                  # OR.L Dy, Dx
-    a.br_cc(CC_E, "jc_alu_logic")
-    a.br("jc_unsupported")
+    # (c) OP 9/B/D: ADDA/SUBA/CMPA (opmode 3 = .W, opmode 7 = .L)
+    a.label("jc_alu_not8")
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_E, "jc_alu_addr")
+    a.cmpi(R_T1, 7)
+    a.br_cc(CC_E, "jc_alu_addr")
+    # Reject ADDX/SUBX (OP 9/D, opmode 4/5/6, mode in {0,1}) and CMPM (OP B, opmode 4/5/6, mode == 1)
+    a.cmpi(R_T1, 4)
+    a.br_cc(CC_B, "jc_alu_std")
+    a.cmpi(R_T0, 0xB)
+    a.br_cc(CC_E, "jc_alu_eor_chk")
+    # OP 9/D opmode 4..6: mode 0/1 = ADDX/SUBX -> interp!
+    a.cmpi(R_F1, 2)
+    a.br_cc(CC_B, "jc_unsupported")
+    a.br("jc_alu_std")
 
-    a.label("jc_alu_addsubcmp")
+    a.label("jc_alu_eor_chk")
+    # OP B opmode 4..6: mode 1 = CMPM -> interp; mode 0 or mem = EOR.B/W/L Dn, <ea>!
+    a.cmpi(R_F1, 1)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_F3, 63, 0)                # writable Dn or mem EA
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_T2, R_T1, -4)             # 0=.B, 1=.W, 2=.L
+    a.addi(R_T5, 63, 1)
+    a.sll(R_T5, R_T5, R_T2)
     a.addi(R_M2, R_M2, 2)
     a.addi(R_M4, R_M4, 1)
-    # mov R_A0, Dx; mov R_A1, Dy; addi R_A2, r63, 4; call flags_{add,sub,cmp}
-    a.shli(R_A1, R_T4, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, R_A0, 0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    a.shli(R_A1, R_T3, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, R_A1, 0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    _emit_j_alu0_const(a, _imm(0x103, R_A2, 63, 4))
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_ea_load")          # R_T0 = dst (R_T2 = EA if mem)
+    a.addi(R_V1, R_T4, 1)
+    _emit_j_mov_from_reg(a, R_T1, R_V1)  # R_T1 = src Dn
+    _emit_j_alu0_const(a, _rr(0x118, R_T0, R_T0, R_T1))
+    a.shri(R_F1, R_M5, 3)
+    a.andi(R_F1, R_F1, 7)
+    a.andi(R_F2, R_M5, 7)
+    a.mov(R_F3, R_T5)
+    a.cmpi(R_F1, 0)
+    a.br_cc(CC_NE, "jc_eor_mem")
+    a.call("jc_emit_write_dn")
+    a.call("jc_emit_flags_logic_sz")
+    a.br("jc_loop")
+    a.label("jc_eor_mem")
+    a.call("jc_emit_mem_store")
+    a.call("jc_emit_flags_logic_sz")
+    a.br("jc_loop")
+
+    # ADDA / SUBA / CMPA (.W or .L)
+    a.label("jc_alu_addr")
+    a.addi(R_F3, 63, 3)                # all 11 EAs (incl. An, imm, PC)
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_T5, 63, 2)
+    a.cmpi(R_T1, 7)
+    a.br_cc(CC_NE, "jc_aa_sz")
+    a.addi(R_T5, 63, 4)
+    a.label("jc_aa_sz")
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_ea_load")          # R_T0 = src
+    a.cmpi(R_T5, 2)
+    a.br_cc(CC_NE, "jc_aa_op")
+    _emit_j_alu1_const(a, _imm(0x093, R_T0, R_T0, 16))
+    _emit_j_alu1_const(a, _imm(0x08B, R_T0, R_T0, 16))
+    a.label("jc_aa_op")
+    a.addi(R_V1, R_T4, 9)              # host reg dst An (9..16)
+    a.cmpi(R_T0, 0xB)                  # CMPA -> j_flags_cmp32(An, R_T0)!
+    a.br_cc(CC_NE, "jc_aa_addsub")
+    _emit_j_mov_from_reg(a, R_A0, R_V1)
+    _emit_j_alu0_const(a, _rr(0x138, R_A1, R_T0, 63))
+    emit_j_call_helper("j_flags_cmp32")
+    a.br("jc_loop")
+    a.label("jc_aa_addsub")
+    # ADDA (0x100) / SUBA (0x130): An = An ± R_T0 (no flags!)
+    a.movl(R_V2, (0x100 << 20) | 3)
     a.cmpi(R_T0, 0xD)
-    a.br_cc(CC_NE, "jc_alu_sc")
-    emit_j_call_helper("flags_add")
-    a.br("jc_alu_wb")
-    a.label("jc_alu_sc")
-    a.cmpi(R_T0, 0x9)
-    a.br_cc(CC_NE, "jc_alu_cmp")
-    emit_j_call_helper("flags_sub")
-    a.label("jc_alu_wb")
-    a.shli(R_A1, R_T4, 14)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, 0, R_V0, 63))
-    a.movl(R_A0, TM5_NOP)
-    a.call("j_emit")
-    a.br("jc_loop")
-    a.label("jc_alu_cmp")
-    emit_j_call_helper("flags_cmp")
-    a.br("jc_loop")
-
-    a.label("jc_alu_logic")
-    a.addi(R_M2, R_M2, 2)
-    a.addi(R_M4, R_M4, 1)
-    # op = 0x120 (AND) or 0x138 (OR) with k=3 (32-bit!): Dx = Dx op Dy
-    a.movl(R_V1, (0x120 << 20) | 3)
-    a.cmpi(R_T0, 0xC)
-    a.br_cc(CC_E, "jc_alul_op")
-    a.movl(R_V1, (0x138 << 20) | 3)
-    a.label("jc_alul_op")
-    a.shli(R_A1, R_T4, 14)
-    a.shli(R_V0, R_T4, 8)
+    a.br_cc(CC_E, "jc_aa_emit")
+    a.movl(R_V2, (0x130 << 20) | 3)
+    a.label("jc_aa_emit")
+    a.shli(R_A1, R_V1, 14)
+    a.shli(R_V0, R_V1, 8)
     a.or_(R_A1, R_A1, R_V0)
-    a.shli(R_V0, R_T3, 2)
-    a.or_(R_A1, R_A1, R_V0)
-    a.or_(R_A1, R_A1, R_V1)
+    a.orl(R_A1, R_A1, (R_T0 << 2))
+    a.or_(R_A1, R_A1, R_V2)
     a.orl(R_A1, R_A1, W1_ALU0)
     a.movl(R_A0, TM5_NOP)
     a.call("j_emit")
-    a.shli(R_A1, R_T4, 8)
-    a.orl(R_A1, R_A1, W1_ALU0 | _rr(0x138, R_A0, 0, 63))
+    a.br("jc_loop")
+
+    # Standard OP 8/9/B/C/D:
+    #   opmode 0/1/2: <ea> op Dn -> Dn (or CMP <ea>, Dn)
+    #   opmode 4/5/6: Dn op <mem_ea> -> <mem_ea> (for ADD/SUB/AND/OR)
+    a.label("jc_alu_std")
+    a.andi(R_T2, R_T1, 3)              # 0=.B, 1=.W, 2=.L
+    a.addi(R_T5, 63, 1)
+    a.sll(R_T5, R_T5, R_T2)            # size 1/2/4
+    a.cmpi(R_T1, 4)
+    a.br_cc(CC_AE, "jc_alu_to_mem")
+
+    # Direction 0: <ea>, Dn (allow An if ADD/SUB/CMP & size != 1; allow imm/PC!)
+    a.addi(R_F3, 63, 2)                # allow imm/PC
+    a.cmpi(R_T5, 1)
+    a.br_cc(CC_E, "jc_alu_chk0")
+    a.cmpi(R_T0, 8)
+    a.br_cc(CC_E, "jc_alu_chk0")       # OR disallows An
+    a.cmpi(R_T0, 0xC)
+    a.br_cc(CC_E, "jc_alu_chk0")       # AND disallows An
+    a.addi(R_F3, 63, 3)                # ADD/SUB/CMP .W/.L allow An!
+    a.label("jc_alu_chk0")
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_ea_load")          # R_T0 = src (<ea>)
+    a.addi(R_V1, R_T4, 1)
+    _emit_j_mov_from_reg(a, R_A0, R_V1)  # R_A0 = dst (Dn)
+    _emit_j_alu0_const(a, _rr(0x138, R_A1, R_T0, 63))  # R_A1 = src
+    a.cmpi(R_T0, 8)
+    a.br_cc(CC_E, "jc_alu0_or")
+    a.cmpi(R_T0, 0xC)
+    a.br_cc(CC_E, "jc_alu0_and")
+    # ADD / SUB / CMP
+    a.cmpi(R_T5, 4)
+    a.br_cc(CC_NE, "jc_alu0_agen")
+    a.cmpi(R_T0, 0xD)
+    a.br_cc(CC_NE, "jc_alu0_a32_sc")
+    emit_j_call_helper("j_flags_add32")
+    a.br("jc_alu0_wb")
+    a.label("jc_alu0_a32_sc")
+    a.cmpi(R_T0, 9)
+    a.br_cc(CC_NE, "jc_alu0_a32_cmp")
+    emit_j_call_helper("j_flags_sub32")
+    a.br("jc_alu0_wb")
+    a.label("jc_alu0_a32_cmp")
+    emit_j_call_helper("j_flags_cmp32")
+    a.br("jc_loop")
+
+    a.label("jc_alu0_agen")
     a.movl(R_A0, TM5_NOP)
+    a.movl(R_A1, W1_ALU0 | _imm(0x103, R_A2, 63, 0))
+    a.or_(R_A1, R_A1, R_T5)
     a.call("j_emit")
-    _emit_j_alu0_const(a, _imm(0x103, R_A1, 63, 4))
-    emit_j_call_helper("flags_logic")
+    a.cmpi(R_T0, 0xD)
+    a.br_cc(CC_NE, "jc_alu0_ag_sc")
+    emit_j_call_helper("flags_add")
+    a.br("jc_alu0_wb")
+    a.label("jc_alu0_ag_sc")
+    a.cmpi(R_T0, 9)
+    a.br_cc(CC_NE, "jc_alu0_ag_cmp")
+    emit_j_call_helper("flags_sub")
+    a.br("jc_alu0_wb")
+    a.label("jc_alu0_ag_cmp")
+    emit_j_call_helper("flags_cmp")
+    a.br("jc_loop")
+
+    a.label("jc_alu0_wb")
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_V0, 63))
+    a.mov(R_F2, R_T4)
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_write_dn")
+    a.br("jc_loop")
+
+    a.label("jc_alu0_or")
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_A0, R_A1))
+    a.br("jc_alu0_lwb")
+    a.label("jc_alu0_and")
+    _emit_j_alu0_const(a, _rr(0x120, R_T0, R_A0, R_A1))
+    a.label("jc_alu0_lwb")
+    a.mov(R_F2, R_T4)
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_write_dn")
+    a.call("jc_emit_flags_logic_sz")
+    a.br("jc_loop")
+
+    # Direction 1: Dn op <mem_ea> -> <mem_ea>
+    a.label("jc_alu_to_mem")
+    a.addi(R_F3, 63, 4)                # memory only (no Dn/An/imm/PC)
+    a.call("jc_ea_supported")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_ea_load")          # R_T0 = dst (<mem_ea>), R_T2 = EA
+    _emit_j_alu0_const(a, _rr(0x138, R_A0, R_T0, 63))
+    a.addi(R_V1, R_T4, 1)
+    _emit_j_mov_from_reg(a, R_A1, R_V1)  # R_A1 = src (Dn)
+    a.cmpi(R_T0, 8)
+    a.br_cc(CC_E, "jc_alum_or")
+    a.cmpi(R_T0, 0xC)
+    a.br_cc(CC_E, "jc_alum_and")
+    a.cmpi(R_T5, 4)
+    a.br_cc(CC_NE, "jc_alum_agen")
+    a.cmpi(R_T0, 0xD)
+    a.br_cc(CC_NE, "jc_alum_s32")
+    emit_j_call_helper("j_flags_add32")
+    a.br("jc_alum_wb")
+    a.label("jc_alum_s32")
+    emit_j_call_helper("j_flags_sub32")
+    a.br("jc_alum_wb")
+    a.label("jc_alum_agen")
+    a.movl(R_A0, TM5_NOP)
+    a.movl(R_A1, W1_ALU0 | _imm(0x103, R_A2, 63, 0))
+    a.or_(R_A1, R_A1, R_T5)
+    a.call("j_emit")
+    a.cmpi(R_T0, 0xD)
+    a.br_cc(CC_NE, "jc_alum_sg")
+    emit_j_call_helper("flags_add")
+    a.br("jc_alum_wb")
+    a.label("jc_alum_sg")
+    emit_j_call_helper("flags_sub")
+    a.label("jc_alum_wb")
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_V0, 63))
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_mem_store")
+    a.br("jc_loop")
+
+    a.label("jc_alum_or")
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_A0, R_A1))
+    a.br("jc_alum_lwb")
+    a.label("jc_alum_and")
+    _emit_j_alu0_const(a, _rr(0x120, R_T0, R_A0, R_A1))
+    a.label("jc_alum_lwb")
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_mem_store")
+    a.call("jc_emit_flags_logic_sz")
+    a.br("jc_loop")
+
+    # =========================================================================
+    # 8. OP E: Register & Immediate Shifts/Rotates (ASL/ASR/LSL/LSR/ROL/ROR)
+    # =========================================================================
+    a.label("jc_chk_shift")
+    a.shri(R_T1, R_M5, 6)
+    a.andi(R_T1, R_T1, 3)              # 0=.B, 1=.W, 2=.L, 3=mem(interp)
+    a.cmpi(R_T1, 3)
+    a.br_cc(CC_E, "jc_unsupported")
+    a.addi(R_T5, 63, 1)
+    a.sll(R_T5, R_T5, R_T1)            # size 1/2/4
+    a.addi(R_M2, R_M2, 2)
+    a.addi(R_M4, R_M4, 1)
+    # R_A0 = dst Dn (1 + (R_M5 & 7))
+    a.andi(R_F2, R_M5, 7)
+    a.addi(R_V1, R_F2, 1)
+    _emit_j_mov_from_reg(a, R_A0, R_V1)
+    # R_A1 = shift count (imm 1..8 if bit5==0, else reg Dn & 63)
+    a.shri(R_T2, R_M5, 9)
+    a.andi(R_T2, R_T2, 7)
+    a.testi(R_M5, 0x20)
+    a.br_cc(CC_NE, "jc_sh_rcnt")
+    a.cmpi(R_T2, 0)
+    a.br_cc(CC_NE, "jc_sh_icnt")
+    a.addi(R_T2, 63, 8)
+    a.label("jc_sh_icnt")
+    a.movl(R_A0, TM5_NOP)
+    a.movl(R_A1, W1_ALU0 | _imm(0x103, R_A1, 63, 0))
+    a.or_(R_A1, R_A1, R_T2)
+    a.call("j_emit")
+    a.br("jc_sh_meta")
+    a.label("jc_sh_rcnt")
+    a.addi(R_V1, R_T2, 1)
+    _emit_j_mov_from_reg(a, R_A1, R_V1)
+    _emit_j_alu0_const(a, _imm(0x123, R_A1, R_A1, 63))
+    a.label("jc_sh_meta")
+    # meta = (kind<<4) | (dir<<3) | size
+    a.shri(R_T3, R_M5, 3)
+    a.andi(R_T3, R_T3, 3)
+    a.shli(R_T3, R_T3, 4)
+    a.shri(R_T4, R_M5, 8)
+    a.andi(R_T4, R_T4, 1)
+    a.shli(R_T4, R_T4, 3)
+    a.or_(R_T3, R_T3, R_T4)
+    a.or_(R_T3, R_T3, R_T5)
+    a.movl(R_A0, TM5_NOP)
+    a.movl(R_A1, W1_ALU0 | _imm(0x103, R_A2, 63, 0))
+    a.or_(R_A1, R_A1, R_T3)
+    a.call("j_emit")
+    emit_j_call_helper("j_shift_fast")
+    _emit_j_alu0_const(a, _rr(0x138, R_T0, R_V0, 63))
+    a.andi(R_F2, R_M5, 7)
+    a.mov(R_F3, R_T5)
+    a.call("jc_emit_write_dn")
     a.br("jc_loop")
 
     # =========================================================================
@@ -1162,15 +2389,14 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.label("jc_unsupported")
     a.cmpi(R_M4, 0)
     a.br_cc(CC_NE, "jc_finish_fallthrough")
-    # 0 instructions compiled -> store sentinel host_pc=0 in TB slot & interpret 1 insn!
-    a.pop(R_V1)                        # TB slot ptr
+    a.pop(R_V1)
     a.shli(R_V0, R_OVL, 24)
     a.or_(R_V0, R_V0, R_M3)
     a.ori(R_V0, R_V0, 1)
-    a.st32_cms(R_V1, R_V0)             # +0x00: tag
+    a.st32_cms(R_V1, R_V0)
     a.addi(R_TMP, R_V1, 4)
     a.addi(R_V0, 63, 0)
-    a.st32_cms(R_TMP, R_V0)            # +0x04: host_pc = 0 (sentinel)
+    a.st32_cms(R_TMP, R_V0)
     a.br("jit_fallback_interp")
 
     a.label("jc_finish_fallthrough")
@@ -1185,33 +2411,28 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.call("jc_emit_accounting")
     emit_j_br_helper("jit_dispatch_fast")
 
-    # Commit compiled block: update cursor, publish I-cache (Rule 7!), populate TB, enter!
     a.label("jc_commit_tb")
-    # Align cursor up to 8 bytes (already 8B aligned) & save OFF_JIT_CURSOR
     a.st_st(OFF_JIT_CURSOR, R_M0)
     a.mov(R_A0, R_M1)
     a.mov(R_A1, R_M0)
     a.call("jit_publish_range")
-    # Populate 8-byte TB slot
-    a.pop(R_V1)                        # TB slot ptr
+    a.pop(R_V1)
     a.shli(R_V0, R_OVL, 24)
     a.or_(R_V0, R_V0, R_M3)
     a.ori(R_V0, R_V0, 1)
-    a.st32_cms(R_V1, R_V0)             # +0x00: tag
+    a.st32_cms(R_V1, R_V0)
     a.addi(R_TMP, R_V1, 4)
-    a.st32_cms(R_TMP, R_M1)            # +0x04: host_pc = block entry
+    a.st32_cms(R_TMP, R_M1)
     a.ld_st(R_V0, OFF_JIT_BLOCKS)
     a.addi(R_V0, R_V0, 1)
     a.st_st(OFF_JIT_BLOCKS, R_V0)
-    # Enter newly compiled block immediately!
     a.mtlr(R_M1)
     a.ret()
 
-    # --- Helper: emit inline 32-bit flags_logic on runtime register in R_V4 (clobbers R_A0, R_A1, R_V5) ---
+    # --- Helper: emit inline 32-bit flags_logic on runtime register in R_V4 ---
     a.label("j_emit_flags_logic32")
     a.push_lr(R_LR)
     _emit_j_alu0_lit_const(a, _imm(0x1A3, R_SR, R_SR, 0), 0xFFF0)
-    # testl R_V4, 0x80000000 (0x1E3: testl x, lit)
     a.shli(R_A1, R_V4, 8)
     a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x1E3, 62, 0, 0))
     a.movl(R_A0, 0x80000000)
@@ -1219,7 +2440,6 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.addi(R_V5, R_M0, 16)
     _emit_j_brcc_target(a, CC_E, R_V5)
     _emit_j_alu0_const(a, _imm(0x13B, R_SR, R_SR, 8))
-    # cmpi R_V4, 0
     a.shli(R_A1, R_V4, 8)
     a.orl(R_A1, R_A1, W1_ALU0 | _imm(0x173, 62, 0, 0))
     a.movl(R_A0, TM5_NOP)

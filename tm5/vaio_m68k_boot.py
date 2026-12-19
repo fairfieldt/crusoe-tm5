@@ -228,6 +228,10 @@ def build_vaio_m68k_elf(
     realtime_vbl: bool = True,
     use_pit_vbl: bool = False,
     radeon_2d: bool = False,
+    enable_audio: bool = True,
+    audio_eapd_inv: bool = False,
+    d_drive_file: str | None = None,
+    no_fallback_disk: bool = False,
     quick: bool = False,
     wdt_min: int = 0,
     width: int = 1280,
@@ -319,15 +323,28 @@ def build_vaio_m68k_elf(
         elf_link_addr = 0x00100000
 
         if target == "mac-sys6":
-            if not disk_path.exists():
-                raise FileNotFoundError(f"System 6 disk not found: {disk_path}")
-            raw_disk = disk_path.read_bytes()
-            sparse_disk_bytes, sparse_disk_blocks, sparse_disk_bm_len = pack_sparse_disk(raw_disk)
-            disk_mode = 1  # in-DRAM disk @ MAC_GUEST_DISK_BASE (0x02000000)
-            disk_base = MAC_GUEST_DISK_BASE
-            disk_blocks = sparse_disk_blocks
-            # Link above 40 MiB unpacked disk [0x02000000..0x047FFFFF] and FB shadow [0x05000000..0x050FFFFF]
-            elf_link_addr = 0x05100000
+            if d_drive_file:
+                disk_mode = 4  # Extent-confined D: drive NTFS 3.1 file via ATA PIO LBA28!
+                if not no_fallback_disk and disk_path.exists():
+                    raw_disk = disk_path.read_bytes()
+                    sparse_disk_bytes, sparse_disk_blocks, sparse_disk_bm_len = pack_sparse_disk(raw_disk)
+                    disk_base = MAC_GUEST_DISK_BASE
+                    disk_blocks = sparse_disk_blocks
+                    elf_link_addr = 0x05100000
+                else:
+                    disk_base = 0
+                    disk_blocks = 0
+                    elf_link_addr = 0x00100000
+            else:
+                if not disk_path.exists():
+                    raise FileNotFoundError(f"System 6 disk not found: {disk_path}")
+                raw_disk = disk_path.read_bytes()
+                sparse_disk_bytes, sparse_disk_blocks, sparse_disk_bm_len = pack_sparse_disk(raw_disk)
+                disk_mode = 1  # in-DRAM disk @ MAC_GUEST_DISK_BASE (0x02000000)
+                disk_base = MAC_GUEST_DISK_BASE
+                disk_blocks = sparse_disk_blocks
+                # Link above 40 MiB unpacked disk [0x02000000..0x047FFFFF] and FB shadow [0x05000000..0x050FFFFF]
+                elf_link_addr = 0x05100000
 
         flags = CFG_FLAG_WARMSTART | CFG_FLAG_QUIET_COM1 | CFG_FLAG_NO_QEMU_EXIT
         if target == "mac-diag":
@@ -385,6 +402,13 @@ def build_vaio_m68k_elf(
         "#define RV32_NO_WATCHDOG 0U",
         f"#define RV32_WDT_REGCC 0x{wdt_regcc:02X}U",
     ]
+    if enable_audio and target in ("mac-qmark", "mac-sys6"):
+        header_lines.append("#define M68K_AUDIO_ENABLE 1")
+        if audio_eapd_inv:
+            header_lines.append("#define M68K_AUDIO_EAPD_INV 1")
+    if d_drive_file and target == "mac-sys6":
+        safe_rel = d_drive_file.replace("\\", "/").strip("/")
+        header_lines.append(f'#define M68K_D_DRIVE_FILE "{safe_rel}"')
     if sparse_disk_blocks > 0:
         header_lines.extend([
             f"#define M68K_SPARSE_DISK_BLOCKS {sparse_disk_blocks}U",
@@ -479,6 +503,8 @@ def build_vaio_m68k_elf(
         "vbl_clock": ("none" if not realtime_vbl or target not in ("mac-qmark", "mac-sys6")
                       else ("pit-ch0" if use_pit_vbl else "hw-tsc")),
         "radeon_2d": bool(radeon_2d and enable_fb),
+        "audio": bool(enable_audio and target in ("mac-qmark", "mac-sys6")),
+        "d_drive_file": d_drive_file if target == "mac-sys6" else None,
         "fb": f"{width}x{height}" if enable_fb else "VGA-text-80x25",
         "wdt_regcc": hex(wdt_regcc),
         "sparse_disk_bytes": len(sparse_disk_bytes),
@@ -493,6 +519,10 @@ def main() -> int:
     parser.add_argument("--no-realtime", action="store_true", help="Disable 60 Hz real-time VBL pacing (turbo mode)")
     parser.add_argument("--pit-vbl", action="store_true", help="Use 8254 PIT ch0 instead of TM5800 HW TSC for 60 Hz VBL")
     parser.add_argument("--radeon-2d", action="store_true", help="Use ATI Radeon M6 2D engine HOST_DATA 1-bit mono expansion (vga_mode=4)")
+    parser.add_argument("--no-audio", action="store_true", help="Disable ALi M5451 + YMF753 AC'97 Mac Plus audio")
+    parser.add_argument("--audio-eapd-inv", action="store_true", help="Invert AC'97 EAPD bit (0x8100 vs 0x0100) for internal VAIO speaker testing")
+    parser.add_argument("--d-drive-file", type=str, default=None, help="Persistent NTFS 3.1 Mac disk image path on VAIO D: drive (e.g. dross/mac.dsk)")
+    parser.add_argument("--no-fallback-disk", action="store_true", help="Omit embedded 20 MiB fallback disk when --d-drive-file is set (~280 KiB ELF!)")
     parser.add_argument("--wdt-min", type=int, default=0, help="ALi M7101 WDT timeout in minutes (0=60s default)")
     parser.add_argument("--width", type=int, default=1280, help="Mac Plus FB width (1280 or 512)")
     parser.add_argument("--height", type=int, default=600, help="Mac Plus FB height (600 or 342)")
@@ -507,6 +537,10 @@ def main() -> int:
         realtime_vbl=not args.no_realtime,
         use_pit_vbl=args.pit_vbl,
         radeon_2d=args.radeon_2d,
+        enable_audio=not args.no_audio,
+        audio_eapd_inv=args.audio_eapd_inv,
+        d_drive_file=args.d_drive_file,
+        no_fallback_disk=args.no_fallback_disk,
         quick=args.quick,
         wdt_min=args.wdt_min,
         width=args.width,

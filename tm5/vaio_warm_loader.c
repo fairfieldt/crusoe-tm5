@@ -586,6 +586,150 @@ static void radeon_m6_set_1280x600_xrgb8888(void) {
     #undef WREG
 }
 
+#ifdef M68K_AUDIO_ENABLE
+/* Initialize Sony VAIO PCG-C1MSX ALi M5451 (10b9:5451 rev 0x02 @ 00:06.0) + Yamaha YMF753
+ * AC'97 codec in native 8-bit unsigned mono looping mode @ 22,253.91 Hz (DELTA = 0x076B,
+ * -0.003% error vs Mac Plus 22,254.545 Hz!) using a 4 KiB DMA ring @ PA 0x00060000.
+ * Exact register & rev-02 STIMER handshake sequence from dross/user/audiod/src/{m5451,ac97}.rs.
+ * Never touches ALi M1533 (00:07.0) reg 0x79! */
+#ifndef M68K_AUDIO_EAPD_INV
+#define M68K_AUDIO_EAPD_INV 0
+#endif
+#define VAIO_AUDIO_RING_PA   0x00060000U
+#define VAIO_AUDIO_RING_SIZE 4096U
+
+static void m5451_wait_stimer(uint16_t bar0) {
+    uint32_t t0 = inl((uint16_t)(bar0 + 0xC8U));
+    for (uint32_t i = 0; i < 20000U; i++) {
+        if (inl((uint16_t)(bar0 + 0xC8U)) != t0) return;
+        (void)inb(0x80);
+    }
+}
+
+static void m5451_wait_ac97_idle(uint16_t bar0) {
+    for (uint32_t i = 0; i < 250000U; i++) {
+        if ((inl((uint16_t)(bar0 + 0x40U)) & 0x8000U) == 0U) return;
+        (void)inb(0x80);
+    }
+    outl((uint16_t)(bar0 + 0x40U), inl((uint16_t)(bar0 + 0x40U)) & ~0x8000U);
+}
+
+static void m5451_ac97_write(uint16_t bar0, uint8_t reg, uint16_t val) {
+    m5451_wait_ac97_idle(bar0);
+    m5451_wait_stimer(bar0);
+    outl((uint16_t)(bar0 + 0x40U), ((uint32_t)val << 16) | 0x8100U | (uint32_t)(reg & 0x7FU));
+}
+
+static uint16_t m5451_ac97_read(uint16_t bar0, uint8_t reg) {
+    m5451_wait_ac97_idle(bar0);
+    m5451_wait_stimer(bar0);
+    outl((uint16_t)(bar0 + 0x40U), 0x8000U | (uint32_t)(reg & 0x7FU));
+    m5451_wait_stimer(bar0);
+    m5451_wait_ac97_idle(bar0);
+    return (uint16_t)(inl((uint16_t)(bar0 + 0x40U)) >> 16);
+}
+
+static void m5451_init_mac_audio(void) {
+    volatile uint32_t *ainfo = (volatile uint32_t *)(uintptr_t)0x0001FF28U;
+    ainfo[0] = 0U;
+    ainfo[1] = 0U;
+    ainfo[2] = 0U;
+
+    uint8_t adev = 0xFFU;
+    for (uint8_t d = 0; d < 32; d++) {
+        if (pci_read32(0, d, 0, 0x00) == 0x545110B9U) {
+            adev = d;
+            break;
+        }
+    }
+    if (adev == 0xFFU) {
+        return;
+    }
+    uint16_t bar0 = (uint16_t)(pci_read32(0, adev, 0, 0x10) & 0xFFFCU);
+    if (bar0 == 0U || bar0 == 0xFFFCU) {
+        return;
+    }
+
+    /* Step 1: Enable IO_DECODE, disable BUS_MASTER, stop all channels & mask IRQs */
+    uint16_t cmd = pci_read16(0, adev, 0, 0x04);
+    pci_write16(0, adev, 0, 0x04, (uint16_t)((cmd | 0x0001U) & ~0x0004U));
+    outl((uint16_t)(bar0 + 0x84U), 0xFFFFFFFFU); /* STOP all */
+    outl((uint16_t)(bar0 + 0xA4U), 0x00000000U); /* AINTEN = 0 (polling CSO) */
+    outl((uint16_t)(bar0 + 0xA0U), inl((uint16_t)(bar0 + 0xA0U)) & ~0x3000U); /* clear ENDLP_IE|MIDLP_IE */
+    outl((uint16_t)(bar0 + 0x98U), 0xFFFFFFFFU); /* W1C AINT */
+    outl((uint16_t)(bar0 + 0xB0U), 0x00008C00U); /* W1C MISCINT */
+
+    /* Step 2: Reset AC-link via PCI reg 0x44 & initialize global registers */
+    uint32_t lc = pci_read32(0, adev, 0, 0x44);
+    pci_write32(0, adev, 0, 0x44, lc | 0x000C0000U);
+    io_delay_ms(1);
+    lc = pci_read32(0, adev, 0, 0x44);
+    pci_write32(0, adev, 0, 0x44, lc & ~0x00040000U);
+    io_delay_ms(5);
+    lc = (pci_read32(0, adev, 0, 0x44) & 0xFF00FF00U) | 0x000800AAU;
+    pci_write32(0, adev, 0, 0x44, lc);
+
+    outl((uint16_t)(bar0 + 0xD4U), 0x80000001U); /* GLOBAL_CONTROL */
+    outl((uint16_t)(bar0 + 0xA4U), 0x00000000U); /* AINTEN */
+    outl((uint16_t)(bar0 + 0x98U), 0xFFFFFFFFU); /* AINT */
+    outl((uint16_t)(bar0 + 0xA8U), 0x00000000U); /* VOLUME = 0 dB */
+    outb((uint16_t)(bar0 + 0x22U), 0x10U);       /* MPUR2 */
+
+    /* Step 3: Reset & unmute Yamaha YMF753 AC'97 codec */
+    m5451_ac97_write(bar0, 0x00, 0x0000U);
+    int codec_ok = 0;
+    for (int i = 0; i < 60; i++) {
+        m5451_ac97_write(bar0, 0x1C, 0x8A05U);
+        if ((m5451_ac97_read(bar0, 0x1C) & 0x7FFFU) == 0x0A05U) {
+            codec_ok = 1;
+            break;
+        }
+        io_delay_ms(5);
+    }
+    m5451_ac97_write(bar0, 0x1C, 0x8000U);
+    for (int i = 0; i < 40; i++) {
+        if ((m5451_ac97_read(bar0, 0x26) & 0x000FU) == 0x000FU) break;
+        io_delay_ms(5);
+    }
+    if (m5451_ac97_read(bar0, 0x28) & 1U) {
+        uint16_t es = m5451_ac97_read(bar0, 0x2A);
+        m5451_ac97_write(bar0, 0x2A, (uint16_t)(es & ~1U));
+    }
+    m5451_ac97_write(bar0, 0x06, 0x8000U); /* MONO mute */
+    m5451_ac97_write(bar0, 0x0E, 0x8048U); /* MIC mute */
+    m5451_ac97_write(bar0, 0x1A, 0x0000U); /* RECORD_SELECT */
+    m5451_ac97_write(bar0, 0x26, M68K_AUDIO_EAPD_INV ? 0x8100U : 0x0100U); /* DAC on, ADC off */
+    m5451_ac97_write(bar0, 0x02, 0x0202U); /* MASTER -3 dB */
+    m5451_ac97_write(bar0, 0x04, 0x0202U); /* HEADPHONE -3 dB */
+    m5451_ac97_write(bar0, 0x18, 0x0808U); /* PCM_OUT 0 dB */
+
+    uint16_t vid1 = m5451_ac97_read(bar0, 0x7C);
+    uint16_t vid2 = m5451_ac97_read(bar0, 0x7E);
+
+    /* Step 4: Fill 4 KiB DMA ring @ PA 0x00060000 with unsigned silence (0x80) & start Ch 0 */
+    volatile uint8_t *ring = (volatile uint8_t *)(uintptr_t)VAIO_AUDIO_RING_PA;
+    for (uint32_t i = 0; i < VAIO_AUDIO_RING_SIZE; i++) {
+        ring[i] = 0x80U;
+    }
+    wbinvd();
+
+    outb((uint16_t)(bar0 + 0xA0U), 0x00U); /* select channel 0 */
+    outl((uint16_t)(bar0 + 0xE0U), 0x00000000U); /* CSO = 0 */
+    outl((uint16_t)(bar0 + 0xE4U), VAIO_AUDIO_RING_PA); /* LBA */
+    outl((uint16_t)(bar0 + 0xE8U), ((VAIO_AUDIO_RING_SIZE - 1U) << 16) | 0x076BU); /* 22,253.91 Hz */
+    outl((uint16_t)(bar0 + 0xF0U), 0x80001000U); /* GVSEL=1, CTRL=1 (8-bit unsigned mono loop!) */
+    outl((uint16_t)(bar0 + 0xF4U), 0x30000000U); /* EBUF1 still */
+    outl((uint16_t)(bar0 + 0xF8U), 0x30000000U); /* EBUF2 still */
+
+    pci_write16(0, adev, 0, 0x04, (uint16_t)(cmd | 0x0005U)); /* IO_DECODE | BUS_MASTER */
+    outl((uint16_t)(bar0 + 0x80U), 1U); /* START channel 0 */
+
+    ainfo[0] = (uint32_t)bar0;
+    ainfo[1] = VAIO_AUDIO_RING_PA;
+    ainfo[2] = ((uint32_t)(codec_ok ? 1U : 0U) << 31) | ((uint32_t)(vid1 & 0x7FFFU) << 16) | vid2;
+}
+#endif
+
 /* Copy the shadowed x86 ATI Mobility Radeon M6 VBIOS (0xC0000..0xCFFFF) to VRAM offset 0
  * so Linux drm/radeon's igp_read_bios_from_vram() reads the real Sony 1280x600 LVDS COMBIOS! */
 static void radeon_m6_copy_vbios_to_vram(void) {
@@ -614,6 +758,48 @@ static void radeon_m6_copy_vbios_to_vram(void) {
         dst[i] = src[i];
     }
 }
+
+#ifdef M68K_D_DRIVE_FILE
+#include "vaio_ntfs_extents.h"
+
+/* Polled read-only LBA28 ATA PIO on primary master (0x1F0..0x1F7 / 0x3F6).
+ * Leaves ALi M5229 timings and M1533 reg 0x79 strictly untouched! */
+static int x86_ata_pio_read_lba28(void *ctx, uint32_t lba, uint8_t out[512]) {
+    (void)ctx;
+    if (lba > 0x0FFFFFFFU) return -1;
+    outb(0x3F6, 0x02); /* nIEN = 1 */
+    for (uint32_t t = 0; t < 2000000U; t++) {
+        uint8_t st = inb(0x3F6);
+        if (st == 0xFFU) return -1;
+        if ((st & 0x80U) == 0U) break;
+    }
+    outb(0x1F6, (uint8_t)(0xE0U | ((lba >> 24) & 0x0FU)));
+    for (int i = 0; i < 4; i++) (void)inb(0x3F6);
+    outb(0x1F2, 1U);
+    outb(0x1F3, (uint8_t)(lba & 0xFFU));
+    outb(0x1F4, (uint8_t)((lba >> 8) & 0xFFU));
+    outb(0x1F5, (uint8_t)((lba >> 16) & 0xFFU));
+    outb(0x1F7, 0x20U); /* READ SECTORS */
+    for (uint32_t t = 0; t < 2000000U; t++) {
+        uint8_t st = inb(0x3F6);
+        if (st & 0x21U) return -1; /* DF or ERR */
+        if ((st & 0x88U) == 0x08U) {
+            uint16_t *wout = (uint16_t *)out;
+            for (int w = 0; w < 256; w++) wout[w] = inw(0x1F0);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void vaio_resolve_d_drive_mac_disk(void) {
+    VaioExtentTable *tbl = (VaioExtentTable *)(uintptr_t)VAIO_EXTENT_TABLE_PA;
+    int rc = vaio_resolve_ntfs_p5_file(x86_ata_pio_read_lba28, (void *)0, M68K_D_DRIVE_FILE, tbl);
+    *(volatile uint32_t *)(uintptr_t)0x0001FF34U = (uint32_t)rc;
+    *(volatile uint32_t *)(uintptr_t)0x0001FF38U = tbl->num_extents;
+    *(volatile uint32_t *)(uintptr_t)0x0001FF3CU = tbl->total_sectors;
+}
+#endif
 
 static void arm_ali_m7101_watchdog(uint8_t val_low) {
     for (uint8_t dev = 0; dev < 32; dev++) {
@@ -796,6 +982,12 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
                 /* Clear ATI 80x25 VGA text screen to crisp blue for Stage-2 output */
                 for (uint32_t i = 0; i < 80 * 25; i++) VGA[i] = 0x1720;
             }
+#ifdef M68K_AUDIO_ENABLE
+            m5451_init_mac_audio();
+#endif
+#ifdef M68K_D_DRIVE_FILE
+            vaio_resolve_d_drive_mac_disk();
+#endif
             if (RV32_VBIOS_IN_VRAM) {
                 radeon_m6_copy_vbios_to_vram();
             }

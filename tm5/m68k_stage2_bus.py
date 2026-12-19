@@ -177,6 +177,7 @@ OFF_PIT_LAST = 0x17C      # Last 16-bit 8254 PIT ch0 count (counts down @ 1,193,
 OFF_PIT_ACCUM = 0x180     # Accumulated PIT ticks toward next 60 Hz VBL (19,886 ticks/VBL)
 OFF_PIT_INIT = 0x184      # 1 once PIT ch0 has been initialized
 OFF_TSC_LAST = 0x188      # Last 32-bit TM5800 HW TSC >> 6 count (13,438,281 Hz; 223,971 ticks/VBL)
+OFF_AUDIO_WPOS = 0x18C    # Write index (0..4095) into ALi M5451 4 KiB 8-bit unsigned mono DMA ring
 
 # Boot config flags (MAC_CONFIG_GUEST_ADDR + 0x08)
 CFG_FLAG_WARMSTART = 1 << 0     # Pre-set Mac RAM 0x02AE = 0x00400000 to skip 13M-insn mod-3 RAM test
@@ -192,9 +193,12 @@ HW_TSC_SHIFTED_HZ = 13_438_281  # TM5800 860.05 MHz HW TSC >> 6 (matches RV32 be
 PIT_TICKS_PER_VBL = 19_886      # 1,193,182 Hz / 60 Hz = 19,886.37 ticks per Mac VBL (16.667 ms)
 HW_TSC_TICKS_PER_VBL = 223_971  # 860.05 MHz / 64 / 60 Hz = 223,971.35 ticks per Mac VBL (16.667 ms)
 
-# Radeon M6 2D engine handoff telemetry placed by vaio_warm_loader.c (disjoint from RV32 0x1FF00..0x1FF10)
+# Radeon M6 2D engine & ALi M5451 audio handoff telemetry placed by vaio_warm_loader.c
 VAIO_RADEON_MMIO_PA_ADDR = 0x0001FF20
 VAIO_RADEON_MC_FB_ADDR = 0x0001FF24
+VAIO_AUDIO_BAR0_ADDR = 0x0001FF28      # ALi M5451 BAR0 I/O port (e.g. 0x1800; 0xFFFF=SW ring test; 0=off)
+VAIO_AUDIO_RING_ADDR = 0x0001FF2C      # 4 KiB 8-bit unsigned mono DMA ring PA (0x00060000)
+VAIO_EXTENT_TABLE_PA = 0x0001F000      # Validated D: drive NTFS extent table (magic 0x4D414345)
 
 # JIT runtime state (+0x200..+0x23F)
 OFF_JIT_CURSOR = 0x200
@@ -539,24 +543,116 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.fence()
     a.ret()
 
-    # --- ide_wait_not_bsy() — waits for IDE 0x1F7 BSY (bit 7) == 0; clobbers r0, R_A2 ---
+    # --- ide_wait_not_bsy() — waits for IDE 0x3F6 alt-status BSY (bit 7) == 0; clobbers r0, R_A2 ---
     a.label("ide_wait_not_bsy")
-    a.movl(R_A2, 0x01F7)
+    a.movl(R_A2, 0x03F6)
     a.label("iwnb_loop")
     a.in8_r0_r40()
     a.testl(0, 0x80)
     a.br_cc(CC_NE, "iwnb_loop")
     a.ret()
 
-    # --- ide_wait_drq() — waits for BSY==0 and DRQ (bit 3)==1; clobbers r0, R_A2 ---
+    # --- ide_wait_drq() — waits for BSY==0 and DRQ (bit 3)==1 via 0x3F6; clobbers r0, R_A2 ---
     a.label("ide_wait_drq")
-    a.movl(R_A2, 0x01F7)
+    a.movl(R_A2, 0x03F6)
     a.label("iwd_loop")
     a.in8_r0_r40()
     a.testl(0, 0x80)
     a.br_cc(CC_NE, "iwd_loop")
     a.testi(0, 0x08)
     a.br_cc(CC_E, "iwd_loop")
+    a.ret()
+
+    # --- ide_flush_cache(R_M4 = drive_sel 0xE0/0xF0) — ATA FLUSH CACHE (0xE7) for Toshiba MK8026GAX ---
+    a.label("ide_flush_cache")
+    a.push_lr(R_LR)
+    a.call("ide_wait_not_bsy")
+    a.movl(R_A0, 0x01F6)
+    a.mov(R_A1, R_M4)
+    a.call("port_out8_sync")
+    a.movl(R_A2, 0x03F6)
+    for _ in range(4):
+        a.in8_r0_r40()
+    a.movl(R_A0, 0x01F7)
+    a.movl(R_A1, 0xE7)
+    a.call("port_out8_sync")
+    a.call("ide_wait_not_bsy")
+    a.pop_lr_ret()
+
+    # --- extent_verify_table() -> R_V0 = total_sectors (0 if invalid/missing) ---
+    # Verifies checksummed VaioExtentTable @ VAIO_EXTENT_TABLE_PA (0x0001F000).
+    a.label("extent_verify_table")
+    a.movl(R_V1, VAIO_EXTENT_TABLE_PA)
+    a.ld32_phys(R_V2, R_V1)            # magic
+    a.cmpl(R_V2, 0x4D414345)           # "MACE"
+    a.br_cc(CC_NE, "evt_bad")
+    a.addi(R_TMP, R_V1, 4)
+    a.ld32_phys(R_V0, R_TMP)           # total_sectors
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "evt_bad")
+    a.addi(R_TMP, R_V1, 8)
+    a.ld32_phys(R_V3, R_TMP)           # num_extents
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_E, "evt_bad")
+    a.cmpl(R_V3, 256)
+    a.br_cc(CC_A, "evt_bad")
+    a.addi(R_TMP, R_V1, 12)
+    a.ld32_phys(R_V4, R_TMP)           # expected xor_checksum
+    a.xor(R_V5, R_V2, R_V0)
+    a.xor(R_V5, R_V5, R_V3)
+    a.addi(R_V1, R_V1, 16)             # extents[0]
+    a.label("evt_lp")
+    a.ld32_phys(R_V2, R_V1)            # start_lba
+    a.xor(R_V5, R_V5, R_V2)
+    a.addi(R_V1, R_V1, 4)
+    a.ld32_phys(R_V2, R_V1)            # count
+    a.xor(R_V5, R_V5, R_V2)
+    a.addi(R_V1, R_V1, 4)
+    a.addi(R_V3, R_V3, -1)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "evt_lp")
+    a.cmp(R_V5, R_V4)
+    a.br_cc(CC_E, "evt_ok")
+    a.label("evt_bad")
+    a.addi(R_V0, 63, 0)
+    a.label("evt_ok")
+    a.ret()
+
+    # --- extent_translate_lba(R_A0 = file_lba) -> R_V0 = phys_lba (0xFFFFFFFF if out-of-bounds!) ---
+    # Strictly confines ALL disk reads & writes to validated D:\dross\mac.dsk clusters!
+    a.label("extent_translate_lba")
+    a.movl(R_V1, VAIO_EXTENT_TABLE_PA)
+    a.ld32_phys(R_V2, R_V1)
+    a.cmpl(R_V2, 0x4D414345)
+    a.br_cc(CC_NE, "etl_oob")
+    a.addi(R_TMP, R_V1, 4)
+    a.ld32_phys(R_V2, R_TMP)           # total_sectors
+    a.cmp(R_A0, R_V2)
+    a.br_cc(CC_AE, "etl_oob")
+    a.addi(R_TMP, R_V1, 8)
+    a.ld32_phys(R_V3, R_TMP)           # num_extents
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_E, "etl_oob")
+    a.cmpl(R_V3, 256)
+    a.br_cc(CC_A, "etl_oob")
+    a.mov(R_V4, R_A0)                  # remaining file_lba
+    a.addi(R_V1, R_V1, 16)
+    a.label("etl_lp")
+    a.ld32_phys(R_V2, R_V1)            # ext.start_lba
+    a.addi(R_TMP, R_V1, 4)
+    a.ld32_phys(R_V5, R_TMP)           # ext.count
+    a.cmp(R_V4, R_V5)
+    a.br_cc(CC_B, "etl_hit")
+    a.sub(R_V4, R_V4, R_V5)
+    a.addi(R_V1, R_V1, 8)
+    a.addi(R_V3, R_V3, -1)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "etl_lp")
+    a.label("etl_oob")
+    a.movl(R_V0, 0xFFFFFFFF)
+    a.ret()
+    a.label("etl_hit")
+    a.add(R_V0, R_V2, R_V4)
     a.ret()
 
     # --- ide_rw_sector(R_A0 = lba, R_A1 = is_write (0=rd, 1=wr), R_M4 = drive_sel (0xE0/0xF0)) ---
@@ -570,12 +666,19 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.mov(R_M0, R_A0)   # lba
     a.mov(R_M1, R_A1)   # is_write
     a.call("ide_wait_not_bsy")
-    # Drive/Head register 0x1F6 = drive_sel | ((lba >> 24) & 0x0F)
+    # Disable IDE IRQ (nIEN = 0x02 @ 0x3F6) & select Drive/Head 0x1F6
+    a.movl(R_A0, 0x03F6)
+    a.addi(R_A1, 63, 0x02)
+    a.call("port_out8_sync")
     a.shri(R_A1, R_M0, 24)
     a.andi(R_A1, R_A1, 0x0F)
     a.or_(R_A1, R_A1, R_M4)
     a.movl(R_A0, 0x01F6)
     a.call("port_out8_sync")
+    # 400 ns alt-status settle (4 x in8 0x3F6)
+    a.movl(R_A2, 0x03F6)
+    for _ in range(4):
+        a.in8_r0_r40()
     # Sector count 0x1F2 = 1
     a.movl(R_A0, 0x01F2)
     a.addi(R_A1, 63, 1)
@@ -1019,6 +1122,126 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.pop(R_M1)
     a.pop(R_M0)
     a.pop_lr_ret()
+
+    # --- mac_audio_vbl() — stream 370 Mac Plus 22.25 kHz 8-bit unsigned PCM samples into ALi M5451 DMA ring ---
+    # Reads active SoundBase ($0266), applies VIA_ORB bit 7 mute + VIA_ORA[2:0] 3-bit volume,
+    # syncs write cursor ahead of live M5451 Ch 0 CSO (BAR0+0xE2), and writes 370 samples + FENCE.
+    a.label("mac_audio_vbl")
+    a.cmpi(R_OVL, 0)
+    a.br_cc(CC_NE, "maud_quick_ret")
+    a.movl(R_TMP, VAIO_AUDIO_BAR0_ADDR)
+    a.ld32_phys(R_V0, R_TMP)           # R_V0 = BAR0 (0 = disabled, 0xFFFF = QEMU SW ring test)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "maud_quick_ret")
+    a.movl(R_TMP, VAIO_AUDIO_RING_ADDR)
+    a.ld32_phys(R_V1, R_TMP)           # R_V1 = ring PA (0x00060000)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "maud_quick_ret")
+
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.push(R_M2)
+    a.push(R_M3)
+    a.push(R_M4)
+    a.push(R_M5)
+    a.mov(R_M0, R_V0)                  # R_M0 = BAR0
+    a.mov(R_M1, R_V1)                  # R_M1 = ring PA
+
+    # Read Mac Plus SoundBase ($0266, 32-bit big-endian pointer in Mac RAM)
+    a.movl(R_A0, 0x0266)
+    a.call("mem_r32")
+    a.andl(R_M2, R_V0, 0x00FFFFFF)     # R_M2 = SoundBase (expect 0x003FFD00)
+    a.addi(R_M3, 63, 0)                # R_M3 = effective volume (0 = mute, 1..8 = scale)
+    a.cmpl(R_M2, 0x00010000)
+    a.br_cc(CC_B, "maud_vol_done")
+    a.cmpl(R_M2, 0x003FFD02)
+    a.br_cc(CC_A, "maud_vol_done")
+    a.ld_st(R_V0, OFF_VIA_ORB)
+    a.testl(R_V0, 0x80)                # VIA_ORB bit 7 == 1 -> Sound Disabled!
+    a.br_cc(CC_NE, "maud_vol_done")
+    a.ld_st(R_V0, OFF_VIA_ORA)
+    a.andi(R_V0, R_V0, 7)              # VIA_ORA[2:0] = 0..7 volume
+    a.addi(R_M3, R_V0, 1)              # R_M3 = 1..8 (8 = full scale)
+    a.label("maud_vol_done")
+
+    # Sync OFF_AUDIO_WPOS (0..4095) ahead of ALi M5451 Ch 0 CSO playhead
+    a.ld_st(R_M4, OFF_AUDIO_WPOS)
+    a.andl(R_M4, R_M4, 0x0FFF)
+    a.cmpl(R_M0, 0xFFFF)               # QEMU SW ring test skips hardware BAR0 I/O
+    a.br_cc(CC_E, "maud_copy_init")
+    # Select Ch 0 (BAR0+0xA0 = 0), read CSO = in16(BAR0+0xE2) & 0x0FFF
+    a.addl(R_A0, R_M0, 0xA0)
+    a.addi(R_A1, 63, 0)
+    a.call("port_out8_sync")
+    a.addl(R_A0, R_M0, 0xE2)
+    a.addl(R_A2, R_M0, 0xE6)
+    a.in16_r0(R_A0, R_A2)
+    a.andl(R_V0, 0, 0x0FFF)            # R_V0 = live CSO (0..4095)
+    a.sub(R_V1, R_M4, R_V0)
+    a.andl(R_V1, R_V1, 0x0FFF)         # R_V1 = current lead in frames
+    a.cmpl(R_V1, 185)                  # < 8.3 ms lead -> underrun/startup, resync!
+    a.br_cc(CC_B, "maud_resync")
+    a.cmpl(R_V1, 2048)                 # > 92 ms lead -> overrun/wrap, resync!
+    a.br_cc(CC_BE, "maud_copy_init")
+    a.label("maud_resync")
+    a.addl(R_M4, R_V0, 740)            # 2-VBL (~33 ms) smooth jitter lead ahead of CSO
+    a.andl(R_M4, R_M4, 0x0FFF)
+
+    a.label("maud_copy_init")
+    # Copy 370 even bytes from R_RAM + R_M2 (stride +2) into ring R_M1 + R_M4 (mod 4096)
+    a.add(R_M2, R_RAM, R_M2)           # physical pointer to Mac SoundBase
+    a.movl(R_M5, 370)
+    a.label("maud_loop")
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_NE, "maud_sample")
+    a.movl(R_V0, 0x80)                 # muted -> unsigned silence 0x80
+    a.br("maud_store")
+    a.label("maud_sample")
+    a.ld8_phys(R_V0, R_M2)             # unsigned 8-bit Mac PCM sample (0..255)
+    a.cmpi(R_M3, 8)                    # max volume (7+1=8) -> pass through untouched!
+    a.br_cc(CC_E, "maud_store")
+    # Scale centered sample: ((sample - 128) * vol_1_to_7) >> 3 + 128
+    a.addl(R_V1, R_V0, (-128) & MASK32)
+    a.addi(R_V2, 63, 0)                # accumulator
+    a.testi(R_M3, 1)
+    a.br_cc(CC_E, "maud_v2")
+    a.add(R_V2, R_V2, R_V1)
+    a.label("maud_v2")
+    a.shli(R_V1, R_V1, 1)
+    a.testi(R_M3, 2)
+    a.br_cc(CC_E, "maud_v4")
+    a.add(R_V2, R_V2, R_V1)
+    a.label("maud_v4")
+    a.shli(R_V1, R_V1, 1)
+    a.testi(R_M3, 4)
+    a.br_cc(CC_E, "maud_vfin")
+    a.add(R_V2, R_V2, R_V1)
+    a.label("maud_vfin")
+    a.srai(R_V2, R_V2, 3)
+    a.addl(R_V0, R_V2, 128)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.label("maud_store")
+    a.add(R_TMP, R_M1, R_M4)
+    a.st8_guest(R_TMP, R_V0)
+    a.addi(R_M2, R_M2, 2)              # Mac Plus sound buffer uses even bytes!
+    a.addi(R_M4, R_M4, 1)
+    a.andl(R_M4, R_M4, 0x0FFF)
+    a.addi(R_M5, R_M5, -1)
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_NE, "maud_loop")
+
+    a.st_st(OFF_AUDIO_WPOS, R_M4)
+    a.fence()
+    a.pop(R_M5)
+    a.pop(R_M4)
+    a.pop(R_M3)
+    a.pop(R_M2)
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+    a.label("maud_quick_ret")
+    a.ret()
 
     # --- pit_init() — program 8254 PIT ch0 (0x43/0x40) to Mode 2 free-running 16-bit down-counter ---
     # Runs at exact 1,193,182 Hz on both real Sony VAIO PCG-C1MSX and qemu-system-tm5.
@@ -2040,10 +2263,20 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.label("sony_ide_loop")
     a.cmpi(R_M3, 0)
     a.br_cc(CC_E, "sony_ide_end")
-    # lba = OFF_DISK_BASE + (pos >> 9), sec_off = pos & 511
-    a.shri(R_V0, R_M5, 9)
+    # Compute target LBA: mode 4 translates strictly through validated D: drive extent table!
+    a.shri(R_A0, R_M5, 9)
+    a.ld_st(R_V3, OFF_DISK_MODE)
+    a.cmpi(R_V3, 4)
+    a.br_cc(CC_NE, "sony_ide_raw_lba")
+    a.call("extent_translate_lba")
+    a.cmpl(R_V0, 0xFFFFFFFF)
+    a.br_cc(CC_E, "sony_ide_end")      # Out-of-bounds -> refuse cleanly, ZERO IDE access!
+    a.mov(R_M0, R_V0)
+    a.br("sony_ide_lba_ok")
+    a.label("sony_ide_raw_lba")
     a.ld_st(R_V1, OFF_DISK_BASE)
-    a.add(R_M0, R_V0, R_V1)            # R_M0 = target LBA
+    a.add(R_M0, R_A0, R_V1)            # R_M0 = target LBA
+    a.label("sony_ide_lba_ok")
     a.andl(R_M1, R_M5, 511)            # R_M1 = sec_off
     a.movl(R_V2, 512)
     a.sub(R_V2, R_V2, R_M1)            # chunk = min(512 - sec_off, remaining)
@@ -2099,17 +2332,17 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.mov(R_V3, R_V2)                  # byte count
     a.label("sony_ide_wcopy")
     a.ld8_phys(R_V5, R_V1)
-    a.andl(R_TMP, R_V0, 0xFFFFFFFC)
-    a.ld32_cms(R_F0, R_TMP)
-    a.andi(R_TMP2, R_V0, 3)
-    a.shli(R_TMP2, R_TMP2, 3)
+    a.andl(R_F2, R_V0, 0xFFFFFFFC)     # R_F2 = aligned CMS addr (sll clobbers R_TMP!)
+    a.ld32_cms(R_F0, R_F2)
+    a.andi(R_F3, R_V0, 3)
+    a.shli(R_F3, R_F3, 3)
     a.movl(R_F1, 0xFF)
-    a.sll(R_F1, R_F1, R_TMP2)
+    a.sll(R_F1, R_F1, R_F3)
     a.andn(R_F0, R_F0, R_F1)
     a.andl(R_V5, R_V5, 0xFF)
-    a.sll(R_V5, R_V5, R_TMP2)
+    a.sll(R_V5, R_V5, R_F3)
     a.or_(R_F0, R_F0, R_V5)
-    a.st32_cms(R_TMP, R_F0)
+    a.st32_cms(R_F2, R_F0)
     a.addi(R_V0, R_V0, 1)
     a.addi(R_V1, R_V1, 1)
     a.addi(R_V3, R_V3, -1)
@@ -2128,6 +2361,10 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
 
     a.label("sony_ide_end")
     a.pop(R_V4)                        # is_write
+    a.cmpi(R_V4, 0)
+    a.br_cc(CC_E, "sony_ide_noflush")
+    a.call("ide_flush_cache")          # Flush Toshiba MK8026GAX write cache to platter!
+    a.label("sony_ide_noflush")
     a.pop(R_M3)                        # orig req_cnt
     a.pop(R_M2)                        # orig mac_buf
     a.pop(R_M1)                        # orig dce
@@ -2928,6 +3165,7 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.label("vt_sub_st")
     a.st_st(OFF_VBL_SUB, R_V1)
     a.call("via_update_irq")
+    a.call("mac_audio_vbl")
 
     # Blit Mac framebuffer: every 2 VBLs (30 Hz) in realtime/HW-TSC mode (smooth cursor!), else every 15 VBLs
     a.ld_st(R_V0, OFF_VBL_COUNT)

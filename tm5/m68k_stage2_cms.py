@@ -2933,6 +2933,26 @@ def emit_stage2_entry_and_loop(
 
     # --- Macintosh Plus Hardware Initialization ---
     a.addi(R_OVL, 63, 1)               # OVERLAY = 1 (ROM at 0x000000)
+    # Disk mode 4 (D: drive extent-confined file): verify checksummed extent table @ 0x0001F000;
+    # fall back cleanly to embedded in-DRAM disk (mode 1) if D: file wasn't found/validated!
+    a.ld_st(R_V0, OFF_DISK_MODE)
+    a.cmpi(R_V0, 4)
+    a.br_cc(CC_NE, "init_mac_via")
+    a.call("extent_verify_table")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "init_d_fallback")
+    a.st_st(OFF_DISK_BLOCKS, R_V0)
+    a.br("init_mac_via")
+    a.label("init_d_fallback")
+    a.ld_st(R_V1, OFF_DISK_BASE)
+    a.addi(R_V0, 63, 0)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "init_d_fb_set")
+    a.addi(R_V0, 63, 1)
+    a.label("init_d_fb_set")
+    a.st_st(OFF_DISK_MODE, R_V0)
+
+    a.label("init_mac_via")
     a.addi(R_V0, 63, 0x10)
     a.st_st(OFF_VIA_ORA, R_V0)
     a.addi(R_V0, 63, 0x08)             # mouse button UP (bit 3 = 1)

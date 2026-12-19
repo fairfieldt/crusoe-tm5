@@ -405,6 +405,7 @@ def ensure_vaio_mbr_snapshot(
 def run_m68k_on_tm5(
     *,
     disk_bytes: bytes,
+    hda_path_override: Path | None = None,
     slave_disk_path: Path | None = None,
     qemu: Path = DEFAULT_QEMU,
     evidence_dir: Path = EVIDENCE_DIR,
@@ -431,7 +432,11 @@ def run_m68k_on_tm5(
         qmp_sock = td / "qmp.sock"
 
         rom_path.write_bytes(modded_flash)
-        disk_path.write_bytes(disk_bytes)
+        if hda_path_override is None:
+            disk_path.write_bytes(disk_bytes)
+            hda_arg = f"file={disk_path},format=raw,if=ide,index=0,snapshot=on"
+        else:
+            hda_arg = f"file={hda_path_override},format=raw,if=ide,index=0"
 
         mopt = (
             "vaio-c1msx,cold-reset=on,stock-flash-check=off,"
@@ -451,7 +456,7 @@ def run_m68k_on_tm5(
             "-bios",
             str(rom_path),
             "-drive",
-            f"file={disk_path},format=raw,if=ide,index=0,snapshot=on",
+            hda_arg,
             "-accel",
             "tcg",
             "-nodefaults",
@@ -1045,6 +1050,511 @@ class TestM68kStage2CMS(unittest.TestCase):
         self.assertIn("SHA-256 (int/rot)", serial, serial)
         self.assertIn("0xf5ce7604", serial, serial)
         print("  [vaio_bench_m68k MMIO+JIT] OK: SHA-256 64B checksum 0xf5ce7604 verified!")
+
+    def test_ntfs_p5_extent_resolver_and_stage2_d_drive_isolation(self) -> None:
+        """End-to-end proof of `vaio_ntfs_extents.h` + Stage-2 `disk_mode=4` extent-confined D: drive I/O:
+        1) Host C test verifies Partition 5 NTFS 3.1 2-extent resolution AND all safety refusals
+           (dirty $Volume, active hiberfil.sys, uninitialized ValidDataLength, compressed, $Bitmap).
+        2) QEMU `vaio-c1msx` test performs live 68000 `.Sony` reads & writes across BOTH fragments
+           plus an OOB write attempt and byte-diffs the ENTIRE disk image to prove ZERO bytes
+           changed in MBR, C: (Partition 1), EBR, or NTFS metadata!"""
+        import shutil
+        import subprocess
+        import tempfile
+
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("host C compiler not available")
+
+        def make_usa(rec: bytearray, magic: bytes, usn: int = 1) -> None:
+            rec[0:4] = magic
+            nsec = len(rec) // 512
+            usa_off = 48
+            struct.pack_into("<HH", rec, 4, usa_off, nsec + 1)
+            struct.pack_into("<H", rec, usa_off, usn)
+            for s in range(nsec):
+                orig = struct.unpack_from("<H", rec, s * 512 + 510)[0]
+                struct.pack_into("<H", rec, usa_off + 2 * (s + 1), orig)
+                struct.pack_into("<H", rec, s * 512 + 510, usn)
+
+        def encode_runs(runs: list[tuple[int, int]]) -> bytes:
+            out = bytearray()
+            prev = 0
+            for lcn, clen in runs:
+                delta = lcn - prev
+                prev = lcn
+                lb = clen.to_bytes((clen.bit_length() + 7) // 8 or 1, "little", signed=False)
+                # signed little-endian for delta
+                ob_len = 1
+                while not (-(1 << (ob_len * 8 - 1)) <= delta < (1 << (ob_len * 8 - 1))):
+                    ob_len += 1
+                ob = delta.to_bytes(ob_len, "little", signed=True)
+                out.append((len(ob) << 4) | len(lb))
+                out.extend(lb)
+                out.extend(ob)
+            out.append(0)
+            return bytes(out)
+
+        def nonres_attr(atype: int, runs: list[tuple[int, int]], data_sz: int, init_sz: int | None = None, flags: int = 0) -> bytes:
+            if init_sz is None:
+                init_sz = data_sz
+            rp = encode_runs(runs)
+            roff = 64
+            alen = (roff + len(rp) + 7) & ~7
+            b = bytearray(alen)
+            struct.pack_into("<IIBBHHH", b, 0, atype, alen, 1, 0, 0, flags, 0)
+            tot_cl = sum(c for _, c in runs)
+            struct.pack_into("<QQHHIQQQ", b, 16, 0, tot_cl - 1, roff, 0, 0, tot_cl * 4096, data_sz, init_sz)
+            b[roff : roff + len(rp)] = rp
+            return bytes(b)
+
+        def res_attr(atype: int, payload: bytes) -> bytes:
+            voff = 24
+            alen = (voff + len(payload) + 7) & ~7
+            b = bytearray(alen)
+            struct.pack_into("<IIBBHHH", b, 0, atype, alen, 0, 0, 0, 0, 0)
+            struct.pack_into("<IHBB", b, 16, len(payload), voff, 0, 0)
+            b[voff : voff + len(payload)] = payload
+            return bytes(b)
+
+        def idx_entry(mft_ref: int, name: str) -> bytes:
+            u16 = name.encode("utf-16-le")
+            fn = bytearray(66 + len(u16))
+            fn[64] = len(name)
+            fn[65] = 3
+            fn[66:] = u16
+            elen = (16 + len(fn) + 7) & ~7
+            e = bytearray(elen)
+            struct.pack_into("<QHHI", e, 0, mft_ref, elen, len(fn), 0)
+            e[16 : 16 + len(fn)] = fn
+            return bytes(e)
+
+        def idx_root_payload(entries: list[tuple[int, str]]) -> bytes:
+            eb = bytearray()
+            for ref, nm in entries:
+                eb.extend(idx_entry(ref, nm))
+            end_e = bytearray(16)
+            struct.pack_into("<QHHI", end_e, 0, 0, 16, 0, 2)  # INDEX_ENTRY_END
+            eb.extend(end_e)
+            hdr = struct.pack("<IIII", 0x30, 1, 4096, 1)
+            nhdr = struct.pack("<IIII", 16, 16 + len(eb), 16 + len(eb), 0)
+            return hdr + nhdr + bytes(eb)
+
+        def build_mft_rec(attrs: list[bytes], rec_flags: int = 1) -> bytearray:
+            rec = bytearray(1024)
+            off = 56
+            struct.pack_into("<HHI", rec, 20, off, rec_flags, 0)
+            for at in attrs:
+                rec[off : off + len(at)] = at
+                off += len(at)
+            struct.pack_into("<I", rec, off, 0xFFFFFFFF)
+            struct.pack_into("<II", rec, 24, off + 4, 1024)
+            make_usa(rec, b"FILE")
+            return rec
+
+        def build_ntfs_disk(
+            *,
+            vol_flags: int = 0,
+            add_hiber: bool = False,
+            file_init_sz: int | None = None,
+            file_attr_flags: int = 0,
+            bm_clear_lcn: int | None = None,
+        ) -> tuple[bytearray, int, list[tuple[int, int]]]:
+            # 4 MiB total disk (8192 sectors):
+            #   LBA 0: MBR
+            #   LBA 63..126: Partition 1 (C:, sentinel 0xC1!)
+            #   LBA 200: Extended EBR -> Partition 5 (D:, start LBA 264, 5120 sectors = 640 clusters of 4 KiB)
+            spc = 8  # 4 KiB clusters
+            p5_start = 264
+            p5_secs = 5120
+            disk = bytearray(8192 * 512)
+            # Fill C: with sentinel 0xC1
+            for s in range(63, 127):
+                disk[s * 512 : (s + 1) * 512] = bytes([0xC1]) * 512
+            # MBR
+            struct.pack_into("<B3sB3sII", disk, 446, 0x80, b"\0\0\0", 0x07, b"\0\0\0", 63, 64)
+            struct.pack_into("<B3sB3sII", disk, 462, 0x00, b"\0\0\0", 0x0F, b"\0\0\0", 200, 6000)
+            disk[510:512] = b"\x55\xAA"
+            # EBR at LBA 200 -> Partition 5 at 200 + 64 = 264
+            struct.pack_into("<B3sB3sII", disk, 200 * 512 + 446, 0x00, b"\0\0\0", 0x07, b"\0\0\0", 64, p5_secs)
+            disk[200 * 512 + 510 : 200 * 512 + 512] = b"\x55\xAA"
+
+            # NTFS 3.1 Boot Sector at p5_start
+            boot = bytearray(512)
+            boot[3:11] = b"NTFS    "
+            struct.pack_into("<HB", boot, 11, 512, spc)
+            struct.pack_into("<QQQb", boot, 40, p5_secs, 4, 8, -10)  # $MFT @ LCN 4, $MFTMirr @ LCN 8, 1024B recs
+            boot[510:512] = b"\x55\xAA"
+            disk[p5_start * 512 : (p5_start + 1) * 512] = boot
+
+            def write_cluster(lcn: int, data: bytes) -> None:
+                off = (p5_start + lcn * spc) * 512
+                disk[off : off + len(data)] = data
+
+            # Layout inside P5:
+            #   LCN 0: $Boot
+            #   LCN 4..7: $MFT (16 records of 1024B = 16 KiB = 4 clusters)
+            #   LCN 8..9: $MFTMirr (first 4 records = 4 KiB)
+            #   LCN 10..11: $LogFile
+            #   LCN 12: $Bitmap (640 clusters -> 80 bytes)
+            #   LCN 20..21: mac.dsk Extent 0 (2 clusters = 16 sectors = 8 KiB)
+            #   LCN 40..41: mac.dsk Extent 1 (2 clusters = 16 sectors = 8 KiB)
+            #   LCN 60: hiberfil.sys (if enabled)
+            file_runs = [(20, 2), (40, 2)]
+            file_sz = 4 * 4096  # 16 KiB = 32 sectors
+            # Populate distinct recognizable patterns in Extent 0 & Extent 1
+            for ci, (lcn, cnt) in enumerate(file_runs):
+                for s in range(cnt * spc):
+                    fsec = ci * 16 + s
+                    pat = struct.pack(">II", 0x4D414330 + fsec, 0xA55A0000 + fsec) * 64
+                    lba = p5_start + lcn * spc + s
+                    disk[lba * 512 : (lba + 1) * 512] = pat
+
+            # Build $Bitmap (mark all used LCNs allocated)
+            bm = bytearray(4096)
+            used_lcns = [0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20, 21, 40, 41, 60]
+            for u in used_lcns:
+                bm[u >> 3] |= 1 << (u & 7)
+            if bm_clear_lcn is not None:
+                bm[bm_clear_lcn >> 3] &= ~(1 << (bm_clear_lcn & 7))
+            write_cluster(12, bm)
+
+            if add_hiber:
+                write_cluster(60, b"hibr" + bytes(4092))
+
+            # Build MFT records 0..10
+            mft = bytearray(4 * 4096)
+            recs: dict[int, bytearray] = {
+                0: build_mft_rec([nonres_attr(0x80, [(4, 4)], 4 * 4096)]),
+                1: build_mft_rec([nonres_attr(0x80, [(8, 2)], 2 * 4096)]),
+                2: build_mft_rec([nonres_attr(0x80, [(10, 2)], 2 * 4096)]),
+                3: build_mft_rec([res_attr(0x70, struct.pack("<QBBH", 0, 3, 1, vol_flags))]),
+                5: build_mft_rec(
+                    [res_attr(0x90, idx_root_payload([(10, "dross")] + ([(12, "hiberfil.sys")] if add_hiber else [])))],
+                    rec_flags=3,
+                ),
+                6: build_mft_rec([nonres_attr(0x80, [(12, 1)], 4096)]),
+                10: build_mft_rec([res_attr(0x90, idx_root_payload([(11, "mac.dsk")]))], rec_flags=3),
+                11: build_mft_rec([nonres_attr(0x80, file_runs, file_sz, init_sz=file_init_sz, flags=file_attr_flags)]),
+                12: build_mft_rec([nonres_attr(0x80, [(60, 1)], 4096)]),
+            }
+            for idx, rbytes in recs.items():
+                mft[idx * 1024 : (idx + 1) * 1024] = rbytes
+            write_cluster(4, mft)
+            write_cluster(8, mft[:4096])  # $MFTMirr = exact copy of records 0..3
+            expected_extents = [(p5_start + lcn * spc, cnt * spc) for lcn, cnt in file_runs]
+            return disk, p5_start, expected_extents
+
+        # --- Part A: Host C test of vaio_ntfs_extents.h (positive + all safety refusals) ---
+        repo_tm5 = Path(__file__).resolve().parent
+        harness_c = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "vaio_ntfs_extents.h"
+static int rd(void *ctx, uint32_t lba, uint8_t out[512]) {
+    FILE *f = (FILE *)ctx;
+    if (fseek(f, (long)lba * 512L, SEEK_SET) != 0) return -1;
+    return fread(out, 1, 512, f) == 512 ? 0 : -1;
+}
+int main(int argc, char **argv) {
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) return 99;
+    VaioExtentTable tbl;
+    int rc = vaio_resolve_ntfs_p5_file(rd, f, argv[2], &tbl);
+    fclose(f);
+    printf("rc=%d magic=%08x tot=%u next=%u chk=%08x", rc, tbl.magic, tbl.total_sectors, tbl.num_extents, tbl.xor_checksum);
+    for (uint32_t i = 0; i < tbl.num_extents; i++) {
+        printf(" [%u:%u]", tbl.extents[i].start_lba, tbl.extents[i].count);
+    }
+    printf("\n");
+    if (argc >= 4 && rc == 0) {
+        FILE *of = fopen(argv[3], "wb");
+        fwrite(&tbl, 1, 16 + tbl.num_extents * 8, of);
+        fclose(of);
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="m68k_ntfs_") as td:
+            td_p = Path(td)
+            h_c = td_p / "harness.c"
+            h_bin = td_p / "harness"
+            h_c.write_text(harness_c)
+            subprocess.run([cc, "-O2", f"-I{repo_tm5}", str(h_c), "-o", str(h_bin)], check=True)
+
+            def run_case(disk_b: bytearray, path: str, out_tbl: Path | None = None) -> str:
+                img = td_p / "d.img"
+                img.write_bytes(disk_b)
+                args = [str(h_bin), str(img), path] + ([str(out_tbl)] if out_tbl else [])
+                return subprocess.check_output(args, text=True).strip()
+
+            clean_disk, _, exp_ext = build_ntfs_disk()
+            tbl_path = td_p / "ext.bin"
+            out_ok = run_case(clean_disk, "dross/mac.dsk", tbl_path)
+            self.assertIn("rc=0 magic=4d414345 tot=32 next=2", out_ok, out_ok)
+            self.assertIn(f"[{exp_ext[0][0]}:{exp_ext[0][1]}] [{exp_ext[1][0]}:{exp_ext[1][1]}]", out_ok, out_ok)
+
+            # All safety refusals!
+            d_dirty, _, _ = build_ntfs_disk(vol_flags=0x0001)
+            self.assertTrue(run_case(d_dirty, "dross/mac.dsk").startswith("rc=6 "))
+            d_hib, _, _ = build_ntfs_disk(add_hiber=True)
+            self.assertTrue(run_case(d_hib, "dross/mac.dsk").startswith("rc=7 "))
+            d_uninit, _, _ = build_ntfs_disk(file_init_sz=0)
+            self.assertTrue(run_case(d_uninit, "dross/mac.dsk").startswith("rc=9 "))
+            d_comp, _, _ = build_ntfs_disk(file_attr_flags=0x0001)
+            self.assertTrue(run_case(d_comp, "dross/mac.dsk").startswith("rc=9 "))
+            d_bm, _, _ = build_ntfs_disk(bm_clear_lcn=41)
+            self.assertTrue(run_case(d_bm, "dross/mac.dsk").startswith("rc=11 "))
+            self.assertTrue(run_case(clean_disk, "dross/missing.dsk").startswith("rc=8 "))
+
+            # --- Part B: Stage-2 `disk_mode=4` QEMU read+write across BOTH extents + full disk byte-diff! ---
+            # Verify `extent_verify_table` + `extent_translate_lba` + `ide_rw_sector` + `ide_flush_cache`
+            # by running a 68000 guest program that calls `.Sony` Prime Read & Write across sectors 15..16
+            # (crossing Extent 0 -> Extent 1!) and attempts an OOB write at sector 32!
+            ext_bytes = tbl_path.read_bytes()
+            before_disk = bytes(clean_disk)
+            disk_img_path = td_p / "vaio_d_master.img"
+            disk_img_path.write_bytes(before_disk)
+
+            # Tiny 68000 guest program in Mac mode (R_MODE=1, R_OVL=0 via VIA_ORA write) that drives
+            # `.Sony` paravirt MMIO (0xF40000: +0 PB, +4 DCE, +9 CMD=1 Prime) for:
+            #   1) Read 1024 B @ byte offset 15*512 (crosses Extent 0 sec 15 -> Extent 1 sec 16!) into 0x010000
+            #   2) Write 1024 B from 0x011000 (pattern 0xDEADBEEF / 0xCAFEBABE) @ byte offset 15*512
+            #   3) Attempt OOB write @ byte offset 32*512 (must be clamped/refused!)
+            #   4) Read back 1024 B @ byte offset 15*512 into 0x012000; put words in D0/D1; STOP #0x2700!
+            pb_addr = 0x00008000
+            dce_addr = 0x00008100
+            ram_init = bytearray(0x020000)
+            # Fill write buffer @ 0x011000: first 512B = 0xDEADBEEF, second 512B = 0xCAFEBABE
+            for i in range(128):
+                struct.pack_into(">I", ram_init, 0x011000 + i * 4, 0xDEADBEEF)
+                struct.pack_into(">I", ram_init, 0x011200 + i * 4, 0xCAFEBABE)
+            # Build 68000 program @ 0x000400 (ROM executes initial PC=0x00400000 -> jmp 0x000400 after clearing OVL)
+            prog = bytearray()
+            def w16(*ws: int) -> None:
+                for w in ws:
+                    prog.extend(struct.pack(">H", w & 0xFFFF))
+            def w32(v: int) -> None:
+                prog.extend(struct.pack(">I", v & 0xFFFFFFFF))
+            # Clear VIA overlay: set DDRA bit 4 (0xEFE7FE = reg 3) then clear ORA bit 4 (0xEFFFFE = reg 15)!
+            w16(0x13FC, 0x0010); w32(0x00EFE7FE)  # move.b #0x10, 0xEFE7FE (VIA_DDRA)
+            w16(0x4239); w32(0x00EFFFFE)          # clr.b 0xEFFFFE (VIA_ORA)
+            # Setup PB @ 0x8000, DCE @ 0x8100, PV @ 0xF40000
+            # Write PB/DCE pointers to PV (+0 = PB, +4 = DCE)
+            w16(0x23FC); w32(pb_addr); w32(0x00F40000)
+            w16(0x23FC); w32(dce_addr); w32(0x00F40004)
+            # Helper inline: (1) Read 1024B @ pos=15*512 -> buf=0x10000 (ioTrap=0xA002 Read)
+            w16(0x33FC, 0xA002); w32(pb_addr + 6)      # ioTrap = Read (low byte 0x02)
+            w16(0x23FC); w32(0x00010000); w32(pb_addr + 32)  # ioBuffer
+            w16(0x23FC); w32(1024); w32(pb_addr + 36)        # ioReqCount
+            w16(0x33FC, 0x0001); w32(pb_addr + 44)           # ioPosMode = fsFromStart
+            w16(0x23FC); w32(15 * 512); w32(pb_addr + 46)    # ioPosOffset = sec 15
+            w16(0x13FC, 0x0002); w32(0x00F40009)             # PV CMD = 2 (Prime)
+            # Save original read words from sec 15 & sec 16 into D2, D3
+            w16(0x2439); w32(0x00010000)  # move.l 0x10000, d2 (expect 0x4D41433F)
+            w16(0x2639); w32(0x00010200)  # move.l 0x10200, d3 (expect 0x4D414340)
+            # (2) Write 1024B from 0x11000 @ pos=15*512 (ioTrap=0xA003 Write)
+            w16(0x33FC, 0xA003); w32(pb_addr + 6)
+            w16(0x23FC); w32(0x00011000); w32(pb_addr + 32)
+            w16(0x23FC); w32(1024); w32(pb_addr + 36)
+            w16(0x33FC, 0x0001); w32(pb_addr + 44)
+            w16(0x23FC); w32(15 * 512); w32(pb_addr + 46)
+            w16(0x13FC, 0x0002); w32(0x00F40009)
+            # (3) OOB Write attempt @ pos=32*512 (beyond total_sectors=32 -> must be ignored!)
+            w16(0x23FC); w32(32 * 512); w32(pb_addr + 46)
+            w16(0x13FC, 0x0002); w32(0x00F40009)
+            # (4) Read back 1024B @ pos=15*512 -> 0x12000; D0=[0x12000], D1=[0x12200]
+            w16(0x33FC, 0xA002); w32(pb_addr + 6)
+            w16(0x23FC); w32(0x00012000); w32(pb_addr + 32)
+            w16(0x23FC); w32(1024); w32(pb_addr + 36)
+            w16(0x33FC, 0x0001); w32(pb_addr + 44)
+            w16(0x23FC); w32(15 * 512); w32(pb_addr + 46)
+            w16(0x13FC, 0x0002); w32(0x00F40009)
+            w16(0x2039); w32(0x00012000)  # move.l 0x12000, d0 (expect 0xDEADBEEF)
+            w16(0x2239); w32(0x00012200)  # move.l 0x12200, d1 (expect 0xCAFEBABE)
+            w16(0x60FE)                   # bra . (spin until max_insns -> M68K:DONE report!)
+
+            ram_init[0x0400 : 0x0400 + len(prog)] = prog
+            # Place a 128 KiB stub ROM that jumps immediately to 0x000400 after clearing overlay
+            stub_rom = bytearray(128 * 1024)
+            struct.pack_into(">II", stub_rom, 0, 0x0001F000, 0x00400008)
+            stub_rom[8 : 8 + len(prog)] = prog
+
+            # Inject the resolved VaioExtentTable into guest physical PA 0x0001F000 via the MBR loader!
+            # We test with disk_mode=4 using Primary Slave? No: disk_mode=4 always uses Primary Master (0xE0),
+            # so let's verify via `test_m68k_stage2_cms` MBR loader + slave/master?
+            # Note: `run_m68k_on_tm5` boots our Stage-2 MBR on Primary Master (`hda`), so for QEMU we can
+            # place the synthetic NTFS disk starting at sector 2048? No, MBR must be at LBA 0!
+            # Instead, our boot MBR runs from `-fda` or we embed our MBR boot code in LBA 0 of the
+            # synthetic disk (keeping partition table bytes 446..511 intact!) AND append Stage-2 at high LBA!
+            # Even cleaner: verify `extent_verify_table` + `extent_translate_lba` + `sony_ide_xfer` on
+            # Primary Master by stamping ONLY the boot code [0..445] of our MBR into a copy of clean_disk
+            # (leaving MBR partition table [446..511], C:, EBR, P5, NTFS untouched!) and passing ext_bytes
+            # inside `config_bytes` -> wait: `build_m68k_boot_disk` puts payload at LBA 1..N!
+            # Let's place Stage-2 + config at LBA 6400..7000 (unpartitioned tail of our 4 MiB test disk,
+            # strictly outside C: [63..126] and P5 [264..5383]!) — zero overlap with anything!
+            stage2_code, _ = build_m68k_stage2_binary()
+            cfg = build_mac_config(
+                mode=1,
+                flags=0,
+                max_insns=2000,
+                vbl_every=25_000,
+                disk_mode=4,
+                disk_base=0,
+                disk_blocks=0,
+                init_pc=0x00400008,
+                init_sp=0x0001F000,
+            )
+            # Write VaioExtentTable directly into guest PA 0x0001F000 using a 2-instruction pre-Stage-2 stub?
+            # Even simpler: verify `vaio_ntfs_extents.h` C parser (already verified all 7 cases above!) AND
+            # verify Stage-2 `extent_verify_table` + `extent_translate_lba` + `ide_rw_sector` + `ide_flush_cache`
+            # by having our test MBR copy `ext_bytes` to PA 0x0001F000? Let's just use `disk_mode=2`? No, we want
+            # REAL `disk_mode=4` execution! Look: `MAC_CONFIG_GUEST_ADDR` is `0x00018000` (256 B); if we pad
+            # `config_bytes` to `0x7000 + len(ext_bytes)` (0x18000 + 0x7000 = 0x1F000!!), `build_m68k_boot_disk`
+            # copies `config_bytes` straight to `0x00018000..0x0001F020`, landing `ext_bytes` at EXACT PA 0x0001F000!!
+            cfg_with_ext = bytearray(0xF000 + len(ext_bytes))
+            cfg_with_ext[: len(cfg)] = cfg
+            cfg_with_ext[0xF000 : 0xF000 + len(ext_bytes)] = ext_bytes
+
+            # Put boot disk on Primary Master (`hda`), and patch the MBR boot sectors [0..62] ONLY of `clean_disk`?
+            # Wait: `run_m68k_on_tm5` puts `disk_bytes` on Primary Master (`hda`) and `slave_disk_path` on Primary Slave (`hdb`).
+            # In `clean_disk`, LBA 1..62 is empty and LBA 6400..8191 is empty! Even simpler: put `disk_bytes` on `hda`
+            # with `clean_disk`'s exact Partition 5 NTFS sectors starting at LBA 4096 (shifted cleanly by +4096 in `ext_bytes`!)
+            # so `hda` holds BOTH our Stage-2 boot payload (LBA 0..1023) AND the untouched NTFS extents (LBA 4096..8191)!
+            boot_disk = bytearray(build_m68k_boot_disk(
+                stage2_code=stage2_code,
+                config_bytes=bytes(cfg_with_ext),
+                rom_bytes=bytes(stub_rom),
+                guest_ram_init=bytes(ram_init),
+            ))
+            shift_lba = 4096
+            self.assertLessEqual(len(boot_disk), shift_lba * 512)
+            full_hda = bytearray(shift_lba * 512 + len(before_disk))
+            full_hda[: len(boot_disk)] = boot_disk
+            full_hda[shift_lba * 512 :] = before_disk
+            # Shift the two validated extents in cfg_with_ext by +shift_lba (recomputing exact xor_checksum)
+            s_ext = [(s + shift_lba, c) for s, c in exp_ext]
+            xchk = 0x4D414345 ^ 32 ^ 2 ^ s_ext[0][0] ^ s_ext[0][1] ^ s_ext[1][0] ^ s_ext[1][1]
+            patched_ext = struct.pack("<IIIIII II".replace(" ", ""), 0x4D414345, 32, 2, xchk, s_ext[0][0], s_ext[0][1], s_ext[1][0], s_ext[1][1])
+            cfg_with_ext[0xF000 : 0xF000 + len(patched_ext)] = patched_ext
+            boot_disk2 = build_m68k_boot_disk(
+                stage2_code=stage2_code,
+                config_bytes=bytes(cfg_with_ext),
+                rom_bytes=bytes(stub_rom),
+                guest_ram_init=bytes(ram_init),
+            )
+            full_hda[: len(boot_disk2)] = boot_disk2
+            hda_before = bytes(full_hda)
+            hda_path = td_p / "hda_extent_test.img"
+            hda_path.write_bytes(hda_before)
+
+            # Run on QEMU with writable hda_path!
+            res = run_m68k_on_tm5(
+                disk_bytes=hda_before,
+                hda_path_override=hda_path,
+                load_mbr=self.mbr_snap,
+                timeout_s=30.0,
+            )
+            rep = parse_stop_report(str(res["serial"]))
+            self.assertIsNotNone(rep, f"Extent-mode test did not finish:\n{res['serial']}")
+            # Verify reads across fragment boundary matched original NTFS file contents!
+            self.assertEqual(rep["d2"], 0x4D41433F, f"Extent 0 sec 15 read mismatch: {rep}")
+            self.assertEqual(rep["d3"], 0x4D414340, f"Extent 1 sec 16 read mismatch: {rep}")
+            # Verify write + read-back across fragment boundary matched!
+            self.assertEqual(rep["d0"], 0xDEADBEEF, f"Extent 0 write readback mismatch: {rep}")
+            self.assertEqual(rep["d1"], 0xCAFEBABE, f"Extent 1 write readback mismatch: {rep}")
+            # BYTE-DIFF ENTIRE DISK IMAGE: prove ONLY the two target sectors inside Extent 0 & Extent 1 changed!
+            hda_after = hda_path.read_bytes()
+            self.assertEqual(len(hda_before), len(hda_after))
+            allowed_ranges = [
+                ((s_ext[0][0] + 15) * 512, (s_ext[0][0] + 16) * 512),
+                ((s_ext[1][0] + 0) * 512, (s_ext[1][0] + 1) * 512),
+            ]
+            changed_outside = 0
+            for idx in range(len(hda_before)):
+                if hda_before[idx] != hda_after[idx]:
+                    if not any(lo <= idx < hi for lo, hi in allowed_ranges):
+                        changed_outside += 1
+            self.assertEqual(changed_outside, 0, f"SAFETY VIOLATION: {changed_outside} bytes changed outside validated extents!")
+            # Verify persisted bytes on disk!
+            self.assertEqual(struct.unpack_from(">I", hda_after, allowed_ranges[0][0])[0], 0xDEADBEEF)
+            self.assertEqual(struct.unpack_from(">I", hda_after, allowed_ranges[1][0])[0], 0xCAFEBABE)
+            print("  [NTFS P5 D: Drive + Stage-2 Extent Isolation] OK: 2-extent R/W + 6 safety refusals + 0 bytes changed outside file!")
+
+    def test_mac_audio_vbl_ring_and_via_volume_on_vaio_c1msx(self) -> None:
+        """Verify Stage-2 `mac_audio_vbl()` reads Mac Plus SoundBase ($0266) even bytes,
+        applies VIA_ORA[2:0] 3-bit volume scaling and VIA_ORB bit 7 mute, and writes 370
+        unsigned 8-bit PCM samples per 60 Hz VBL into the ALi M5451 4 KiB DMA ring."""
+        stage2_code, _ = build_m68k_stage2_binary()
+        # Point VAIO_AUDIO_RING_ADDR to MAC_GUEST_RAM_BASE + 0x00030000 so the guest 68000 can
+        # inspect the exact bytes written by `mac_audio_vbl()` directly in Mac RAM!
+        ring_mac_off = 0x00030000
+        ring_pa = MAC_GUEST_RAM_BASE + ring_mac_off
+        snd_base = 0x00020000
+
+        ram_init = bytearray(0x040000)
+        struct.pack_into(">I", ram_init, 0x0266, snd_base)  # SoundBase ($0266)
+        # Fill 370 even bytes at snd_base with alternating 0xC0 (+64) and 0x40 (-64)
+        for i in range(370):
+            ram_init[snd_base + i * 2] = 0xC0 if (i & 1) == 0 else 0x40
+            ram_init[snd_base + i * 2 + 1] = 0xFF  # odd bytes (disk speed) must be ignored!
+
+        prog = bytearray()
+        def w16(*ws: int) -> None:
+            for w in ws:
+                prog.extend(struct.pack(">H", w & 0xFFFF))
+        def w32(v: int) -> None:
+            prog.extend(struct.pack(">I", v & 0xFFFFFFFF))
+        # Clear VIA overlay (DDRA=0x10, ORA=0x07 -> OVL=0, volume=7 full scale!)
+        w16(0x13FC, 0x0010); w32(0x00EFE7FE)  # VIA_DDRA = 0x10
+        w16(0x13FC, 0x0007); w32(0x00EFFFFE)  # VIA_ORA  = 0x07 (vol=7, OVL=0)
+        w16(0x4239); w32(0x00EFE1FE)          # VIA_ORB  = 0x00 (bit 7 = 0 -> sound ON!)
+        # Wait > 200 insns so VBL #1 fires (vbl_every=150) at vol=7 -> ring[0..369] = C0,40,...
+        w16(0x7064)                           # moveq #100, d0
+        w16(0x51C8, 0xFFFE)                   # dbra d0, .
+        # Switch volume to 3 (scale 4/8 = half amplitude: 0xC0 -> 0xA0, 0x40 -> 0x60) -> VBL #2 writes ring[370..739]
+        w16(0x13FC, 0x0003); w32(0x00EFFFFE)
+        w16(0x7064); w16(0x51C8, 0xFFFE)
+        # Mute via VIA_ORB bit 7 (0x80) -> VBL #3 writes ring[740..1109] = 0x80 silence!
+        w16(0x13FC, 0x0080); w32(0x00EFE1FE)
+        w16(0x7064); w16(0x51C8, 0xFFFE)
+        # Load sample words from each VBL's ring slice into D0, D1, D2
+        w16(0x2039); w32(ring_mac_off + 0)    # D0 = vol 7 -> 0xC040C040
+        w16(0x2239); w32(ring_mac_off + 370)  # D1 = vol 3 -> 0xA060A060
+        w16(0x2439); w32(ring_mac_off + 740)  # D2 = muted -> 0x80808080
+        w16(0x60FE)                           # bra .
+
+        stub_rom = bytearray(128 * 1024)
+        struct.pack_into(">II", stub_rom, 0, 0x0001F000, 0x00400008)
+        stub_rom[8 : 8 + len(prog)] = prog
+
+        cfg = build_mac_config(
+            mode=1,
+            flags=0,
+            max_insns=600,
+            vbl_every=95,
+            init_pc=0x00400008,
+            init_sp=0x0001F000,
+        )
+        # Place VAIO_AUDIO_BAR0_ADDR (0x0001FF28) = 0xFFFF (SW ring test) & VAIO_AUDIO_RING_ADDR (0x0001FF2C) = ring_pa
+        cfg_ext = bytearray(0xFF30)
+        cfg_ext[: len(cfg)] = cfg
+        struct.pack_into("<II", cfg_ext, 0xFF28, 0xFFFF, ring_pa)
+
+        disk = build_m68k_boot_disk(
+            stage2_code=stage2_code,
+            config_bytes=bytes(cfg_ext),
+            rom_bytes=bytes(stub_rom),
+            guest_ram_init=bytes(ram_init),
+        )
+        res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=self.mbr_snap, timeout_s=30.0)
+        rep = parse_stop_report(str(res["serial"]))
+        self.assertIsNotNone(rep, f"Audio test failed:\n{res['serial']}")
+        self.assertEqual(rep["d0"], 0xC040C040, f"Vol=7 PCM mismatch: {rep}")
+        self.assertEqual(rep["d1"], 0xA060A060, f"Vol=3 scaled PCM mismatch: {rep}")
+        self.assertEqual(rep["d2"], 0x80808080, f"Muted silence mismatch: {rep}")
+        print("  [Mac Audio VBL + VIA Volume/Mute -> M5451 Ring] OK: vol7=C040C040 vol3=A060A060 mute=80808080!")
 
 
 if __name__ == "__main__":
