@@ -470,6 +470,19 @@ class RV32Asm(TM5Asm):
     def st32_guest_va(self, addr_reg: int, val_reg: int, *, commit: bool | None = None) -> None:
         self.lsu((0x44 << 20) | (56 << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
 
+    def ld32_phys_ldr(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
+        # Direct x86 physical DRAM 32-bit aligned load (`LDR`, op=0x50, x=16, k=3):
+        # Exact stock Sony CMS 4.3.0#7 `0x117218`/`0x117598` CMIT=0 page-table walk encoding!
+        self.lsu((0x50 << 20) | ((d & 63) << 14) | (16 << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    def ld_local5(self, d: int, imm8: int, *, commit: bool | None = None) -> None:
+        # Read TM5800 Local Bank 5 scratchpad reg (op=0x43, x=5, imm8; stock 0x11b1b0..0x11b220)
+        self.lsu((0x43 << 20) | ((d & 63) << 14) | (5 << 8) | (imm8 & 0xFF), commit=commit)
+
+    def st_local5(self, imm8: int, val_reg: int, *, commit: bool | None = None) -> None:
+        # Write TM5800 Local Bank 5 scratchpad reg (op=0x47, d=13, x=val_reg, imm8; stock 0x11b0a8..0x11b128)
+        self.lsu((0x47 << 20) | (13 << 14) | ((val_reg & 63) << 8) | (imm8 & 0xFF), commit=commit)
+
     def ld_local6(self, d: int, imm8: int, *, commit: bool | None = None) -> None:
         # Read TM5800 Local Bank 6 MMU/TLB control reg (op=0x43, x=6, imm8; e.g. 0x08=fault VA)
         self.lsu((0x43 << 20) | ((d & 63) << 14) | (6 << 8) | (imm8 & 0xFF), commit=commit)
@@ -516,8 +529,22 @@ class RV32Asm(TM5Asm):
         self.alu1(0x4E803303 | ((y & 63) << 2), commit=commit)
 
     def rfe(self, *, commit: bool | None = None) -> None:
-        # BRU_IND_04 (0x04800000): return from TLB/exception handler to (CSR 4e0:56 & 0x7FFFFF) << 3
+        # BRU_IND_04 (0x04800000): return from fast IRAM+0x080..+0x0B0 handler to (CSR 4e0:56 & 0x7FFFFF) << 3
         self._br_raw(0x04800000, commit=commit)
+
+    def rfe0(self, *, commit: bool | None = None) -> None:
+        # BRU_IND_00 (0x00800000): return from IRAM+0x000/0x010 (vec1) handler!
+        # Exact stock Sony CMS 4.3.0#7 `0x11a7e0..0x11a7f0`, `0x11b220..0x11b230`, `0x11b420..0x11b430`:
+        # BR -> next 16B-aligned 128-bit form=0 bundle `00800000 94800003 14800003 03b00600`.
+        lbl = self.uid("rfe0_tgt")
+        if (self.here() & 15) == 0:
+            self.nop(commit=commit)
+        self.br(lbl, commit=commit)
+        self.label(lbl)
+        c = self.commit_default if commit is None else commit
+        w3 = 0x83B00600 if c else 0x03B00600
+        self.code.extend(struct.pack("<IIII", 0x00800000, 0x94800003, 0x14800003, w3))
+        self._record_write(None)
 
     def rdcsr1_tsc_lo(self, d: int, *, commit: bool | None = None) -> None:
         # RDCSR1 d, 4e0:62 (exact CMS 4.3.0#7 0x0a5d10 TM5800 64-bit hardware TSC low 32 bits)

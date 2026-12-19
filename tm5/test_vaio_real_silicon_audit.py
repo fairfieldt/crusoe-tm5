@@ -121,8 +121,8 @@ def audit_tm5_blob(
                         "after st32_cms (Rule 9: real TM5800 requires >=2 intervening molecules)"
                     )
                 stats["ld_cms"] += 1
-            elif op == 0x040 and x == 16 and k in (1, 2, 3):
-                stats["ld_phys"] += 1
+            elif op in (0x040, 0x050) and x == 16 and k in (1, 2, 3):
+                stats["ld_phys"] += 1  # (0x40, x=16) or CMIT=0 LDR (0x50, x=16, k=3; stock 0x117218/0x117598)
             elif op == 0x040 and x in (32, 48) and k in (1, 2, 3):
                 assert x == 48 or (lsu_word & 0x80000000) == 0, (
                     f"{name}+0x{off:x}: speculative ld_guest_va (x=32) with CMIT=1 (0/37 in stock CMS 4.3.0#7; use x=48!)"
@@ -146,13 +146,16 @@ def audit_tm5_blob(
             stats["ld_local6"] += 1
         elif op == 0x043:
             imm8 = atom & 0xFF
-            assert x == 6 and imm8 in (0x02, 0x08, 0x1B, 0x22, 0x59), (
-                f"{name}+0x{off:x}: unexpected local load op=0x043 x={x} imm=0x{imm8:02x} (lsu=0x{lsu_word:08x})"
-            )
-            stats["ld_local6"] += 1
+            if x == 5 and imm8 == 0xC0:
+                stats["local_ld"] += 1  # stock CMS 4.3.0#7 vec1 scratchpad (0x11b208)
+            else:
+                assert x == 6 and imm8 in (0x02, 0x08, 0x1B, 0x22, 0x59), (
+                    f"{name}+0x{off:x}: unexpected local load op=0x043 x={x} imm=0x{imm8:02x} (lsu=0x{lsu_word:08x})"
+                )
+                stats["ld_local6"] += 1
         elif op == 0x047:
             imm8 = atom & 0xFF
-            if d == 29 and imm8 in (8, 9):
+            if (d == 29 and imm8 in (8, 9)) or (d == 13 and imm8 == 0xC0):
                 stats["local_st"] += 1
             elif d == 14 and imm8 in (0x02, 0x0B, 0x10, 0x13, 0x18, 0x1B, 0x20, 0x40, 0x48, 0x50, 0x59):
                 stats["st_local6"] += 1

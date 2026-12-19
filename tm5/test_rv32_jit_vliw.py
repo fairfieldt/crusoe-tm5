@@ -524,6 +524,7 @@ class Stage2TestCPU(tm5.CPU):
         fdt_pa: int = 0x80F00000,
         *,
         enforce_silicon: bool = True,
+        unified_vec1: bool = False,
     ) -> None:
         mem = tm5.Memory()
         mem.map(tm5.CODE, s2.STAGE2_CODE_BASE, stage2_code)
@@ -536,6 +537,7 @@ class Stage2TestCPU(tm5.CPU):
                 (0x460, 0): 0x2,  # x86 EFLAGS (needed for SHLD|CATNE20 divide-step)
                 (0x460, 8): 8,    # sr8 bit 3 = PCI FIFO ready
                 (0x460, 1): 0,    # saved flags (CMS 4.3.0#7 IRAM+0x080/+0x090)
+                (0x4E0, 49): 0x00280400,  # s49: real VAIO takeover entry value (s49 & 3 == 0)
                 (0x4E0, 56): 0,   # exception PC: (top8 << 24) | (pc >> 3)
                 (0x4E0, 60): 0,   # IRAM patch w0
                 (0x4E0, 61): 0,   # IRAM patch w1
@@ -595,18 +597,22 @@ class Stage2TestCPU(tm5.CPU):
         self.hw_tlb: list[list[tuple[int, int] | None]] = [[None] * 64 for _ in range(4)]
         self.hw_tlb_rr: list[int] = [0] * 64
         self.hw_utlb: dict[int, tuple[int, int]] = {}
-        # Real-silicon takeover enters with CPL=0, CR0.WP=0 (local6[0x02]=0x00) and IRAM locked (0xFC)!
+        # Real-silicon takeover enters with CPL=0, CR0.WP=0 (local6[0x02]=0x70) and IRAM locked (0xFC)!
         self.hw_local6: dict[int, int] = {
-            0x02: 0x00, 0x08: 0, 0x10: 0, 0x20: 0, 0x22: 0, 0x48: 0, 0x50: 0, 0x59: 0xFC,
+            0x02: 0x70, 0x08: 0, 0x10: 0, 0x20: 0, 0x22: 0, 0x48: 0, 0x50: 0, 0x59: 0xFC,
         }
+        self.hw_local5: dict[int, int] = {}
+        self.unified_vec1 = unified_vec1
         self._hw_tlb_miss_way: int = 0
         self._in_hw_tlb_trap: bool = False
+        self._in_hw_tlb_vec1: bool = False
         self.hw_tlb_hits = 0
         self.hw_tlb_misses = 0
         self.hw_tlb_prots = 0
         self.hw_tlb_refills = 0
         self.hw_tlb_evictions = 0
         self.hw_utlb_misses = 0
+        self.hw_vec1_traps = 0
 
     def _check_silicon_before_exec(
         self, b: tm5.Bundle
@@ -887,10 +893,12 @@ class Stage2TestCPU(tm5.CPU):
                 if d not in (62, 63):
                     written.add(d)
                     loaded.add(d)
-            elif op == 0x047:  # ST local5[8..9] (d=29) or local6[imm8] (d=14)
+            elif op == 0x047:  # ST local5[imm8] (d=13/29) or local6[imm8] (d=14)
                 imm8 = atom & 0xFF
                 if d == 29 and imm8 in (8, 9):
                     chk_lsu(x, "ST.local val")
+                elif d == 13:
+                    chk_lsu(x, f"ST local5[0x{imm8:02x}] val")
                 elif d == 14:
                     chk_lsu(x, f"ST local6[0x{imm8:02x}] val")
                 else:
@@ -941,7 +949,7 @@ class Stage2TestCPU(tm5.CPU):
                         f"(steps={self._steps_since_mtlr}, fence={self._fence_since_mtlr})"
                     )
 
-            if w == 0x04800000:  # BRU_IND_04 (RFE)
+            if w in (0x04800000, 0x00800000):  # BRU_IND_04 (RFE) or BRU_IND_00 (RFE0)
                 if self._steps_since_wrcsr_epc < 4:
                     raise SiliconViolation(
                         f"WRCSR1 4e0:56 -> RFE hazard at PC=0x{self.pc:08x} "
@@ -1023,6 +1031,14 @@ class Stage2TestCPU(tm5.CPU):
         return None
 
     def _enter_hw_tlb_trap(self, iram_pc: int, va: int, *, is_miss: bool, cause22: int = 0) -> None:
+        if self.unified_vec1:
+            iram_pc = 0x04000010
+            self._in_hw_tlb_vec1 = True
+            self.hw_vec1_traps += 1
+            epc_hi = 0x7F
+        else:
+            self._in_hw_tlb_vec1 = False
+            epc_hi = 0x80
         if iram_pc not in self.hw_iram:
             raise tm5.Stop("unpatched-iram-vector", iram_pc)
         self.hw_local6[0x08] = va & 0xFFFFFFFF
@@ -1041,7 +1057,7 @@ class Stage2TestCPU(tm5.CPU):
                 self.hw_tlb_rr[set_idx] = (way + 1) & 3
             self._hw_tlb_miss_way = way
         self.csrs[(0x460, 1)] = self._pack_flags()
-        self.csrs[(0x4E0, 56)] = (0x80 << 24) | ((self.pc >> 3) & 0x7FFFFF)
+        self.csrs[(0x4E0, 56)] = (epc_hi << 24) | ((self.pc >> 3) & 0x7FFFFF)
         self._in_hw_tlb_trap = True
         self.pc = iram_pc
         self.steps += 1
@@ -1052,19 +1068,45 @@ class Stage2TestCPU(tm5.CPU):
             raise SiliconViolation(
                 f"Real-silicon HW-TLB violation: CMIT=1 inside active IRAM exception handler at PC=0x{self.pc:08x}!"
             )
-        # A. BRU_IND_04 (0x04800000): RFE from HW TLB handler
+        # A0. Direct branch to IRAM (0x80800000..0x808007FF -> 0x04000000 + ((w & 0x7FFFFF) << 3))
+        if b.branch is not None and (b.branch & 0xFF800000) == 0x80800000:
+            self.pc = 0x04000000 + ((b.branch & 0x7FFFFF) << 3)
+            self.steps += 1
+            return True
+        # A. BRU_IND_04 (0x04800000) / BRU_IND_00 (0x00800000): RFE / RFE0 from HW TLB handler
         if b.branch == 0x04800000:
+            if self._in_hw_tlb_vec1:
+                raise SiliconViolation(
+                    f"Real-silicon HW-TLB violation: IRAM+0x010 (vec1) returned via BRU_IND_04 instead of BRU_IND_00 at PC=0x{self.pc:08x}!"
+                )
             epc = self.csrs[(0x4E0, 56)]
             self._in_hw_tlb_trap = False
             self.pc = (epc & 0x7FFFFF) << 3
             self.steps += 1
             return True
+        if b.branch == 0x00800000:
+            if (self.csrs.get((0x4E0, 49), 0) & 3) != 0:
+                raise SiliconViolation(
+                    f"Real-silicon HW-TLB violation: BRU_IND_00 with s49={self.csrs[(0x4E0, 49)]:#x} != 0 at PC=0x{self.pc:08x}!"
+                )
+            epc = self.csrs[(0x4E0, 56)]
+            self._in_hw_tlb_trap = False
+            self._in_hw_tlb_vec1 = False
+            self.pc = (epc & 0x7FFFFF) << 3
+            self.steps += 1
+            return True
 
-        # B. Special ALU1 CSR writes that have hardware side-effects (IRAM commit / flags restore)
+        # B. Special ALU1 CSR writes that have hardware side-effects (IRAM commit / flags / s49)
         if b.memory is None and b.branch is None:
             for slot, raw in b.alu:
                 if slot != "alu1":
                     continue
+                if (raw & 0xFFFFFFFC) == 0x4EB03100:  # WRCSRI_1 4e0:49, imm2 (s49)
+                    imm = raw & 3
+                    self.csrs[(0x4E0, 49)] = (self.csrs.get((0x4E0, 49), 0x00280400) & ~3) | imm
+                    self.pc += len(b.words) * 4
+                    self.steps += 1
+                    return True
                 if (raw & 0xFFFFFF03) == 0x46800103:  # WRCSR 460:1, y (restore flags)
                     val = self.read_reg((raw >> 2) & 63)
                     self.csrs[(0x460, 1)] = val
@@ -1103,8 +1145,8 @@ class Stage2TestCPU(tm5.CPU):
             self.steps += 1
             return True
 
-        # 0a. LD local6[imm8] (op=0x43, x=6; may dual-issue with ALU1 RDCSR 460:1 in IRAM+0x080..+0x0B0!)
-        if op == 0x043 and x == 6:
+        # 0a. LD local5[imm8] (op=0x43, x=5) & LD local6[imm8] (op=0x43, x=6; may dual-issue with ALU1 RDCSR 460:1!)
+        if op == 0x043 and x in (5, 6):
             imm8 = atom & 0xFF
             for slot, raw in b.alu:
                 if slot == "alu1" and (raw & 0xFFF03FFF) == 0x46000103:
@@ -1112,12 +1154,19 @@ class Stage2TestCPU(tm5.CPU):
                     if ad not in (62, 63):
                         self.regs[ad] = self.csrs[(0x460, 1)]
             if d not in (62, 63):
-                self.regs[d] = self.hw_local6.get(imm8, 0) & 0xFFFFFFFF
+                bank = self.hw_local5 if x == 5 else self.hw_local6
+                self.regs[d] = bank.get(imm8, 0) & 0xFFFFFFFF
             self.pc += len(b.words) * 4
             self.steps += 1
             return True
 
-        # 0b. ST local6[imm8], x (op=0x47, d=14)
+        # 0b. ST local5[imm8], x (op=0x47, d=13) & ST local6[imm8], x (op=0x47, d=14)
+        if op == 0x047 and d == 13:
+            imm8 = atom & 0xFF
+            self.hw_local5[imm8] = self.read_reg(x) & 0xFFFFFFFF
+            self.pc += len(b.words) * 4
+            self.steps += 1
+            return True
         if op == 0x047 and d == 14:
             imm8 = atom & 0xFF
             val = self.read_reg(x)
@@ -1182,7 +1231,7 @@ class Stage2TestCPU(tm5.CPU):
             pte = self._hw_tlb_lookup_main(va & 0xFFFFF000)
             if pte is None:
                 self.hw_tlb_misses += 1
-                self._enter_hw_tlb_trap(0x04000090, va, is_miss=True)
+                self._enter_hw_tlb_trap(0x04000090, va, is_miss=True, cause22=3)
                 return True
             self.hw_tlb_hits += 1
             addr = (pte & 0xFFFFF000) | (va & 0xFFF)
@@ -1206,7 +1255,7 @@ class Stage2TestCPU(tm5.CPU):
             pte = self._hw_tlb_lookup_main(va_page)
             if pte is None:
                 self.hw_tlb_misses += 1
-                self._enter_hw_tlb_trap(0x040000A0, va, is_miss=True, cause22=0)
+                self._enter_hw_tlb_trap(0x040000A0, va, is_miss=True, cause22=5)
                 return True
             if (pte & 2) == 0 and (self.hw_local6.get(0x02, 0) & 0x09) != 0:
                 self.hw_tlb_prots += 1
@@ -1215,7 +1264,7 @@ class Stage2TestCPU(tm5.CPU):
             u = self.hw_utlb.get((va_page >> 12) & 31)
             if u is None or u[0] != va_page:
                 self.hw_utlb_misses += 1
-                self._enter_hw_tlb_trap(0x040000B0, va, is_miss=False, cause22=0)
+                self._enter_hw_tlb_trap(0x040000B0, va, is_miss=False, cause22=6)
                 return True
             self.hw_tlb_hits += 1
             addr = (pte & 0xFFFFF000) | (va & 0xFFF)
@@ -1223,8 +1272,8 @@ class Stage2TestCPU(tm5.CPU):
             if addr + width > len(self.guest_ram):
                 raise tm5.Stop("guest-phys-oob", addr, width)
             kind = "st_guest"
-        # 1. ld{8,16,32}_phys (op=0x40, x=16, k=1,2,3)
-        elif op == 0x040 and x == 16 and k in (1, 2, 3):
+        # 1. ld{8,16,32}_phys (op=0x40 or 0x50 LDR, x=16, k=1,2,3)
+        elif op in (0x040, 0x050) and x == 16 and k in (1, 2, 3):
             addr = self.read_reg(y)
             width = 1 << (k - 1)
             if addr & (width - 1):
@@ -3906,6 +3955,43 @@ class TestRv32JitVliw(unittest.TestCase):
             )
             self.assertEqual(got_bits, exp_bits, f"{name}: bits got=0x{got_bits:08x} exp=0x{exp_bits:08x}")
             self.assertEqual(got_fl, exp_fl, f"{name}: fflags got=0x{got_fl:02x} exp=0x{exp_fl:02x}")
+
+    def test_21_hw_tlb_unified_vec1_bru_ind_00(self) -> None:
+        """Verify HW-TLB 4-part self-test (T1 divert, T2 Sv32 load, T3 uTLB store, T4 W=0 prot)
+        under BOTH fast IRAM+0x080..+0x0B0 (BRU_IND_04) AND unified IRAM+0x010 (wrs49(0)+BRU_IND_00)."""
+        code, labels = s2.build_rv32_stage2(
+            s2.STAGE2_CODE_BASE,
+            vga_text_mirror=False,
+            debug_vga=True,
+            enable_jit=True,
+            enable_hw_tlb=True,
+            ram_guest_base=0,
+            ram_size=16 * 1024 * 1024,
+        )
+        for vec1 in (False, True):
+            ram = bytearray(16 * 1024 * 1024)
+            cpu = Stage2TestCPU(code, ram, 0x80000000, enforce_silicon=True, unified_vec1=vec1)
+            target = labels["jit_dispatch"]
+            for _ in range(500_000):
+                if cpu.pc == target:
+                    break
+                cpu.step()
+            self.assertEqual(cpu.pc, target, f"vec1={vec1}: did not reach jit_dispatch")
+            grid: dict[tuple[int, int], str] = {}
+            for pa, _, val in cpu.vram_writes:
+                if 0x000B8000 <= pa < 0x000B8FA0:
+                    off = (pa - 0x000B8000) // 2
+                    grid[(off // 80, off % 80)] = chr(val & 0xFF)
+            row21 = "".join(grid.get((21, c), " ") for c in range(25)).rstrip()
+            row22 = "".join(grid.get((22, c), " ") for c in range(25)).rstrip()
+            self.assertEqual(row21, "V12KR")
+            self.assertEqual(row22, "CAFEBABE 1337BEEF")
+            self.assertEqual(cpu.hw_tlb_misses, 3)
+            self.assertEqual(cpu.hw_tlb_refills, 2)
+            self.assertEqual(cpu.hw_tlb_prots, 1)
+            self.assertEqual(cpu.hw_utlb_misses, 1)
+            self.assertEqual(cpu.hw_vec1_traps, 5 if vec1 else 0)
+            self.assertEqual(cpu.csrs[(0x4E0, 49)] & 3, 0)
 
 
 if __name__ == "__main__":

@@ -76,47 +76,61 @@ Every entry below was **forgiven by `qemu-system-tm5` and/or `tm5.py`** but caus
 - **Rule:** Real TM5800 requires **both** 32-byte halves of every 64-byte line flushed via `FLUSHC` (`op=0x024, d=12, x=0, k=3`), followed by `MTLR` + `3 NOPs` + `FENCE` + `INVAL`, wrapped in outer `FENCE`s.
 - **Real-silicon failure:** Flushing only offset `+0` of a 64-byte line leaves the second 32-byte half (`+32`) invisible to instruction fetch (the "P3 32-byte boundary paradox").
 
-### 2.5 Uncached PCI / VGA / Legacy I/O Port Serialization
+### 2.5 Uncached PCI / VGA / Legacy I/O Port Serialization & MMIO FIFO Store-Buffer Coalescing
 - **Rule:**
   - Uncached PCI/VGA MMIO loads use `#86a`: `FENCE; NOP; op=0x40 x=17 k={1,2,3}` (stock `0x000AAAB8`, `0x000AB478`).
   - Uncached PCI/VGA MMIO stores use `d=25` (`#86a`), gated by polling `sr8` (`RDCSR 460:8` bit 3) + `FLUSHB` (`0x72800003`) + `FENCE`.
+  - **VGA text PCI posted-write FIFO (~11-write drop without `sr8`):** Blasting >11 unpaced `st16_vga` writes to `0x000B8000` (e.g. inside `CMIT=0` exception handlers where `sr8` cannot be polled) overflows the ATI Radeon M6 / PCI posted-write FIFO and silently drops subsequent characters. Keep `CMIT=0` diagnostic VGA writes to 1–2 chars, and do multi-character hex dumps only in `CMIT=1` code with `sr8` pacing.
+  - **Same-address MMIO FIFO coalescing (discovered by `#2748` on ATI Mobility Radeon M6):** Streaming back-to-back uncached `st32_vga` (`vga_sel=25`) writes to the **exact same MMIO FIFO address** (e.g. Radeon M6 `HOST_DATA0 = 0x17C0`) without `FENCE` or address cycling can coalesce in TM5800's store buffer, dropping occasional dwords and causing 1-scanline phase-shift streaks in 1-bit monochrome `HOST_DATA` expansion. **Fix:** cycle across ATI R100's 8 alias registers `HOST_DATA0..HOST_DATA7` (`0x17C0..0x17DC`, final word → `HOST_DATA_LAST = 0x17E0`) with `FENCE` per 8-dword burst (and `FENCE` on 2D setup registers).
   - 16-bit and 32-bit legacy I/O ports use paired `op=0x50/0x58` (`IN`, `x=18, d=r0`, `port` & `port+4`) and `op=0x54/0x5C` (`OUT`, `d=10, x=r0`, `port` & `port+4`) with `k=2` (16-bit) or `k=3` (32-bit), matching stock `0x097960/0x097ef0` and `0x0990c0/0x099540`.
 
 ---
 
 ## 3. Hardware TLB, Micro-TLB & IRAM Exception Handling
 
-### 3.1 Four Separate IRAM MMU/TLB Vectors (`+0x080`, `+0x090`, `+0x0A0`, `+0x0B0`)
-- **Rule:** TM5800 dispatches MMU/TLB traps to **four** IRAM vectors, not two (verified in stock CMS `0x175860..0x175898`, `0x11b010`, `0x11ae70`, `0x11c860`):
-  - **`IRAM+0x080` (`0x11010..0x11011`)**: General/non-refill MMU/alignment/protection fault (`local6[0x22]`).
-  - **`IRAM+0x090` (`0x11012..0x11013`)**: **Read** main-TLB miss (`local6[0x08]` = faulting VA; hardware latches VA + victim way).
-  - **`IRAM+0x0A0` (`0x11014..0x11015`)**: **Write** main-TLB miss (`local6[0x22] != 4`) **AND** `W=0` / write-protection fault (`local6[0x22] == 4`, where hardware does NOT necessarily latch a victim way!).
-  - **`IRAM+0x0B0` (`0x11016..0x11017`)**: **32-entry micro-TLB (SMC translation-protection cache) miss on guest stores**! After flushing the uTLB, the very first store hitting the main TLB traps here. Stock `0x11ae70..0x11aed0` translates VA→PA via `PROBE.guest.8` (`op=0x008, x=48, k=1`), writes `local6[0x48] = PA`, `local6[0x50] = watch_mask` (`0`), `local6[0x40] = 0`, restores `460:1`, `NOP`, `RFE`.
-- **Real-silicon failure:** Leaving `+0x0A0` or `+0x0B0` unpatched jumps into stock CMS `0x11b010`/`0x11ae70`, clobbering `r48..r57` and hanging silently on the first guest store.
+### 3.1 Five IRAM MMU/TLB Vectors (`+0x010`, `+0x080`, `+0x090`, `+0x0A0`, `+0x0B0`) & `BRU_IND_00` vs `BRU_IND_04`
+- **Rule:** TM5800 dispatches MMU/TLB traps to **five** IRAM vectors (verified in stock CMS `0x1757f0..0x175898`, `0x11b0a0..0x11b230`, `0x11b010`, `0x11ae70`, `0x11c860`, and proven live on VAIO silicon Probes #10–#11):
+  - **`IRAM+0x010` (`0x11002..0x11003`, `vec1` — unified exception dispatcher):** Fires for non-speculative `CMIT=1` guest-VA accesses (`x=48`/`d=56`) and/or when `s49` (`CSR 4e0:49`) is `2` (`0x00280402`), setting `CSR 4e0:56 = 0x7Fxxxxxx` and `local6[0x22]` = cause (`3` = read main-TLB miss, `5` = write main-TLB miss, `6` = micro-TLB/SMC miss on store, `4` = `W=0` write-protection fault). Stock CMS `0x11b0a0..0x11b230` sets `WRCSRI_1 4e0:49, 2` on entry, restores `WRCSRI_1 4e0:49, 0` on exit, and **returns via `BRU_IND_00` (`0x00800000`, 16B `form=0` bundle `00800000 94800003 14800003 03b00600` preceded by `BR -> next`)** — NOT `BRU_IND_04`!
+  - **`IRAM+0x080` (`0x11010..0x11011`)**: General/non-refill MMU/alignment/protection fault (`local6[0x22]`). Returns via `BRU_IND_04` (`0x04800000`).
+  - **`IRAM+0x090` (`0x11012..0x11013`)**: **Read** main-TLB miss (`local6[0x08]` = faulting VA; hardware latches VA + victim way). Returns via `BRU_IND_04`.
+  - **`IRAM+0x0A0` (`0x11014..0x11015`)**: **Write** main-TLB miss (`local6[0x22] != 4`) **AND** `W=0` / write-protection fault (`local6[0x22] == 4`, where hardware does NOT necessarily latch a victim way!). Returns via `BRU_IND_04`.
+  - **`IRAM+0x0B0` (`0x11016..0x11017`)**: **32-entry micro-TLB (SMC translation-protection cache) miss on guest stores**! After flushing the uTLB, the very first store hitting the main TLB traps here. Stock `0x11ae70..0x11aed0` translates VA→PA via `PROBE.guest.8` (`op=0x008, x=48, k=1`), writes `local6[0x48] = PA`, `local6[0x50] = watch_mask` (`0`), `local6[0x40] = 0`, restores `460:1`, `NOP`, `BRU_IND_04`.
+- **Real-silicon failure:** Leaving `+0x010`, `+0x0A0`, or `+0x0B0` unpatched jumps into stock CMS `0x11b0a0`/`0x11b010`/`0x11ae70`, clobbering `r48..r57` and hanging silently. Leaving `s49 = 2` permanently or returning from `IRAM+0x010` via `BRU_IND_04` instead of `WRCSRI_1 4e0:49, 0` + `BRU_IND_00` breaks normal retry.
 
-### 3.2 `CMIT=0` Mandatory Inside ALL IRAM Exception Handlers & TLB/IRAM Routines
-- **Rule:** **100%** of bundles inside IRAM vectors (`+0x080..+0x0B8`), TLB/uTLB miss & divert handlers, IRAM patching, and TLB flush loops must have **`CMIT=0`**.
-- **Real-silicon failure:** `CMIT=1` inside an active hardware exception handler commits the hardware shadow register file and drains gated stores, corrupting the trapped molecule's retry/rollback state before `RFE`.
+### 3.2 `CMIT=0` Inside Exception Handlers: Gated Store Buffer, `sr8` Hang & Physical `LDR`
+- **Rule:** **100%** of bundles inside IRAM exception handlers (`+0x010`, `+0x080..+0x0B8`) and TLB flush loops must have **`CMIT=0`**.
+- **Gated store buffer visibility & rollback (proven Probes #6–#11):** Any `CMIT=0` store (`st16_vga`, `st32_cms`, etc.) remains buffered in TM5800's gated store buffer until a **`CMIT=1` molecule completes without trapping**. A terminal spin loop inside a `CMIT=0` handler will NEVER drain diagnostic VGA stores unless preceded by `nop(commit=True); fence(commit=True)`; similarly, if `RFE` retries a `CMIT=1` load/store that immediately re-traps, TM5800 rolls back and discards all `CMIT=0` gated stores.
+- **Polling `sr8` (`CSR 460:8` bit 3) inside `CMIT=0` hangs forever (proven Probe #1):** `sr8` bit 3 never asserts without `CMIT=1`. Never poll `sr8` in `CMIT=0` code.
+- **Physical DRAM reads in `CMIT=0` page-table walks:** Stock CMS `0x117218` and `0x117598` use **`LDR` (`op=0x50, x=16, k=3`)** rather than `LD` (`op=0x40, x=16, k=3`).
 
-### 3.3 `local6[0x02]` Controls Hardware `CPL` & `CR0.WP` (`W=0` Enforcement)
-- **Rule:** Stock CMS `0x093b10` & `0x175960` show `local6[0x02]` bit layout:
+### 3.3 IRAM Patching (`local6[0x59]`): 64-Byte Single-Line `CMIT=1` Leaf Routine Mandatory
+- **Rule (proven Probes #4–#5, stock `0x11b720..0x11b758`):**
+  - `local6[0x59]` enters Stage-2 as **`0x000000FC`**. Clearing bit 6 (`0xBC`) switches L1 I-cache RAM into direct IRAM-write mode (`0x11000..0x111FF` = Bank 0 4 KiB; `0x19000..0x191FF` = Bank 1 4 KiB).
+  - The unlock (`ST local6[0x59], 0xBC`) → `WRCSR1 4e0:60` (`w0`) → `WRCSR1 4e0:61` (`w1`) → `NOP` (4-cycle spacing) → `WRCSR1 4e0:51` (`slot`) → relock (`ST local6[0x59], 0xFC`) sequence **MUST run with `CMIT=1` inside ONE 64-byte-aligned L1 I-cache line** (48 bytes between unlock and relock) at an address mod 4 KiB away from the target IRAM slots (`0x000..0x0FF`).
+- **Real-silicon failures:**
+  - Running `ST local6[0x59], 0xBC` with `CMIT=0` fails to commit IRAM writes (Probe #2–#3).
+  - Holding `local6[0x59] = 0xBC` across an unrolled loop that straddles a 4 KiB boundary (`0x0041C000`, mod 4 KiB = `0x000`) immediately clobbers the executing I-cache line and hangs mid-patch (Probe #4).
+- **Normal `s49` (`CSR 4e0:49`) state:** Stage-2 takeover enters with `s49 = 0x00280400` (`s49 & 3 == 0`), matching stock boot `0x11ad50` (`WRCSRI_1 4e0:49, 0`). Keep `s49 = 0` during normal execution (async x86 INTR/SMI masked; `s49 = 2` is only used inside `vec1`, and `s49 = 3` is never used in Stage-2).
+
+### 3.4 `local6[0x02]` Controls Hardware `CPL` & `CR0.WP` (`W=0` Enforcement)
+- **Rule:** Stock CMS `0x093b10` & `0x175960` show `local6[0x02]` bit layout (and Stage-2 takeover enters with `local6[0x02] == 0x00000070`, bits 4–6 set — proven Probe #11!):
   - Bit 3 (`0x08`): `CPL == 3` (User mode)
   - Bit 2 (`0x04`): `AC` (Alignment Check)
   - Bit 0 (`0x01`): `CR0.WP` (Supervisor Write-Protect)
-- **Real-silicon failure:** Stage-1 takeover enters from 32-bit protected mode with `CPL=0, CR0.WP=0` (`local6[0x02] == 0x00`), causing TM5800 hardware to **silently ignore `W=0`** on read-only / CoW PTEs (`HW_TLB_PTE_RO = 0x1D`)!
-- **Fix:** RMW `local6[0x02]` via `ori 0x09; andl 0xFFFFFFFB` (`CPL=3, WP=1, AC=0`, preserving upper bits).
+- **Real-silicon failure:** Stage-1 takeover enters with `CPL=0, CR0.WP=0` (`0x70`), causing TM5800 hardware to **silently ignore `W=0`** on read-only / CoW PTEs (`HW_TLB_PTE_RO = 0x1D`)!
+- **Fix:** RMW `local6[0x02]` via `ori 0x09; andl 0xFFFFFFFB` (`0x79`: `CPL=3, WP=1, AC=0`, preserving bits 4–6) followed by **3 NOPs** (matching stock `0x093b40..0x093b58`).
 
-### 3.4 Diverted Exception PC (`CSR 4e0:56`) Top Byte Must Be `0xFF`, Not Raw Trap Bits
-- **Rule:** When diverting `CSR 4e0:56` to a new PC before `RFE`, always construct **`0xFF000000 | ((target_pc >> 3) & 0x7FFFFF)`** (stock `0x11a828`). Never preserve raw hardware trap-cause bits `[31:24]`.
+### 3.5 Diverted Exception PC (`CSR 4e0:56`) Top Byte Must Be `0xFF`, Not Raw Trap Bits
+- **Rule:** When diverting `CSR 4e0:56` to a new PC before `RFE`/`RFE0`, always construct **`0xFF000000 | ((target_pc >> 3) & 0x7FFFFF)`** (stock `0x11a828`). Never preserve raw hardware trap-cause bits `[31:24]`.
 
-### 3.5 Full Main TLB Flush Uses `local6[0x10]` Bit 0 = 1 & Stride `0x4000`
+### 3.6 Full Main TLB Flush Uses `local6[0x10]` Bit 0 = 1 & Stride `0x4000`
 - **Rule:** Stock CMS full TLB flush (`0x127d00..0x127d50`) sets `local6[0x10]` starting at **`0x00000001` (bit 0 = 1)** and steps by **`0x4000`** for 32 writes (`0x00001..0x7C001`) across ways `3..0`, and writes `local6[0x50] = 0` before flushing the 32 micro-TLB entries (`local6[0x48/0x40]`).
-- **IRAM write unlock (`local6[0x59]`):** Use 32-bit RMW (`andl 0xFFFFFFBF`, stock `0x11b788`) and keep the unlock → `WRCSR1 4e0:51` → relock sequence to 3 tight `CMIT=0` bundles. **Never** write `4e0:49` (`s49`) to `3` during Stage-2 takeover — keep `s49 = 0` so async x86 INTR/SMI traps stay masked.
 
-### 3.6 `local6[0x18]` Hardware TLB PTE Attributes
-- **Rule:** Verified against stock CMS `0x116e50..0x116eb0` & `0x177668`: x86 PTE bits are XORed with `0x38` (MTRR WB cacheability):
-  - `HW_TLB_PTE_RW = 0x5F` (`0x67 ^ 0x38`: `P|W|U|A|D`, WB)
-  - `HW_TLB_PTE_RO = 0x1D` (`0x25 ^ 0x38`: `P|U|A`, `W=0`, WB)
+### 3.7 `local6[0x18]` Hardware TLB PTE Attributes
+- **Rule:** Verified against stock CMS `0x116e50..0x116eb0`, `0x117428..0x117460`, and `sub_11cb50` (`0x11cb50`): x86 PTE bits are XORed with per-page attribute table `local5[95][pfn]` (`0x38` for normal WB RAM, `0x20` for uncached VGA/MMIO `0x80000..0xFFFFF`):
+  - `HW_TLB_PTE_RW = 0x5F` (`0x67 ^ 0x38`: `P|W|U|A|D`, WB cacheable RAM, bit 5 SMC = 0)
+  - `HW_TLB_PTE_RO = 0x1D` (`0x25 ^ 0x38`: `P|U|A`, `W=0`, WB cacheable RAM, bit 5 SMC = 0)
+  - Uncached MMIO: `0x47` (`0x67 ^ 0x20`) / `0x05` (`0x25 ^ 0x20`)
 
 ---
 
