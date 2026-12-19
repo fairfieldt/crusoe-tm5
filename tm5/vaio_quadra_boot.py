@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Build a zero-flash Multiboot1 ELF32 that boots the native Stage-2 68040 / Macintosh Quadra 800
+platform on a real Sony VAIO PCG-C1MSX (Transmeta TM5800).
+
+Same proven launch path as `vaio_m68k_boot.py` (Mac Plus): `vaio_warm_loader.c` installs Stage-1,
+copies the payloads into DRAM, sets the Radeon M6 to 1280x600x32, resolves the System 7.5.3 disk
+file on D: (NTFS, read-only resolver -> VaioExtentTable @ 0x0001F000), arms the ALi M7101 safety
+watchdog and fires WRMSR 0x8086C0DF into the Stage-2 68040 interpreter + native Quadra platform.
+
+Payload placement (see `quadra_stage2_common.py`):
+  guest RAM  (zeroed, 32 MiB)  -> Q_GUEST_RAM_PA  0x01000000   ("kernel" slot + bss)
+  Quadra ROM (1 MiB, F1ACAD13) -> Q_GUEST_ROM_PA  0x03000000   ("initrd" slot)
+  boot config (64 B Mac block + 64 B QCFG) -> 0x00010000       ("fdt" slot)
+
+Stage on the VAIO netboot agent ONLY via:
+  curl -fsS -X POST --data-binary @/tmp/vaio-quadra.elf \
+    "http://192.168.77.2:8099/stage-cycle?once=2&next=netboot&args=mode=stage1-install"
+The watchdog bounds the session (default 30 minutes); when it fires the VAIO returns to netboot.
+
+The ROM is copyrighted: it is read from disk at build time and only ever embedded in the
+locally built ELF, never committed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from cms_mod_loader import STAGE2_FLAG_TAKEOVER, build_stage2_descriptor  # noqa: E402
+from m68k_stage2_bus import (  # noqa: E402
+    CFG_FLAG_NO_QEMU_EXIT,
+    CFG_FLAG_QUIET_COM1,
+    MAC_CONFIG_GUEST_ADDR,
+)
+from m68k_stage2_cms import build_mac_config  # noqa: E402
+from m68k040_stage2 import M040_CODE_BASE  # noqa: E402
+from quadra_stage2_common import (  # noqa: E402
+    Q_GUEST_RAM_MAX,
+    Q_GUEST_RAM_PA,
+    Q_GUEST_ROM_PA,
+    Q_GUEST_ROM_SIZE,
+    QCFG_F_FB,
+    QCFG_F_PS2,
+    QCFG_F_TSC_CLOCK,
+    QDISK_EXTENTS,
+    build_quadra_config,
+)
+from vaio_m68k_boot import (  # noqa: E402
+    VAIO_ACPI_SAFE_LIMIT,
+    VAIO_MAX_AGENT_UPLOAD,
+    VAIO_RADEON_FB_PHYS,
+    VAIO_RADEON_HEIGHT,
+    VAIO_RADEON_STRIDE,
+    VAIO_RADEON_WIDTH,
+    _audit_stage2_blob,
+)
+from vaio_warm_boot import (  # noqa: E402
+    LINKER_SCRIPT_TMPL,
+    WARM_HI_LADDER_VA,
+    WARM_STAGE4_DATA_VA,
+    _c_array,
+    build_stage1_install_payload,
+    build_vliw_hello_payload,
+)
+
+DEFAULT_QUADRA_ROM = Path.home() / ".local/state/crusoe-tm5/roms/Quadra800-F1ACAD13.ROM"
+QUADRA_ROM_CHECKSUM = 0xF1ACAD13
+DEFAULT_D_DRIVE_FILE = "dross/quadra.hda"
+ELF_LINK_ADDR = 0x00100000
+
+
+def load_quadra_rom(path: Path) -> bytes:
+    rom = path.read_bytes()
+    if len(rom) != Q_GUEST_ROM_SIZE:
+        raise ValueError(f"{path}: expected a 1 MiB Quadra ROM, got {len(rom)} bytes")
+    stored = int.from_bytes(rom[:4], "big")
+    calc = sum(int.from_bytes(rom[i:i + 2], "big") for i in range(4, len(rom), 2)) & 0xFFFFFFFF
+    if stored != QUADRA_ROM_CHECKSUM or calc != stored:
+        raise ValueError(f"{path}: ROM checksum stored={stored:08X} computed={calc:08X}, want F1ACAD13")
+    return rom
+
+
+def hda_blocks(path: Path) -> int:
+    size = path.stat().st_size
+    if size % 4096:
+        raise ValueError(f"{path}: size {size} is not a multiple of 4 KiB (NTFS extent resolver rule)")
+    return size // 512
+
+
+def build_quadra_boot_config(
+    *,
+    disk_blocks: int,
+    mac_width: int = 640,
+    mac_height: int = 480,
+    mac_depth: int = 8,
+    ram_size: int = Q_GUEST_RAM_MAX,
+    ps2: bool = True,
+) -> bytes:
+    """128-byte boot config: the 64-byte Mac config block followed by the 64-byte QCFG block."""
+    x_off = max(0, (VAIO_RADEON_WIDTH - mac_width) // 2)
+    y_off = max(0, (VAIO_RADEON_HEIGHT - mac_height) // 2)
+    fb_phys = VAIO_RADEON_FB_PHYS + y_off * VAIO_RADEON_STRIDE + x_off * 4
+    mac_cfg = build_mac_config(
+        mode=2,  # 2 = Quadra platform (the 040 core ignores it; informative for logs)
+        flags=CFG_FLAG_QUIET_COM1 | CFG_FLAG_NO_QEMU_EXIT,
+        fb_width=VAIO_RADEON_WIDTH,
+        fb_height=VAIO_RADEON_HEIGHT,
+        vga_mode=3,
+        fb_phys=VAIO_RADEON_FB_PHYS,
+        fb_stride=VAIO_RADEON_STRIDE,
+    )
+    flags = QCFG_F_TSC_CLOCK | QCFG_F_FB | (QCFG_F_PS2 if ps2 else 0)
+    qcfg = build_quadra_config(
+        flags=flags,
+        ram_size=ram_size,
+        disk_mode=QDISK_EXTENTS,
+        disk_blocks=disk_blocks,
+        fb_phys=fb_phys,
+        fb_stride=VAIO_RADEON_STRIDE,
+        fb_width=VAIO_RADEON_WIDTH,
+        fb_height=VAIO_RADEON_HEIGHT,
+        mac_width=mac_width,
+        mac_height=mac_height,
+        mac_depth=mac_depth,
+    )
+    assert len(mac_cfg) == 64 and len(qcfg) == 64
+    return mac_cfg + qcfg
+
+
+def build_vaio_quadra_elf(
+    *,
+    out_path: Path,
+    rom_path: Path = DEFAULT_QUADRA_ROM,
+    hda_path: Path,
+    d_drive_file: str = DEFAULT_D_DRIVE_FILE,
+    wdt_min: int = 30,
+    mac_width: int = 640,
+    mac_height: int = 480,
+) -> dict[str, object]:
+    from quadra_stage2_platform import build_quadra_stage2_binary
+
+    vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=4)
+    stage1_install_p1, stage1_install_hi, stage1_install_s4 = build_stage1_install_payload()
+
+    stage2_bin, syms = build_quadra_stage2_binary()
+    if len(stage2_bin) & 7:
+        stage2_bin += bytes(8 - (len(stage2_bin) & 7))
+    audit_stats = _audit_stage2_blob("quadra-040", stage2_bin)
+    stage2_pkg = build_stage2_descriptor(
+        stage2_bin,
+        dest_cms_addr=M040_CODE_BASE,
+        entry_offset=0,
+        flags=STAGE2_FLAG_TAKEOVER,
+        arg0=0,
+        arg1=0,
+    )
+
+    rom_blob = load_quadra_rom(rom_path)
+    disk_blocks = hda_blocks(hda_path)
+    cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height)
+    ram_blob = bytes(4096)  # non-empty so the loader copies it and zeroes the rest of guest RAM
+    ram_bss = Q_GUEST_RAM_MAX - len(ram_blob)
+
+    # 0x80 | minutes = minutes mode (1..63)
+    wdt_regcc = 0x80 | min(max(wdt_min, 1), 63)
+    safe_rel = d_drive_file.replace("\\", "/").strip("/")
+
+    header_lines = [
+        "#define DEFAULT_MODE 5",
+        f"#define VLIW_HELLO_P1_LEN {len(vliw_hello_p1)}U",
+        f"#define VLIW_HELLO_HI_VA 0x{WARM_HI_LADDER_VA:08X}U",
+        f"#define VLIW_HELLO_HI_LEN {len(vliw_hello_hi)}U",
+        f"#define WARM_STAGE4_DATA_VA 0x{WARM_STAGE4_DATA_VA:08X}U",
+        f"#define VLIW_HELLO_S4_LEN {len(vliw_hello_s4)}U",
+        f"#define STAGE1_INSTALL_P1_LEN {len(stage1_install_p1)}U",
+        f"#define STAGE1_INSTALL_HI_LEN {len(stage1_install_hi)}U",
+        f"#define STAGE1_INSTALL_S4_LEN {len(stage1_install_s4)}U",
+        f"#define STAGE2_PKG_LEN {len(stage2_pkg)}U",
+        "#define RV32_ENTRY_SHIM_LEN 0U",
+        f"#define STAGE2_CMS_LEN {len(stage2_bin)}U",
+        f"#define RV32_KERNEL_LEN {len(ram_blob)}U",
+        f"#define RV32_KERNEL_BSS_LEN {ram_bss}U",
+        f"#define RV32_KERNEL_GUEST_PA 0x{Q_GUEST_RAM_PA:08X}U",
+        f"#define RV32_INITRD_LEN {len(rom_blob)}U",
+        f"#define RV32_INITRD_GUEST_PA 0x{Q_GUEST_ROM_PA:08X}U",
+        f"#define RV32_FDT_LEN {len(cfg_blob)}U",
+        f"#define RV32_FDT_GUEST_PA 0x{MAC_CONFIG_GUEST_ADDR:08X}U",
+        f"#define RV32_FB_WIDTH {VAIO_RADEON_WIDTH}U",
+        f"#define RV32_FB_HEIGHT {VAIO_RADEON_HEIGHT}U",
+        "#define RV32_FB_OFFSET 0x00000000U",
+        "#define RV32_VBIOS_IN_VRAM 0U",
+        "#define RV32_FB_SHADOW_BASE 0x00000000U",
+        "#define RV32_PCI_PASSTHRU 0U",
+        "#define RV32_NO_WATCHDOG 0U",
+        f"#define RV32_WDT_REGCC 0x{wdt_regcc:02X}U",
+        f'#define M68K_D_DRIVE_FILE "{safe_rel}"',
+        "",
+        _c_array("vliw_hello_p1_bin", vliw_hello_p1),
+        _c_array("vliw_hello_hi_bin", vliw_hello_hi),
+        _c_array("vliw_hello_s4_bin", vliw_hello_s4),
+        _c_array("stage1_install_p1_bin", stage1_install_p1),
+        _c_array("stage1_install_hi_bin", stage1_install_hi),
+        _c_array("stage1_install_s4_bin", stage1_install_s4),
+        _c_array("stage2_pkg_bin", stage2_pkg),
+        _c_array("rv32_entry_shim_bin", b""),
+        _c_array("stage2_cms_bin", stage2_bin),
+        _c_array("rv32_kernel_bin", ram_blob),
+        _c_array("rv32_initrd_bin", rom_blob),
+        _c_array("rv32_fdt_bin", cfg_blob),
+    ]
+
+    zig = shutil.which("zig")
+    if not zig:
+        raise RuntimeError("zig is required to compile vaio_warm_loader.c")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="vaio-quadra-") as td:
+        td_path = Path(td)
+        (td_path / "vaio_warm_payloads.h").write_text("\n".join(header_lines), encoding="utf-8")
+        ld_path = td_path / "linker.ld"
+        ld_path.write_text(LINKER_SCRIPT_TMPL.format(link_addr=ELF_LINK_ADDR), encoding="utf-8")
+        cmd = [
+            zig, "cc", "-target", "x86-freestanding-none", "-mcpu=i586", "-O2", "-ffreestanding",
+            "-fno-pic", "-fno-pie", "-nostdlib", "-Wall", "-Wextra", f"-I{td_path}",
+            f"-Wl,-T,{ld_path}", "-Wl,--build-id=none", str(HERE / "vaio_warm_loader.c"),
+            "-o", str(out_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"zig cc failed:\n{res.stderr}\n{res.stdout}")
+
+    elf_bytes = out_path.stat().st_size
+    if elf_bytes > VAIO_MAX_AGENT_UPLOAD:
+        raise ValueError(f"ELF size {elf_bytes:,} exceeds the netboot agent limit {VAIO_MAX_AGENT_UPLOAD:,}")
+    if ELF_LINK_ADDR + elf_bytes >= Q_GUEST_RAM_PA:
+        raise ValueError(f"ELF end 0x{ELF_LINK_ADDR + elf_bytes:08X} overlaps guest RAM at 0x{Q_GUEST_RAM_PA:08X}")
+    assert Q_GUEST_ROM_PA + Q_GUEST_ROM_SIZE < VAIO_ACPI_SAFE_LIMIT
+    return {
+        "out": str(out_path),
+        "bytes": elf_bytes,
+        "sha256": hashlib.sha256(out_path.read_bytes()).hexdigest()[:16],
+        "stage2_bytes": len(stage2_bin),
+        "stage2_molecules": audit_stats.get("molecules") if isinstance(audit_stats, dict) else None,
+        "d_drive_file": safe_rel,
+        "disk_blocks": disk_blocks,
+        "mac_screen": f"{mac_width}x{mac_height}x8",
+        "wdt_regcc": hex(wdt_regcc),
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--rom", type=Path, default=DEFAULT_QUADRA_ROM)
+    ap.add_argument("--hda", type=Path, required=True, help="local copy of the .hda staged on D: (for its size)")
+    ap.add_argument("--d-drive-file", default=DEFAULT_D_DRIVE_FILE)
+    ap.add_argument("--wdt-min", type=int, default=30, help="ALi M7101 watchdog minutes (1..63)")
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=480)
+    args = ap.parse_args()
+    info = build_vaio_quadra_elf(
+        out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
+        wdt_min=args.wdt_min, mac_width=args.width, mac_height=args.height,
+    )
+    print(f"[vaio_quadra_boot] built {info}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
