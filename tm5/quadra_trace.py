@@ -15,6 +15,16 @@ Phase 2 (--regs): re-run both from reset with QEMU `-d exec,cpu` and compare
                reporting the first instruction whose *state* differs (usually
                the real culprit, earlier than the PC divergence).
 
+QEMU-side artifacts handled here: a TB logged at entry but abandoned when the
+icount budget runs out is logged again (dropped as a "replay"); faulting
+instructions are uncounted by QEMU's icount (mirrored in quadra.run).
+
+Limit: with a disk, QEMU completes block I/O asynchronously in *host* time
+while the guest polls the ESP, so the instruction count between SCSI commands
+is not reproducible (not even run to run); lockstep is only meaningful up to
+the first disk read (~#116.6M).  Disk boots are compared at the SCSI-command
+level and by screenshots instead.
+
 Example:
   PYTHONPATH=tm5 python3 tm5/quadra_trace.py --insns 3000000 --regs
   PYTHONPATH=tm5 python3 tm5/quadra_trace.py --disk ~/.local/state/crusoe-tm5/m68k040-disks/sys753-retail.hda
