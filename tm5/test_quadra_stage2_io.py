@@ -390,6 +390,69 @@ int main(void) {
 }
 """
 
+ASC_LIB = r"""
+#define ASC8(o) (*(volatile u8 *)(0x50014000UL + (o)))
+#define ASC16(o) (*(volatile u16 *)(0x50014000UL + (o)))
+#define ASC32(o) (*(volatile u32 *)(0x50014000UL + (o)))
+static u32 nlog;
+/* poll FIFOIRQ (read-to-clear) + VIA2 IFR for `iters`, logging every change */
+static void watch(u32 iters) {
+    u32 n, s, v, last = 0x100;
+    for (n = 0; n < iters; n++) {
+        s = ASC8(0x804);
+        v = VIA2(13) & 0x10;
+        if (s != last || v) {
+            if (nlog < 400) { L32(n); L(s); L(v); nlog++; }
+            last = s;
+            if (v) VIA2(13) = 0x10;
+        }
+    }
+    L(0xEE); L32(nlog);
+}
+"""
+
+PROG_ASC = ASC_LIB + r"""
+int main(void) {
+    u32 i;
+    L(0xA0); L(ASC8(0x800)); L(ASC8(0x801)); L32(ASC32(0x800)); L32(ASC32(0x804)); L32(ASC16(0x802));
+    /* mode 0: FIFO RAM directly addressable; EASC extregs */
+    for (i = 0; i < 16; i++) ASC8(0x10 + i) = i * 17;
+    ASC32(0x400) = 0xCAFEBABE; ASC16(0x7FE) = 0x1234;
+    L32(ASC32(0x10)); L32(ASC32(0x14)); L32(ASC32(0x400)); L(ASC8(0x403)); L32(ASC32(0x7FC));
+    ASC8(0xF09) = 1; ASC32(0xF20) = 0x11223344;
+    L32(ASC32(0xF08)); L32(ASC32(0xF20)); L(ASC8(0xF3F)); L32(ASC32(0x830));
+    via2();
+    /* mode 1: 0x1FF bytes, then the 0x200th -> half IRQ (INTCTRL bit 0) */
+    ASC8(0x801) = 0x81; L(ASC8(0x801)); L(ASC8(0x804)); via2();
+    for (i = 0; i < 0x1FF; i++) ASC8(0) = i;
+    L(ASC8(0x804)); via2();
+    ASC8(0) = 0x55; via2(); L(ASC8(0x804)); via2();
+    for (i = 0x200; i < 0x3FF; i++) ASC8(0) = i;
+    via2(); L(ASC8(0x804)); via2();
+    for (i = 0; i < 64; i++) ASC32(0x400) = i * 0x01010101UL;
+    L(ASC8(0x804)); via2();
+    L(0xA1); watch(250000);
+    /* refill after the silent period (exercises the underflow workaround path) */
+    for (i = 0; i < 0x300; i++) ASC8(0x400) = i;
+    L(0xA2); watch(150000);
+    /* FIFOMODE reset bit */
+    for (i = 0; i < 0x40; i++) ASC8(0) = i;
+    ASC8(0x803) = 0x80; L(ASC8(0x803)); L(ASC8(0x804)); via2();
+    /* mode 2: wavetable phase accumulators */
+    ASC8(0x801) = 2;
+    ASC32(0x814) = 0x10000; ASC32(0x81C) = 0x23456; ASC32(0x824) = 0x7FFFFFFF; ASC32(0x82C) = 3;
+    L(0xA3); watch(60000);
+    L32(ASC32(0x810)); L32(ASC32(0x818)); L32(ASC32(0x820)); L32(ASC32(0x828));
+    /* mode 0 (voice goes inactive), then back to mode 1 with empty FIFOs */
+    ASC8(0x801) = 0; L32(ASC32(0x810));
+    L(0xA4); watch(40000);
+    ASC8(0x801) = 1;
+    L(0xA5); watch(100000);
+    L(0xA6);
+    return 0xA5C;
+}
+"""
+
 
 @unittest.skipUnless(HAVE_TOOLS and QEMU_TM5.exists(), "m68k-elf toolchain / qemu-system-tm5 missing")
 class QuadraIODifferential(unittest.TestCase):
@@ -416,6 +479,11 @@ class QuadraIODifferential(unittest.TestCase):
     def test_dafb_regs_vbl(self) -> None:
         nat, py, diffs = differential(PROG_DAFB_REGS, max_insns=5_000_000)
         self.assertEqual(py["d"][7], 0xDAFB, py["reason"])
+        self.check(nat, py, diffs)
+
+    def test_asc_fifo_timing(self) -> None:
+        nat, py, diffs = differential(PROG_ASC, max_insns=9_000_000)
+        self.assertEqual(py["d"][7], 0xA5C, py["reason"])
         self.check(nat, py, diffs)
 
     @unittest.skipUnless(HAVE_PIL, "PIL missing")
