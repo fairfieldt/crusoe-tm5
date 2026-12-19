@@ -51,6 +51,7 @@ from quadra_core import (
 )
 
 import m68k_frontend as _cpu
+import quadra_panel as _panel
 
 # ---------------------------------------------------------------------------
 # Machine constants (hw/m68k/q800.c)
@@ -1910,7 +1911,9 @@ MACFB_SENSE_TABLE = [
     (0, 0x0, 0), (1, 0x1, 0), (2, 0x2, 0), (3, 0x3, 0), (4, 0x4, 0), (5, 0x4, 0),
     (6, 0x6, 0), (7, 0x6, 0), (8, 0x7, 0x3), (9, 0x7, 0x0), (10, 0x7, 0x0),
     (11, 0x7, 0x6), (12, 0x7, 0x6), (13, 0x7, 0x5), (14, 0x7, 0x5),
+    _panel.PANEL_SENSE,  # tm5: VGA sense + load-time ROM patch -> native panel size (quadra_panel.py)
 ]
+MACFB_DISPLAY_PANEL = _panel.MACFB_DISPLAY_PANEL
 
 # MacFbMode: (type, depth, mode_ctrl1, mode_ctrl2, width, height, stride, offset)
 MACFB_MODE_TABLE = [
@@ -1929,6 +1932,9 @@ MACFB_MODE_TABLE = [
     (MACFB_DISPLAY_APPLE_21_COLOR, 4, 0x90, 0x500, 1152, 870, 0x240, 0x80),
     (MACFB_DISPLAY_APPLE_21_COLOR, 8, 0x120, 0x5FF, 1152, 870, 0x480, 0x80),
 ]
+# tm5 extension (appended so QEMU's entries keep their indices): native panel sizes
+for _w, _h in _panel.PANEL_SIZES:
+    MACFB_MODE_TABLE += _panel.panel_mode_table(_w, _h)
 
 
 class MacFB(MMIORegion):
@@ -1949,6 +1955,8 @@ class MacFB(MMIORegion):
         self.type = MACFB_DISPLAY_VGA
         if width == 1152 and height == 870:
             self.type = MACFB_DISPLAY_APPLE_21_COLOR
+        elif _panel.is_panel_size(width, height):
+            self.type = MACFB_DISPLAY_PANEL     # needs the ROM from patch_quadra_rom()
         mode = None
         for m in MACFB_MODE_TABLE:
             if m[0] == self.type and m[4] == width and m[5] == height and m[1] == depth:
@@ -2560,6 +2568,15 @@ def _make_state(bus: QuadraBus):
     return state
 
 
+def patch_quadra_rom(rom: bytes, *, width: int, height: int) -> bytes:
+    """Load-time ROM patches for the requested screen: a native panel size (e.g. 1280x600)
+    rewrites the DAFB VGA video sResource (quadra_panel.patch_rom_dafb_panel); QEMU's own
+    modes need none."""
+    if _panel.is_panel_size(width, height):
+        return _panel.patch_rom_dafb_panel(rom, width, height)
+    return rom
+
+
 def create_quadra(rom_path, *, disk_path=None, ram_mb: int = 32, width: int = 640, height: int = 480,
                   depth: int = 8, ns_per_insn: int = DEFAULT_NS_PER_INSN, rtc_time: int | None = None,
                   pram_path=None, cdrom_path=None):
@@ -2569,7 +2586,7 @@ def create_quadra(rom_path, *, disk_path=None, ram_mb: int = 32, width: int = 64
     the disk is SCSI ID 0; ID 2 holds a CD-ROM (empty unless `cdrom_path`) when
     no disk is given -- QEMU's default drive -- or when `cdrom_path` is given.
     Images are copied into memory (never written back)."""
-    rom = Path(rom_path).expanduser().read_bytes()
+    rom = patch_quadra_rom(Path(rom_path).expanduser().read_bytes(), width=width, height=height)
     disk = bytearray(Path(disk_path).expanduser().read_bytes()) if disk_path else None
     pram = Path(pram_path).expanduser().read_bytes() if pram_path else None
     cdrom = Path(cdrom_path).expanduser().read_bytes() if cdrom_path else None
@@ -2696,6 +2713,9 @@ def main(argv=None) -> int:
     ap.add_argument("--cdrom", default=None, help="ISO image for the SCSI ID 2 CD-ROM (like -cdrom)")
     ap.add_argument("--ram-mb", type=int, default=32)
     ap.add_argument("--mode", default="640x480x8", help="WxHxD (640x480x8, 800x600x8, ...)")
+    ap.add_argument("--screen", default=None,
+                    help="WxH native panel size, e.g. 1280x600 (patches the ROM's DAFB VGA modes; "
+                         "overrides --mode)")
     ap.add_argument("--insns", type=int, default=1_000_000)
     ap.add_argument("--ns-per-insn", type=int, default=DEFAULT_NS_PER_INSN)
     ap.add_argument("--rtc", type=int, default=None, help="RTC base as unix time (default: host now)")
@@ -2704,6 +2724,10 @@ def main(argv=None) -> int:
     ap.add_argument("--trace", action="store_true", help="print PC of every instruction")
     args = ap.parse_args(argv)
     w, h, d = (int(x) for x in args.mode.lower().split("x"))
+    if args.screen:
+        w, h = (int(x) for x in args.screen.lower().split("x"))
+        _panel.check_panel_size(w, h)
+        d = 8
     state, bus = create_quadra(args.rom, disk_path=args.disk, cdrom_path=args.cdrom, ram_mb=args.ram_mb, width=w, height=h,
                                depth=d, ns_per_insn=args.ns_per_insn, rtc_time=args.rtc)
     trace = (lambda s: print(f"{s.pc:08x}")) if args.trace else None

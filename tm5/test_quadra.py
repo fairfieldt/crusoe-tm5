@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 
 import quadra as q
+import quadra_panel as qp
 from quadra_core import IRQ, BusError, Clock, mmio_read, mmio_write
 
 ROM_PATH = Path("~/.local/state/crusoe-tm5/roms/Quadra800-F1ACAD13.ROM").expanduser()
@@ -277,6 +278,117 @@ class TestMacFB(unittest.TestCase):
             self.assertEqual(p.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
 
+class TestPanelFB(unittest.TestCase):
+    """DAFB model for the native-panel display type (quadra_panel.py)."""
+
+    def setUp(self):
+        self.clock = Clock(32)
+        self.fb = q.MacFB(self.clock, IRQ(Recorder()), 1280, 600, 8)
+        self.fb.reset()
+
+    def test_qemu_modes_unchanged(self):
+        # QEMU's entries keep their indices; panel entries are appended with their own type
+        self.assertEqual(q.MACFB_MODE_TABLE[3], (q.MACFB_DISPLAY_VGA, 8, 0x100, 0x702, 640, 480, 0x400, 0x1000))
+        self.assertEqual(len([m for m in q.MACFB_MODE_TABLE if m[0] != q.MACFB_DISPLAY_PANEL]), 14)
+        self.assertEqual(q.MacFB(self.clock, IRQ(Recorder()), 640, 480, 8).type, q.MACFB_DISPLAY_VGA)
+        self.assertEqual(q.MACFB_SENSE_TABLE[q.MACFB_DISPLAY_PANEL][1:], q.MACFB_SENSE_TABLE[q.MACFB_DISPLAY_VGA][1:])
+
+    def test_panel_type_and_sense(self):
+        fb, vga = self.fb, q.MacFB(self.clock, IRQ(Recorder()), 640, 480, 8)
+        self.assertEqual(fb.type, q.MACFB_DISPLAY_PANEL)
+        self.assertEqual((fb.width, fb.height, fb.depth), (1280, 600, 8))
+        for pulls in range(8):
+            mmio_write(fb, q.DAFB_MODE_SENSE, pulls, 4, 0)
+            mmio_write(vga, q.DAFB_MODE_SENSE, pulls, 4, 0)
+            self.assertEqual(mmio_read(fb, q.DAFB_MODE_SENSE, 4, 0), mmio_read(vga, q.DAFB_MODE_SENSE, 4, 0))
+
+    def test_mode_switch(self):
+        fb = self.fb
+        for ctrl1, ctrl2, want in ((0x140, 0x71E, (1280, 600, 1, 1280)), (0x140, 0x702, (1280, 600, 8, 1280)),
+                                   (0x500, 0x7FF, (1280, 600, 24, 5120)), (0xD0, 0x700, (800, 600, 8, 832)),
+                                   (0x140, 0x502, (1280, 600, 8, 1280))):   # System 7.5.3 clears 0x200
+            mmio_write(fb, q.DAFB_MODE_CTRL1 + 2, ctrl1, 2, 0)
+            mmio_write(fb, q.DAFB_MODE_CTRL2 + 2, ctrl2, 2, 0)
+            self.assertEqual((fb.width, fb.height, fb.depth, fb.mode[6]), want)
+            self.assertEqual(fb.mode[7] + fb.mode[6] * fb.height <= q.MACFB_VRAM_SIZE, True)
+
+    def test_render_full_panel(self):
+        fb = self.fb
+        mmio_write(fb, q.DAFB_MODE_CTRL1 + 2, 0x500, 2, 0)
+        mmio_write(fb, q.DAFB_MODE_CTRL2 + 2, 0x7FF, 2, 0)
+        last = 0x1000 + 599 * 5120 + 1279 * 4
+        fb.vram[last:last + 4] = b"\x00\x12\x34\x56"
+        w, h, rgb = fb.render_rgb()
+        self.assertEqual((w, h, len(rgb)), (1280, 600, 1280 * 600 * 3))
+        self.assertEqual(rgb[-3:], b"\x12\x34\x56")
+
+    def test_unsupported_size(self):
+        with self.assertRaises(ValueError):
+            qp.check_panel_size(1024, 600)
+
+
+@unittest.skipUnless(ROM_PATH.exists(), "Quadra 800 ROM not available")
+class TestPanelROMPatch(unittest.TestCase):
+    """patch_rom_dafb_panel: walk the patched declaration ROM like the Slot Manager would."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rom = ROM_PATH.read_bytes()
+        cls.patched = qp.patch_rom_dafb_panel(cls.rom, 1280, 600)
+
+    def test_checksum_and_extent(self):
+        p, rom = self.patched, self.rom
+        self.assertEqual(int.from_bytes(p[:4], "big"), qp.rom_checksum(p))
+        self.assertNotEqual(p[:4], rom[:4])
+        changed = [i for i in range(4, len(rom)) if p[i] != rom[i]]
+        # only the free area and the three repointed directory entries change
+        outside = [i for i in changed if not qp.FREE_START <= i < qp.FREE_END]
+        dirs = [qp._find(rom, d, qp.SRSRC_VGA_2MB)[1] for d in (qp.DIR_UNIVERSAL, qp.DIR_VIDPARM, qp.DIR_VIDNAMES)]
+        self.assertTrue(outside)
+        self.assertTrue(all(any(ea + 1 <= i < ea + 4 for ea in dirs) for i in outside), outside)
+        self.assertEqual(q.patch_quadra_rom(rom, width=640, height=480), rom)
+
+    def test_vpblocks(self):
+        p = self.patched
+        srsrc, _ = qp._find(p, qp.DIR_UNIVERSAL, qp.SRSRC_VGA_2MB)
+        got = {}
+        for ident, target, _ in qp._entries(p, srsrc):
+            if 0x80 <= ident <= 0x87:
+                vp, _ = qp._find(p, target, 1)
+                base, rb, t, l, b, r = struct.unpack_from(">IH4h", p, vp + 4)
+                bpp = struct.unpack_from(">H", p, vp + 4 + 0x20)[0]
+                self.assertEqual((base, t, l, b, r), (0, 0, 0, 600, 1280))
+                got[bpp] = rb
+            if ident == 0x0B:
+                self.assertGreaterEqual(struct.unpack_from(">I", p, target)[0], 5120 * 600)
+        self.assertEqual(got, {1: 1280, 2: 1280, 4: 1280, 8: 1280, 32: 5120})
+
+    def test_vidparams_match_mode_table(self):
+        p = self.patched
+        blk, _ = qp._find(p, qp.DIR_VIDPARM, qp.SRSRC_VGA_2MB)
+        data = blk + 4
+        self.assertEqual(struct.unpack_from(">H", p, data + 0x14)[0], 599)
+        table = {m[1]: m for m in q.MACFB_MODE_TABLE if m[0] == q.MACFB_DISPLAY_PANEL and m[4] == 1280}
+        for n, bpp in enumerate(qp.DEPTHS):
+            rec = data + qp.VIDPARM_REC0 + qp.VIDPARM_REC_SIZE * n
+            row_words, ctrl2 = struct.unpack_from(">HH", p, rec)
+            words64, skip = struct.unpack_from(">H", p, rec + 0x24)[0], struct.unpack_from(">H", p, rec + 0x2C)[0]
+            self.assertEqual((words64 + 1) * 8 + skip, row_words * 4)    # gray fill covers one row
+            self.assertEqual((words64 + 1) * 8, 1280 * bpp // 8)
+            m = table.get(24 if bpp == 32 else bpp)
+            if m is not None:   # what the stock driver will write -> what the DAFB model scans
+                self.assertEqual((m[2], m[3]), (row_words, ctrl2 | 0x100))
+                self.assertEqual(m[6], row_words * 4)
+
+    def test_family_name(self):
+        nm, _ = qp._find(self.patched, qp.DIR_VIDNAMES, qp.SRSRC_VGA_2MB)
+        self.assertIn(b"1280x600", self.patched[nm:nm + 32])
+
+    def test_rejects_modified_rom(self):
+        with self.assertRaises(ValueError):
+            qp.patch_rom_dafb_panel(self.patched, 1280, 600)
+
+
 class TestSmallChips(unittest.TestCase):
     def test_djmemc_adjusted_size(self):
         m = q.DJMEMC()
@@ -361,6 +473,17 @@ class TestBoot(unittest.TestCase):
         row = [rgb[(y * w + x) * 3] for x in range(200, 216)]
         self.assertTrue(all(row[k] != row[k + 1] for k in range(15)), row)
         self.assertEqual(set(row), {0, 255})
+
+    def test_boot_no_disk_panel_gray_desktop(self):
+        state, bus = q.create_quadra(ROM_PATH, rtc_time=1704067200, width=1280, height=600)
+        res = q.run(state, bus, 160_000_000)
+        self.assertEqual(res.reason, "max_insns")
+        w, h, rgb = bus.macfb.render_rgb()
+        self.assertEqual((w, h, bus.macfb.depth), (1280, 600, 8))
+        for x0, y in ((200, 300), (1240, 590)):      # gray dither reaches the far corner
+            row = [rgb[(y * w + x) * 3] for x in range(x0, x0 + 16)]
+            self.assertTrue(all(row[k] != row[k + 1] for k in range(15)), row)
+            self.assertEqual(set(row), {0, 255})
 
     @unittest.skipUnless(DISK_PATH.exists(), "disk image missing")
     def test_boot_disk_macos_splash(self):
