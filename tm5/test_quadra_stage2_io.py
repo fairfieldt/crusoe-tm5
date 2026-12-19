@@ -30,6 +30,12 @@ M68K_GCC = shutil.which("m68k-elf-gcc")
 M68K_LD = shutil.which("m68k-elf-ld")
 M68K_OBJCOPY = shutil.which("m68k-elf-objcopy")
 HAVE_TOOLS = all((M68K_AS, M68K_GCC, M68K_LD, M68K_OBJCOPY))
+try:
+    import PIL  # noqa: F401
+
+    HAVE_PIL = True
+except ImportError:  # pragma: no cover
+    HAVE_PIL = False
 
 try:
     from test_m68k_stage2_cms import DEFAULT_QEMU as QEMU_TM5
@@ -127,18 +133,39 @@ def run_python(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
 
 
 def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray | None,
-               screendump_png: Path | None = None, timeout_s: float = 300.0) -> dict[str, object]:
-    from quadra_stage2_harness import make_test_rom, run_quadra_native
+               poll_every: int = 1000, screendump_at: int = 0, screendump_ppm: Path | None = None,
+               timeout_s: float = 600.0) -> dict[str, object]:
+    """Full native platform (SYS + IO) on qemu-system-tm5.  With `screendump_at`, a QMP screendump
+    of the host framebuffer (800x600x32 VBE) is taken when the SYS trace prints its checkpoint at
+    `screendump_at` retired instructions (the program must keep the screen static afterwards)."""
+    from m68k_stage2_cms import build_m68k_stage2_binary
+    from quadra_stage2_common import QDISK_IDE_SLAVE, QDISK_NONE
+    from quadra_stage2_harness import (VBE_H, VBE_W, build_quadra_boot_config, build_quadra_disk,
+                                       make_test_rom, quadra_binary)
+    from test_m68k040_stage2 import parse_040_report
+    from test_m68k_stage2_cms import _qmp_screendump, ensure_vaio_mbr_snapshot, run_m68k_on_tm5
 
     rom = make_test_rom(entry, STACK)
+    code, _ = quadra_binary(with_io=True)
+    fb = (VBE_W, VBE_H) if screendump_ppm is not None else None
     with tempfile.TemporaryDirectory(prefix="qio-hda-") as td:
         hda = None
         if disk is not None:
             hda = Path(td) / "disk.hda"
             hda.write_bytes(bytes(disk))
-        res = run_quadra_native(ram_init=ram_init, rom=rom, max_insns=max_insns, poll_every=1,
-                                dump=(LOG, LOG_LEN), rtc_unix=RTC, qflags=QCFG_F_QEMU_EXIT, hda=hda,
-                                screendump_png=screendump_png, timeout_s=timeout_s)
+        cfg = build_quadra_boot_config(max_insns=max_insns, poll_every=poll_every, qflags=QCFG_F_QEMU_EXIT | int(os.environ.get("QIO_QFLAGS", "0"), 0),
+                                       disk_mode=QDISK_IDE_SLAVE if hda else QDISK_NONE,
+                                       disk_blocks=len(disk) // 512 if disk is not None else 0, fb=fb,
+                                       rtc_unix=RTC, trace_every=screendump_at, dump=(LOG, LOG_LEN))
+        img = build_quadra_disk(stage2_code=code, config_bytes=cfg, ram_init=ram_init, rom_bytes=rom, vbe=fb)
+        snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
+        kw: dict[str, object] = {}
+        if screendump_ppm is not None:
+            kw = dict(qmp_on_marker=b"Q:CK", qmp_on_marker_count=1,
+                      qmp_callback=lambda sock: _qmp_screendump(sock, screendump_ppm))
+        res = run_m68k_on_tm5(disk_bytes=img, load_mbr=snap, slave_disk_path=hda, stop_marker=b"M68K:END",
+                              timeout_s=timeout_s, **kw)
+    res["report"] = parse_040_report(str(res["serial"]))
     return res
 
 
@@ -162,12 +189,13 @@ def diff_runs(nat: dict[str, object], py: dict[str, object]) -> list[str]:
     return diffs
 
 
-def differential(csrc: str, *, max_insns: int, disk: bytearray | None = None,
-                 screendump_png: Path | None = None) -> tuple[dict, dict, list[str]]:
+def differential(csrc: str, *, max_insns: int, disk: bytearray | None = None, poll_every: int = 1000,
+                 screendump_at: int = 0, screendump_ppm: Path | None = None) -> tuple[dict, dict, list[str]]:
     code, entry = compile_prog(csrc)
     ram = make_ram(code)
     py = run_python(ram, entry, max_insns=max_insns, disk=disk)
-    nat = run_native(ram, entry, max_insns=max_insns, disk=disk, screendump_png=screendump_png)
+    nat = run_native(ram, entry, max_insns=max_insns, disk=disk, poll_every=poll_every,
+                     screendump_at=screendump_at, screendump_ppm=screendump_ppm)
     return nat, py, diff_runs(nat, py)
 
 
@@ -307,6 +335,61 @@ int main(void) {
 }
 """
 
+DAFB_LIB = r"""
+#define DAFB(o) (*(volatile u32 *)(0xF9800000UL + (o)))
+#define DAFB8(o) (*(volatile u8 *)(0xF9800000UL + (o)))
+#define DAFB16(o) (*(volatile u16 *)(0xF9800000UL + (o)))
+#define VRAM ((volatile u8 *)0xF9000000UL)
+"""
+
+PROG_DAFB_REGS = DAFB_LIB + r"""
+int main(void) {
+    u32 i, n;
+    L(0xD0);
+    L32(DAFB(0x0)); L32(DAFB(0x4)); L32(DAFB(0x8)); L32(DAFB(0xC)); L32(DAFB(0x1C)); L32(DAFB(0x108));
+    for (i = 0; i < 8; i++) { DAFB(0x1C) = i; L(DAFB(0x1C)); L(DAFB8(0x1F)); }
+    DAFB(0x10) = 0x12345678; L32(DAFB(0x10)); L(DAFB8(0x13)); L32(DAFB16(0x12));
+    DAFB8(0x21) = 0xAB; L32(DAFB(0x20)); L32(DAFB(0x200)); L32(DAFB(0x300));
+    /* CLUT: read entries 0..3, program entries 5..6, read back across the wrap */
+    DAFB(0x200) = 0; for (i = 0; i < 12; i++) L(DAFB(0x210));
+    DAFB(0x200) = 5; for (i = 0; i < 6; i++) DAFB8(0x213) = 0x10 + i * 0x21;
+    DAFB(0x200) = 4; for (i = 0; i < 12; i++) L(DAFB8(0x211));
+    DAFB(0x200) = 255; for (i = 0; i < 6; i++) L(DAFB(0x210));
+    /* mode switches: 1bpp, bogus, back to 8bpp */
+    DAFB(0x8) = 0x100; DAFB(0xC) = 0x71E; L32(DAFB(0xC));
+    DAFB(0xC) = 0x7AA; DAFB(0xC) = 0; DAFB(0xC) = 0x702; L32(DAFB(0x8));
+    /* VBL: enable, wait for the status bit, count iterations, clear */
+    L(0xD1); via2();
+    DAFB(0x104) = 4;
+    for (n = 0; n < 1000000; n++) if (DAFB(0x108) & 4) break;
+    L32(n); via2();
+    DAFB(0x10C) = 4; L32(DAFB(0x108)); via2();
+    for (n = 0; n < 1000000; n++) if (DAFB(0x108) & 4) break;
+    L32(n);
+    for (n = 0; n < 200000; n++) if (!(DAFB(0x108) & 4)) break;
+    L32(n);
+    DAFB(0x104) = 0; DAFB(0x10C) = 0; L32(DAFB(0x108)); via2();
+    for (n = 0; n < 150000; n++) if (DAFB(0x108) & 4) break;
+    L32(n); L(0xD2);
+    return 0xDAFB;
+}
+"""
+
+PROG_DAFB_BLIT = DAFB_LIB + r"""
+int main(void) {
+    u32 i, x, y, n;
+    DAFB(0x200) = 0;
+    for (i = 0; i < 256; i++) { DAFB(0x210) = i; DAFB(0x210) = (i * 7) & 0xFF; DAFB(0x210) = 255 - i; }
+    for (y = 0; y < 480; y++)
+        for (x = 0; x < 640; x += 4)
+            *(volatile u32 *)(VRAM + 0x1000 + y * 0x400 + x) =
+                ((x + y) & 0xFF) << 24 | ((x ^ y) & 0xFF) << 16 | (y & 0xFF) << 8 | (x & 0xFF);
+    L(0xE0);
+    for (n = 0; n < 2000000; n++) __asm__ volatile("");
+    return 0xB117;
+}
+"""
+
 
 @unittest.skipUnless(HAVE_TOOLS and QEMU_TM5.exists(), "m68k-elf toolchain / qemu-system-tm5 missing")
 class QuadraIODifferential(unittest.TestCase):
@@ -329,6 +412,34 @@ class QuadraIODifferential(unittest.TestCase):
         nat, py, diffs = differential(PROG_SCSI, max_insns=400_000, disk=disk)
         self.assertEqual(py["d"][7], 0x600D, py["reason"])
         self.check(nat, py, diffs)
+
+    def test_dafb_regs_vbl(self) -> None:
+        nat, py, diffs = differential(PROG_DAFB_REGS, max_insns=5_000_000)
+        self.assertEqual(py["d"][7], 0xDAFB, py["reason"])
+        self.check(nat, py, diffs)
+
+    @unittest.skipUnless(HAVE_PIL, "PIL missing")
+    def test_dafb_blit_8bpp(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="qio-png-") as td:
+            ppm = Path(td) / "screen.ppm"
+            nat, py, diffs = differential(PROG_DAFB_BLIT, max_insns=12_000_000, screendump_at=8_000_000,
+                                          screendump_ppm=ppm)
+            self.assertEqual(py["d"][7], 0xB117, py["reason"])
+            self.check(nat, py, diffs)
+            self.assertTrue(ppm.exists(), "no screendump")
+            img = Image.open(ppm).convert("RGB")
+        w, h, rgb = py["bus"].macfb.render_rgb()
+        self.assertEqual(img.size, (800, 600))
+        x0, y0 = (800 - w) // 2, (600 - h) // 2
+        got = img.crop((x0, y0, x0 + w, y0 + h)).tobytes()
+        if got != rgb:
+            bad = next(i for i in range(0, len(rgb), 3) if got[i:i + 3] != rgb[i:i + 3]) // 3
+            self.fail(f"pixel ({bad % w},{bad // w}): native={got[3 * bad:3 * bad + 3].hex()} "
+                      f"python={rgb[3 * bad:3 * bad + 3].hex()}")
+        border = img.crop((0, 0, 800, y0)).tobytes()
+        self.assertEqual(border, bytes(len(border)))
 
 
 if __name__ == "__main__":
