@@ -139,13 +139,29 @@ def phase1(args) -> int | None:
     ours = collections.deque(maxlen=args.context)
     theirs = collections.deque(maxlen=args.context)
     idx = [0]
+    raw = [0]          # raw QEMU record index
+    prev_q = [None]
+    replays: set[int] = set()
 
-    def cb(st):
-        i = idx[0]
+    def next_q():
         try:
             q = next(it)
         except StopIteration:
             raise Divergence("qemu-ended")
+        raw[0] += 1
+        return q
+
+    def cb(st):
+        i = idx[0]
+        q = next_q()
+        # QEMU logs a TB at entry, before the icount check; when the
+        # budget (<= 0xFFFF insns, or the next timer deadline) runs out
+        # the TB exits unexecuted and is logged again on re-entry.  Drop
+        # such replays: a repeated PC that the model did not repeat.
+        while q != st.pc and q == prev_q[0]:
+            replays.add(raw[0] - 1)
+            q = next_q()
+        prev_q[0] = q
         ours.append(st.pc)
         theirs.append(q)
         if q != st.pc:
@@ -176,10 +192,12 @@ def phase1(args) -> int | None:
                   f"via2 ifr={bus.via2.ifr:02x} ier={bus.via2.ier:02x}")
     finally:
         qs.close()
-    return result
+    if replays:
+        print(f"({len(replays)} QEMU icount-budget TB replays skipped)")
+    return result, replays
 
 
-def phase2(args, n: int) -> None:
+def phase2(args, n: int, replays: set[int]) -> None:
     start = max(0, n - args.window)
     print(f"phase 2: comparing registers for instructions [{start:,}, {n:,}] ...")
     builder = lambda log: qemu_cmd(args.rom, args.disk, log, cpu=True, ns_shift=args.shift, rtc=args.rtc,
@@ -190,7 +208,7 @@ def phase2(args, n: int) -> None:
         if start:
             quadra.run(state, bus, start, trace=lambda st: None)
         # skip QEMU records before `start`
-        recs = qs.records()
+        recs = (r for k, r in enumerate(qs.records()) if k not in replays)
         for _ in range(start):
             next(recs)
         keys = [f"D{i}" for i in range(8)] + [f"A{i}" for i in range(8)] + ["PC", "SR"]
@@ -240,9 +258,9 @@ def main(argv=None) -> int:
     ap.add_argument("--progress", type=int, default=250_000)
     ap.add_argument("--qemu-arg", action="append", default=[], help="extra QEMU argument (repeatable)")
     args = ap.parse_args(argv)
-    n = phase1(args)
+    n, replays = phase1(args)
     if n is not None and args.regs:
-        phase2(args, n)
+        phase2(args, n, replays)
     return 0 if n is None else 1
 
 

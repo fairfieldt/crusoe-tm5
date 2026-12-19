@@ -348,17 +348,30 @@ class TestBusMap(unittest.TestCase):
 
 @unittest.skipUnless(SLOW and ROM_PATH.exists(), "slow boot test (set QUADRA_SLOW=1)")
 class TestBoot(unittest.TestCase):
-    def test_boot_no_disk_reaches_video(self):
+    """Milestones measured on QEMU (-icount shift=5): gray desktop by ~138M insns,
+    Mac OS splash from sys753-retail.hda by ~185M insns (model: ~150M)."""
+
+    def test_boot_no_disk_gray_desktop(self):
         state, bus = q.create_quadra(ROM_PATH, rtc_time=1704067200)
-        res = q.run(state, bus, 3_000_000)
+        res = q.run(state, bus, 160_000_000)
         self.assertEqual(res.reason, "max_insns")
-        self.assertGreater(bus.mmio_counts.get("macfb-ctrl", 0), 0)
+        w, h, rgb = bus.macfb.render_rgb()
+        # 50% gray dither: horizontally adjacent pixels alternate black/white mid-screen
+        y = 300
+        row = [rgb[(y * w + x) * 3] for x in range(200, 216)]
+        self.assertTrue(all(row[k] != row[k + 1] for k in range(15)), row)
+        self.assertEqual(set(row), {0, 255})
 
     @unittest.skipUnless(DISK_PATH.exists(), "disk image missing")
-    def test_boot_disk_reads_scsi(self):
+    def test_boot_disk_macos_splash(self):
         state, bus = q.create_quadra(ROM_PATH, disk_path=DISK_PATH, rtc_time=1704067200)
-        q.run(state, bus, 20_000_000)
-        self.assertGreater(bus.esp.stats["bytes_in"], 4096)
+        q.run(state, bus, 150_000_000)
+        self.assertGreater(bus.esp.stats["bytes_in"], 1 << 20)
+        w, h, rgb = bus.macfb.render_rgb()
+        # the "happy Mac" face in the splash is light blue (R < B)
+        x, y = 280, 120
+        r, g, b = rgb[(y * w + x) * 3:(y * w + x) * 3 + 3]
+        self.assertLess(r, b)
 
 
 if __name__ == "__main__":
