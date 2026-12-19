@@ -59,8 +59,10 @@ per row) 32 bits at a time against a host-DRAM shadow (Q_IO_FB_SHADOW_PA, 4 MiB)
 only the changed words through the CLUT (1/2/4/8 bpp), RGB555 (16 bpp) or xRGB (24 bpp) into
 the 32bpp host framebuffer (centered, clipped to fb_width x fb_height), with sr8-paced
 uncached stores.  A CLUT or mode change forces a full redraw (a mode change also clears the
-host framebuffer).  An unchanged screen costs one sequential read pass of the visible VRAM
-plus the shadow (~600 KB/frame at 640x480x8, < 1% of the CPU).  `vram_written` is a no-op.
+host framebuffer, unless the mode covers all of it: a native-panel mode such as 1280x600 on the
+VAIO's 1280x600 LFB is drawn full-bleed, see quadra_panel.py).  An unchanged screen costs one
+sequential read pass of the visible VRAM plus the shadow (~600 KB/frame at 640x480x8, < 1% of
+the CPU; 1.5 MB at 1280x600x8, 6 MB at 1280x600x32).  `vram_written` is a no-op.
 
 Deliberate simplifications (vs. the Python model)
 =================================================
@@ -149,6 +151,7 @@ from quadra_stage2_common import (
     VIA2_IN_SCSI,
     VIA2_IN_SCSI_DATA,
 )
+from quadra_panel import MACFB_DISPLAY_PANEL, PANEL_SIZES
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE
 
 try:  # optional contract constant (added by the IO agent); fall back to the same value
@@ -3292,11 +3295,19 @@ def emit_dafb(e: E) -> None:
         a.ld32_phys(R_V0, R_TMP)
         e.st(fld, R_V0)
     a.label("dfi_def")
-    # type: APPLE_21_COLOR for 1152x870 else VGA
+    # type: APPLE_21_COLOR for 1152x870, PANEL for a native panel size (ROM patched by the
+    # loader, quadra_panel.patch_rom_dafb_panel), else VGA
     e.li(R_V3, MACFB_DISPLAY_VGA)
-    e.br_if(R_M0, "!=", 1152, "dfi_t")
-    e.br_if(R_M1, "!=", 870, "dfi_t")
+    e.br_if(R_M0, "!=", 1152, "dfi_p")
+    e.br_if(R_M1, "!=", 870, "dfi_p")
     e.li(R_V3, MACFB_DISPLAY_APPLE_21_COLOR)
+    a.label("dfi_p")
+    for pw, ph in PANEL_SIZES:
+        nx = e.uid("dfp")
+        e.br_if(R_M0, "!=", pw, nx)
+        e.br_if(R_M1, "!=", ph, nx)
+        e.li(R_V3, MACFB_DISPLAY_PANEL)
+        a.label(nx)
     a.label("dfi_t")
     e.st("dafb_type", R_V3)
     e.li(R_V4, 3)                       # 640x480x8 fallback (index 3)
@@ -3432,7 +3443,8 @@ def emit_dafb(e: E) -> None:
     a.andi(R_V1, R_V1, 7)               # ~reg & 7
     e.ld(R_V2, "dafb_type")
     e.li(R_V0, 0)
-    for t, sb, ext in (senses[MACFB_DISPLAY_VGA], senses[MACFB_DISPLAY_APPLE_21_COLOR]):
+    for t, sb, ext in (senses[MACFB_DISPLAY_VGA], senses[MACFB_DISPLAY_APPLE_21_COLOR],
+                       senses[MACFB_DISPLAY_PANEL]):
         nx = e.uid("dsn")
         e.br_if(R_V2, "!=", t, nx)
         if sb == 7:
@@ -3665,7 +3677,12 @@ def emit_blit(e: E) -> None:
     e.br_if(R_V0, "==", Reg(R_V1), "dbl_same_mode")
     e.st("dafb_drawn_mode", R_V0)
     e.li(R_T5, 1)
-    # clear the host framebuffer
+    # clear the host framebuffer -- unless the full redraw below covers all of it (full-bleed)
+    e.ld(R_V2, "dafb_fb_w")
+    e.br_if(R_M1, "<u", Reg(R_V2), "dbl_clr")
+    e.ld(R_V2, "dafb_fb_h")
+    e.br_if(R_T4, ">=u", Reg(R_V2), "dbl_same_mode")
+    a.label("dbl_clr")
     e.li(R_F0, 0)
     e.ld(R_V2, "dafb_fb_h")
     e.ld(R_V3, "dafb_fb_w")

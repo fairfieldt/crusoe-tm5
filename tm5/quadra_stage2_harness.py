@@ -85,6 +85,7 @@ def build_quadra_boot_config(
     trace_every: int = 0,
     dump: tuple[int, int] = (0, 0),
     mac_flags: int = 0,
+    mac_screen: tuple[int, int] = (640, 480),
 ) -> bytes:
     mac = build_mac_config(mode=2, flags=mac_flags, max_insns=max_insns, vbl_every=poll_every)
     fbw, fbh = fb if fb else (0, 0)
@@ -98,6 +99,8 @@ def build_quadra_boot_config(
         fb_stride=fbw * 4,
         fb_width=fbw,
         fb_height=fbh,
+        mac_width=mac_screen[0],
+        mac_height=mac_screen[1],
     )
     qsys = build_quadra_sys_config(rtc_unix=rtc_unix, trace_every=trace_every,
                                    dump_addr=dump[0], dump_len=dump[1])
@@ -185,14 +188,20 @@ def run_quadra_native(
     qmp_callback=None,
     qmp_on_marker: bytes = b"M68K:GO",
     keep_ppm: Path | None = None,
+    mac_screen: tuple[int, int] = (640, 480),
 ) -> dict[str, object]:
+    """`mac_screen` is QCFG mac_width x mac_height; a native panel size (quadra_panel) needs the
+    patched ROM (quadra.patch_quadra_rom) and gets a VBE framebuffer of the same size (full-bleed)."""
+    import quadra_panel
+
     code, _ = quadra_binary(with_io=with_io)
     disk_mode = QDISK_IDE_SLAVE if hda else QDISK_NONE
     blocks = hda.stat().st_size // 512 if hda else 0
-    fb = (VBE_W, VBE_H) if screendump_png else None
+    vbe = mac_screen if quadra_panel.is_panel_size(*mac_screen) else (VBE_W, VBE_H)
+    fb = vbe if screendump_png else None
     cfg = build_quadra_boot_config(max_insns=max_insns, poll_every=poll_every, qflags=qflags,
                                    disk_mode=disk_mode, disk_blocks=blocks, fb=fb, rtc_unix=rtc_unix,
-                                   trace_every=trace_every, dump=dump,
+                                   trace_every=trace_every, dump=dump, mac_screen=mac_screen,
                                    # keep the emulator alive after the report so QMP can screendump
                                    mac_flags=CFG_FLAG_NO_QEMU_EXIT if screendump_png else 0)
     disk = build_quadra_disk(stage2_code=code, config_bytes=cfg, ram_init=ram_init, rom_bytes=rom, vbe=fb,
@@ -272,10 +281,12 @@ def run_quadra_python(
     dump: tuple[int, int] = (0, 0),
     rtc_unix: int = QSYS_DEFAULT_RTC,
     ram_mb: int = Q_GUEST_RAM_MAX >> 20,
+    screen: tuple[int, int] = (640, 480),
 ) -> dict[str, object]:
     import quadra
 
-    bus = quadra.QuadraBus(rom, ram_mb=ram_mb, ns_per_insn=NS_PER_INSN, rtc_time=rtc_unix)
+    bus = quadra.QuadraBus(rom, ram_mb=ram_mb, ns_per_insn=NS_PER_INSN, rtc_time=rtc_unix,
+                           width=screen[0], height=screen[1])
     if ram_init:
         # keep the reset-vector words QuadraBus wrote at 0..7
         bus.ram[8:len(ram_init)] = ram_init[8:]
@@ -342,18 +353,24 @@ def _main() -> int:
     ap.add_argument("--python", action="store_true", help="also run quadra.py and compare checkpoints")
     ap.add_argument("--sys-only", action="store_true")
     ap.add_argument("--timeout", type=float, default=600.0)
+    ap.add_argument("--screen", default="640x480",
+                    help="Mac screen WxH; a native panel size (1280x600) patches the ROM like vaio_quadra_boot")
     args = ap.parse_args()
-    rom = Path(args.rom).expanduser().read_bytes()
+    import quadra
+
+    screen = tuple(int(x) for x in args.screen.lower().split("x"))
+    rom = quadra.patch_quadra_rom(Path(args.rom).expanduser().read_bytes(), width=screen[0], height=screen[1])
     nat = run_quadra_native(rom=rom, max_insns=args.insns, poll_every=args.poll_every,
                             trace_every=args.trace_every, hda=Path(args.hda) if args.hda else None,
                             screendump_png=Path(args.screendump) if args.screendump else None,
-                            with_io=not args.sys_only, timeout_s=args.timeout, stream=True)
+                            with_io=not args.sys_only, timeout_s=args.timeout, stream=True,
+                            mac_screen=screen)
     print(f"\nnative: stopped={nat['stopped']} elapsed={nat['elapsed_s']:.1f}s report={nat['report'] and hex(nat['report']['pc'])}")
     if nat["stopped"] == "EXIT" or nat.get("returncode"):
         # qemu exited on its own: show why (TM5 `finish()` reasons etc. go to stderr)
         print(f"qemu returncode={nat.get('returncode')} stderr:\n{str(nat.get('stderr', ''))[-4000:]}")
     if args.python and args.trace_every:
-        py = run_quadra_python(rom=rom, max_insns=args.insns, trace_every=args.trace_every)
+        py = run_quadra_python(rom=rom, max_insns=args.insns, trace_every=args.trace_every, screen=screen)
         good, bad = compare_checkpoints(nat["checkpoints"], py["checkpoints"], args.insns)
         print(f"python: reason={py['reason']} pc={py['pc']:#x}; {good} checkpoints match; first mismatch: {bad}")
     return 0

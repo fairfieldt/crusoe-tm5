@@ -17,8 +17,15 @@ Stage on the VAIO netboot agent ONLY via:
     "http://192.168.77.2:8099/stage-cycle?once=2&next=netboot&args=mode=stage1-install"
 The watchdog bounds the session (--wdt-sec, default DEFAULT_WDT_SEC); when it fires the VAIO returns to netboot.
 
-By default the platform draws diagnostic counters (QCFG_F_HUD, see `quadra_stage2_hud.py` for
-the row meanings) in the black border left of the Mac screen; `--no-hud` turns them off.
+Screen: `--screen WxH`, default 1280x600 = the panel's native size, drawn full-bleed.  The Quadra
+ROM has no such DAFB mode, so the loaded copy is patched at build time
+(`quadra_panel.patch_rom_dafb_panel`: the VGA monitor's video sResource becomes 1280x600 at
+1/2/4/8/32 bpp; the DAFB model has matching mode entries).  `--screen 640x480` (or 800x600,
+832x624, ...) runs a stock QEMU-style mode centered on the panel.
+
+The platform draws diagnostic counters (QCFG_F_HUD, see `quadra_stage2_hud.py` for the row
+meanings) in the black border left of a centered Mac screen; `--no-hud` turns them off.  A
+full-bleed screen leaves no border, so the HUD only shows with a smaller `--screen`.
 
 The ROM is copyrighted: it is read from disk at build time and only ever embedded in the
 locally built ELF, never committed.
@@ -45,6 +52,7 @@ from m68k_stage2_bus import (  # noqa: E402
 )
 from m68k_stage2_cms import build_mac_config  # noqa: E402
 from m68k040_stage2 import M040_CODE_BASE  # noqa: E402
+from quadra_panel import is_panel_size, patch_rom_dafb_panel  # noqa: E402
 from quadra_stage2_common import (  # noqa: E402
     Q_GUEST_RAM_MAX,
     Q_GUEST_RAM_PA,
@@ -78,6 +86,7 @@ from vaio_warm_boot import (  # noqa: E402
 DEFAULT_QUADRA_ROM = Path.home() / ".local/state/crusoe-tm5/roms/Quadra800-F1ACAD13.ROM"
 QUADRA_ROM_CHECKSUM = 0xF1ACAD13
 DEFAULT_D_DRIVE_FILE = "dross/quadra.hda"
+DEFAULT_SCREEN = (VAIO_RADEON_WIDTH, VAIO_RADEON_HEIGHT)   # native panel, full-bleed
 ELF_LINK_ADDR = 0x00100000
 
 
@@ -90,6 +99,18 @@ def load_quadra_rom(path: Path) -> bytes:
     if stored != QUADRA_ROM_CHECKSUM or calc != stored:
         raise ValueError(f"{path}: ROM checksum stored={stored:08X} computed={calc:08X}, want F1ACAD13")
     return rom
+
+
+def quadra_rom_for_screen(rom: bytes, mac_width: int, mac_height: int) -> bytes:
+    """The verified stock ROM, patched at build time when the screen is a native panel size."""
+    if is_panel_size(mac_width, mac_height):
+        return patch_rom_dafb_panel(rom, mac_width, mac_height)
+    return rom
+
+
+def parse_screen(text: str) -> tuple[int, int]:
+    w, h = (int(x) for x in text.lower().split("x"))
+    return w, h
 
 
 def hda_blocks(path: Path) -> int:
@@ -160,8 +181,8 @@ def build_vaio_quadra_elf(
     hda_path: Path,
     d_drive_file: str = DEFAULT_D_DRIVE_FILE,
     wdt_sec: int = DEFAULT_WDT_SEC,
-    mac_width: int = 640,
-    mac_height: int = 480,
+    mac_width: int = DEFAULT_SCREEN[0],
+    mac_height: int = DEFAULT_SCREEN[1],
     hud: bool = True,
 ) -> dict[str, object]:
     from quadra_stage2_platform import build_quadra_stage2_binary
@@ -182,7 +203,7 @@ def build_vaio_quadra_elf(
         arg1=0,
     )
 
-    rom_blob = load_quadra_rom(rom_path)
+    rom_blob = quadra_rom_for_screen(load_quadra_rom(rom_path), mac_width, mac_height)
     disk_blocks = hda_blocks(hda_path)
     cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
                                         hud=hud)
@@ -270,6 +291,7 @@ def build_vaio_quadra_elf(
         "d_drive_file": safe_rel,
         "disk_blocks": disk_blocks,
         "mac_screen": f"{mac_width}x{mac_height}x8",
+        "rom_patched": is_panel_size(mac_width, mac_height),
         "wdt_regcc": hex(wdt_regcc),
         "hud": hud,
     }
@@ -283,14 +305,21 @@ def main() -> int:
     ap.add_argument("--d-drive-file", default=DEFAULT_D_DRIVE_FILE)
     ap.add_argument("--wdt-sec", type=int, default=DEFAULT_WDT_SEC,
                     help="ALi M7101 watchdog: session length in seconds (<=63 exact, else rounded up to minutes)")
-    ap.add_argument("--width", type=int, default=640)
-    ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--screen", type=parse_screen, default=DEFAULT_SCREEN,
+                    help="Mac screen WxH (default %(default)s: native panel, full-bleed via a "
+                         "build-time ROM patch; 640x480 / 800x600 / ...: stock modes, centered)")
+    ap.add_argument("--width", type=int, default=None, help="deprecated: use --screen")
+    ap.add_argument("--height", type=int, default=None, help="deprecated: use --screen")
     ap.add_argument("--no-hud", action="store_true",
-                    help="disable the diagnostic counters drawn in the left screen border (QCFG_F_HUD)")
+                    help="disable the diagnostic counters drawn in the left screen border (QCFG_F_HUD; "
+                         "needs a border, i.e. a --screen smaller than the panel)")
     args = ap.parse_args()
+    width, height = args.screen
+    width = args.width or width
+    height = args.height or height
     info = build_vaio_quadra_elf(
         out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
-        wdt_sec=args.wdt_sec, mac_width=args.width, mac_height=args.height, hud=not args.no_hud,
+        wdt_sec=args.wdt_sec, mac_width=width, mac_height=height, hud=not args.no_hud,
     )
     print(f"[vaio_quadra_boot] built {info}")
     return 0

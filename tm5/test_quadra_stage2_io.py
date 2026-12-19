@@ -23,6 +23,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import quadra_panel as q_panel
 from quadra_stage2_common import QCFG_F_QEMU_EXIT
 
 M68K_AS = shutil.which("m68k-elf-as")
@@ -117,13 +118,15 @@ def make_disk(blocks: int, *, seed: int = 1, mbr: bool = True) -> bytearray:
 # ----------------------------------------------------------------------------- runners
 
 
-def run_python(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray | None) -> dict[str, object]:
+def run_python(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray | None,
+               screen: tuple[int, int] = (640, 480)) -> dict[str, object]:
     import quadra
     from quadra_stage2_harness import NS_PER_INSN, make_test_rom
 
     rom = make_test_rom(entry, STACK)
     bus = quadra.QuadraBus(rom, ram_mb=32, ns_per_insn=NS_PER_INSN, rtc_time=RTC,
-                           disk=bytearray(disk) if disk is not None else None)
+                           disk=bytearray(disk) if disk is not None else None,
+                           width=screen[0], height=screen[1])
     bus.ram[8:len(ram_init)] = ram_init[8:]
     state = quadra._make_state(bus)
     r = quadra.run(state, bus, max_insns, batch=1)
@@ -134,9 +137,10 @@ def run_python(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
 
 def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray | None,
                poll_every: int = 1000, screendump_at: int = 0, screendump_ppm: Path | None = None,
-               timeout_s: float = 600.0) -> dict[str, object]:
+               timeout_s: float = 600.0, screen: tuple[int, int] = (640, 480),
+               vbe: tuple[int, int] | None = None) -> dict[str, object]:
     """Full native platform (SYS + IO) on qemu-system-tm5.  With `screendump_at`, a QMP screendump
-    of the host framebuffer (800x600x32 VBE) is taken when the SYS trace prints its checkpoint at
+    of the host framebuffer (`vbe`, default 800x600x32 VBE) is taken when the SYS trace prints its checkpoint at
     `screendump_at` retired instructions (the program must keep the screen static afterwards)."""
     from m68k_stage2_cms import build_m68k_stage2_binary
     from quadra_stage2_common import QDISK_IDE_SLAVE, QDISK_NONE
@@ -147,7 +151,7 @@ def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
 
     rom = make_test_rom(entry, STACK)
     code, _ = quadra_binary(with_io=True)
-    fb = (VBE_W, VBE_H) if screendump_ppm is not None else None
+    fb = (vbe or (VBE_W, VBE_H)) if screendump_ppm is not None else None
     with tempfile.TemporaryDirectory(prefix="qio-hda-") as td:
         hda = None
         if disk is not None:
@@ -156,7 +160,8 @@ def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
         cfg = build_quadra_boot_config(max_insns=max_insns, poll_every=poll_every, qflags=QCFG_F_QEMU_EXIT | int(os.environ.get("QIO_QFLAGS", "0"), 0),
                                        disk_mode=QDISK_IDE_SLAVE if hda else QDISK_NONE,
                                        disk_blocks=len(disk) // 512 if disk is not None else 0, fb=fb,
-                                       rtc_unix=RTC, trace_every=screendump_at, dump=(LOG, LOG_LEN))
+                                       rtc_unix=RTC, trace_every=screendump_at, dump=(LOG, LOG_LEN),
+                                       mac_screen=screen)
         img = build_quadra_disk(stage2_code=code, config_bytes=cfg, ram_init=ram_init, rom_bytes=rom, vbe=fb)
         snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
         kw: dict[str, object] = {}
@@ -190,12 +195,14 @@ def diff_runs(nat: dict[str, object], py: dict[str, object]) -> list[str]:
 
 
 def differential(csrc: str, *, max_insns: int, disk: bytearray | None = None, poll_every: int = 1000,
-                 screendump_at: int = 0, screendump_ppm: Path | None = None) -> tuple[dict, dict, list[str]]:
+                 screendump_at: int = 0, screendump_ppm: Path | None = None,
+                 screen: tuple[int, int] = (640, 480),
+                 vbe: tuple[int, int] | None = None) -> tuple[dict, dict, list[str]]:
     code, entry = compile_prog(csrc)
     ram = make_ram(code)
-    py = run_python(ram, entry, max_insns=max_insns, disk=disk)
+    py = run_python(ram, entry, max_insns=max_insns, disk=disk, screen=screen)
     nat = run_native(ram, entry, max_insns=max_insns, disk=disk, poll_every=poll_every,
-                     screendump_at=screendump_at, screendump_ppm=screendump_ppm)
+                     screendump_at=screendump_at, screendump_ppm=screendump_ppm, screen=screen, vbe=vbe)
     return nat, py, diff_runs(nat, py)
 
 
@@ -387,6 +394,27 @@ int main(void) {
     L(0xE0);
     for (n = 0; n < 2000000; n++) __asm__ volatile("");
     return 0xB117;
+}
+"""
+
+# Native panel (quadra_panel.py): the DAFB comes up in the panel type at 1280x600x8; the program
+# switches it with the row words / ctrl values the patched ROM's driver writes (1 bpp, then 8 bpp),
+# checks the sense lines read like VGA and fills all 600 rows of the 1280-byte pitch.
+PROG_DAFB_PANEL = DAFB_LIB + r"""
+int main(void) {
+    u32 i, x, y, n;
+    for (i = 0; i < 8; i++) { DAFB(0x1C) = i; L(DAFB(0x1C)); }
+    DAFB16(0xA) = 0x140; DAFB16(0xE) = 0x71E; L32(DAFB(0x8)); L32(DAFB(0xC));
+    DAFB(0x200) = 0;
+    for (i = 0; i < 256; i++) { DAFB(0x210) = 255 - i; DAFB(0x210) = (i * 5) & 0xFF; DAFB(0x210) = i; }
+    for (y = 0; y < 600; y++)
+        for (x = 0; x < 1280; x += 4)
+            *(volatile u32 *)(VRAM + 0x1000 + y * 1280 + x) =
+                ((x + y) & 0xFF) << 24 | ((x ^ y) & 0xFF) << 16 | ((x >> 3) & 0xFF) << 8 | (y & 0xFF);
+    DAFB16(0xE) = 0x702; L32(DAFB(0xC));
+    L(0xE0);
+    for (n = 0; n < 2000000; n++) __asm__ volatile("");
+    return 0x1280;
 }
 """
 
@@ -694,6 +722,28 @@ class QuadraIODifferential(unittest.TestCase):
                       f"python={rgb[3 * bad:3 * bad + 3].hex()}")
         border = img.crop((0, 0, 800, y0)).tobytes()
         self.assertEqual(border, bytes(len(border)))
+
+    @unittest.skipUnless(HAVE_PIL, "PIL missing")
+    def test_dafb_panel_full_bleed(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="qio-png-") as td:
+            ppm = Path(td) / "screen.ppm"
+            nat, py, diffs = differential(PROG_DAFB_PANEL, max_insns=14_000_000, screendump_at=10_000_000,
+                                          screendump_ppm=ppm, screen=(1280, 600), vbe=(1280, 600))
+            self.assertEqual(py["d"][7], 0x1280, py["reason"])
+            self.check(nat, py, diffs)
+            self.assertTrue(ppm.exists(), "no screendump")
+            img = Image.open(ppm).convert("RGB")
+        fb = py["bus"].macfb
+        self.assertEqual((fb.type, fb.width, fb.height, fb.depth), (q_panel.MACFB_DISPLAY_PANEL, 1280, 600, 8))
+        w, h, rgb = fb.render_rgb()
+        self.assertEqual(img.size, (w, h))           # full-bleed: no border at all
+        got = img.tobytes()
+        if got != rgb:
+            bad = next(i for i in range(0, len(rgb), 3) if got[i:i + 3] != rgb[i:i + 3]) // 3
+            self.fail(f"pixel ({bad % w},{bad // w}): native={got[3 * bad:3 * bad + 3].hex()} "
+                      f"python={rgb[3 * bad:3 * bad + 3].hex()}")
 
 
 if __name__ == "__main__":
