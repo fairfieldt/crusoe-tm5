@@ -96,6 +96,11 @@ QR_SPARE1 = 25                   # IO-owned  scratch that survives across calls 
 #   plat_now            -> R_V0 = ns lo, R_V1 = ns hi (64-bit platform clock; see QCFG_F_TSC_CLOCK)
 #   glue_set_irq        R_A0 = GLUE input (GLUE_IN_*), R_A1 = level 0/1
 #   via2_set_in         R_A0 = VIA2 input (VIA2_IN_*), R_A1 = level 0/1 (edge semantics per quadra.py)
+#                       IO always passes the *device output* level (1 = asserted, exactly the value
+#                       the Python device passes to its IRQ.set()); SYS applies the q800 wiring:
+#                       ESP IRQ/DRQ are irq_invert()ed into VIA2 CB2/CA2, NUBUS_VIDEO goes through
+#                       Q800VIA2._nubus_irq_request(6, level). IO may repeat a level (idempotent).
+#   glue_set_irq        likewise: R_A1 = the device's IRQ.set() level (GLUE does the routing).
 # Provided by IO, used by SYS (called from SYS's phys_* decode with offset inside the device):
 #   io_init                                  (from platform_init, after SYS init)
 #   io_poll                                  (from platform_poll; run timers/FIFOs/VBL/blit pacing)
@@ -108,6 +113,9 @@ QR_SPARE1 = 25                   # IO-owned  scratch that survives across calls 
 #   dafb_rd / dafb_wr    R_A0 = offset in DAFB register space (GPA_VIDEO + 0x800000 + off)
 #   vram_written         optional: SYS calls it on slow-path VRAM writes (IO may use direct-map
 #                        + periodic full/dirty scan instead; then make this a no-op)
+#   io_next_deadline     optional (IO provides it): -> R_V0 = lo, R_V1 = hi of the earliest pending
+#                        IO timer deadline in platform-clock ns (0xFFFFFFFF/0xFFFFFFFF = none), so
+#                        SYS can poll exactly at device deadlines for -icount lockstep.
 # IO handlers never raise bus errors; SYS does all decode-level bus errors.
 # Reads return the value zero-extended in R_V0; multi-byte register values are big-endian as
 # seen by the guest (i.e. R_V0 holds the numeric value).
