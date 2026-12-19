@@ -83,6 +83,7 @@ Every entry below was **forgiven by `qemu-system-tm5` and/or `tm5.py`** but caus
   - **VGA text PCI posted-write FIFO (~11-write drop without `sr8`):** Blasting >11 unpaced `st16_vga` writes to `0x000B8000` (e.g. inside `CMIT=0` exception handlers where `sr8` cannot be polled) overflows the ATI Radeon M6 / PCI posted-write FIFO and silently drops subsequent characters. Keep `CMIT=0` diagnostic VGA writes to 1–2 chars, and do multi-character hex dumps only in `CMIT=1` code with `sr8` pacing.
   - **Same-address MMIO FIFO coalescing (discovered by `#2748` on ATI Mobility Radeon M6):** Streaming back-to-back uncached `st32_vga` (`vga_sel=25`) writes to the **exact same MMIO FIFO address** (e.g. Radeon M6 `HOST_DATA0 = 0x17C0`) without `FENCE` or address cycling can coalesce in TM5800's store buffer, dropping occasional dwords and causing 1-scanline phase-shift streaks in 1-bit monochrome `HOST_DATA` expansion. **Fix:** cycle across ATI R100's 8 alias registers `HOST_DATA0..HOST_DATA7` (`0x17C0..0x17DC`, final word → `HOST_DATA_LAST = 0x17E0`) with `FENCE` per 8-dword burst (and `FENCE` on 2D setup registers).
   - 16-bit and 32-bit legacy I/O ports use paired `op=0x50/0x58` (`IN`, `x=18, d=r0`, `port` & `port+4`) and `op=0x54/0x5C` (`OUT`, `d=10, x=r0`, `port` & `port+4`) with `k=2` (16-bit) or `k=3` (32-bit), matching stock `0x097960/0x097ef0` and `0x0990c0/0x099540`.
+  - **IDE / ATA PIO serialization (discovered by `#2748` on Toshiba MK8026GAX):** `in8` (`op=0x40, x=18, k=1`) requires 2 committed NOPs (`load_delay=2`) before consuming the result register; ATA-6 requires a 400 ns settle (e.g. 4× alternate-status reads) before polling `BSY`/`DRQ`; and `out16` requires `sr8` pacing + 2 NOPs + `FLUSHB` + `FENCE`.
 
 ---
 
@@ -131,6 +132,23 @@ Every entry below was **forgiven by `qemu-system-tm5` and/or `tm5.py`** but caus
   - `HW_TLB_PTE_RW = 0x5F` (`0x67 ^ 0x38`: `P|W|U|A|D`, WB cacheable RAM, bit 5 SMC = 0)
   - `HW_TLB_PTE_RO = 0x1D` (`0x25 ^ 0x38`: `P|U|A`, `W=0`, WB cacheable RAM, bit 5 SMC = 0)
   - Uncached MMIO: `0x47` (`0x67 ^ 0x20`) / `0x05` (`0x25 ^ 0x20`)
+
+### 3.8 Software-Assisted PCI Bus-Master DMA (`IRAM+0x0C0`/`+0x010`, `cause == 14`, `local6[0x49]`) & Atomic IRAM Patching
+- **Hardware mechanism (proven live on VAIO silicon Probes #14–#20 when ATI Mobility Radeon M6 initializes its PCI GART command ring at `RADEON_CP_RB_WPTR = 0xE0110714`):**
+  - Transmeta Crusoe TM5800 implements PCI Bus-Master DMA coherency **in CMS IRAM firmware**! When a PCI bus-master (such as ATI Radeon M6's CP ring fetch) issues a DMA read/write to SDRAM, TM5800 traps the CPU with **`local6[0x22] == 14` (`0x0E`)** and **`local6[0x49] & 0x00100000`** (bit 20 set, observed `0x041002F0`).
+  - Stock Sony CMS 4.3.0#7 (`0x08E000..0x1AA821`) and resident `IRAM+0x1000..0x1FFF` remain intact in CMS RAM/IRAM during Stage-2 takeover:
+    - `0x11acb0` dispatches `cause == 14` → **`IRAM+0x1C00`** (`0x1773e0`) → clears `local6[0x49] = 0` → calls **`IRAM+0x1B40`** (`0x177320`) → **`IRAM+0xEE0`** (`0x1766c0`) → **`IRAM+0x10A0`** (PCI DMA read: `LD.ram` → `WRCSR1 4e0:15`) / **`IRAM+0x11A8`** (PCI DMA write: `RDCSR1 4e0:13` → `STDMA.ram`).
+    - Register footprint of `IRAM+0x1C00 -> IRAM+0x1B40 -> IRAM+0xEE0..0x1320`: strictly `r47` (saved/restored by `IRAM+0x1C00` to `local5[0xCE]`), `r48..r57`, and `r62` (never touches `r0..r46` or `r58..r61`).
+- **Real-silicon failures:**
+  1. Blocking `IRAM+0x0C0` or clearing `local6[0x49]` without running `IRAM+0x1B40`/`IRAM+0xEE0` leaves the PCI Bus-Master DMA unserved, causing `cause == 14` (`local6[0x49] == 0x041002F0`) to re-trap endlessly at `mmio_r_pci_direct` (`[drm] radeon: ring at 0x50001000`, Probes #14–#17).
+  2. Leaving stock `IRAM+0x0C0 -> IRAM+0x0D0 -> 0x11acb0` unpatched skips `0x11b0a0`'s `r48..r57` save/restore (clobbering pinned `x28..x31` and Stage-2 scratch `r52..r57`), and entering `IRAM+0x1C00` with non-zero `CSR 460:59` triggers `IRAM+0x1D50: CATE r31, r63, 0`.
+  3. After stock `0x11b0a0` returns via `0x11b210: WRCSR1 4e0:48, local5[0xA4]`, subsequent `cause == 14` traps on `CMIT=1` code route directly to **`IRAM+0x010` (`vec1`, `EPC = 0x7Fxxxxxx`)** rather than `IRAM+0x0C0` (Probe #18).
+  4. Patching `IRAM+0x010` (`0x11002`) *before* `IRAM+0x018` (`0x11003`) leaves a non-atomic window where stock `0x11003` (`NOP | NOP`) falls through into `IRAM+0x020` (`BR IRAM+0xE50`), hanging mid-init (Probe #19).
+- **Verified fix (Probe #20 — `[drm] ring test succeeded in 0 usecs`, full RV32 Linux + Radeon KMS + Fluxbox boot):**
+  1. Zero `CSR 460:59` in `hw_tlb_init` (`WRCSR csr(0x460,59), r63`, exact stock `0x0b5b20`: `0x46803bff d4b00000`) so `IRAM+0x1B40`/`IRAM+0x1D20` always take the clean CMS-mode return path (`BRU_IND_04`).
+  2. Patch `IRAM+0x0C0` (`0x11018`) and `IRAM+0x0D0` (`0x1101A`) with stock `BR 0x11b0a0` (`0x80023614 0x74800003`), which saves/restores all of `r48..r57` and CSRs in `local5[0xBD..0xCB]`, runs `0x11acb0 -> IRAM+0x1C00 -> IRAM+0x1B40 -> IRAM+0xEE0`, and resumes cleanly via `0x11b1a0..0x11b230` (`BRU_IND_00`).
+  3. Keep our `vec1` entry flag in CMS RAM (`OFF_JIT_VEC1_FLAG`, NOT `local5[0xC0]`, which `0x11b0c0` uses for `r51`), and in `IRAM+0x010` (`hw_tlb_vec1_dispatch`) transparently forward all non-TLB causes (`local6[0x22] not in {3, 4, 5, 6}`) to stock `BR 0x11b0a0` with `r0..r61` and `CSR 460:1` 100% preserved.
+  4. **Atomic IRAM patching order:** always patch `slot+1` (`BR`) *before* `slot+0` for every 2-bundle vector, patch `IRAM+0x010` (`0x11003` → `0x11002`) *last*, and never overwrite unused stock IRAM vectors (`0, 2..7, 14, 15`).
 
 ---
 

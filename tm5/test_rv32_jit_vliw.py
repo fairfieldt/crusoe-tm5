@@ -537,6 +537,7 @@ class Stage2TestCPU(tm5.CPU):
                 (0x460, 0): 0x2,  # x86 EFLAGS (needed for SHLD|CATNE20 divide-step)
                 (0x460, 8): 8,    # sr8 bit 3 = PCI FIFO ready
                 (0x460, 1): 0,    # saved flags (CMS 4.3.0#7 IRAM+0x080/+0x090)
+                (0x460, 59): 0x100,  # CMS mode flag (must be zeroed by hw_tlb_init for IRAM+0x1C00/1B40!)
                 (0x4E0, 49): 0x00280400,  # s49: real VAIO takeover entry value (s49 & 3 == 0)
                 (0x4E0, 56): 0,   # exception PC: (top8 << 24) | (pc >> 3)
                 (0x4E0, 60): 0,   # IRAM patch w0
@@ -3957,41 +3958,98 @@ class TestRv32JitVliw(unittest.TestCase):
             self.assertEqual(got_fl, exp_fl, f"{name}: fflags got=0x{got_fl:02x} exp=0x{exp_fl:02x}")
 
     def test_21_hw_tlb_unified_vec1_bru_ind_00(self) -> None:
-        """Verify HW-TLB 4-part self-test (T1 divert, T2 Sv32 load, T3 uTLB store, T4 W=0 prot)
-        under BOTH fast IRAM+0x080..+0x0B0 (BRU_IND_04) AND unified IRAM+0x010 (wrs49(0)+BRU_IND_00)."""
+        """Verify HW-TLB Sv32 load, store, uTLB refill, W=0 fault divert, and non-TLB cause-14
+        passthrough to stock 0x11b0a0 under BOTH fast IRAM+0x080..+0x0B0 (BRU_IND_04) AND
+        unified IRAM+0x010 (wrs49(0)+BRU_IND_00)."""
         code, labels = s2.build_rv32_stage2(
             s2.STAGE2_CODE_BASE,
             vga_text_mirror=False,
-            debug_vga=True,
+            debug_vga=False,
             enable_jit=True,
             enable_hw_tlb=True,
             ram_guest_base=0,
             ram_size=16 * 1024 * 1024,
         )
+        root_pa, l0_pa = 0x80030000, 0x80031000
+        l1 = bytearray(4096)
+        l0 = bytearray(4096)
+        struct.pack_into("<I", l1, 0x200 * 4, ((l0_pa >> 12) << 10) | 1)
+        struct.pack_into("<I", l0, 0x000 * 4, ((0x80000000 >> 12) << 10) | 0xCF)  # code RWXAD
+        struct.pack_into("<I", l0, 0x010 * 4, ((0x80010000 >> 12) << 10) | 0xC7)  # RWAD page
+        struct.pack_into("<I", l0, 0x011 * 4, ((0x80011000 >> 12) << 10) | 0x43)  # R+A only (W=0!)
+
+        p = RV32Prog(0x80000000)
+        p.li(T0, 0x80000000 | (root_pa >> 12))
+        p.csrrw(ZERO, 0x180, T0)
+        p.sfence_vma()
+        # 1. Sv32 RW store (write miss -> refill + uTLB miss -> refill) + load hit
+        p.li(S0, 0x80010000)
+        p.li(T0, 0xCAFEBABE)
+        p.sw(T0, 0, S0)
+        p.lw(A0, 0, S0)
+        # 2. Sv32 RO read (read miss -> HW_TLB_PTE_RO) + store -> W=0 prot fault -> stvec handler!
+        p.li(S1, 0x80011000)
+        p.lw(A1, 0, S1)
+        p.la(T1, "trap_handler")
+        p.csrrw(ZERO, 0x105, T1)  # stvec
+        p.li(T2, 0x1337BEEF)
+        p.sw(T2, 0, S1)           # MUST trap with scause=15 (store page fault)!
+        p.li(A2, 0xBAD00000)
+        p.sbi_shutdown()
+        p.label("trap_handler")
+        p.csrrs(A2, 0x142, ZERO)  # scause -> expect 15
+        p.csrrs(A3, 0x143, ZERO)  # stval  -> expect 0x80011000
+        p.sbi_shutdown()
+        prog = p.finalize()
+
         for vec1 in (False, True):
             ram = bytearray(16 * 1024 * 1024)
+            ram[0 : len(prog)] = prog
+            ram[root_pa - 0x80000000 : root_pa - 0x80000000 + 4096] = l1
+            ram[l0_pa - 0x80000000 : l0_pa - 0x80000000 + 4096] = l0
+            struct.pack_into("<I", ram, 0x00011000, 0x12345678)
             cpu = Stage2TestCPU(code, ram, 0x80000000, enforce_silicon=True, unified_vec1=vec1)
-            target = labels["jit_dispatch"]
-            for _ in range(500_000):
-                if cpu.pc == target:
-                    break
-                cpu.step()
-            self.assertEqual(cpu.pc, target, f"vec1={vec1}: did not reach jit_dispatch")
-            grid: dict[tuple[int, int], str] = {}
-            for pa, _, val in cpu.vram_writes:
-                if 0x000B8000 <= pa < 0x000B8FA0:
-                    off = (pa - 0x000B8000) // 2
-                    grid[(off // 80, off % 80)] = chr(val & 0xFF)
-            row21 = "".join(grid.get((21, c), " ") for c in range(25)).rstrip()
-            row22 = "".join(grid.get((22, c), " ") for c in range(25)).rstrip()
-            self.assertEqual(row21, "V12KR")
-            self.assertEqual(row22, "CAFEBABE 1337BEEF")
-            self.assertEqual(cpu.hw_tlb_misses, 3)
-            self.assertEqual(cpu.hw_tlb_refills, 2)
-            self.assertEqual(cpu.hw_tlb_prots, 1)
-            self.assertEqual(cpu.hw_utlb_misses, 1)
-            self.assertEqual(cpu.hw_vec1_traps, 5 if vec1 else 0)
+            cpu.run_until_halt(budget=800_000)
+            rx = cpu.read_rv_xregs()
+            self.assertEqual(rx[A0], 0xCAFEBABE, f"vec1={vec1}: RW store/load mismatch")
+            self.assertEqual(rx[A1], 0x12345678, f"vec1={vec1}: RO load mismatch")
+            self.assertEqual(rx[A2], 15, f"vec1={vec1}: W=0 store did not trap with scause=15")
+            self.assertEqual(rx[A3], 0x80011000, f"vec1={vec1}: stval mismatch")
+            self.assertEqual(cpu.csrs[(0x460, 59)], 0, "hw_tlb_init must zero CSR 460:59")
+            self.assertEqual(cpu.hw_iram[0x040000C0], (0x80023614, 0x74800003))
+            self.assertEqual(cpu.hw_iram[0x040000D0], (0x80023614, 0x74800003))
+            self.assertGreaterEqual(cpu.hw_tlb_misses, 2)
+            self.assertGreaterEqual(cpu.hw_tlb_prots, 1)
+            self.assertGreaterEqual(cpu.hw_utlb_misses, 1)
+            if vec1:
+                self.assertGreaterEqual(cpu.hw_vec1_traps, 4)
+            else:
+                self.assertEqual(cpu.hw_vec1_traps, 0)
             self.assertEqual(cpu.csrs[(0x4E0, 49)] & 3, 0)
+
+        # Verify IRAM+0x010 non-TLB passthrough (cause == 14 PCI Bus-Master DMA):
+        # Must reach stock 0x0011b0a0 with ALL r0..r61 and CSR 460:1 flags 100% preserved!
+        ram = bytearray(16 * 1024 * 1024)
+        cpu = Stage2TestCPU(code, ram, 0x80000000, enforce_silicon=True, unified_vec1=True)
+        for _ in range(400_000):
+            if cpu.pc == labels["jit_dispatch"]:
+                break
+            cpu.step()
+        self.assertEqual(cpu.pc, labels["jit_dispatch"])
+        saved_regs = {r: (0x5A000000 | (r << 8) | r) for r in range(62)}
+        for r, v in saved_regs.items():
+            cpu.regs[r] = v
+        cpu.flags = tm5.Flags(True, False, True, True)
+        orig_flags = cpu._pack_flags()
+        cpu._enter_hw_tlb_trap(0x04000010, 0xE0110714, is_miss=False, cause22=14)
+        for _ in range(40):
+            if cpu.pc == 0x0011B0A0:
+                break
+            cpu.step()
+        self.assertEqual(cpu.pc, 0x0011B0A0, f"cause=14 did not forward to stock 0x11b0a0 (pc=0x{cpu.pc:08x})")
+        for r, v in saved_regs.items():
+            self.assertEqual(cpu.regs[r], v, f"cause=14 passthrough clobbered r{r}")
+        self.assertEqual(cpu._pack_flags(), orig_flags, "cause=14 passthrough clobbered flags")
 
 
 if __name__ == "__main__":

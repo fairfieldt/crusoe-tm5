@@ -184,6 +184,7 @@ OFF_JIT_FL_SFENCE = 0x258      # Flush reason: SFENCE.VMA (all or VA-hit)
 OFF_JIT_FL_FCSR = 0x25C        # Flush reason: CSRW fcsr/frm rounding-mode change
 OFF_JIT_FL_FULL = 0x294        # Flush reason: code cache / fault map full
 OFF_JIT_FL_RFNC = 0x298        # Flush reason: SBI RFNC
+OFF_JIT_VEC1_FLAG = 0x2C0      # HW-TLB IRAM+0x010 unified vec1 entry flag (avoids stock 0x11b0c0 local5[0xC0]!)
 
 # Track E inline HW FPU compile/runtime state (+0x280..+0x293; +0x260..+0x27F owned by Stage-2 FPU state)
 OFF_JIT_FP_USED = 0x280        # 1 once any JIT block has compiled inline HW FP ops
@@ -217,6 +218,8 @@ IRAM_SLOT_TLB_PROT = 0x11010   # IRAM+0x080: general/protection MMU fault
 IRAM_SLOT_TLB_MISS = 0x11012   # IRAM+0x090: read TLB miss
 IRAM_SLOT_TLB_WMISS = 0x11014  # IRAM+0x0A0: write TLB miss / W=0 store fault
 IRAM_SLOT_UTLB_MISS = 0x11016  # IRAM+0x0B0: 32-entry micro-TLB / SMC miss on store
+IRAM_SLOT_VEC12 = 0x11018      # IRAM+0x0C0: async hardware INTR / event vector (cause 14 -> stock 0x113830)
+IRAM_SLOT_VEC13 = 0x1101A      # IRAM+0x0D0: shared async/misc exception vector (stock 0x11acb0)
 
 # Compile-time stub descriptor queue inside STAGE2_STATE_BASE (64 x 32 B = 2 KiB)
 JIT_STUB_QUEUE_BASE = STAGE2_STATE_BASE + 0x400
@@ -8112,7 +8115,8 @@ def _emit_hw_tlb_runtime(
         a.label("hw_tlb_init")
         a.ld_local6(R_M5, 0x59)               # bundle 0: read current local6[0x59] (hides CALL->MFLR!)
         a.mflr(R_M4)                          # bundle 1: save %link in R_M4 (preserved by hw_tlb_flush)
-        a.st_local5(0xC0, 63)                 # clear vec1 entry flag (local5[0xC0] = 0)
+        a.st_state(OFF_JIT_VEC1_FLAG, 63)     # clear vec1 entry flag in CMS RAM (zero collision with stock 0x11b0a0!)
+        a.alu1(0x46803BFF, commit=True)       # WRCSR csr(0x460,59), r63 (stock 0x0b5b20: CMS mode for IRAM+0x1C00/1B40!)
         _hwt_vga_hex32_c1(23, 0, R_M5, R_M0, R_M1, attr=0x1F)
         a.andl(R_TMP, R_M5, 0xFFFFFFBF)       # unlocked local6[0x59] = orig & ~0x40 (exact stock 0x11b788!)
 
@@ -8124,31 +8128,8 @@ def _emit_hw_tlb_runtime(
             a.movl(R_M3, slot)
             a.call("hw_patch_iram_slot")
 
-        # Shared bundle 0 for IRAM+0x080, +0x090, +0x0B0:
-        #   { RDCSR R_M0, 460:1 | LD R_M1, local6[0x08] } (exact twin of stock 0x175870!)
-        a.movl(R_M0, 0x46000103 | (R_M0 << 14))
-        a.movl(R_M1, 0x24300608 | (R_M1 << 14))
-        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_PROT)
-        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_MISS)
-        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UTLB_MISS)
-
-        # IRAM+0x010 (0x11002) & IRAM+0x0A0 (0x11014): { RDCSR R_M0, 460:1 | LD R_M2, local6[0x22] }
-        # On real TM5800 silicon, non-speculative (CMIT=1) guest-VA accesses (x=48 / d=56) trap to
-        # the unified exception vector IRAM+0x010 (stock 0x11b0a0..0x11b190) with cause in local6[0x22]:
-        #   3 = read TLB miss, 5 = write TLB miss, 6 = uTLB/SMC miss on store, 4 = W=0 prot fault!
-        a.movl(R_M0, 0x46000103 | (R_M0 << 14))
-        a.movl(R_M1, 0x24300622 | (R_M2 << 14))
-        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UNIFIED)
-        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_WMISS)
-
-        # IRAM+0x018 (0x11003): BR hw_tlb_vec1_dispatch (unified CMIT=1 MMU/TLB cause dispatcher)
-        syms.emit_movl_sym(a, R_M0, "hw_tlb_vec1_dispatch")
-        a.shri(R_M0, R_M0, 3)
-        a.andl(R_M0, R_M0, 0x7FFFFF)
-        a.orl(R_M0, R_M0, 0x80000000)
-        a.movl(R_M1, 0x74800003)
-        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UNIFIED + 1)
-
+        # Patch ALL fast MMU vectors (+0x080..+0x0B8) FIRST while stock IRAM+0x010 (BR 0x11b0a0)
+        # remains 100% intact! Always patch slot+1 (BR) BEFORE slot+0 so no half-patched window exists.
         # IRAM+0x088 (0x11011): BR hw_tlb_prot_sv32
         syms.emit_movl_sym(a, R_M0, "hw_tlb_prot_sv32")
         a.shri(R_M0, R_M0, 3)
@@ -8181,26 +8162,47 @@ def _emit_hw_tlb_runtime(
         a.movl(R_M1, 0x74800003)
         _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UTLB_MISS + 1)
 
-        if debug_vga:
-            # Patch IRAM+0x0C0 (0x11018) with direct BR hwt_iram_direct_ok to prove WRCSR1 4e0:51 works!
-            syms.emit_movl_sym(a, R_M0, "hwt_iram_direct_ok")
-            a.shri(R_M0, R_M0, 3)
-            a.andl(R_M0, R_M0, 0x7FFFFF)
-            a.orl(R_M0, R_M0, 0x80000000)
-            a.movl(R_M1, 0x74800003)
-            _emit_patch_iram_slot(R_M0, R_M1, 0x11018)
-            # Patch all OTHER IRAM vectors (0, 2..7, 13..15) with direct 1-bundle BR catchers
-            # (leaving IRAM+0x010 unified dispatcher and +0x080..+0x0B8 MMU handlers intact!)
-            for vec_i in (0, 2, 3, 4, 5, 6, 7, 13, 14, 15):
-                syms.emit_movl_sym(a, R_M0, f"hwt_dbg_vec_{vec_i}")
-                a.shri(R_M0, R_M0, 3)
-                a.andl(R_M0, R_M0, 0x7FFFFF)
-                a.orl(R_M0, R_M0, 0x80000000)
-                a.movl(R_M1, 0x74800003)
-                _emit_patch_iram_slot(R_M0, R_M1, 0x11000 + vec_i * 2)
-                a.movl(R_M0, 0x14800003)
-                a.movl(R_M1, 0x54800003)
-                _emit_patch_iram_slot(R_M0, R_M1, 0x11000 + vec_i * 2 + 1)
+        # Shared bundle 0 for IRAM+0x080, +0x090, +0x0B0:
+        #   { RDCSR R_M0, 460:1 | LD R_M1, local6[0x08] } (exact twin of stock 0x175870!)
+        a.movl(R_M0, 0x46000103 | (R_M0 << 14))
+        a.movl(R_M1, 0x24300608 | (R_M1 << 14))
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_PROT)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_MISS)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UTLB_MISS)
+
+        # IRAM+0x0A0 (0x11014): { RDCSR R_M0, 460:1 | LD R_M2, local6[0x22] } -> hw_tlb_wmiss_sv32
+        a.movl(R_M0, 0x46000103 | (R_M0 << 14))
+        a.movl(R_M1, 0x24300622 | (R_M2 << 14))
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_TLB_WMISS)
+
+        # IRAM+0x0C0 (0x11018) & IRAM+0x0D0 (0x1101A): TM5800 Software-Assisted PCI Bus-Master DMA!
+        # Route BOTH slots to stock Sony CMS 4.3.0#7 `0x11b0a0` (exact stock IRAM+0x010 encoding
+        # `0x80023614 0x74800003`), which saves & restores ALL 10 registers r48..r57 (x28..x31 +
+        # R_M0..R_M5) plus CSRs in local5[0xBD..0xCB], dispatches cause 14 -> 0x11acb0 -> resident
+        # IRAM+0x1C00 -> IRAM+0x1B40 -> IRAM+0xEE0 to serve the PCI DMA transaction, and returns
+        # cleanly via 0x11b1a0..0x11b230 (BRU_IND_00) with ZERO clobbered Stage-2/JIT registers!
+        a.movl(R_M0, 0x80023614)
+        a.movl(R_M1, 0x74800003)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_VEC12)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_VEC13)
+        a.movl(R_M0, 0x14800003)
+        a.movl(R_M1, 0x54800003)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_VEC12 + 1)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_VEC13 + 1)
+
+        # IRAM+0x010..0x018 (0x11002..0x11003): Unified CMIT=1 exception vector (`vec1`), patched LAST!
+        # Patch 0x11003 (BR hw_tlb_vec1_dispatch) FIRST while 0x11002 is still stock `BR 0x11b0a0`,
+        # then atomically flip 0x11002 to `ST.local [local5+0xC1], R_M0` (ZERO half-patched window!).
+        syms.emit_movl_sym(a, R_M0, "hw_tlb_vec1_dispatch")
+        a.shri(R_M0, R_M0, 3)
+        a.andl(R_M0, R_M0, 0x7FFFFF)
+        a.orl(R_M0, R_M0, 0x80000000)
+        a.movl(R_M1, 0x74800003)
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UNIFIED + 1)
+
+        a.movl(R_M0, 0x14800003)
+        a.movl(R_M1, 0x247340C1 | (R_M0 << 8))
+        _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UNIFIED)
 
         # Enforce hardware W=0 write protection via RMW on local6[0x02]:
         # Stage-1 takeover enters with CPL=0, CR0.WP=0 (bits 3 & 0 clear), so TM5800 HW TLB
@@ -8220,189 +8222,62 @@ def _emit_hw_tlb_runtime(
         a.call("hw_tlb_flush")
         _hwt_vga_mark_c1(23, 18, "I", attr=0x2F)
 
-        if debug_vga:
-            # Test 0: Direct branch to IRAM+0x0C0 (0x80800018) -> proves WRCSR1 4e0:51 wrote IRAM!
-            a._br_raw(0x80800018, commit=True)
-            _hwt_vga_mark_c1(21, 0, "?", attr=0x4F)
-            a.label("hwt_iram_direct_ok")
-            _hwt_vga_mark_c1(21, 0, "V", attr=0x2F)   # V = IRAM write verified!
-
-            a.push(R_M4)                      # preserve hw_tlb_init return %link!
-            a.push(R_PRIV)                    # preserve initial R_PRIV (M-mode = 3)
-            a.rds49(R_M3)
-            _hwt_vga_hex32_c1(20, 0, R_M3, R_M0, R_M1, attr=0x1A)  # s49 (expect 00280400)
-
-            # Build temporary 2-page Sv32 page table at top 16 KiB of guest RAM:
-            #   pt1_rv = RV_RAM_BASE + R_RAM_SIZE - 0x4000 (L1)
-            #   pt0_rv = pt1_rv + 0x1000                   (L0)
-            #   dat_rv = pt1_rv + 0x2000                   (Data page: [0]=0xCAFEBABE, [4]=0)
-            #   VA 0x12345000: UNMAPPED (T1 divert -> 'K')
-            #   VA 0x12346000: RW+A+D   (T2 load -> CAFEBABE, T3 store -> uTLB refill -> 1337BEEF)
-            #   VA 0x12347000: RO+A W=0 (T4 store -> W=0 prot fault divert -> 'R')
-            a.movl(R_M2, RV_RAM_BASE)
-            a.add(R_M2, R_M2, R_RAM_SIZE)
-            a.addl(R_M2, R_M2, (-0x4000) & MASK32)  # R_M2 = pt1_rv
-            a.sub(R_M3, R_M2, R_RAM_OFF)            # R_M3 = pt1_phys
-            # Zero L1[0x048] (VA 0x12345000..0x12347000 share vpn1 = 0x048) & L0[0x345..0x347]
-            a.addl(R_M0, R_M2, 0x1000)              # pt0_rv
-            a.shri(R_M1, R_M0, 12)
-            a.shli(R_M1, R_M1, 10)
-            a.ori(R_M1, R_M1, 1)                    # L1 non-leaf PTE: V=1 -> pt0_rv
-            a.addl(R_TMP, R_M3, 0x120)              # pt1_phys + 0x048*4
-            a.st32_phys(R_TMP, R_M1)
-            a.addl(R_M4, R_M3, 0x1000)              # pt0_phys
-            a.addl(R_TMP, R_M4, 0xD14)              # vpn0 = 0x345 (unmapped = 0)
-            a.st32_phys(R_TMP, 63)
-            a.addl(R_M0, R_M2, 0x2000)              # dat_rv
-            a.shri(R_M1, R_M0, 12)
-            a.shli(R_M1, R_M1, 10)
-            a.orl(R_M1, R_M1, 0xC7)                 # L0[0x346]: V|R|W|A|D -> dat_rv
-            a.addl(R_TMP, R_M4, 0xD18)
-            a.st32_phys(R_TMP, R_M1)
-            a.shri(R_M1, R_M0, 12)
-            a.shli(R_M1, R_M1, 10)
-            a.ori(R_M1, R_M1, 0x43)                 # L0[0x347]: V|R|A (W=0!) -> dat_rv
-            a.addl(R_TMP, R_M4, 0xD1C)
-            a.st32_phys(R_TMP, R_M1)
-            a.addl(R_M5, R_M3, 0x2000)              # dat_phys
-            a.movl(R_M1, 0xCAFEBABE)
-            a.st32_phys(R_M5, R_M1)
-            a.addi(R_TMP, R_M5, 4)
-            a.st32_phys(R_TMP, 63)
-            a.fence()
-
-            # Enable temporary Sv32 in R_SATP & S-mode in R_PRIV
-            a.shri(R_SATP, R_M2, 12)
-            a.orl(R_SATP, R_SATP, 0x80000000)
-            a.addi(R_PRIV, 63, 1)
-
-            # Register T1 (unmapped load) & T4 (RO store) in fault map
-            _hwt_vga_mark_c1(21, 1, "1", attr=0x2F)
-            syms.emit_movl_sym(a, J_E0, "hwt_st_load")
-            syms.emit_movl_sym(a, J_E1, "hwt_st_ok")
-            a.call("jit_fault_map_insert")
-            syms.emit_movl_sym(a, J_E0, "hwt_st_ro_st")
-            syms.emit_movl_sym(a, J_E1, "hwt_st_ro_ok")
-            a.call("jit_fault_map_insert")
-            _hwt_vga_mark_c1(21, 2, "2", attr=0x2F)
-
-            # T1: Unmapped VA 0x12345000 load -> miss -> divert -> hwt_st_ok -> 'K'!
-            # (Use R_T0/R_T1 in r32..r33, matching real JIT-compiled code since r52..r60 are handler scratch!)
-            a.movl(R_T1, 0x12345000)
-            a.nop()
-            a.nop()
-            a.label("hwt_st_load")
-            a.lsu((0x40 << 20) | (R_T0 << 14) | (48 << 8) | (R_T1 << 2) | 3, commit=True)
-            _hwt_vga_mark_c1(21, 3, "!", attr=0x4F)
-            a.label("hwt_st_ok")
-            _hwt_vga_mark_c1(21, 3, "K", attr=0x2F)   # T1 PASS!
-
-            # T2: Mapped RW VA 0x12346000 load -> miss -> Sv32 walk -> local6[0x18] -> retry -> CAFEBABE!
-            a.movl(R_T1, 0x12346000)
-            a.nop()
-            a.nop()
-            a.lsu((0x40 << 20) | (R_T0 << 14) | (48 << 8) | (R_T1 << 2) | 3, commit=True)
-            a.nop()
-            a.nop()
-            _hwt_vga_hex32_c1(22, 0, R_T0, R_M2, R_M3, attr=0x2F)  # T2 PASS if CAFEBABE!
-
-            # T3: Mapped RW VA 0x12346004 store -> main TLB hit, uTLB miss -> hw_utlb_miss -> retry -> 1337BEEF!
-            a.movl(R_T1, 0x12346004)
-            a.movl(R_T0, 0x1337BEEF)
-            a.nop()
-            a.nop()
-            a.lsu((0x44 << 20) | (56 << 14) | (R_T0 << 8) | (R_T1 << 2) | 3, commit=True)
-            a.fence()
-            a.movl(R_M2, RV_RAM_BASE)
-            a.add(R_M2, R_M2, R_RAM_SIZE)
-            a.addl(R_M2, R_M2, (-0x2000 + 4) & MASK32)
-            a.sub(R_M2, R_M2, R_RAM_OFF)
-            a.ld32_phys(R_T0, R_M2)
-            _hwt_vga_hex32_c1(22, 9, R_T0, R_M2, R_M3, attr=0x2A)  # T3 PASS if 1337BEEF!
-
-            # T4: Mapped RO VA 0x12347000 (load installs W=0 PTE, store traps local6[0x22]==4 -> divert -> 'R'!)
-            a.movl(R_T1, 0x12347000)
-            a.nop()
-            a.nop()
-            a.lsu((0x40 << 20) | (R_T0 << 14) | (48 << 8) | (R_T1 << 2) | 3, commit=True)
-            a.movl(R_T0, 0xDEADDEAD)
-            a.nop()
-            a.nop()
-            a.label("hwt_st_ro_st")
-            a.lsu((0x44 << 20) | (56 << 14) | (R_T0 << 8) | (R_T1 << 2) | 3, commit=True)
-            _hwt_vga_mark_c1(21, 4, "!", attr=0x4F)
-            a.label("hwt_st_ro_ok")
-            _hwt_vga_mark_c1(21, 4, "R", attr=0x2F)   # T4 PASS!
-
-            # Clean up temporary PT entries, restore R_SATP=0 / R_PRIV=3, flush TLB & zero counters!
-            a.movl(R_M2, RV_RAM_BASE)
-            a.add(R_M2, R_M2, R_RAM_SIZE)
-            a.addl(R_M2, R_M2, (-0x4000) & MASK32)
-            a.sub(R_M3, R_M2, R_RAM_OFF)
-            a.addl(R_TMP, R_M3, 0x120)
-            a.st32_phys(R_TMP, 63)
-            a.addl(R_TMP, R_M3, 0x1D18)
-            a.st32_phys(R_TMP, 63)
-            a.addl(R_TMP, R_M3, 0x1D1C)
-            a.st32_phys(R_TMP, 63)
-            a.addl(R_TMP, R_M3, 0x2000)
-            a.st32_phys(R_TMP, 63)
-            a.addl(R_TMP, R_M3, 0x2004)
-            a.st32_phys(R_TMP, 63)
-            a.mov(R_SATP, 63)
-            a.pop(R_PRIV)
-            a.call("hw_tlb_flush")
-            a.st_state(OFF_JIT_HW_TLB_MISSES, 63)
-            a.st_state(OFF_JIT_HW_TLB_DIVERTS, 63)
-            a.pop(R_M4)
-
         a.mtlr(R_M4)
         a.ret()
-        a.commit_default = False
 
-        if debug_vga:
-            for vec_i in (0, 2, 3, 4, 5, 6, 7, 13, 14, 15):
-                a.label(f"hwt_dbg_vec_{vec_i}")
-                _hwt_vga_mark(21, 6 + vec_i, f"{vec_i:X}", attr=0x4E)
-                a.br("hwt_dbg_vec_common")
-            a.label("hwt_dbg_vec_common")
-            a.ld_local6(R_M1, 0x22)
-            a.rdcsr_epc(R_M2)
-            a.ld_local6(R_M3, 0x08)
-            a.nop()
-            a.nop()
-            _hwt_vga_hex32(22, 18, R_M1, R_M4, R_M5, attr=0x4F)  # local6[0x22]
-            _hwt_vga_hex32(22, 27, R_M2, R_M4, R_M5, attr=0x4E)  # CSR 4e0:56
-            a.nop(commit=True)                # CRITICAL: drain gated store buffer so VGA writes appear!
-            a.fence(commit=True)
-            a.label("hwt_dbg_vec_spin")
-            a.br("hwt_dbg_vec_spin")
+        a.commit_default = False
 
         # =====================================================================
         # hw_tlb_vec1_dispatch: Unified CMIT=1 IRAM+0x010 Exception Dispatcher (CMIT=0)
         # =====================================================================
-        # Entry contract (from patched IRAM+0x010..0x018, verified against stock 0x11b0a0..0x11b230):
-        #   R_M0 (r52) = saved CSR 460:1 (flags)
-        #   R_M2 (r54) = local6[0x22] cause (in-flight load @ t=0, ready @ t=3!)
-        # Sets s49=2 & local5[0xC0]=1 so shared hw_tlb_epilogue exits via wrs49(0) + BRU_IND_00!
-        # Cause dispatch:
-        #   3 -> read main-TLB miss  (hw_tlb_miss_sv32)
-        #   5 -> write main-TLB miss (hw_tlb_miss_sv32)
-        #   6 -> micro-TLB/SMC miss  (hw_utlb_miss)
-        #   4 / other -> W=0 / prot  (hw_tlb_prot_sv32)
+        # Entry contract (from patched IRAM+0x010..0x018):
+        #   local5[0xC1] = original R_M0 (r52); ALL other GPRs and CSR 460:1 flags untouched!
+        # Dispatches HW-TLB causes (3, 4, 5, 6) to our fast Sv32 handlers (setting s49=2 and
+        # OFF_JIT_VEC1_FLAG=1 so hw_tlb_epilogue returns via wrs49(0) + BRU_IND_00).
+        # Transparently forwards ALL non-TLB causes (e.g., cause == 14 TM5800 PCI Bus-Master DMA,
+        # cause == 8, cause == 16) straight to stock Sony CMS `0x11b0a0` with 100% preserved GPRs
+        # and flags!
         a.label("hw_tlb_vec1_dispatch")
+        a.st_local5(0xC2, R_M2)               # save r54 (r52 already saved in local5[0xC1])
+        a.rdcsr_flags(R_M0)                   # save CSR 460:1 flags in r52
+        a.ld_local6(R_M2, 0x22)               # load hardware exception cause
+        a.cmpi(R_M2, 3)                       # read main-TLB miss (RV32Asm auto-waits load_delay=2!)
+        a.br_cc(CC_E, "hw_tlb_v1_miss")
+        a.cmpi(R_M2, 5)                       # write main-TLB miss
+        a.br_cc(CC_E, "hw_tlb_v1_miss")
+        a.cmpi(R_M2, 6)                       # 32-entry micro-TLB / SMC miss on store
+        a.br_cc(CC_E, "hw_tlb_v1_utlb")
+        a.cmpi(R_M2, 4)                       # W=0 write-protection fault
+        a.br_cc(CC_E, "hw_tlb_v1_prot")
+        # Non-TLB exception -> restore r54, CSR 460:1 flags, and r52, then BR 0x11b0a0!
+        a.ld_local5(R_M2, 0xC2)
+        a.wrcsr_flags(R_M0)
+        a.ld_local5(R_M0, 0xC1)
+        a.nop()                               # load_delay=2 for r52 before stock 0x11b0a0!
+        a.nop()
+        a.code.extend(struct.pack("<II", 0x80023614, 0x74800003))  # exact stock BR 0x11b0a0!
+
+        a.label("hw_tlb_v1_miss")
         a.wrs49(2)                            # stock 0x11b0b0: enter vec1 mode (s49 = 2)
-        a.ld_local6(R_M1, 0x08)               # load faulting VA into R_M1 (hides R_M2 load latency!)
-        a.addi(R_TMP, 63, 1)
-        a.st_local5(0xC0, R_TMP)              # mark vec1 entry -> return via wrs49(0) + BRU_IND_00!
-        _hwt_vga_mark(23, 19, "1", attr=0x1F)
-        a.cmpi(R_M2, 3)
-        a.br_cc(CC_E, "hw_tlb_miss_sv32")     # read main-TLB miss
-        a.cmpi(R_M2, 5)
-        a.br_cc(CC_E, "hw_tlb_miss_sv32")     # write main-TLB miss
-        a.cmpi(R_M2, 6)
-        a.br_cc(CC_E, "hw_utlb_miss")         # 32-entry micro-TLB / SMC miss on store
-        a.br("hw_tlb_prot_sv32")              # W=0 fault (4) or protection/alignment fault
+        a.ld_local6(R_M1, 0x08)               # load faulting VA into R_M1
+        a.addi(R_TMP2, 63, 1)
+        a.st_state(OFF_JIT_VEC1_FLAG, R_TMP2) # mark vec1 entry in CMS RAM -> return via wrs49(0) + BRU_IND_00!
+        a.br("hw_tlb_miss_sv32")
+
+        a.label("hw_tlb_v1_utlb")
+        a.wrs49(2)
+        a.ld_local6(R_M1, 0x08)
+        a.addi(R_TMP2, 63, 1)
+        a.st_state(OFF_JIT_VEC1_FLAG, R_TMP2)
+        a.br("hw_utlb_miss")
+
+        a.label("hw_tlb_v1_prot")
+        a.wrs49(2)
+        a.ld_local6(R_M1, 0x08)
+        a.addi(R_TMP2, 63, 1)
+        a.st_state(OFF_JIT_VEC1_FLAG, R_TMP2)
+        a.nop()                               # Rule 9: ensure st_cms_dist >= 3 into hw_tlb_prot_sv32!
+        a.br("hw_tlb_prot_sv32")
 
         # =====================================================================
         # hw_utlb_miss: TM5800 IRAM+0x0B0 Micro-TLB (SMC) Refill on Store (CMIT=0)
@@ -8415,7 +8290,6 @@ def _emit_hw_tlb_runtime(
         a.label("hw_utlb_miss")
         a.nop()                               # t=2: wait for R_M1 load latency
         a.nop()                               # t=3: R_M1 ready for LSU y-operand (lsu_delay=2!)
-        _hwt_vga_mark(23, 23, "U", attr=0x5F)
         a.translate_va_to_pa(R_M2, R_M1)      # op=0x008, d=R_M2, x=48, y=R_M1, k=1 (main TLB VA->PA)
         a.st_local6(0x48, R_M2)               # RV32Asm auto-inserts 2 NOPs for R_M2 load latency!
         a.st_local6(0x50, 63)                 # SMC watch mask = 0
@@ -8434,7 +8308,6 @@ def _emit_hw_tlb_runtime(
         a.label("hw_tlb_wmiss_sv32")
         a.ld_local6(R_M1, 0x08)               # t=2: load faulting guest VA into R_M1 (hides R_M2 load!)
         a.nop()                               # t=3: R_M2 ready!
-        _hwt_vga_mark(23, 21, "W", attr=0x6F)
         a.cmpi(R_M2, 4)
         a.br_cc(CC_E, "hw_tlb_prot_sv32")     # W=0 fault -> divert to STUB_STORE without touching local6[0x18]
         # Fall through to hw_tlb_miss_sv32 (R_M1 load latency already >= 2 cycles elapsed!)
@@ -8452,7 +8325,6 @@ def _emit_hw_tlb_runtime(
         a.rdcsr_epc(R_M2)                     # t=2: read CSR 4e0:56 (does NOT read R_M1!)
         a.shli(R_M3, R_M2, 8)                 # t=3: R_M1 load latency is now 100% drained!
         a.shri(R_M3, R_M3, 5)                 # R_M3 = fault_pc (byte addr in [0x00480000, 0x00800000))
-        _hwt_vga_mark(23, 22, "M", attr=0x2F)
         # Count HW TLB miss (diagnostic)
         a.ld_state(R_TMP2, OFF_JIT_HW_TLB_MISSES)
         a.addi(R_TMP2, R_TMP2, 1)
@@ -8570,7 +8442,6 @@ def _emit_hw_tlb_runtime(
         a.label("hwt_attr_rw")
         a.ori(R_M5, R_M5, HW_TLB_PTE_RW)
         a.label("hwt_commit_pte")
-        _hwt_vga_mark(23, 24, "C", attr=0x2A)
         a.st_local6(0x18, R_M5)               # commit HW TLB entry for hardware-latched VA
         a.br("hw_tlb_epilogue")               # return via BRU_IND_04 (fast) or wrs49(0)+BRU_IND_00 (vec1)!
 
@@ -8581,10 +8452,8 @@ def _emit_hw_tlb_runtime(
         # with ALL r0..r51 intact (zero rollback!), then returns via hw_tlb_epilogue!
         a.label("hw_tlb_prot_sv32")
         a.rdcsr_epc(R_M2)                     # R_M2 = CSR 4e0:56 (t=2; never touches R_M1!)
-        _hwt_vga_mark(23, 20, "P", attr=0x4E)
 
         a.label("hw_tlb_divert_to_stub")
-        _hwt_vga_mark(23, 25, "D", attr=0x3F)
         a.ld_state(R_TMP2, OFF_JIT_HW_TLB_DIVERTS)
         a.addi(R_TMP2, R_TMP2, 1)
         a.st_state(OFF_JIT_HW_TLB_DIVERTS, R_TMP2)
@@ -8613,18 +8482,28 @@ def _emit_hw_tlb_runtime(
         a.andl(R_M4, R_M4, JIT_FAULT_MAP_MASK)
         a.br("hwtd_probe")
         a.label("hwtd_unmapped")
-        _hwt_vga_mark(23, 27, "X", attr=0x4F)
-        _hwt_vga_hex32(23, 30, R_M3, R_M4, R_M5, attr=0x4F)      # unmapped fault_pc
         # Record faulting PC into OFF_JIT_HW_TLB_DIVERTS (high bit set) and spin visibly
         a.orl(R_TMP2, R_M3, 0x80000000)
         a.st_state(OFF_JIT_HW_TLB_DIVERTS, R_TMP2)
         if debug_vga:
-            a.nop(commit=True)                # terminal spin: drain gated store buffer so VGA writes appear!
+            a.nop(commit=True)                # terminal spin: switch to CMIT=1 so sr8-paced VGA never drops chars!
             a.fence(commit=True)
+            _hwt_vga_mark_c1(23, 27, "X", attr=0x4F)
+            _hwt_vga_hex32_c1(23, 30, R_M3, R_M4, R_M5, attr=0x4F)      # unmapped fault_pc
+            _hwt_vga_hex32_c1(23, 39, R_M1, R_M4, R_M5, attr=0x4E)      # faulting VA
+            _hwt_vga_hex32_c1(23, 48, R_M2, R_M4, R_M5, attr=0x4A)      # raw CSR 4e0:56
+            _hwt_vga_hex32_c1(23, 57, R_PC, R_M4, R_M5, attr=0x1F)      # guest R_PC
+            a.ld_local6(R_M1, 0x22, commit=True)
+            a.ld_state(R_M2, OFF_JIT_HW_TLB_MISSES)
+            a.ld_state(R_M3, OFF_JIT_HW_TLB_FLUSHES)
+            a.nop(commit=True)
+            a.nop(commit=True)
+            _hwt_vga_hex32_c1(22, 0, R_M1, R_M4, R_M5, attr=0x4F)       # local6[0x22]
+            _hwt_vga_hex32_c1(22, 9, R_M2, R_M4, R_M5, attr=0x2F)       # HW_TLB_MISSES
+            _hwt_vga_hex32_c1(22, 18, R_M3, R_M4, R_M5, attr=0x3F)      # HW_TLB_FLUSHES
         a.label("hwtd_unmapped_spin")
         a.br("hwtd_unmapped_spin")
         a.label("hwtd_found")
-        _hwt_vga_mark(23, 26, "F", attr=0x3E)
         a.addi(R_M5, R_M5, 4)
         a.ld32_cms(R_M5, R_M5)                # R_M5 = stub_native_pc (in [0x00480000, 0x00800000))
         # Build diverted EPC matching stock CMS 0x11a828 verbatim: 0xFF000000 | ((stub_pc >> 3) & 0x7FFFFF)
@@ -8638,7 +8517,7 @@ def _emit_hw_tlb_runtime(
         # hw_tlb_epilogue: Shared CMIT=0 Return (BRU_IND_04 fast vs BRU_IND_00 vec1!)
         # =====================================================================
         a.label("hw_tlb_epilogue")
-        a.ld_local5(R_TMP, 0xC0)
+        a.ld_state(R_TMP, OFF_JIT_VEC1_FLAG)
         a.cmpi(R_TMP, 0)                      # RV32Asm auto-waits load_delay=2 for R_TMP!
         a.br_cc(CC_NE, "hw_tlb_ret_vec1")
         a.wrcsr_flags(R_M0)                   # restore saved flags (CSR 460:1)
@@ -8646,9 +8525,12 @@ def _emit_hw_tlb_runtime(
         a.rfe()                               # BRU_IND_04: return from fast IRAM+0x080..+0x0B0!
 
         a.label("hw_tlb_ret_vec1")
-        a.st_local5(0xC0, 63)                 # clear vec1 flag
-        a.wrs49(0)                            # stock CMS 0x11b1f0: restore s49 = 0 before BRU_IND_00!
+        a.st_state(OFF_JIT_VEC1_FLAG, 63)     # clear vec1 flag in CMS RAM
+        a.wrs49(0)                            # stock CMS 0x11b1f0: restore s49 = 0 (6 cycles before BRU_IND_00!)
+        a.nop()
+        a.nop()
         a.wrcsr_flags(R_M0)                   # stock CMS 0x11b208: restore saved flags (CSR 460:1)
+        a.nop()
         a.nop()
         a.rfe0()                              # stock CMS 0x11b220..0x11b230: BR -> 16B-aligned BRU_IND_00!
     finally:
