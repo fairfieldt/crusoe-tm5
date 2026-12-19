@@ -67,6 +67,7 @@ class Exc(Trap):
         self.addr = addr & M32                  # format $2/$3/$4 address field
         self.pc2 = 0                            # format $4 second long (PC of faulted insn)
         self.ccr = None                         # CCR left by the instruction (CHK/DIV0)
+        self.keep = False                       # keep D/A side effects (FP post-EA traps)
 
 
 class AccessFault(Exception):
@@ -778,12 +779,15 @@ class Engine:
                     icache = self.icache
                 ins.h(st, ins, self)
             except Exception as exc:  # noqa: BLE001 - CPU exceptions of several kinds
-                d[:] = sd
-                a[:] = sa
-                st.sr = ssr
+                if type(exc) is Exc and exc.keep:
+                    st.sr = ssr
+                else:
+                    d[:] = sd
+                    a[:] = sa
+                    st.sr = ssr
+                    if type(exc) is Exc and exc.ccr is not None:
+                        st.sr = (ssr & 0xFFE0) | exc.ccr
                 st.pc = pc
-                if type(exc) is Exc and exc.ccr is not None:
-                    st.sr = (ssr & 0xFFE0) | exc.ccr
                 ex = self.handle(exc, pc, ins)
                 icache = self.icache
                 done += 1

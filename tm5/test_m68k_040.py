@@ -872,3 +872,257 @@ fixup:
         self.assertEqual(bytes(st.ram[LOG:LOG + 0x400]).hex(), qmem[LOG].hex())
         self.assertEqual(bytes(st.ram[0x50000:0x55000]), qmem[0x50000])
         self.assertEqual([hex(x) for x in st.d], [hex(x) for x in q["d"]])
+
+
+# ---------------------------------------------------------------------------
+# FPU differential tests (68040 hardware subset)
+# ---------------------------------------------------------------------------
+
+FLOG = 0x80000
+FREC = 104             # 8 x 96-bit FP regs, FPSR, flags
+
+# (sign/exponent word, mantissa) operands
+FVALS = [
+    (0x3FFF, 0x8000000000000000),   # 1.0
+    (0xBFFF, 0x8000000000000000),   # -1.0
+    (0x4000, 0xC000000000000000),   # 3.0
+    (0x3FFB, 0xCCCCCCCCCCCCCCCD),   # 0.1
+    (0x4000, 0xC90FDAA22168C235),   # pi
+    (0xC000, 0xA000000000000000),   # -2.5
+    (0x4020, 0x9502F90000000000),   # 1e10
+    (0x3FDD, 0xDBE6FECEBDEDD5BF),   # ~1e-10
+    (0x7FFE, 0xFFFFFFFFFFFFFFFF),   # max
+    (0x0001, 0x8000000000000000),   # min normal
+    (0x0000, 0x0000000000000000),   # +0
+    (0x8000, 0x0000000000000000),   # -0
+    (0x7FFF, 0x0000000000000000),   # +inf
+    (0xFFFF, 0x0000000000000000),   # -inf
+    (0x7FFF, 0xC000000000001234),   # QNaN
+    (0xFFFF, 0xA000000000000055),   # SNaN (negative)
+    (0x4003, 0xFFFFFF0000000000),   # 31.999998 (single-exact)
+    (0x3FFE, 0xAAAAAAAAAAAAAAAB),   # 2/3
+    (0xC03E, 0xFFFFFFFFFFFFFFFF),   # -(2^64 - 1)
+    (0x401D, 0xBFFFFFFF80000000),   # 1610612735.5
+]
+FVALS_DATA = "fvals:\n" + "".join(f"    .long {e << 16:#010x},{m >> 32:#010x},{m & 0xFFFFFFFF:#010x}\n"
+                                  for e, m in FVALS)
+FPRELUDE = PRELUDE.replace("bra.w main", f"lea {FLOG:#x},%a5\n    lea fvals,%a4\n    bra.w main") + """
+    .macro FSNAP flags=0
+    fmovem.x %fp0-%fp7,(%a5)
+    fmove.l %fpsr,96(%a5)
+    move.l #\\flags,100(%a5)
+    lea 104(%a5),%a5
+    .endm
+"""
+SNAP_NO_CC = 1        # FPSR condition codes not compared (FMOVE out: QEMU sets them, the 040 does not)
+SNAP_NO_ACCRUED = 2   # FPSR accrued byte not compared
+
+
+def fload(k: int, reg: int) -> str:
+    return f"fmovem.x {12 * k}(%a4),%fp{reg}"
+
+
+class TestFPUDiff(DiffBase):
+    """FPU results vs QEMU.  The FPSR exception byte is not compared (QEMU never sets it)."""
+
+    def fdiff(self, steps, *, data: str = ""):
+        """steps: list of (label, asm-lines, flags); each step ends with an FSNAP record."""
+        lines = []
+        for label, asm, flags in steps:
+            lines += ["fmove.l #0,%fpsr", *asm, f"FSNAP {flags}"]
+        src = FPRELUDE + "main:\n" + "\n".join(lines) + "\n" + EPILOGUE + FVALS_DATA + data
+        code, syms = assemble(src)
+        n = len(steps)
+        blobs = [(ORG, code)]
+        q, qmem = run_qemu(blobs, ORG, syms["done"], [(FLOG, FREC * n)], timeout=60)
+        st = run_model(blobs, ORG, syms["done"])
+        ml, ql = bytes(st.ram[FLOG:FLOG + FREC * n]), qmem[FLOG]
+        bad = []
+        for k in range(n):
+            a, b = ml[k * FREC:(k + 1) * FREC], ql[k * FREC:(k + 1) * FREC]
+            flags = steps[k][2]
+            mask = 0xFFFF00FF
+            if flags & SNAP_NO_CC:
+                mask &= ~0x0F000000
+            if flags & SNAP_NO_ACCRUED:
+                mask &= ~0xF8
+            fa = struct.unpack(">I", a[96:100])[0] & mask
+            fb = struct.unpack(">I", b[96:100])[0] & mask
+            if a[:96] != b[:96] or fa != fb:
+                regs = [f"fp{r}: {a[r * 12:r * 12 + 12].hex()} vs {b[r * 12:r * 12 + 12].hex()}"
+                        for r in range(8) if a[r * 12:r * 12 + 12] != b[r * 12:r * 12 + 12]]
+                bad.append(f"{steps[k][0]}: {'; '.join(regs)} fpsr {fa:08x} vs {fb:08x}")
+        self.assertFalse(bad, f"{len(bad)} of {n} FP steps differ (model vs qemu):\n" + "\n".join(bad[:25]))
+        self.assertEqual([hex(x) for x in st.d], [hex(x) for x in q["d"]], "D regs")
+        return st, q
+
+    def test_dyadic_ops_all_operand_pairs(self):
+        steps = []
+        nv = len(FVALS)
+        for op in ("fadd", "fsub", "fmul", "fdiv", "fcmp", "fsglmul", "fsgldiv"):
+            for i in range(nv):
+                for j in range(nv):
+                    flags = SNAP_NO_ACCRUED if op.startswith("fsgl") else 0
+                    if op.startswith("fsgl") and (8 in (i, j) or 9 in (i, j)):
+                        continue          # QEMU rounds tiny single-precision results with x87 denormal scaling
+                    if op == "fdiv" and i == 8:
+                        flags = SNAP_NO_ACCRUED   # QEMU flags UNFL for results in [2^-16383, 2^-16382)
+                    if op == "fcmp" and (i in (14, 15) or j in (14, 15)):
+                        flags = SNAP_NO_ACCRUED   # QEMU's FCMP is a signalling compare (IOP on QNaN)
+                    steps.append((f"{op} v{i},v{j}", [fload(i, 1), fload(j, 2), f"{op}.x %fp1,%fp2"], flags))
+        self.fdiff(steps)
+
+    def test_rounding_modes_and_precisions(self):
+        steps = []
+        rnd = random.Random(7)
+        nv = len(FVALS)
+        pairs = [(rnd.randrange(nv), rnd.randrange(nv)) for _ in range(4)] + [(3, 4), (17, 7), (0, 3), (8, 8)]
+        for fpcr in (0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0):
+            for i, j in pairs:
+                for op in ("fadd", "fsub", "fmul", "fdiv", "fsadd", "fdadd", "fssub", "fdsub", "fsmul", "fdmul",
+                           "fsdiv", "fddiv"):
+                    steps.append((f"fpcr={fpcr:#x} {op} v{i},v{j}",
+                                  [f"fmove.l #{fpcr},%fpcr", fload(i, 1), fload(j, 2), f"{op}.x %fp1,%fp2"], 0))
+                for op in ("fsqrt", "fssqrt", "fdsqrt", "fabs", "fsabs", "fdabs", "fneg", "fsneg", "fdneg",
+                           "fsmove", "fdmove", "ftst"):
+                    steps.append((f"fpcr={fpcr:#x} {op} v{i}",
+                                  [f"fmove.l #{fpcr},%fpcr", fload(i, 1), fload(j, 2), f"{op}.x %fp1,%fp2"
+                                   if op != "ftst" else "ftst.x %fp1"], 0))
+        steps.append(("restore fpcr", ["fmove.l #0,%fpcr"], 0))
+        self.fdiff(steps)
+
+    def test_conversions_in_and_out(self):
+        steps = []
+        ints = [0, 1, -1, 127, -128, 255, 32767, -32768, 0x7FFFFFFF, -0x80000000, 0x12345678, 0x01000001]
+        singles = [0x3F800000, 0xBF800000, 0x7F7FFFFF, 0x00800000, 0x00000001, 0x80000000, 0x7F800000,
+                   0xFF800000, 0x7FC00000, 0x3EAAAAAB, 0x4B800001, 0x7FA00000]
+        doubles = [0x3FF0000000000000, 0xC00921FB54442D18, 0x7FEFFFFFFFFFFFFF, 0x0010000000000000,
+                   0x0000000000000001, 0x7FF0000000000000, 0x3FB999999999999A, 0x7FF4000000000000]
+        for v in ints:
+            for sz, lim in (("b", 0xFF), ("w", 0xFFFF), ("l", 0xFFFFFFFF)):
+                steps.append((f"fmove.{sz} #{v}", [f"move.l #{v & 0xFFFFFFFF:#x},%d0", f"fmove.{sz} %d0,%fp3",
+                                                   f"fadd.{sz} %d0,%fp3"], 0))
+                steps.append((f"fmove.{sz} mem {v}", [f"move.l #{v & 0xFFFFFFFF:#x},cbuf",
+                                                      f"fmove.{sz} cbuf+{ {'b': 3, 'w': 2, 'l': 0}[sz]},%fp4"], 0))
+        for v in singles:
+            steps.append((f"fmove.s {v:#x}", [f"move.l #{v:#x},%d0", "fmove.s %d0,%fp5", f"fmul.s #{v:#x},%fp6"], 0))
+        for v in doubles:
+            steps.append((f"fmove.d {v:#x}", [f"move.l #{v >> 32:#x},cbuf", f"move.l #{v & 0xFFFFFFFF:#x},cbuf+4",
+                                              "fmove.d cbuf,%fp5", f"fsub.d #0r1.5,%fp5"], 0))
+        steps.append(("fmove.x imm", ["fmove.x #0x400000008000000000000000,%fp0",
+                                      "fadd.x #0x3fff0000c000000000000000,%fp0"], 0))
+        # out: every value, every format, all rounding modes
+        for fpcr in (0x00, 0x10, 0x20, 0x30):
+            for k in range(len(FVALS)):
+                asm = [f"fmove.l #{fpcr},%fpcr", fload(k, 0)]
+                for sz in ("b", "w", "l", "s"):
+                    asm.append(f"fmove.{sz} %fp0,%d{'bwls'.index(sz)}")
+                # QEMU writes the whole int32 to Dn for .b/.w (the 040 only writes the low byte/word)
+                asm += ["and.l #0xff,%d0", "and.l #0xffff,%d1"]
+                asm += ["fmove.d %fp0,cbuf", "move.l cbuf,%d4", "move.l cbuf+4,%d5", "fmove.x %fp0,cbuf",
+                        "move.l cbuf,%d6", "move.l cbuf+8,%d7", "fmove.s %fp0,cbuf", "move.l cbuf,%a0",
+                        "fmove.w %fp0,cbuf", "fmove.b %fp0,cbuf+2", "move.l cbuf,%a1",
+                        "move.l %d0,%d1", "SNAP"]
+                # integer conversions of NaN/Inf/out-of-range values are 040-specific (saturation + OPERR;
+                # QEMU converts to int32 and truncates)
+                e, mnt = FVALS[k]
+                ex = (e & 0x7FFF) - 16383
+                mag = 2.0 ** ex * (mnt / 2.0 ** 63) if ex < 64 else float("inf")
+                for sz, lim in (("b", 127), ("w", 32767), ("l", 2147483647)):
+                    if mag >= lim:
+                        asm = [x for x in asm if not re.match(rf"fmove\.{sz} %fp0", x)]
+                steps.append((f"fpcr={fpcr:#x} out v{k}", asm, SNAP_NO_CC))
+        steps.append(("restore fpcr", ["fmove.l #0,%fpcr"], 0))
+        self.fdiff(steps, data="    .align 4\ncbuf: .long 0,0,0,0\n")
+
+    def test_fmovem_control_regs_and_conditionals(self):
+        steps = []
+        steps.append(("fmovem static postinc", ["lea fbuf,%a0", fload(4, 0), fload(2, 3), fload(5, 7),
+                                                "fmovem.x %fp0/%fp3/%fp7,(%a0)", "fmovem.x (%a0)+,%fp1-%fp2/%fp4",
+                                                "move.l %a0,%d0", "SNAP"], 0))
+        steps.append(("fmovem predec", ["lea fbuf+96,%a0", fload(0, 1), fload(3, 6),
+                                        "fmovem.x %fp1/%fp6,-(%a0)", "move.l %a0,%d1",
+                                        "fmovem.x 12(%a0),%fp5", "fmovem.x (%a0),%fp4", "SNAP"], 0))
+        steps.append(("fmovem dynamic", ["lea fbuf+96,%a0", "moveq #0x22,%d2", "fmovem.x %d2,-(%a0)",
+                                         "moveq #0x18,%d3", "fmovem.x (%a0)+,%d3", "move.l %a0,%d1", "SNAP"], 0))
+        steps.append(("fmovem d16/index", ["lea fbuf,%a0", "moveq #12,%d0", "fmovem.x %fp0-%fp1,8(%a0,%d0.l)",
+                                           "fmovem.x 20(%a0),%fp6-%fp7"], 0))
+        for v in (0x0000, 0x3FF0, 0x0090, 0xFF00):
+            steps.append((f"fpcr {v:#x}", [f"move.l #{v:#x},%d0", "fmove.l %d0,%fpcr", "fmove.l %fpcr,%d1",
+                                           "fmove.l %fpcr,cbuf", "move.l cbuf,%d2", "fmove.l #0,%fpcr",
+                                           "fmove.l cbuf,%fpcr", "fmove.l %fpcr,%d3", "fmove.l #0,%fpcr",
+                                           "SNAP"], 0))
+        for v in (0x0F000000, 0x08000000, 0x04000000, 0x02000000, 0x01000000, 0x00FF00F8):
+            steps.append((f"fpsr {v:#x}", [f"fmove.l #{v:#x},%fpsr", "fmove.l %fpsr,%d1", "SNAP"], 0))
+        # all 32 predicates against every condition-code combination
+        for cc in range(16):
+            asm = []
+            for c in range(32):
+                if (cc & 1) and c >= 16:
+                    continue        # BSUN: the 040 sets the BSUN/IOP status bits, QEMU does not
+                asm += [f"fmove.l #{cc << 24:#x},%fpsr", f"fs{_FCOND[c]} %d{c % 8}"]
+                if c % 8 == 7:
+                    asm.append("SNAP")
+            asm += [f"fmove.l #{cc << 24:#x},%fpsr", "moveq #0,%d0"]
+            for c in range(32):
+                if (cc & 1) and c >= 16:
+                    continue
+                asm += [f"fb{_FCOND[c]} 1f", "addq.l #1,%d0", "1:"]   # (QEMU does not implement FDBcc)
+            asm += ["SNAP", "moveq #0,%d1"]
+            for c in range(32):
+                if (cc & 1) and c >= 16:
+                    continue
+                asm += [f"ftrap{_FCOND[c]}.w #1", "addq.l #1,%d1"]
+            asm.append("SNAP")
+            steps.append((f"predicates cc={cc:#x}", asm, 0))
+        steps.insert(0, ("vbr", ["lea vtab,%a0", "movec %a0,%vbr"], 0))
+        self.fdiff(steps, data="    .align 4\ncbuf: .long 0,0,0,0\nfbuf: .space 192\n"
+                              "vtab: .long 0,0,0,0,0,0,0,trap7\n .space 992\n"
+                              "trap7: add.l #0x100,%d1\n rte\n")
+
+    def test_c_float_double_workload(self):
+        if not GCC:
+            self.skipTest("needs m68k-elf-gcc")
+        csrc = r"""
+typedef unsigned long u32;
+static double horner(const double *c, int n, double x) { double r = 0; for (int i = n - 1; i >= 0; --i) r = r * x + c[i]; return r; }
+static double newton_sqrt(double a) { double x = a > 1 ? a : 1; for (int i = 0; i < 40; ++i) x = 0.5 * (x + a / x); return x; }
+static float fsum(const float *v, int n) { float s = 0; for (int i = 0; i < n; ++i) s += v[i] * v[i]; return s; }
+volatile u32 out[64];
+void work(void) {
+    static const double c[6] = {1.0, -0.5, 0.25, -0.125, 0.0625, 1e-3};
+    float fv[16]; double acc = 0;
+    for (int i = 0; i < 16; ++i) fv[i] = (float)i / 3.0f - 2.0f;
+    for (int i = 0; i < 20; ++i) acc += horner(c, 6, i * 0.37) / (1.0 + i);
+    double s = newton_sqrt(acc * 1000.0);
+    float f = fsum(fv, 16);
+    long long ll = (long long)(acc * 1e6);
+    union { double d; u32 w[2]; } u; union { float f; u32 w; } uf;
+    u.d = acc; out[0] = u.w[0]; out[1] = u.w[1];
+    u.d = s;   out[2] = u.w[0]; out[3] = u.w[1];
+    uf.f = f;  out[4] = uf.w;
+    out[5] = (u32)(ll >> 32); out[6] = (u32)ll;
+    out[7] = (u32)(int)(s * -3.75);
+    out[8] = (acc > s) | ((acc < 0) << 1) | ((f == f) << 2);
+}
+"""
+        start = """
+    .text
+    .globl _start
+_start:
+    lea 0x3f000,%sp
+    jsr work
+done:
+    bra.s done
+"""
+        code, syms = compile_c(csrc, start)
+        blobs = [(ORG, code)]
+        out = syms["out"]
+        q, qmem = run_qemu(blobs, ORG, syms["done"], [(out, 256)])
+        st = run_model(blobs, ORG, syms["done"])
+        self.assertEqual(bytes(st.ram[out:out + 256]).hex(), qmem[out].hex())
+        self.assertEqual([hex(x) for x in st.fp], [hex(x) for x in q["fp"]])
+
+
+_FCOND = ("f", "eq", "ogt", "oge", "olt", "ole", "ogl", "or", "un", "ueq", "ugt", "uge", "ult", "ule", "ne", "t",
+          "sf", "seq", "gt", "ge", "lt", "le", "gl", "gle", "ngle", "ngl", "nle", "nlt", "nge", "ngt", "sne", "st")
