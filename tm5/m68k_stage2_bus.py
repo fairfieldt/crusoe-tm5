@@ -540,6 +540,20 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.out8(R_A0, R_A1)
     a.nop()
     a.nop()
+    a.alu1(0x72800003)                 # FLUSHB (real-silicon TM5800 I/O write ordering)
+    a.fence()
+    a.ret()
+
+    # --- port_out16_sync(R_A0 = port, R_A2 = port+4, R_A1 = val) — real-silicon paced ISA out16 ---
+    a.label("port_out16_sync")
+    a.label("po16_wait")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "po16_wait")
+    a.out16(R_A0, R_A2, R_A1)
+    a.nop()
+    a.nop()
+    a.alu1(0x72800003)                 # FLUSHB
     a.fence()
     a.ret()
 
@@ -547,7 +561,11 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.label("ide_wait_not_bsy")
     a.movl(R_A2, 0x03F6)
     a.label("iwnb_loop")
+    a.mov(0, 63)
     a.in8_r0_r40()
+    a.nop()
+    a.nop()
+    a.andl(0, 0, 0xFF)
     a.testl(0, 0x80)
     a.br_cc(CC_NE, "iwnb_loop")
     a.ret()
@@ -556,11 +574,18 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.label("ide_wait_drq")
     a.movl(R_A2, 0x03F6)
     a.label("iwd_loop")
+    a.mov(0, 63)
     a.in8_r0_r40()
+    a.nop()
+    a.nop()
+    a.andl(0, 0, 0xFF)
     a.testl(0, 0x80)
     a.br_cc(CC_NE, "iwd_loop")
+    a.testi(0, 0x21)                   # ERR (0x01) or DF (0x20): stop spinning on drive error
+    a.br_cc(CC_NE, "iwd_done")
     a.testi(0, 0x08)
     a.br_cc(CC_E, "iwd_loop")
+    a.label("iwd_done")
     a.ret()
 
     # --- ide_flush_cache(R_M4 = drive_sel 0xE0/0xF0) — ATA FLUSH CACHE (0xE7) for Toshiba MK8026GAX ---
@@ -703,6 +728,12 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.addi(R_A1, 63, 0x30)
     a.label("ide_send_cmd")
     a.call("port_out8_sync")
+    # ATA-6 mandatory 400 ns settle after command write so real HDD asserts BSY before polling!
+    a.movl(R_A2, 0x03F6)
+    for _ in range(4):
+        a.in8_r0_r40()
+        a.nop()
+        a.nop()
     a.call("ide_wait_drq")
 
     # Transfer 128 x 32-bit words (256 x 16-bit PIO) between 0x1F0 and R_STATE + OFF_IDE_BUF
@@ -724,18 +755,27 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.addi(R_M3, R_M3, -1)
     a.cmpi(R_M3, 0)
     a.br_cc(CC_NE, "ide_rd_loop")
+    a.movl(R_A2, 0x01F7)               # Clear drive status latch after PIO read
+    a.in8_r0_r40()
+    a.nop()
+    a.nop()
+    a.call("ide_wait_not_bsy")
     a.br("ide_done")
 
     a.label("ide_wr_loop")
     a.ld32_cms(R_V0, R_M2)
-    a.andl(R_V1, R_V0, 0xFFFF)
-    a.out16(R_A0, R_A2, R_V1)
-    a.shri(R_V1, R_V0, 16)
-    a.out16(R_A0, R_A2, R_V1)
+    a.andl(R_A1, R_V0, 0xFFFF)
+    a.call("port_out16_sync")
+    a.shri(R_A1, R_V0, 16)
+    a.call("port_out16_sync")
     a.addi(R_M2, R_M2, 4)
     a.addi(R_M3, R_M3, -1)
     a.cmpi(R_M3, 0)
     a.br_cc(CC_NE, "ide_wr_loop")
+    a.movl(R_A2, 0x01F7)               # Clear drive status latch after PIO write
+    a.in8_r0_r40()
+    a.nop()
+    a.nop()
     a.call("ide_wait_not_bsy")
 
     a.label("ide_done")
@@ -1199,6 +1239,7 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.br("maud_store")
     a.label("maud_sample")
     a.ld8_phys(R_V0, R_M2)             # unsigned 8-bit Mac PCM sample (0..255)
+    a.andl(R_V0, R_V0, 0xFF)           # TM5800 ld8_phys does not zero-extend upper 24 bits!
     a.cmpi(R_M3, 8)                    # max volume (7+1=8) -> pass through untouched!
     a.br_cc(CC_E, "maud_store")
     # Scale centered sample: ((sample - 128) * vol_1_to_7) >> 3 + 128
@@ -1272,9 +1313,13 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.call("port_out8_sync")
     a.movl(R_A2, 0x0040)
     a.in8_r0_r40()
+    a.nop()
+    a.nop()
     a.andl(R_V1, 0, 0xFF)              # low byte
     a.movl(R_A2, 0x0040)
     a.in8_r0_r40()
+    a.nop()
+    a.nop()
     a.andl(R_V0, 0, 0xFF)              # high byte
     a.shli(R_V0, R_V0, 8)
     a.or_(R_V0, R_V0, R_V1)
@@ -1312,11 +1357,15 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.addi(R_M0, R_M0, -1)
     a.movl(R_A2, 0x0064)
     a.in8_r0_r40()
+    a.nop()
+    a.nop()
     a.andl(R_M1, 0, 0xFF)              # R_M1 = i8042 status
     a.testi(R_M1, 1)                   # OBF (bit 0) set?
     a.br_cc(CC_E, "ps2_done")
     a.movl(R_A2, 0x0060)
     a.in8_r0_r40()
+    a.nop()
+    a.nop()
     a.andl(R_M2, 0, 0xFF)              # R_M2 = data byte (0..255)
     a.testi(R_M1, 0x20)                # AUXB (bit 5) set => PS/2 pointing stick mouse!
     a.br_cc(CC_NE, "ps2_mouse")
