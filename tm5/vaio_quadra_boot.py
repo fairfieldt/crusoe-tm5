@@ -96,7 +96,7 @@ def hda_blocks(path: Path) -> int:
 
 
 # Hardware sessions are bounded by the watchdog: keep this the minimum that reaches the desktop.
-DEFAULT_WDT_SEC = 180
+DEFAULT_WDT_SEC = 90  # measured: ~60 s from Mac start to the System 7.5.3 desktop on the VAIO
 
 
 def wdt_regcc_for_seconds(sec: int) -> int:
