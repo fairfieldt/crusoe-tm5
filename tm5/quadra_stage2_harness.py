@@ -26,7 +26,7 @@ from pathlib import Path
 
 from cms_mod_loader import STAGE2_FLAG_TAKEOVER, build_stage2_descriptor
 from m68k040_stage2 import M040_CODE_BASE
-from m68k_stage2_bus import MAC_CONFIG_GUEST_ADDR
+from m68k_stage2_bus import CFG_FLAG_NO_QEMU_EXIT, MAC_CONFIG_GUEST_ADDR
 from m68k_stage2_cms import build_mac_config
 from quadra_stage2_common import (
     Q_GUEST_RAM_MAX,
@@ -84,8 +84,9 @@ def build_quadra_boot_config(
     rtc_unix: int = QSYS_DEFAULT_RTC,
     trace_every: int = 0,
     dump: tuple[int, int] = (0, 0),
+    mac_flags: int = 0,
 ) -> bytes:
-    mac = build_mac_config(mode=2, max_insns=max_insns, vbl_every=poll_every)
+    mac = build_mac_config(mode=2, flags=mac_flags, max_insns=max_insns, vbl_every=poll_every)
     fbw, fbh = fb if fb else (0, 0)
     qcfg = build_quadra_config(
         flags=qflags | (QCFG_F_FB if fb else 0),
@@ -190,7 +191,9 @@ def run_quadra_native(
     fb = (VBE_W, VBE_H) if screendump_png else None
     cfg = build_quadra_boot_config(max_insns=max_insns, poll_every=poll_every, qflags=qflags,
                                    disk_mode=disk_mode, disk_blocks=blocks, fb=fb, rtc_unix=rtc_unix,
-                                   trace_every=trace_every, dump=dump)
+                                   trace_every=trace_every, dump=dump,
+                                   # keep the emulator alive after the report so QMP can screendump
+                                   mac_flags=CFG_FLAG_NO_QEMU_EXIT if screendump_png else 0)
     disk = build_quadra_disk(stage2_code=code, config_bytes=cfg, ram_init=ram_init, rom_bytes=rom, vbe=fb,
                              zero_fill=zero_fill)
     from m68k_stage2_cms import build_m68k_stage2_binary
