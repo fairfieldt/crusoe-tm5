@@ -95,6 +95,19 @@ def hda_blocks(path: Path) -> int:
     return size // 512
 
 
+# Hardware sessions are bounded by the watchdog: keep this the minimum that reaches the desktop.
+DEFAULT_WDT_SEC = 180
+
+
+def wdt_regcc_for_seconds(sec: int) -> int:
+    """ALi M7101 reg 0xCC low byte: 0x40|N = N seconds, 0x80|N = N minutes (N = 1..63)."""
+    if sec <= 0:
+        raise ValueError("watchdog must be armed on hardware sessions")
+    if sec <= 63:
+        return 0x40 | sec
+    return 0x80 | min(-(-sec // 60), 63)
+
+
 def build_quadra_boot_config(
     *,
     disk_blocks: int,
@@ -141,7 +154,7 @@ def build_vaio_quadra_elf(
     rom_path: Path = DEFAULT_QUADRA_ROM,
     hda_path: Path,
     d_drive_file: str = DEFAULT_D_DRIVE_FILE,
-    wdt_min: int = 30,
+    wdt_sec: int = DEFAULT_WDT_SEC,
     mac_width: int = 640,
     mac_height: int = 480,
 ) -> dict[str, object]:
@@ -169,8 +182,7 @@ def build_vaio_quadra_elf(
     ram_blob = bytes(4096)  # non-empty so the loader copies it and zeroes the rest of guest RAM
     ram_bss = Q_GUEST_RAM_MAX - len(ram_blob)
 
-    # 0x80 | minutes = minutes mode (1..63)
-    wdt_regcc = 0x80 | min(max(wdt_min, 1), 63)
+    wdt_regcc = wdt_regcc_for_seconds(wdt_sec)
     safe_rel = d_drive_file.replace("\\", "/").strip("/")
 
     header_lines = [
@@ -261,13 +273,14 @@ def main() -> int:
     ap.add_argument("--rom", type=Path, default=DEFAULT_QUADRA_ROM)
     ap.add_argument("--hda", type=Path, required=True, help="local copy of the .hda staged on D: (for its size)")
     ap.add_argument("--d-drive-file", default=DEFAULT_D_DRIVE_FILE)
-    ap.add_argument("--wdt-min", type=int, default=30, help="ALi M7101 watchdog minutes (1..63)")
+    ap.add_argument("--wdt-sec", type=int, default=DEFAULT_WDT_SEC,
+                    help="ALi M7101 watchdog: session length in seconds (<=63 exact, else rounded up to minutes)")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
     args = ap.parse_args()
     info = build_vaio_quadra_elf(
         out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
-        wdt_min=args.wdt_min, mac_width=args.width, mac_height=args.height,
+        wdt_sec=args.wdt_sec, mac_width=args.width, mac_height=args.height,
     )
     print(f"[vaio_quadra_boot] built {info}")
     return 0

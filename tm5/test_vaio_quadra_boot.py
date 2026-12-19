@@ -9,6 +9,7 @@ from vaio_quadra_boot import (
     VAIO_RADEON_STRIDE,
     VAIO_RADEON_WIDTH,
     build_quadra_boot_config,
+    wdt_regcc_for_seconds,
 )
 
 
@@ -29,6 +30,14 @@ class TestVaioQuadraConfig(unittest.TestCase):
             self.assertEqual(q["fb_width"], VAIO_RADEON_WIDTH)
             self.assertEqual(q["fb_height"], VAIO_RADEON_HEIGHT)
             self.assertEqual((q["mac_width"], q["mac_height"]), (w, h))
+
+    def test_wdt_encoding(self):
+        self.assertEqual(wdt_regcc_for_seconds(2), 0x42)    # loader's proven 2 s reset
+        self.assertEqual(wdt_regcc_for_seconds(60), 0x7C)   # loader's 60 s default
+        self.assertEqual(wdt_regcc_for_seconds(64), 0x82)   # past 63 s: rounds up to 2 min
+        self.assertEqual(wdt_regcc_for_seconds(180), 0x83)
+        with self.assertRaises(ValueError):
+            wdt_regcc_for_seconds(0)
 
 
 if __name__ == "__main__":
