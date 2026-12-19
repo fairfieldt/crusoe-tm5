@@ -36,6 +36,7 @@ Q_GUEST_ROM_PA = 0x03000000      # 1 MiB Quadra ROM image (F1ACAD13), loaded by 
 Q_GUEST_ROM_SIZE = 1 << 20
 Q_GUEST_VRAM_PA = 0x03100000     # 4 MiB DAFB VRAM (guest PA 0xF9000000..0xF93FFFFF)
 Q_GUEST_VRAM_SIZE = 4 << 20
+Q_IO_FB_SHADOW_PA = 0x03500000   # 4 MiB IO-owned host DRAM: shadow of the displayed VRAM (blit diffing)
 
 # ---------------------------------------------------------------------------
 # Guest (68040 physical) memory map — must match quadra.py / QEMU q800.
