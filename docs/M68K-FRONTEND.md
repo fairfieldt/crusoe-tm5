@@ -158,7 +158,8 @@ native results bit-for-bit (FPSR status bits excepted where noted below).
   check. Memory ASx/LSx are decoded from the opcode (QEMU picks arithmetic/logical from EA
   bit 3). PACK/UNPK are implemented (QEMU: address error). Invalid EA encodings raise illegal
   instruction (QEMU: address error). CHK2/CMP2 C flag is computed from the operands (QEMU's
-  depends on stale lazy flags). DIVS.L 0x80000000/-1 sets V (QEMU: host-undefined).
+  depends on stale lazy flags). DIVS.L 0x80000000/-1 sets V (QEMU: host-undefined). CHK, CHK2
+  and divide-by-zero are post-instruction traps: (An)+/-(An) updates stand (QEMU rolls them back).
 - Exceptions: an interrupt sets SR IPL to its level (QEMU ORs it in). RTE of an unknown frame
   format raises format error (vector 14). A vector containing 0 is not dispatched: the run
   returns an `Exit` (as in the 68000 model). Trace is T1 only (no T0 change-of-flow trace).
@@ -198,3 +199,49 @@ native results bit-for-bit (FPSR status bits excepted where noted below).
   propagation follows QEMU's rule.
 - Not modeled: FP arithmetic exception delivery other than BSUN (and therefore the E3/exceptional
   operand paths of the BUSY frame), CACR cache behaviour, ATC size limits.
+
+## 8. Public CPU test suites (SingleStepTests/m68000, Musashi)
+
+Neither suite is vendored. Clone each into its own empty directory (shallow), point the
+harness at it, and the harness skips cleanly when the variable is unset:
+
+```bash
+git clone --depth 1 https://github.com/SingleStepTests/m68000 /tmp/cpu-suites/singlesteptests
+git clone --depth 1 https://github.com/kstenerud/Musashi /tmp/cpu-suites/musashi
+export M68K_SST_DIR=/tmp/cpu-suites/singlesteptests M68K_MUSASHI_DIR=/tmp/cpu-suites/musashi
+export PYTHONPATH=tm5 QEMU_TM5=/path/to/qemu-system-tm5   # native runs only
+python3 tm5/m68k_singlestep.py --cpu 68000|68040 [-j 8] [--only ABCD,CHK] [-v]  # M68K_SST_STRICT=1: no categories
+python3 tm5/m68k_singlestep_native.py --cpu 68000|68040 --per-file 60 --batch 900
+python3 tm5/m68k_musashi.py --cpu 68000|68040 --mode python|batch|native
+python3 -m unittest test_m68k_cpu_suites          # from tm5/; M68K_SST_LIMIT=0 runs all 2500/file
+```
+
+- `m68k_singlestep.py` runs all 317,500 MAME-generated cases through the Python reference.
+  68000: every case matches except two categories: address-error cases where the stacked
+  PC/IR and partial EA side effects are microcode timing (31,466), and DIVU/DIVS overflow N
+  (silicon N=1; the reference keeps QEMU's N=0 for the four-way differential). 68040 runs
+  clear the 68000-ignored index-word bits 10-8 and classify 68000-vs-68040 differences
+  (misaligned access legal, format-word frames, MOVE from SR privileged, 020+ MOVEM -(An)/
+  UNLK A7/Bcc.B $FF, T0/M bits, line-F, undefined CCR/BCD results); nothing is unclassified.
+- `m68k_singlestep_native.py` batches cases (with a capture harness) into one flat-mode
+  image per ~900 cases and diffs the native core's per-case records against the Python model
+  running the same image. Cases the platform cannot host are skipped (RAM in the harness or
+  outside platform RAM, STOP, 68000 address errors: the native 68000 build does not emulate
+  them).
+- `m68k_musashi.py` assembles Musashi's `test/mc68000` + `test/mc68040` programs and runs
+  them individually (python) or batched behind a driver (batch = model, native = TM5800).
+
+Known divergences found by the suites (left as is; truth unknown or undefined):
+- BCD with non-BCD digits: the 68000 reference follows silicon; the 68040 model and both native
+  cores do not (undefined per the PRM). Musashi's abcd/sbcd/nbcd tests encode Musashi's own
+  non-BCD results, which disagree with MAME's data.
+- Native 68000 build: CHK leaves Z/V/C unchanged (silicon: N iff Dn<0, Z iff Dn=0, V=C=0);
+  no address-error emulation; accepts some invalid EA modes (e.g. `EORI.B #,An`, `CMPI #,(d16,PC)`).
+- Native 68040 core vs model: odd change-of-flow targets complete the branch (push/pop/
+  decrement, RTE restores SR) and stack the odd target as PC (MAME/Musashi style); the model
+  rolls back and stacks the branch (QEMU style). UNLK A7 loads A7 (68000 style; model/QEMU:
+  old A7 + 4). Reserved full-format index word I/IS=100 is memory-indirect natively (Musashi)
+  and plain indexed in the model.
+- Musashi tests not passed by the reference: `move` (uses 020+ `CMPI #,(d16,PC)` in 68000
+  mode), `chk2`/`cmp2` (unsized operands assemble as .W; byte quirk the test author doubts),
+  `interrupt` (throwaway frame: Musashi stacks the old SR, the model/QEMU the new SR).

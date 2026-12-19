@@ -780,7 +780,7 @@ class Engine:
                 ins.h(st, ins, self)
             except Exception as exc:  # noqa: BLE001 - CPU exceptions of several kinds
                 if type(exc) is Exc and exc.keep:
-                    st.sr = ssr
+                    st.sr = ssr if exc.ccr is None else (ssr & 0xFFE0) | exc.ccr
                 else:
                     d[:] = sd
                     a[:] = sa
@@ -1950,6 +1950,7 @@ def h_mulw(st, i, m):
 def _div0(st, i):
     e = Exc("zero-divide", 5, i.pc, fmt=2, addr=i.pc, spc=i.npc)
     e.ccr = st.sr & 0x1F
+    e.keep = True   # post-instruction trap: (An)+/-(An) updates stand (QEMU rolls them back)
     raise e
 
 
@@ -2057,6 +2058,7 @@ def h_chk(st, i, m):
     if val < 0 or val > ub:
         e = Exc("chk", 6, i.pc, fmt=2, addr=i.pc, spc=i.npc)
         e.ccr = st.sr & 0x1F
+        e.keep = True   # post-instruction trap: EA register updates stand (QEMU rolls them back)
         raise e
     st.pc = i.npc
 
@@ -2081,6 +2083,7 @@ def h_chk2(st, i, m):
     if c and (ext & 0x0800):
         e = Exc("chk", 6, i.pc, fmt=2, addr=i.pc, spc=i.npc)
         e.ccr = st.sr & 0x1F
+        e.keep = True   # post-instruction trap: EA register updates stand (QEMU rolls them back)
         raise e
     st.pc = i.npc
 

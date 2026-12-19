@@ -450,8 +450,13 @@ class State:
         if new_ipl is not None:
             next_sr = (next_sr & ~SR_I_MASK) | ((new_ipl & 7) << 8)
         self.set_sr(next_sr)
-        self.push32(saved_pc)
-        self.push16(old_sr)
+        try:
+            self.push32(saved_pc)
+            self.push16(old_sr)
+        except Trap:
+            # Odd/unmapped SSP while stacking: double fault, the 68000 halts.
+            self.halted = True
+            return False
         self.pc = handler
         self.halted = False
         return True
@@ -1157,6 +1162,37 @@ def _bcd_sub(dst: int, src: int, x_in: int) -> tuple[int, int]:
     return res, borrow
 
 
+def _abcd_000(dst: int, src: int, x_in: int) -> tuple[int, int]:
+    """68000 ABCD as the silicon computes it, including non-BCD digits and the
+    "undefined" N/V flags (bit-exact against MAME's microcoded 68000 / SingleStepTests).
+
+    Returns (result byte, CCR with X/N/V/C set; caller merges the sticky Z)."""
+    unadj = dst + src + x_in
+    res = (dst & 0xF) + (src & 0xF) + x_in
+    res += (dst & 0xF0) + (src & 0xF0) + (0x06 if res > 0x09 else 0)
+    res += 0x60 if res > 0x9F else 0
+    ccr = (SR_X | SR_C) if res > 0xFF else 0
+    if res & 0x80:
+        ccr |= SR_N
+    if ~unadj & res & 0x80:
+        ccr |= SR_V
+    return res & MASK8, ccr
+
+
+def _sbcd_000(dst: int, src: int, x_in: int) -> tuple[int, int]:
+    """68000 SBCD/NBCD (NBCD = SBCD with dst 0); see `_abcd_000`."""
+    unadj = dst - src - x_in
+    top = (dst & 0xF0) - (src & 0xF0) - (0x60 & (unadj >> 4))
+    low = (dst & 0xF) - (src & 0xF) - x_in
+    res = top + low - (0x06 if low < 0 else 0)
+    ccr = (SR_X | SR_C) if (unadj & 0x100) or res < 0 else 0
+    if res & 0x80:
+        ccr |= SR_N
+    if unadj & ~res & 0x80:
+        ccr |= SR_V
+    return res & MASK8, ccr
+
+
 class Backend(Protocol):
     def evaluate(self, state: State, op: Op) -> Exit: ...
 
@@ -1222,9 +1258,9 @@ class Reference:
             bound, _ = _read_ea(state, op.src, 2)
             s_bound = sext(bound, 16)
             s_val = sext(state.d[op.reg], 16)
+            # Z/V/C are "undefined": the 68000 clears V/C and sets Z from Dn.W; N=1 iff Dn<0.
+            state.set_ccr((state.sr & SR_X) | (SR_N if s_val < 0 else 0) | (SR_Z if s_val == 0 else 0))
             if s_val < 0 or s_val > s_bound:
-                ccr = (state.sr & SR_X) | (SR_N if s_val < 0 else 0)
-                state.set_ccr(ccr)
                 if state.take_exception(VEC_CHK, next_pc):
                     state.retired += 1
                     return Exit(pc, state.pc, name)
@@ -1553,7 +1589,9 @@ class Reference:
                 dividend = state.d[op.reg] & MASK32
                 q, r = divmod(dividend, sval)
                 if q > MASK16:
-                    # Overflow: Dn unchanged, V=1, C=0, X unchanged (matches qemu-system-m68k)
+                    # Overflow: Dn unchanged, V=1, C=0, X unchanged (matches qemu-system-m68k).
+                    # N/Z are "undefined": 68000 silicon (MAME microcode) leaves N=1 Z=0; we keep
+                    # QEMU's N=0 so the four-way QEMU differential stays exact (docs §8).
                     state.set_ccr((state.sr & SR_X) | SR_V)
                 else:
                     state.d[op.reg] = ((r & MASK16) << 16) | (q & MASK16)
@@ -1566,7 +1604,7 @@ class Reference:
                 q = -abs_q if ((dividend < 0) != (divisor < 0)) else abs_q
                 r = -abs_r if dividend < 0 else abs_r
                 if q < -32768 or q > 32767:
-                    state.set_ccr((state.sr & SR_X) | SR_V)
+                    state.set_ccr((state.sr & SR_X) | SR_V)    # see DIVU overflow note
                 else:
                     state.d[op.reg] = ((r & MASK16) << 16) | (q & MASK16)
                     _flags_logic(state, q, 2)
@@ -1640,12 +1678,10 @@ class Reference:
             assert op.dst is not None
             x_in = 1 if (state.sr & SR_X) else 0
             dval, addr = _read_ea(state, op.dst, 1)
-            res, borrow = _bcd_sub(0, dval, x_in)
+            res, ccr = _sbcd_000(0, dval, x_in)
             _write_ea(state, op.dst, 1, res, addr=addr)
-            z = bool(state.sr & SR_Z) if (res == 0) else False
-            ccr = (SR_X | SR_C) if borrow else 0
-            if z:
-                ccr |= SR_Z
+            if res == 0:
+                ccr |= state.sr & SR_Z
             state.set_ccr(ccr)
 
         elif name in ("abcd", "sbcd"):
@@ -1653,19 +1689,17 @@ class Reference:
             if op.extra == 0:
                 sval = state.read_d(op.reg2, 1)
                 dval = state.read_d(op.reg, 1)
-                res, carry = _bcd_add(dval, sval, x_in) if name == "abcd" else _bcd_sub(dval, sval, x_in)
+                res, ccr = _abcd_000(dval, sval, x_in) if name == "abcd" else _sbcd_000(dval, sval, x_in)
                 state.write_d(op.reg, 1, res)
             else:
                 src_ea = EA(mode=4, reg=op.reg2)
                 dst_ea = EA(mode=4, reg=op.reg)
                 sval, _ = _read_ea(state, src_ea, 1)
                 dval, daddr = _read_ea(state, dst_ea, 1)
-                res, carry = _bcd_add(dval, sval, x_in) if name == "abcd" else _bcd_sub(dval, sval, x_in)
+                res, ccr = _abcd_000(dval, sval, x_in) if name == "abcd" else _sbcd_000(dval, sval, x_in)
                 _write_ea(state, dst_ea, 1, res, addr=daddr)
-            z = bool(state.sr & SR_Z) if (res == 0) else False
-            ccr = (SR_X | SR_C) if carry else 0
-            if z:
-                ccr |= SR_Z
+            if res == 0:
+                ccr |= state.sr & SR_Z
             state.set_ccr(ccr)
 
         elif name == "scc":
@@ -1736,6 +1770,43 @@ def _m040():
     return _M040_MODULE
 
 
+def _group0_exception(state: State, trap: Trap, pc: int) -> bool:
+    """68000 bus/address error: 7-word group-0 frame (MC68000UM 6.3.9.1).
+
+    SSP+0: status word = IR[15:5] | R/W(1=read)<<4 | I/N<<3 | FC; +2: access address;
+    +6: IR; +8: SR; +10: PC.  The stacked PC of real silicon depends on how far the
+    microcode had prefetched; this model stacks the instruction address + 2 (what the
+    68000 stacks for faults on the first operand access of a one-word instruction).
+    A fault while stacking the frame halts the CPU (double bus fault)."""
+    try:
+        handler = state.read_u32(trap.vector * 4, "exception-vector")
+    except Trap:
+        return False
+    if handler == 0:
+        return False
+    try:
+        ir = state.read_u16(pc, "instruction")
+    except Trap:
+        ir = 0
+    kind = trap.reason.split("-", 1)[0]
+    old_sr = state.sr
+    fc = (4 if old_sr & SR_S else 0) | (2 if kind == "instruction" else 1)
+    status = (ir & 0xFFE0) | (0 if kind == "store" else 0x10) | fc
+    state.set_sr((old_sr | SR_S) & ~SR_T)
+    try:
+        state.push32((pc + 2) & MASK32)
+        state.push16(old_sr)
+        state.push16(ir)
+        state.push32(trap.detail)
+        state.push16(status)
+    except Trap:
+        state.halted = True
+        return False
+    state.pc = handler
+    state.halted = False
+    return True
+
+
 def step(state: State, backend: Backend) -> Exit:
     """Execute one Motorola 68000 instruction with precise fault & exception semantics."""
     if state.cpu_model != "68000":
@@ -1756,6 +1827,11 @@ def step(state: State, backend: Backend) -> Exit:
         state.sr = snap_sr
         state.alt_sp = snap_alt
         state.pc = snap_pc
+        if trap.vector in (VEC_BUS_ERROR, VEC_ADDR_ERROR) and state.dispatch_exceptions:
+            if _group0_exception(state, trap, pc):
+                state.retired += 1
+                return Exit(pc, state.pc, trap.reason)
+            return Exit(pc, pc, "trap", trap=(trap.reason, trap.detail))
         if trap.vector is not None and state.take_exception(trap.vector, pc):
             state.retired += 1
             return Exit(pc, state.pc, trap.reason)
