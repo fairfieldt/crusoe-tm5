@@ -105,9 +105,9 @@ def build_quadra_boot_config(
     ps2: bool = True,
 ) -> bytes:
     """128-byte boot config: the 64-byte Mac config block followed by the 64-byte QCFG block."""
-    x_off = max(0, (VAIO_RADEON_WIDTH - mac_width) // 2)
-    y_off = max(0, (VAIO_RADEON_HEIGHT - mac_height) // 2)
-    fb_phys = VAIO_RADEON_FB_PHYS + y_off * VAIO_RADEON_STRIDE + x_off * 4
+    # The DAFB blit (quadra_stage2_io) centers the Mac screen inside fb_width x fb_height
+    # itself, so QCFG gets the panel base: pre-offsetting here centers twice.
+    fb_phys = VAIO_RADEON_FB_PHYS
     mac_cfg = build_mac_config(
         mode=2,  # 2 = Quadra platform (the 040 core ignores it; informative for logs)
         flags=CFG_FLAG_QUIET_COM1 | CFG_FLAG_NO_QEMU_EXIT,
