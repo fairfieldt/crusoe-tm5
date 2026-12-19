@@ -67,6 +67,12 @@ class QemuStream:
         self.fifo = os.path.join(self.tmp, "log.fifo")
         os.mkfifo(self.fifo)
         self.cpu = cpu
+        self.proc = None
+        self.f = None
+        if cmd_builder is not None:
+            self.start(cmd_builder)
+
+    def start(self, cmd_builder) -> None:
         self.proc = subprocess.Popen(cmd_builder(self.fifo), stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
         self.f = open(self.fifo, "rb", buffering=1 << 20)
@@ -81,11 +87,8 @@ class QemuStream:
             self.f.close()
         except Exception:
             pass
-        try:
-            os.unlink(self.fifo)
-            os.rmdir(self.tmp)
-        except OSError:
-            pass
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def pcs(self):
         """Yield the PC of each executed instruction (exec log)."""
@@ -187,6 +190,14 @@ def phase1(args) -> int | None:
             for k, (q, o) in enumerate(zip(theirs, ours)):
                 mark = "  <==" if q != o else ""
                 print(f"{base + k:>12}  {q:08x}  {o:08x}{mark}")
+            after = []
+            try:
+                for _ in range(args.after):
+                    after.append(next(it))
+            except StopIteration:
+                pass
+            if after:
+                print("qemu continues:", " ".join(f"{p:08x}" for p in after))
             print("model state:", " ".join(f"{k}={v:08x}" for k, v in our_regs(state).items()))
             print(f"glue ipl={bus.glue.pending_level} via1 ifr={bus.via1.ifr:02x} ier={bus.via1.ier:02x} "
                   f"via2 ifr={bus.via2.ifr:02x} ier={bus.via2.ier:02x}")
@@ -197,50 +208,98 @@ def phase1(args) -> int | None:
     return result, replays
 
 
-def phase2(args, n: int, replays: set[int]) -> None:
+def phase2(args, n: int) -> None:
     start = max(0, n - args.window)
     print(f"phase 2: comparing registers for instructions [{start:,}, {n:,}] ...")
-    builder = lambda log: qemu_cmd(args.rom, args.disk, log, cpu=True, ns_shift=args.shift, rtc=args.rtc,
-                                   mode=args.mode, ram_mb=args.ram_mb, extra=args.qemu_arg)
-    qs = QemuStream(builder, cpu=True)
+    # Dumping registers for every instruction from reset is far too slow for
+    # divergences deep into the boot, so QEMU starts with the cheap exec log
+    # and `log exec,cpu,nochain` is switched on over QMP `--log-lead`
+    # instructions before the window (QEMU runs ahead of us by whatever sits
+    # in the FIFO and our read buffer).
+    switch_at = max(0, start - args.log_lead)
+    qs = QemuStream(None, cpu=True)
+    qmp = os.path.join(qs.tmp, "qmp.sock")
+    builder = lambda log: qemu_cmd(args.rom, args.disk, log, cpu=switch_at == 0, ns_shift=args.shift,
+                                   rtc=args.rtc, mode=args.mode, ram_mb=args.ram_mb,
+                                   extra=args.qemu_arg + ["-qmp", f"unix:{qmp},server,nowait"])
+    qs.start(builder)
     try:
         state, bus = model(args)
-        if start:
-            quadra.run(state, bus, start, trace=lambda st: None)
-        # skip QEMU records before `start`
-        recs = (r for k, r in enumerate(qs.records()) if k not in replays)
-        for _ in range(start):
-            next(recs)
+        # TB replays are re-detected here rather than reusing phase 1's indices:
+        # the one at the very start depends on a main-loop/vCPU race.
+        recs = qs.records()
+        prev = [None]
         keys = [f"D{i}" for i in range(8)] + [f"A{i}" for i in range(8)] + ["PC", "SR"]
-        idx = [start]
+        idx = [0]
         hist = collections.deque(maxlen=8)
+        compared = [0]
 
         def cb(st):
+            i = idx[0]
+            if i == switch_at and switch_at:
+                # in a thread: QEMU's main loop may wait for the log lock that the
+                # vCPU holds while blocked on the FIFO we must keep draining
+                import threading
+                threading.Thread(target=qmp_hmp, args=(qmp, "log exec,cpu,nochain"), daemon=True).start()
             q = next(recs)
+            while q.get("pc_tb") != st.pc and q.get("pc_tb") == prev[0]:
+                q = next(recs)
+            prev[0] = q.get("pc_tb")
+            idx[0] = i + 1
+            if q.get("pc_tb") != st.pc:
+                raise Divergence(("pc", i, q.get("pc_tb", 0)))
+            if i < start or "PC" not in q:
+                return
             o = our_regs(st)
+            compared[0] += 1
             diffs = [k for k in keys if k in q and q[k] != o[k]]
-            hist.append((idx[0], o["PC"]))
+            hist.append((i, o["PC"]))
             if diffs:
-                print(f"FIRST STATE DIVERGENCE before instruction #{idx[0]:,} (pc qemu={q.get('PC', 0):08x} "
+                print(f"FIRST STATE DIVERGENCE before instruction #{i:,} (pc qemu={q.get('PC', 0):08x} "
                       f"model={o['PC']:08x})")
                 for k in keys:
                     if k in q:
                         mark = "  <==" if k in diffs else ""
                         print(f"   {k:>2}: qemu={q[k]:08x} model={o[k]:08x}{mark}")
-                print("   previous model PCs:", " ".join(f"#{i}:{p:08x}" for i, p in hist))
-                raise Divergence(idx[0])
-            idx[0] += 1
-            if idx[0] > n:
+                print("   previous model PCs:", " ".join(f"#{j}:{p:08x}" for j, p in hist))
+                raise Divergence(i)
+            if i >= n:
                 raise Divergence(None)
 
         try:
-            quadra.run(state, bus, n - start + 1, trace=cb)
+            quadra.run(state, bus, n + 1, trace=cb)
             print("no register divergence in window")
         except Divergence as dv:
-            if dv.args[0] is None:
-                print("registers identical through the PC divergence (divergence is in the PC itself)")
+            what = dv.args[0]
+            if what is None:
+                print(f"registers identical over {compared[0]:,} compared instructions "
+                      "(the divergence is in the PC itself)")
+            elif isinstance(what, tuple):
+                print(f"phase 2 run diverged in PC at #{what[1]:,} (qemu={what[2]:08x}) before the window")
     finally:
         qs.close()
+
+
+def qmp_hmp(sock_path: str, command: str) -> None:
+    """Run a human-monitor command over QMP (used to switch QEMU's log)."""
+    import json
+    import socket
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(sock_path)
+    f = s.makefile("rw")
+    f.readline()
+
+    def call(obj):
+        f.write(json.dumps(obj) + "\n")
+        f.flush()
+        while True:
+            r = json.loads(f.readline())
+            if "event" not in r:
+                return r
+
+    call({"execute": "qmp_capabilities"})
+    call({"execute": "human-monitor-command", "arguments": {"command-line": command}})
+    s.close()
 
 
 def main(argv=None) -> int:
@@ -255,12 +314,15 @@ def main(argv=None) -> int:
     ap.add_argument("--context", type=int, default=24)
     ap.add_argument("--regs", action="store_true", help="phase 2: register comparison window")
     ap.add_argument("--window", type=int, default=5000)
+    ap.add_argument("--log-lead", type=int, default=100_000,
+                    help="phase 2: switch QEMU to exec,cpu logging this many insns before the window")
+    ap.add_argument("--after", type=int, default=16, help="QEMU PCs to show past the divergence")
     ap.add_argument("--progress", type=int, default=250_000)
     ap.add_argument("--qemu-arg", action="append", default=[], help="extra QEMU argument (repeatable)")
     args = ap.parse_args(argv)
     n, replays = phase1(args)
     if n is not None and args.regs:
-        phase2(args, n, replays)
+        phase2(args, n)
     return 0 if n is None else 1
 
 

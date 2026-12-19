@@ -2227,6 +2227,7 @@ class QuadraBus:
     """Physical address bus of the Quadra 800 + all devices + virtual clock."""
 
     def __init__(self, rom: bytes, *, ram_mb: int = 32, disk: bytearray | None = None,
+                 cdrom: bytes | None = None,
                  width: int = 640, height: int = 480, depth: int = 8,
                  ns_per_insn: int = DEFAULT_NS_PER_INSN, rtc_time: int | None = None,
                  pram: bytes | None = None, mac: bytes = b"\x08\x00\x07\x12\x34\x56",
@@ -2289,6 +2290,13 @@ class QuadraBus:
         if disk is not None:
             self.disk = scsi.SCSIHardDisk(disk)
             self.scsi_bus.attach(self.disk, 0)
+        # vl.c default_cdrom: with no -device scsi-hd/scsi-cd, QEMU adds an empty
+        # drive at index 2 (block_default_type IF_SCSI) -> "scsi0-cd2", an empty
+        # scsi-cd at ID 2, which the ROM probes.  -cdrom FILE uses the same slot.
+        self.cdrom = None
+        if cdrom is not None or disk is None:
+            self.cdrom = scsi.SCSICDROM(cdrom)
+            self.scsi_bus.attach(self.cdrom, 2)
 
         self.asc = periph.ASC(self.clock, self.glue.gpio_in[GLUE_IRQ_IN_ASC], easc=easc)
         self.macio.add(ASC_BASE - IO_BASE, self.asc.mmio)
@@ -2312,8 +2320,9 @@ class QuadraBus:
         self.sonic.reset()
         self.escc.reset()
         self.esp.hard_reset()
-        if self.disk is not None:
-            self.disk.reset()
+        for dev in (self.disk, self.cdrom):
+            if dev is not None:
+                dev.reset()
         self.asc.reset()
         self.swim.reset()
         self.macfb.reset()
@@ -2505,6 +2514,30 @@ class QuadraBus:
 # ---------------------------------------------------------------------------
 
 
+# Exceptions QEMU raises with cpu_restore_state()/cpu_loop_exit_restore(), which
+# give back the faulting instruction's icount: access faults and bus errors
+# (vector 2), DIVx by zero (5) and CHK/CHK2 (6).  The 040 core counts those
+# instructions as retired; trace (9) is counted twice by the core (once for the
+# instruction, once for the exception) but once by QEMU.  Uncount them so the
+# virtual clock -- and therefore every timer and IRQ -- matches -icount.
+_UNCOUNTED_VECTORS = frozenset((2, 5, 6, 9))
+
+
+def _hook_uncounted_exceptions(engine, clock) -> None:
+    if getattr(engine, "_quadra_hooked", False):
+        return
+    orig = engine.exception
+
+    def exception(vec, fmt, spc, addr=0, *, ipl=None, **kw):
+        ok = orig(vec, fmt, spc, addr, ipl=ipl, **kw)
+        if ok and ipl is None and vec in _UNCOUNTED_VECTORS:
+            clock.cpu_base += 1
+        return ok
+
+    engine.exception = exception
+    engine._quadra_hooked = True
+
+
 def _make_state(bus: QuadraBus):
     kwargs = dict(ram=bus.ram, addr_mask=0xFFFFFFFF, dispatch_exceptions=True, bus=bus)
     try:
@@ -2515,6 +2548,7 @@ def _make_state(bus: QuadraBus):
     if getattr(state, "cpu_model", "") == "68040":
         import m68k_040
         m68k_040.reset(state)
+        _hook_uncounted_exceptions(m68k_040.engine(state), bus.clock)
     else:
         state.sr = 0x2700
         state.a[7] = bus.read_u32(0)
@@ -2528,14 +2562,18 @@ def _make_state(bus: QuadraBus):
 
 def create_quadra(rom_path, *, disk_path=None, ram_mb: int = 32, width: int = 640, height: int = 480,
                   depth: int = 8, ns_per_insn: int = DEFAULT_NS_PER_INSN, rtc_time: int | None = None,
-                  pram_path=None):
+                  pram_path=None, cdrom_path=None):
     """Build a Quadra 800 at QEMU reset state -> (State, QuadraBus).
 
-    The disk image is copied into memory (never written back)."""
+    Like `qemu-system-m68k -M q800 [-device scsi-hd,scsi-id=0 ...] [-cdrom ...]`:
+    the disk is SCSI ID 0; ID 2 holds a CD-ROM (empty unless `cdrom_path`) when
+    no disk is given -- QEMU's default drive -- or when `cdrom_path` is given.
+    Images are copied into memory (never written back)."""
     rom = Path(rom_path).expanduser().read_bytes()
     disk = bytearray(Path(disk_path).expanduser().read_bytes()) if disk_path else None
     pram = Path(pram_path).expanduser().read_bytes() if pram_path else None
-    bus = QuadraBus(rom, ram_mb=ram_mb, disk=disk, width=width, height=height, depth=depth,
+    cdrom = Path(cdrom_path).expanduser().read_bytes() if cdrom_path else None
+    bus = QuadraBus(rom, ram_mb=ram_mb, disk=disk, cdrom=cdrom, width=width, height=height, depth=depth,
                     ns_per_insn=ns_per_insn, rtc_time=rtc_time, pram=pram)
     state = _make_state(bus)
     return state, bus
@@ -2655,6 +2693,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Macintosh Quadra 800 (QEMU q800 port) on the Python 68040 model")
     ap.add_argument("--rom", default="~/.local/state/crusoe-tm5/roms/Quadra800-F1ACAD13.ROM")
     ap.add_argument("--disk", default=None)
+    ap.add_argument("--cdrom", default=None, help="ISO image for the SCSI ID 2 CD-ROM (like -cdrom)")
     ap.add_argument("--ram-mb", type=int, default=32)
     ap.add_argument("--mode", default="640x480x8", help="WxHxD (640x480x8, 800x600x8, ...)")
     ap.add_argument("--insns", type=int, default=1_000_000)
@@ -2665,7 +2704,7 @@ def main(argv=None) -> int:
     ap.add_argument("--trace", action="store_true", help="print PC of every instruction")
     args = ap.parse_args(argv)
     w, h, d = (int(x) for x in args.mode.lower().split("x"))
-    state, bus = create_quadra(args.rom, disk_path=args.disk, ram_mb=args.ram_mb, width=w, height=h,
+    state, bus = create_quadra(args.rom, disk_path=args.disk, cdrom_path=args.cdrom, ram_mb=args.ram_mb, width=w, height=h,
                                depth=d, ns_per_insn=args.ns_per_insn, rtc_time=args.rtc)
     trace = (lambda s: print(f"{s.pc:08x}")) if args.trace else None
     total = 0

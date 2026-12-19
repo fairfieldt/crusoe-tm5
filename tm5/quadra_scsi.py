@@ -1,4 +1,4 @@
-"""SCSI target layer + "scsi-hd" disk for the Macintosh Quadra 800 model.
+"""SCSI target layer + "scsi-hd" disk + "scsi-cd" CD-ROM for the Quadra 800 model.
 
 A faithful Python port of QEMU 11.1's
 
@@ -9,6 +9,11 @@ A faithful Python port of QEMU 11.1's
 * ``hw/scsi/scsi-disk.c``  -- the "scsi-hd" device: scsi_disk_emulate_reqops
   (INQUIRY/VPD, MODE SENSE/SELECT, READ CAPACITY, ...) and
   scsi_disk_dma_reqops (READ/WRITE 6/10/12/16 in SCSI_DMA_BUF_SIZE chunks).
+* ``hw/scsi/scsi-disk.c``  -- the "scsi-cd" device (:class:`SCSICDROM`):
+  scsi_cd_realize, TYPE_ROM / removable / no-medium paths (READ TOC,
+  GET CONFIGURATION, GET EVENT STATUS NOTIFICATION, MECHANISM STATUS,
+  READ DISC INFORMATION, READ DVD STRUCTURE, ROM mode pages, tray handling).
+* ``hw/block/cdrom.c``     -- cdrom_read_toc / cdrom_read_toc_raw.
 * ``scsi/utils.c``         -- sense codes, scsi_build_sense_buf,
   scsi_convert_sense, scsi_cdb_length / scsi_cdb_xfer / scsi_cmd_lba.
 
@@ -18,6 +23,8 @@ constructor defaults of :class:`SCSIHardDisk`:
 product="          ST225N", ver="1.0 "``.  Everything else is scsi-hd's
 default (removable=off, dpofua=on, scsi_version=5, no serial, no wwn,
 device_id = the -drive id, write cache on, logical/physical block 512).
+:class:`SCSICDROM` likewise defaults to q800's scsi-cd compat props (all four
+mode-page quirks on, "MATSHITA" / "CD-ROM CR-8005" / "1.0k").
 
 Asynchrony: QEMU performs block I/O through AIO and completes it later from
 the event loop.  Here every AIO completes *in-line*, immediately, keeping the
@@ -213,6 +220,19 @@ BDRV_SECTOR_BITS = 9
 QEMU_HW_VERSION = "2.5+"  # include/qemu/hw-version.h
 
 ESP_MAX_DEVS = 7  # include/hw/scsi/esp.h (default bus max_target)
+
+# include/scsi/constants.h -- MMC / GESN
+GESN_MEDIA = 4
+MEC_NO_CHANGE = 0
+MEC_EJECT_REQUESTED = 1
+MEC_NEW_MEDIA = 2
+MS_TRAY_OPEN = 1
+MS_MEDIA_PRESENT = 2
+CD_MAX_BYTES = 80 * 60 * 75 * 2048
+CD_MAX_SECTORS = CD_MAX_BYTES // 512
+MMC_PROFILE_NONE = 0x0000
+MMC_PROFILE_CD_ROM = 0x0008
+MMC_PROFILE_DVD_ROM = 0x0010
 
 # errno values used by the scsi-disk error paths (only the mapping matters)
 EINVAL = 22
@@ -467,8 +487,21 @@ def _ata_passthrough_16_xfer(dev, buf) -> int:
     return xfer * _ata_passthrough_xfer_unit(dev, buf)
 
 
+def scsi_get_performance_length(num_desc: int, typ: int, data_type: int) -> int:
+    """scsi-bus.c scsi_get_performance_length (MMC-6 6.7)."""
+    if typ == 0:
+        return 16 * num_desc + 8 if (data_type & 3) == 0 else 6 * num_desc + 8
+    if typ in (1, 4, 5):
+        return 8 * num_desc + 8
+    if typ == 2:
+        return 2048 * num_desc + 8
+    if typ == 3:
+        return 16 * num_desc + 8
+    return 8
+
+
 def scsi_req_xfer(cmd: SCSICommand, dev, buf) -> int:
-    """scsi-bus.c scsi_req_xfer (generic / TYPE_DISK path)."""
+    """scsi-bus.c scsi_req_xfer (generic path: TYPE_DISK and TYPE_ROM)."""
     op = buf[0]
     xfer = scsi_cdb_xfer(buf)
     is_rom = dev.type == TYPE_ROM
@@ -508,8 +541,9 @@ def scsi_req_xfer(cmd: SCSICommand, dev, buf) -> int:
     elif op == PERSISTENT_RESERVE_OUT:
         xfer = _be32(buf, 5)
     elif op == ERASE_12:
-        if is_rom:  # pragma: no cover - CD-ROM only (GET PERFORMANCE)
-            raise NotImplementedError("GET PERFORMANCE (scsi-cd only)")
+        if is_rom:  # MMC command GET PERFORMANCE
+            xfer = scsi_get_performance_length(buf[9] | (buf[8] << 8), buf[10],
+                                               buf[1] & 0x1F)
     elif op in (MECHANISM_STATUS, READ_DVD_STRUCTURE, SEND_DVD_STRUCTURE,
                 MAINTENANCE_OUT, MAINTENANCE_IN):
         if is_rom:
@@ -1408,13 +1442,6 @@ _NO_MEDIUM_OK_OPCODES = frozenset({
     GET_EVENT_STATUS_NOTIFICATION, MECHANISM_STATUS, REQUEST_SENSE,
 })
 
-# CD/DVD-only commands: for TYPE_DISK their emulation returns -1 before
-# touching anything, i.e. CHECK CONDITION / INVALID FIELD IN CDB.
-_ROM_ONLY_OPCODES = frozenset({
-    MECHANISM_STATUS, GET_CONFIGURATION, GET_EVENT_STATUS_NOTIFICATION,
-    READ_DISC_INFORMATION, READ_DVD_STRUCTURE,
-})
-
 
 class DiskEmulateReq(_DiskReq):
     """scsi-disk.c scsi_disk_emulate_reqops."""
@@ -1460,6 +1487,7 @@ class DiskEmulateReq(_DiskReq):
                 return 0
         elif op == ALLOW_MEDIUM_REMOVAL:
             s.tray_locked = bool(req.cmd.buf[4] & 1)
+            # blk_lock_medium: no-op for an image file / empty drive
         elif op == READ_CAPACITY_10:
             outbuf[0:8] = bytes(8)
             nb_sectors = s._nb_sectors()
@@ -1482,11 +1510,21 @@ class DiskEmulateReq(_DiskReq):
             # Just return "NO SENSE".
             data = scsi_convert_sense(None, 0, self.buflen, (req.cmd.buf[1] & 1) == 0)
             outbuf[:len(data)] = data
-        elif op in _ROM_ONLY_OPCODES:
-            # scsi_emulate_mechanism_status / scsi_get_configuration /
-            # scsi_get_event_status_notification / scsi_read_disc_information
-            # / scsi_read_dvd_structure: "if (s->qdev.type != TYPE_ROM) return -1"
-            return self._illegal_request()
+        elif op == MECHANISM_STATUS:
+            if s._emulate_mechanism_status(outbuf) < 0:
+                return self._illegal_request()
+        elif op == GET_CONFIGURATION:
+            if s._get_configuration(outbuf) < 0:
+                return self._illegal_request()
+        elif op == GET_EVENT_STATUS_NOTIFICATION:
+            if s._get_event_status_notification(self, outbuf) < 0:
+                return self._illegal_request()
+        elif op == READ_DISC_INFORMATION:
+            if s._read_disc_information(self, outbuf) < 0:
+                return self._illegal_request()
+        elif op == READ_DVD_STRUCTURE:
+            if s._read_dvd_structure(self, outbuf) < 0:
+                return self._illegal_request()
         elif op == SERVICE_ACTION_IN_16:
             if (req.cmd.buf[1] & 31) != SAI_READ_CAPACITY_16:
                 return self._illegal_request()
@@ -1610,6 +1648,39 @@ class SCSIHardDisk:
                  min_io_size: int = 0, opt_io_size: int = 0,
                  discard_granularity: int = -1,
                  cyls: int = 0, heads: int = 0, secs: int = 0) -> None:
+        if image is None:
+            # scsi_realize: !removable && !blk_is_inserted
+            raise ValueError("Device needs media, but drive is empty")
+        self._init_state(image, scsi_version=scsi_version, wwn=wwn, port_wwn=port_wwn,
+                         logical_block_size=blocksize,
+                         physical_block_size=physical_block_size,
+                         min_io_size=min_io_size, opt_io_size=opt_io_size,
+                         port_index=port_index, max_unmap_size=max_unmap_size,
+                         max_io_size=max_io_size, rotation_rate=rotation_rate,
+                         write_cache=write_cache)
+        self.removable = removable                 # SCSI_DISK_F_REMOVABLE
+        self.dpofua = dpofua                       # SCSI_DISK_F_DPOFUA
+        self.quirks = (1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE
+                       if quirk_mode_page_vendor_specific_apple else 0)
+        self.read_only = read_only or isinstance(image, bytes)
+
+        # scsi_hd_realize
+        if blocksize < 512 or blocksize & (blocksize - 1):
+            raise ValueError("logical_block_size must be a power of 2 >= 512")
+        self.blocksize = self.logical_block_size
+        self.type = TYPE_DISK
+        self.product = product if product is not None else "QEMU HARDDISK"
+        self._scsi_realize(version=version, vendor=vendor, serial=serial,
+                           device_id=device_id, drive_id=drive_id,
+                           discard_granularity=discard_granularity,
+                           cyls=cyls, heads=heads, secs=secs)
+
+    def _init_state(self, image, *, scsi_version: int, wwn: int, port_wwn: int,
+                    logical_block_size: int, physical_block_size: int,
+                    min_io_size: int, opt_io_size: int, port_index: int,
+                    max_unmap_size: int, max_io_size: int, rotation_rate: int,
+                    write_cache: bool) -> None:
+        """Instance state shared by scsi-hd and scsi-cd (property defaults)."""
         self.image = image
         # SCSIDevice
         self.bus: Optional[SCSIBus] = None
@@ -1628,34 +1699,35 @@ class SCSIHardDisk:
         self.wwn = wwn
         self.port_wwn = port_wwn
         # BlockConf
-        self.logical_block_size = blocksize
+        self.logical_block_size = logical_block_size
         self.physical_block_size = physical_block_size
         self.min_io_size = min_io_size
         self.opt_io_size = opt_io_size
         # SCSIDiskState
-        self.removable = removable                 # SCSI_DISK_F_REMOVABLE
-        self.dpofua = dpofua                       # SCSI_DISK_F_DPOFUA
-        self.quirks = (1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE
-                       if quirk_mode_page_vendor_specific_apple else 0)
+        self.removable = False
+        self.dpofua = False
+        self.quirks = 0
         self.port_index = port_index
         self.max_unmap_size = max_unmap_size
         self.max_io_size = max_io_size
         self.rotation_rate = rotation_rate
         self.media_changed = False
+        self.media_event = False
+        self.eject_request = False
         self.tray_open = False
         self.tray_locked = False
-        self.read_only = read_only or isinstance(image, bytes)
+        self.read_only = False
         self.write_cache = write_cache             # blk_enable_write_cache
 
-        # scsi_hd_realize
-        if blocksize < 512 or blocksize & (blocksize - 1):
-            raise ValueError("logical_block_size must be a power of 2 >= 512")
-        self.blocksize = self.logical_block_size
-        self.product = product if product is not None else "QEMU HARDDISK"
-        # scsi_realize
-        if not (cyls or heads or secs):
-            cyls, heads, secs = hd_geometry_guess(image, self._nb_sectors())
+    def _scsi_realize(self, *, version, vendor, serial, device_id, drive_id,
+                      discard_granularity, cyls, heads, secs) -> None:
+        """scsi-disk.c scsi_realize (after the type-specific realize)."""
+        if self.type == TYPE_DISK:
+            if not (cyls or heads or secs):
+                cyls, heads, secs = hd_geometry_guess(self.image, self._nb_sectors())
         self.cyls, self.heads, self.secs = cyls, heads, secs
+        if self.type == TYPE_ROM:
+            self.read_only = True
         if discard_granularity == -1:
             discard_granularity = max(self.logical_block_size, DEFAULT_DISCARD_GRANULARITY)
         self.discard_granularity = discard_granularity
@@ -1674,13 +1746,20 @@ class SCSIHardDisk:
         self.device_id = device_id
 
     # --- block backend helpers -----------------------------------------------
+    def _blk_is_inserted(self) -> bool:
+        """blk_is_inserted: a medium (BlockDriverState) is attached."""
+        return self.image is not None
+
     def _nb_sectors(self) -> int:
-        """blk_get_geometry: image size in 512-byte sectors (rounded up)."""
+        """blk_get_geometry: image size in 512-byte sectors (rounded up);
+        0 when no medium is inserted."""
+        if self.image is None:
+            return 0
         return (len(self.image) + BDRV_SECTOR_SIZE - 1) // BDRV_SECTOR_SIZE
 
     def _blk_is_available(self) -> bool:
-        # blk_is_inserted && !tray open (removable dev ops only)
-        return not (self.removable and self.tray_open)
+        # blk_is_inserted && !blk_dev_is_tray_open (removable dev ops only)
+        return self._blk_is_inserted() and not (self.removable and self.tray_open)
 
     def _blk_is_writable(self) -> bool:
         return not self.read_only
@@ -1724,6 +1803,33 @@ class SCSIHardDisk:
         if self.media_changed:
             self.media_changed = False
             scsi_device_set_ua(self, SENSE_CODE["MEDIUM_CHANGED"])
+
+    # --- BlockDevOps (scsi_disk_removable_block_ops) ----------------------------------
+    def change_media_cb(self, load: bool) -> None:
+        """scsi-disk.c scsi_cd_change_media_cb.
+
+        Called by the block layer (blk_dev_change_media_cb) when the host
+        opens/closes the tray or inserts/removes a medium (QMP eject /
+        change / blockdev-*-tray).  Never called at realize or reset: a
+        -drive opened before the device attaches has no dev_ops yet, and an
+        empty drive has no medium to attach.  Only removable devices
+        (scsi-cd, scsi-hd removable=on) have this hook.
+        """
+        if not self.removable:
+            return
+        self.media_changed = load
+        self.tray_open = not load
+        scsi_device_set_ua(self, SENSE_CODE["UNIT_ATTENTION_NO_MEDIUM"])
+        self.media_event = True
+        self.eject_request = False
+
+    def eject_request_cb(self, force: bool) -> None:
+        """scsi-disk.c scsi_cd_eject_request_cb (host asked a locked tray to open)."""
+        if not self.removable:
+            return
+        self.eject_request = True
+        if force:
+            self.tray_locked = False
 
     def reset(self) -> None:
         """scsi-disk.c scsi_disk_reset (device legacy reset)."""
@@ -1787,6 +1893,8 @@ class SCSIHardDisk:
                 _st16(outbuf, buflen + 2, self.port_index)
                 buflen += 4
         elif page_code == 0xB0:  # block limits
+            if self.type == TYPE_ROM:
+                return -1
             bs = self.blocksize
             unmap_sectors = self.discard_granularity // bs
             min_io = self.min_io_size // bs
@@ -1923,6 +2031,35 @@ class SCSIHardDisk:
                 p[0] = 0x80  # automatic write reallocation enabled
                 if self.type == TYPE_ROM:
                     p[1] = 0x20
+        elif page == MODE_PAGE_AUDIO_CTL:
+            length = 14
+            p = bytearray(length)
+        elif page == MODE_PAGE_CAPABILITIES:
+            length = 0x14
+            p = bytearray(length)
+            if not changeable:
+                p[0] = 0x3B   # CD-R & CD-RW read
+                p[1] = 0      # writing not supported
+                p[2] = 0x7F   # audio, composite, digital out, mode 2 form 1&2, multi session
+                p[3] = 0xFF   # CD DA, DA accurate, RW supported/corrected, C2, ISRC, UPC, bar code
+                p[4] = 0x2D | (2 if self.tray_locked else 0)  # locking, jumper, eject, tray
+                p[5] = 0      # no volume & mute control, no changer
+                _st16(p, 6, 50 * 176)    # 50x read speed
+                _st16(p, 8, 2)           # two volume levels
+                _st16(p, 10, 2048)       # 2M buffer
+                _st16(p, 12, 16 * 176)   # 16x read speed current
+                _st16(p, 16, 16 * 176)   # 16x write speed
+                _st16(p, 18, 16 * 176)   # 16x write speed current
+        elif page == MODE_PAGE_APPLE_VENDOR:
+            if self.quirks & (1 << SCSI_DISK_QUIRK_MODE_PAGE_APPLE_VENDOR):
+                length = 0x1E
+                p = bytearray(length)
+                if not changeable:
+                    # strcpy(p + 8, ...): its NUL lands at p[30], i.e. just past
+                    # the page in the already-zeroed outbuf -- not observable.
+                    p[8:30] = b"APPLE COMPUTER, INC   "
+            else:
+                return None
         elif page == MODE_PAGE_VENDOR_SPECIFIC:
             if self.type == TYPE_DISK and (
                     self.quirks & (1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE)):
@@ -1933,8 +2070,7 @@ class SCSIHardDisk:
                     p[1] = 0xFF
             else:
                 return None
-        else:
-            # AUDIO_CTL / CAPABILITIES / APPLE_VENDOR are TYPE_ROM only.
+        else:  # pragma: no cover - mode_sense_valid[] already filtered
             return None
         assert length + 2 <= SCSI_MAX_MODE_LEN
         return bytearray((page, length)) + p
@@ -1947,10 +2083,23 @@ class SCSIHardDisk:
         page_control = (cdb[2] & 0xC0) >> 6
         outbuf[:r.cmd.xfer] = bytes(r.cmd.xfer)
 
-        # TYPE_DISK
-        dev_specific_param = 0x10 if self.dpofua else 0
-        if not self._blk_is_writable():
-            dev_specific_param |= 0x80  # read-only
+        if self.type == TYPE_DISK:
+            dev_specific_param = 0x10 if self.dpofua else 0
+            if not self._blk_is_writable():
+                dev_specific_param |= 0x80  # read-only
+        elif self.quirks & (1 << SCSI_DISK_QUIRK_MODE_SENSE_ROM_USE_DBD):
+            # Use DBD from the request, unless MODE_PAGE_APPLE_VENDOR is asked
+            # for: that must never return a block descriptor (MacOS CD-ROM
+            # detection fails otherwise).
+            dev_specific_param = 0x00
+            if (self.quirks & (1 << SCSI_DISK_QUIRK_MODE_PAGE_APPLE_VENDOR) and
+                    page == MODE_PAGE_APPLE_VENDOR):
+                dbd = True
+        else:
+            # MMC: CD/DVD drives have no block descriptors and no
+            # device-specific parameter.
+            dev_specific_param = 0x00
+            dbd = True
 
         six = cdb[0] == MODE_SENSE
         if six:
@@ -2137,12 +2286,175 @@ class SCSIHardDisk:
             return 0
         if self.removable and loej:
             if not start and not self.tray_open and self.tray_locked:
-                # blk_is_inserted() is always true for an image-backed disk
-                r.check_condition(SENSE_CODE["ILLEGAL_REQ_REMOVAL_PREVENTED"])
+                r.check_condition(SENSE_CODE["ILLEGAL_REQ_REMOVAL_PREVENTED"]
+                                  if self._blk_is_inserted()
+                                  else SENSE_CODE["NOT_READY_REMOVAL_PREVENTED"])
                 return -1
             if self.tray_open != (not start):
-                self.tray_open = not start  # blk_eject
+                # blk_eject: bdrv_eject is a no-op for image files / no medium
+                self.tray_open = not start
         return 0
+
+    # --- MMC commands (scsi-cd only; scsi-hd answers INVALID FIELD) -------------------
+    def _media_is_dvd(self) -> bool:
+        """scsi-disk.c media_is_dvd."""
+        if self.type != TYPE_ROM or not self._blk_is_available():
+            return False
+        return self._nb_sectors() > CD_MAX_SECTORS
+
+    def _media_is_cd(self) -> bool:
+        """scsi-disk.c media_is_cd."""
+        if self.type != TYPE_ROM or not self._blk_is_available():
+            return False
+        return self._nb_sectors() <= CD_MAX_SECTORS
+
+    def _read_disc_information(self, r: DiskEmulateReq, outbuf: bytearray) -> int:
+        """scsi-disk.c scsi_read_disc_information."""
+        if self.type != TYPE_ROM:
+            return -1
+        if r.cmd.buf[1] & 7:  # types 1/2 are only defined for Blu-Ray
+            r.check_condition(SENSE_CODE["INVALID_FIELD"])
+            return -1
+        outbuf[0:34] = bytes(34)
+        outbuf[1] = 32
+        outbuf[2] = 0xE   # last session complete, disc finalized
+        outbuf[3] = 1     # first track on disc
+        outbuf[4] = 1     # number of sessions
+        outbuf[5] = 1     # first track of last session
+        outbuf[6] = 1     # last track of last session
+        outbuf[7] = 0x20  # unrestricted use
+        outbuf[8] = 0x00  # CD-ROM or DVD-ROM
+        return 34
+
+    _RDS_CAPS_SIZE = (2048 + 4, 4 + 4, 0, 188 + 4, 2048 + 4)
+
+    def _read_dvd_structure(self, r: DiskEmulateReq, outbuf: bytearray) -> int:
+        """scsi-disk.c scsi_read_dvd_structure."""
+        media = r.cmd.buf[1]
+        layer = r.cmd.buf[6]
+        fmt = r.cmd.buf[7]
+        if self.type != TYPE_ROM:
+            return -1
+        if media != 0:
+            r.check_condition(SENSE_CODE["INVALID_FIELD"])
+            return -1
+        caps = self._RDS_CAPS_SIZE
+        if fmt != 0xFF:
+            if not self._blk_is_available():
+                r.check_condition(SENSE_CODE["NO_MEDIUM"])
+                return -1
+            if self._media_is_cd():
+                r.check_condition(SENSE_CODE["INCOMPATIBLE_FORMAT"])
+                return -1
+            if fmt >= len(caps):
+                return -1
+            size = caps[fmt]
+            outbuf[0:size] = bytes(size)
+        if fmt == 0x00:  # physical format information
+            if layer != 0:
+                return -1
+            nb_sectors = self._nb_sectors()
+            outbuf[4] = 1    # DVD-ROM, part version 1
+            outbuf[5] = 0xF  # 120mm disc, minimum rate unspecified
+            outbuf[6] = 1    # one layer, read-only
+            outbuf[7] = 0    # default densities
+            _st32(outbuf, 12, (nb_sectors >> 2) - 1)  # end sector
+            _st32(outbuf, 16, (nb_sectors >> 2) - 1)  # l0 end sector
+        elif fmt in (0x01, 0x04):  # copyright / manufacturing info: all zeros
+            pass
+        elif fmt == 0xFF:  # list capabilities
+            size = 4
+            for i, n in enumerate(caps):
+                if not n:
+                    continue
+                outbuf[size] = i
+                outbuf[size + 1] = 0x40  # not writable, readable
+                _st16(outbuf, size + 2, n)
+                size += 4
+        else:  # 0x03 (no BCA info) and anything else
+            return -1
+        _st16(outbuf, 0, size - 2)
+        return size
+
+    def _event_status_media(self, outbuf: bytearray, o: int) -> int:
+        """scsi-disk.c scsi_event_status_media."""
+        media_status = 0
+        if self.tray_open:
+            media_status = MS_TRAY_OPEN
+        elif self._blk_is_inserted():
+            media_status = MS_MEDIA_PRESENT
+        event_code = MEC_NO_CHANGE
+        if media_status != MS_TRAY_OPEN:
+            if self.media_event:
+                event_code = MEC_NEW_MEDIA
+                self.media_event = False
+            elif self.eject_request:
+                event_code = MEC_EJECT_REQUESTED
+                self.eject_request = False
+        outbuf[o] = event_code
+        outbuf[o + 1] = media_status
+        outbuf[o + 2] = 0
+        outbuf[o + 3] = 0
+        return 4
+
+    def _get_event_status_notification(self, r: DiskEmulateReq, outbuf: bytearray) -> int:
+        """scsi-disk.c scsi_get_event_status_notification."""
+        buf = r.cmd.buf
+        if self.type != TYPE_ROM:
+            return -1
+        if (buf[1] & 1) == 0:  # asynchronous
+            return -1
+        size = 4
+        outbuf[0] = outbuf[1] = 0
+        outbuf[3] = 1 << GESN_MEDIA  # supported events
+        if buf[4] & (1 << GESN_MEDIA):
+            outbuf[2] = GESN_MEDIA
+            size += self._event_status_media(outbuf, size)
+        else:
+            outbuf[2] = 0x80
+        _st16(outbuf, 0, size - 4)
+        return size
+
+    def _get_configuration(self, outbuf: bytearray) -> int:
+        """scsi-disk.c scsi_get_configuration."""
+        if self.type != TYPE_ROM:
+            return -1
+        if self._media_is_dvd():
+            current = MMC_PROFILE_DVD_ROM
+        elif self._media_is_cd():
+            current = MMC_PROFILE_CD_ROM
+        else:
+            current = MMC_PROFILE_NONE
+        outbuf[0:40] = bytes(40)
+        _st32(outbuf, 0, 36)          # bytes after the data length field
+        _st16(outbuf, 6, current)
+        # Feature 0 - profile list
+        outbuf[10] = 0x03             # persistent, current
+        outbuf[11] = 8                # two profiles
+        _st16(outbuf, 12, MMC_PROFILE_DVD_ROM)
+        outbuf[14] = int(current == MMC_PROFILE_DVD_ROM)
+        _st16(outbuf, 16, MMC_PROFILE_CD_ROM)
+        outbuf[18] = int(current == MMC_PROFILE_CD_ROM)
+        # Feature 1 - core feature
+        _st16(outbuf, 20, 1)
+        outbuf[22] = 0x08 | 0x03      # version 2, persistent, current
+        outbuf[23] = 8
+        _st32(outbuf, 24, 1)          # SCSI
+        outbuf[28] = 1                # DBE = 1, mandatory
+        # Feature 3 - removable media feature
+        _st16(outbuf, 32, 3)
+        outbuf[34] = 0x08 | 0x03
+        outbuf[35] = 4
+        outbuf[36] = 0x39             # tray, load, eject, unlocked at powerup, lock
+        return 40
+
+    def _emulate_mechanism_status(self, outbuf: bytearray) -> int:
+        """scsi-disk.c scsi_emulate_mechanism_status."""
+        if self.type != TYPE_ROM:
+            return -1
+        outbuf[0:8] = bytes(8)
+        outbuf[5] = 1  # CD-ROM
+        return 8
 
     def _emulate_unmap(self, r: DiskEmulateReq, inbuf) -> None:
         """scsi-disk.c scsi_disk_emulate_unmap.
@@ -2220,8 +2532,88 @@ class SCSIHardDisk:
         scsi_req_complete(r, GOOD)
 
     def __repr__(self) -> str:
-        return (f"<SCSIHardDisk id={self.id} lun={self.lun} "
-                f"{len(self.image)} bytes bs={self.blocksize}>")
+        size = "no medium" if self.image is None else f"{len(self.image)} bytes"
+        return (f"<{type(self).__name__} id={self.id} lun={self.lun} "
+                f"{size} bs={self.blocksize}>")
+
+
+# ---------------------------------------------------------------------------
+# The scsi-cd device
+# ---------------------------------------------------------------------------
+class SCSICDROM(SCSIHardDisk):
+    """scsi-disk.c "scsi-cd" (scsi_cd_realize) with the q800 compat props.
+
+    ``image=None`` is the empty drive QEMU's q800 creates by default
+    (``scsi0-cd2``: -drive media=cdrom with no file, i.e. a BlockBackend with
+    no medium): blk_is_inserted() is false, blk_get_geometry() is 0, so
+    max_lba is 0 and every medium-access command fails with NOT READY /
+    MEDIUM NOT PRESENT.  A ``bytes``/``bytearray`` image is an inserted ISO
+    (never written: scsi-cd is always read-only).
+
+    Realize posts no unit attention (scsi_cd_change_media_cb only runs on a
+    host-side tray/medium change); the first non-exempt command after the
+    machine reset reports POWER ON/RESET (06/29/00) and media_changed stays
+    false, so no MEDIUM CHANGED follows.
+
+    ``drive_id`` is blk_name(): "scsi0-cd2" for q800's default CD-ROM; it is
+    the default VPD 0x83 device identifier.  Pass ``drive_id=""`` for an
+    anonymous drive (``-device scsi-cd`` without ``drive=``).
+    """
+
+    def __init__(self, image=None, *,
+                 vendor: Optional[str] = "MATSHITA",
+                 product: Optional[str] = "CD-ROM CR-8005",
+                 version: Optional[str] = "1.0k",
+                 quirk_mode_page_apple_vendor: bool = True,
+                 quirk_mode_sense_rom_use_dbd: bool = True,
+                 quirk_mode_page_vendor_specific_apple: bool = True,
+                 quirk_mode_page_truncated: bool = True,
+                 logical_block_size: int = 0,       # 0: blkconf default (512)
+                 physical_block_size: int = 0,      # non-zero overrides 2048
+                 serial: Optional[str] = None,
+                 device_id: Optional[str] = None,
+                 drive_id: str = "scsi0-cd2",       # blk_name(): -drive id=
+                 wwn: int = 0, port_wwn: int = 0, port_index: int = 0,
+                 write_cache: bool = True,
+                 scsi_version: int = 5,
+                 max_io_size: int = DEFAULT_MAX_IO_SIZE,
+                 min_io_size: int = 0, opt_io_size: int = 0,
+                 discard_granularity: int = -1) -> None:
+        if image is not None and not isinstance(image, (bytes, bytearray, memoryview)):
+            raise TypeError("image must be None or a bytes-like ISO image")
+        # scsi-cd has no rotation_rate / max_unmap_size properties: zero.
+        self._init_state(image, scsi_version=scsi_version, wwn=wwn, port_wwn=port_wwn,
+                         logical_block_size=logical_block_size,
+                         physical_block_size=physical_block_size,
+                         min_io_size=min_io_size, opt_io_size=opt_io_size,
+                         port_index=port_index, max_unmap_size=0,
+                         max_io_size=max_io_size, rotation_rate=0,
+                         write_cache=write_cache)
+        self.quirks = ((quirk_mode_page_apple_vendor << SCSI_DISK_QUIRK_MODE_PAGE_APPLE_VENDOR) |
+                       (quirk_mode_sense_rom_use_dbd << SCSI_DISK_QUIRK_MODE_SENSE_ROM_USE_DBD) |
+                       (quirk_mode_page_vendor_specific_apple
+                        << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE) |
+                       (quirk_mode_page_truncated << SCSI_DISK_QUIRK_MODE_PAGE_TRUNCATED))
+
+        # scsi_cd_realize
+        blocksize = 2048
+        if self.physical_block_size != 0:
+            blocksize = self.physical_block_size
+        self.blocksize = blocksize
+        self.type = TYPE_ROM
+        self.removable = True                      # SCSI_DISK_F_REMOVABLE
+        self.product = product if product is not None else "QEMU CD-ROM"
+        # scsi_realize -> blkconf_blocksizes (no probe for files / no medium)
+        for name in ("logical_block_size", "physical_block_size"):
+            v = getattr(self, name)
+            if v == 0:
+                setattr(self, name, BDRV_SECTOR_SIZE)
+            elif v < 512 or v & (v - 1):
+                raise ValueError(f"{name} must be a power of 2 >= 512")
+        self._scsi_realize(version=version, vendor=vendor, serial=serial,
+                           device_id=device_id, drive_id=drive_id,
+                           discard_granularity=discard_granularity,
+                           cyls=0, heads=0, secs=0)
 
 
 def _strpad(s: str, n: int) -> bytes:
@@ -2231,7 +2623,7 @@ def _strpad(s: str, n: int) -> bytes:
 
 
 __all__ = [
-    "SCSIBus", "SCSIHardDisk", "SCSIRequest", "SCSICommand", "SCSISense",
+    "SCSIBus", "SCSIHardDisk", "SCSICDROM", "SCSIRequest", "SCSICommand", "SCSISense",
     "SENSE_CODE", "scsi_req_new", "scsi_req_enqueue", "scsi_req_continue",
     "scsi_req_get_buf", "scsi_req_cancel", "scsi_req_get_sense",
     "scsi_device_find", "scsi_cdb_length", "scsi_cdb_xfer",
