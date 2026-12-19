@@ -272,6 +272,24 @@ def run_ref_040(img: bytes, *, dump: tuple[int, int] = DUMP, budget: int = 2_000
 
 # ----------------------------------------------------------------------------- programs
 
+PROG_MOVEM_PREDEC_BASE = r"""    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea 0x20040,%a2
+    moveq #0x11,%d1
+    movem.l %d1/%a2,-(%a2)
+    lea 0x20080,%a3
+    movem.w %d1/%a3,-(%a3)
+    move.l %sp,%a6
+    lea 0x200c0,%sp
+    movem.l %d1/%sp,-(%sp)
+    move.l %sp,%d7
+    move.l %a6,%sp
+    stop #0x2700
+"""
+
+
 PROG_EA = r"""    .text
     .globl _start
 _start:
@@ -1620,6 +1638,10 @@ class TestM68k040Stage2(unittest.TestCase):
     def test_ea_full_extension_words(self) -> None:
         """Scaled index, full-format bd/od, memory indirect pre/post-indexed, suppressed base/index."""
         self.compare("ea_modes", make_image(assemble(PROG_EA)))
+
+    def test_movem_predec_base_register(self) -> None:
+        """MOVEM <list>,-(An) with An in the list stores An minus the size on 020+ (68000: An)."""
+        self.compare("movem_predec_base", make_image(assemble(PROG_MOVEM_PREDEC_BASE)))
 
     def test_muldiv_long(self) -> None:
         """MULU/MULS.L 32/64, DIVU/DIVS(L).L 32/64 incl. overflow, DIV0 frames (format $2), EXTB."""

@@ -1813,8 +1813,16 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.br_cc(CC_NE, "op4_usp")
     a.andi(R_T2, R_INSN, 7)
     a.read_a(R_T3, R_T2)
-    a.st_st(OFF_A0 + 28, R_T3)
-    a.call("pop32")
+    if cpu040:
+        # Read (An) before touching A7 so an access error on the load is restartable
+        # (A7 is not yet An when the fault frame is pushed).  Same result as below.
+        a.mov(R_A0, R_T3)
+        a.call("mem_r32")
+        a.addi(R_T3, R_T3, 4)
+        a.st_st(OFF_A0 + 28, R_T3)
+    else:
+        a.st_st(OFF_A0 + 28, R_T3)
+        a.call("pop32")
     a.write_a(R_T2, R_V0)
     a.br("main_loop")
 
@@ -1961,6 +1969,14 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.addi(R_V1, 63, 15)
     a.sub(R_V1, R_V1, R_T5)            # reg16 = 15 - i
     a.read_reg16(R_A1, R_V1)
+    if cpu040:
+        # 68020+: a stored -(An) base register is its initial value minus the operand
+        # size (68000/010 store the initial value).  An itself is written after the loop.
+        a.addi(R_V2, R_T2, 8)
+        a.cmp(R_V1, R_V2)
+        a.br_cc(CC_NE, "op4_mm_pre_st")
+        a.sub(R_A1, R_A1, R_OP_SZ)
+        a.label("op4_mm_pre_st")
     a.mov(R_A0, R_T4)
     a.mov(R_A2, R_OP_SZ)
     a.call("mem_write_sz")
