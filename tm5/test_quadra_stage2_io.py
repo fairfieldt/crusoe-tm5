@@ -538,6 +538,97 @@ int main(void) {
 }
 """
 
+PROG_SONIC = IRQ_LIB + r"""
+#define SN(n) (*(volatile u16 *)(0x5000A000UL + ((n) << 2) + 2))
+#define SN8(n) (*(volatile u8 *)(0x5000A000UL + ((n) << 2) + 3))
+#define SN32(n) (*(volatile u32 *)(0x5000A000UL + ((n) << 2)))
+#define W16(a) (*(volatile u16 *)(a))
+static void L16(u32 v) { L(v >> 8); L(v); }
+static void dump(void) { u32 r; for (r = 0; r < 0x40; r++) L16(SN(r)); }
+static void dumpmem(u32 a, u32 n) { u32 i; for (i = 0; i < n; i++) L(*(volatile u8 *)(a + i)); }
+static void tx(u32 cfg, u32 hdrlen, u32 paylen) {
+    W16(0x31000) = 0; W16(0x31002) = cfg; W16(0x31004) = hdrlen + paylen; W16(0x31006) = 2;
+    W16(0x31008) = 0x2000; W16(0x3100A) = 3; W16(0x3100C) = hdrlen;
+    W16(0x3100E) = 0x2100; W16(0x31010) = 3; W16(0x31012) = paylen;
+    W16(0x31014) = 0x1001;                 /* link | EOL */
+    SN(6) = 3; SN(7) = 0x1000;             /* UTDA / CTDA */
+    SN(0) = 0x0002;                        /* TXP */
+    L16(SN(5)); L16(SN(2)); L16(SN(3)); L16(SN(7)); L16(SN(0x20)); L16(W16(0x31000));
+    L16(SN(0xE)); L16(SN(0xF)); L16(SN(0x10)); L16(SN(0x11)); L16(SN(0x12)); L16(SN(0x1F)); L16(SN(0x2B));
+    chk(); SN(5) = 0x7FFF; L16(SN(5)); chk();
+}
+int main(void) {
+    u32 i, n;
+    irq_setup();
+    L(0x50); dump(); L(SN8(0)); L32(SN32(0x28)); chk();
+    SN(1) = 0x0000; SN(0x3F) = 0xFFFF; SN(2) = 0xFFFF; SN(3) = 0xFFFF; SN(0x2C) = 0x1234;
+    SN8(0x13) = 0x12; SN(0x28) = 0x5555;
+    L16(SN(1)); L16(SN(0x3F)); L16(SN(2)); L16(SN(3)); L16(SN(0x2C)); L16(SN(0x13)); L16(SN(0x28));
+    SN(0x13) = 0x02F8; SN(2) = 0x0000;
+    SN(0) = 0;                             /* leave reset */
+    L16(SN(0)); SN(1) = 0x0020; L16(SN(1));
+    /* CAM load: 2 entries, then CE */
+    W16(0x30000) = 0; W16(0x30002) = 0x0008; W16(0x30004) = 0x1207; W16(0x30006) = 0x5634;
+    W16(0x30008) = 5; W16(0x3000A) = 0xAAAA; W16(0x3000C) = 0xBBBB; W16(0x3000E) = 0xCCCC;
+    W16(0x30010) = 0x0001;
+    SN(0x14) = 3; SN(0x26) = 0; SN(0x27) = 2; SN(4) = 0x1000;
+    SN(0) = 0x0200;
+    L16(SN(0)); L16(SN(5)); L16(SN(0x25)); L16(SN(0x26)); L16(SN(0x27)); chk();
+    SN(5) = 0x1000; chk();
+    SN(0) = 0x0080; SN(0x21) = 5; L16(SN(0x22)); L16(SN(0x23)); L16(SN(0x24));
+    SN(0x21) = 0; L16(SN(0x24)); SN(0) = 0; L16(SN(0x24));
+    /* watchdog: 1000 ticks at 5 MHz */
+    SN(4) = 0x0080; SN(0x29) = 1000; SN(0x2A) = 0;
+    SN(0) = 0x0020;
+    L16(SN(0)); L16(SN(0x29));
+    for (n = 0; n < 100000; n++) if (SN(5) & 0x80) break;
+    L32(n); L16(SN(0x29)); L16(SN(0x2A)); chk();
+    SN(5) = 0x0080; L16(SN(5));
+    for (n = 0; n < 20000; n++) if (SN(5) & 0x80) break;
+    L32(n); chk(); SN(5) = 0x80;
+    SN(0) = 0x0010; L16(SN(0)); L16(SN(0x29)); L16(SN(0x2A));
+    /* receive resource area + RRRA */
+    for (i = 0; i < 4; i++) {
+        W16(0x34000 + i * 8) = 0x5000 + i * 0x800; W16(0x34002 + i * 8) = 3;
+        W16(0x34004 + i * 8) = 0x400; W16(0x34006 + i * 8) = 0;
+    }
+    SN(0x15) = 0x4000; SN(0x16) = 0x4020; SN(0x17) = 0x4000; SN(0x18) = 0x4018;
+    SN(4) = 0x7FFF; SN(0) = 0x0100;
+    L16(SN(0)); L16(SN(0xF)); L16(SN(0x10)); L16(SN(0x11)); L16(SN(0x12)); L16(SN(0x17)); L16(SN(5));
+    /* receive descriptors */
+    for (i = 0; i < 3; i++) {
+        u32 d = 0x33000 + i * 14;
+        W16(d) = 0; W16(d + 2) = 0; W16(d + 4) = 0; W16(d + 6) = 0; W16(d + 8) = 0;
+        W16(d + 10) = (i == 2) ? 1 : (0x3000 + (i + 1) * 14); W16(d + 12) = 0xFFFF;
+    }
+    SN(0xD) = 3; SN(0xE) = 0x3000;
+    /* frame: dst = CAM entry 0, src, type, payload */
+    W16(0x32000) = 0x0800; W16(0x32002) = 0x0712; W16(0x32004) = 0x3456;
+    W16(0x32006) = 0x0211; W16(0x32008) = 0x2233; W16(0x3200A) = 0x4455; W16(0x3200C) = 0x0800;
+    for (i = 0; i < 200; i++) *(volatile u8 *)(0x32100 + i) = i * 7 + 3;
+    SN(2) = 0x0200;                        /* MAC loopback, no promiscuous */
+    SN(0) = 0x0008;                        /* RXEN */
+    L(0x51); tx(0x0000, 14, 30);
+    L(0x52); dumpmem(0x33000, 28); dumpmem(0x35000, 72);
+    L(0x53); tx(0x2000, 14, 100);          /* CRCI: 4 bytes less */
+    dumpmem(0x3300E, 14); dumpmem(0x35048, 16);
+    /* non-matching destination: filtered */
+    *(volatile u8 *)0x32005 = 0x57;
+    L(0x54); tx(0x8000, 14, 30);
+    /* broadcast accepted with BRD */
+    for (i = 0; i < 6; i++) *(volatile u8 *)(0x32000 + i) = 0xFF;
+    SN(2) = 0x2200;
+    L(0x55); tx(0x0000, 14, 50);
+    L(0x56); dumpmem(0x33000, 42);
+    /* no loopback: frame dropped, TXDN only */
+    SN(2) = 0x0000;
+    L(0x57); tx(0x0000, 14, 30);
+    SN(0) = 0x0080; L16(SN(0)); SN(0) = 0x0000; L16(SN(0));
+    L(0x58); dump();
+    return 0x50C;
+}
+"""
+
 
 @unittest.skipUnless(HAVE_TOOLS and QEMU_TM5.exists(), "m68k-elf toolchain / qemu-system-tm5 missing")
 class QuadraIODifferential(unittest.TestCase):
@@ -574,6 +665,11 @@ class QuadraIODifferential(unittest.TestCase):
     def test_scc_swim(self) -> None:
         nat, py, diffs = differential(PROG_SCC_SWIM, max_insns=300_000)
         self.assertEqual(py["d"][7], 0x5CC, py["reason"])
+        self.check(nat, py, diffs)
+
+    def test_sonic(self) -> None:
+        nat, py, diffs = differential(PROG_SONIC, max_insns=1_000_000)
+        self.assertEqual(py["d"][7], 0x50C, py["reason"])
         self.check(nat, py, diffs)
 
     @unittest.skipUnless(HAVE_PIL, "PIL missing")

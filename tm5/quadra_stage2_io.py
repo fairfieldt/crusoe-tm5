@@ -7,7 +7,7 @@
   esp_rd / esp_wr, pdma_rd / pdma_wr      NCR 53C96 ESP + pseudo-DMA + scsi-hd target 0
   dafb_rd / dafb_wr, vram_written         DAFB video registers, sense, modes, CLUT, VBL, blit
   asc_rd / asc_wr                         Apple Sound Chip / EASC (FIFO + wavetable + timing)
-  sonic_rd / sonic_wr                     DP83932 SONIC registers (no network)
+  sonic_rd / sonic_wr                     DP83932 SONIC (no network; MAC loopback works)
   scc_rd / scc_wr                         Z85C30 ESCC (no serial backend)
   swim_rd / swim_wr                       SWIM in IWM/ISM mode, no drives
 
@@ -66,16 +66,27 @@ Deliberate simplifications (vs. the Python model)
 =================================================
 * Decode-level bus errors are SYS's job: holes inside the ASC container, ESP register
   accesses of size 2, and SCC accesses wider than a byte read as 0 / are ignored here.
-* SCSI MODE SELECT checks the header (lengths, block-descriptor length, PF/SP via the Apple
-  quirk) and applies the caching page's WCE bit but does not reject pages whose
-  non-changeable bits differ (QEMU answers CHECK CONDITION/INVALID PARAM there).  WRITE SAME
-  and UNMAP complete GOOD without touching the disk.  READ TOC answers INVALID FIELD.
-  ATA PASS-THROUGH transfer lengths are taken as plain CDB lengths.  Nothing in the
-  Mac OS SCSI Manager / Apple HD SC driver path sends these to a hard disk.
-* ASC CD-XA (FIFOCTRL mode 0x82) decompression produces silence (0x80) while still consuming
-  FIFO bytes at the raw-mode rate; generated samples are not played (QCFG_F_AUDIO ignored).
-* SONIC: no packet ever leaves or arrives; RCR loopback transmissions are not looped back.
+* SCSI: only the scsi-hd at ID 0 exists.  The Python model (like QEMU's default_cdrom) adds
+  an empty scsi-cd at ID 2 when no disk is configured; natively ID 2 never answers.
+  MODE SELECT checks the header (lengths, block-descriptor length, PF/SP via the Apple
+  quirk), validates pages and applies the caching page's WCE bit, but ignores block-descriptor
+  block-size changes.  WRITE SAME and UNMAP complete GOOD without touching the disk.
+  READ TOC answers INVALID FIELD.  ATA PASS-THROUGH transfer lengths are taken as plain CDB
+  lengths.  Nothing in the Mac OS SCSI Manager / Apple HD SC driver path sends these to a
+  hard disk.  A request cancelled in the middle of a write chunk keeps the sectors already
+  completed (QEMU writes the chunk only when it is complete).
+* Host framebuffer: real silicon (VAIO) uses the linear VBE LFB; under qemu-system-tm5
+  (QCFG_F_QEMU_EXIT) TM5 stores to the std-VGA LFB BAR are not displayed, so the blit goes
+  through the banked 64 KiB VBE window at 0xA0000 instead (bank register via port 0x1CE/0x1CF).
+* ASC: generated samples are not played (QCFG_F_AUDIO ignored).  CD-XA (FIFOCTRL mode 0x82)
+  consumes FIFO bytes exactly like the BRR decoder but the decoded values are not computed.
+* SONIC: transmitted frames are dropped (no backend), RCR loopback frames are received
+  exactly.  Descriptor and buffer DMA reach guest RAM only (other addresses read 0, writes
+  are dropped).  With CR.HTX set QEMU's transmit loop never terminates; here it stops after
+  one descriptor.
 * SCC: no serial backend (exactly QEMU q800 with no chardev).
+* Timers that expire at the same instant fire in the fixed order VBL, audio, SONIC watchdog
+  (the Python Clock orders ties by arming order).
 """
 
 from __future__ import annotations
@@ -119,6 +130,7 @@ from quadra_stage2_common import (
     GLUE_IN_ASC,
     GLUE_IN_ESCC,
     GLUE_IN_SONIC,
+    Q_GUEST_RAM_MAX,
     Q_GUEST_RAM_PA,
     Q_GUEST_VRAM_PA,
     Q_IO_STATE,
@@ -247,8 +259,9 @@ def build_layout() -> IOLayout:
     # ---- SONIC ----
     F("son_regs", 64)
     F("son_cam", 48)
-    for n in ("irq", "wt_lo", "wt_hi", "last_rba_full"):
+    for n in ("irq", "wt_lo", "wt_hi", "last_rba_full", "loopback", "ramsz"):
         F(f"son_{n}")
+    F("son_txbuf", 0x10000 // 4)       # TX frame assembly buffer (packed bytes)
     # ---- SCC (index 0 = channel B, 1 = channel A as QEMU chn[]) ----
     for c in (0, 1):
         F(f"scc{c}_w", 16)
@@ -5043,6 +5056,802 @@ def emit_swim(e: E) -> None:
     # swim_init: sysbus_swim_reset on zeroed state (IWM mapped)
     a.label("swim_init")
     a.ret()
+
+
+# =============================================================================
+# SONIC (quadra_periph.DP8393X: q800 it_shift 2, big-endian, no network backend)
+# =============================================================================
+
+SONIC_TXBUF_BYTES = 0x10000
+
+
+def emit_sonic(e: E) -> None:
+    """Register file, commands, CAM load, RRA, watchdog timer, transmit (frames dropped) and
+    RCR loopback receive.  Descriptor/buffer DMA reaches guest RAM only (other addresses read
+    as 0 and ignore writes).  CR.HTX transmit loops stop after one pass instead of spinning."""
+    import quadra_periph as P
+
+    a = e.a
+    R = {k[6:]: v for k, v in vars(P).items() if k.startswith("SONIC_") and isinstance(v, int)}
+    CR, DCR, RCR, TCR, IMR, ISR = R["CR"], R["DCR"], R["RCR"], R["TCR"], R["IMR"], R["ISR"]
+    DW = R["DCR_DW"]
+
+    def rg(d: int, reg: int) -> None:
+        e.ld(d, "son_regs", reg)
+
+    def sg(reg: int, v: int) -> None:
+        e.st("son_regs", v, reg)
+
+    def rmw(reg: int, and_mask: int | None = None, or_mask: int = 0) -> None:
+        rg(R_V5, reg)
+        if and_mask is not None:
+            e.andi(R_V5, R_V5, and_mask & 0xFFFF)
+        if or_mask:
+            e.ori(R_V5, R_V5, or_mask)
+        sg(reg, R_V5)
+
+    def pair(d: int, hi: int, lo: int, lo_mask: int = 0xFFFF) -> None:
+        """d = (regs[hi] << 16) | (regs[lo] & lo_mask)   (clobbers R_V5)"""
+        rg(d, hi)
+        a.shli(d, d, 16)
+        rg(R_V5, lo)
+        if lo_mask != 0xFFFF:
+            e.andi(R_V5, R_V5, lo_mask)
+        a.or_(d, d, R_V5)
+
+    # ------------------------------------------------------------------ DMA (guest RAM only)
+    # son_rd8(R_A0 = guest PA) -> R_V0           (clobbers V1)
+    a.label("son_rd8")
+    e.li(R_V0, 0)
+    e.ld(R_V1, "son_ramsz")
+    e.br_if(R_A0, ">=u", Reg(R_V1), "srd8_r")
+    a.movl(R_V1, Q_GUEST_RAM_PA)
+    a.add(R_V1, R_V1, R_A0)
+    a.ld8_phys(R_V0, R_V1)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.label("srd8_r")
+    a.ret()
+
+    # son_wr8(R_A0 = guest PA, R_A1 = byte)       (clobbers V1)
+    a.label("son_wr8")
+    e.ld(R_V1, "son_ramsz")
+    e.br_if(R_A0, ">=u", Reg(R_V1), "swr8_r")
+    a.movl(R_V1, Q_GUEST_RAM_PA)
+    a.add(R_V1, R_V1, R_A0)
+    a.st8_guest(R_V1, R_A1)
+    a.label("swr8_r")
+    a.ret()
+
+    # son_get(R_A0 = addr, R_A1 = word offset) -> R_V0 (u16)   (dp8393x_get; clobbers A0, V1, V2)
+    a.label("son_get")
+    e.enter(R_M0)
+    rg(R_V0, DCR)
+    e.br_bits(R_V0, DW, "sget_dw")
+    a.shli(R_V1, R_A1, 1)
+    a.add(R_A0, R_A0, R_V1)
+    a.br("sget_rd")
+    a.label("sget_dw")
+    a.shli(R_V1, R_A1, 2)
+    a.add(R_A0, R_A0, R_V1)
+    a.addi(R_A0, R_A0, 2)                           # low 16 bits of the BE 32-bit word
+    a.label("sget_rd")
+    e.call("son_rd8")
+    a.shli(R_M0, R_V0, 8)
+    a.addi(R_A0, R_A0, 1)
+    e.call("son_rd8")
+    a.or_(R_V0, R_V0, R_M0)
+    e.leave(R_M0)
+
+    # son_put(R_A0 = addr, R_A1 = word offset, R_A2 = value)  (dp8393x_put)
+    a.label("son_put")
+    e.enter(R_M0)
+    a.andl(R_M0, R_A2, 0xFFFF)
+    rg(R_V0, DCR)
+    e.br_bits(R_V0, DW, "sput_dw")
+    a.shli(R_V1, R_A1, 1)
+    a.add(R_A0, R_A0, R_V1)
+    a.br("sput_wr")
+    a.label("sput_dw")
+    a.shli(R_V1, R_A1, 2)
+    a.add(R_A0, R_A0, R_V1)
+    e.li(R_A1, 0)
+    e.call("son_wr8")
+    a.addi(R_A0, R_A0, 1)
+    e.li(R_A1, 0)
+    e.call("son_wr8")
+    a.addi(R_A0, R_A0, 1)
+    a.label("sput_wr")
+    a.shri(R_A1, R_M0, 8)
+    e.call("son_wr8")
+    a.addi(R_A0, R_A0, 1)
+    a.andl(R_A1, R_M0, 0xFF)
+    e.call("son_wr8")
+    e.leave(R_M0)
+
+    def get(dst_reg: int | None, base_fn, off: int | None = None, off_reg: int | None = None) -> None:
+        """R_V0 = son_get(base, off); optionally regs[dst_reg] = R_V0."""
+        base_fn(R_A0)
+        if off_reg is not None:
+            a.mov(R_A1, off_reg)
+        else:
+            e.li(R_A1, off)
+        e.call("son_get")
+        if dst_reg is not None:
+            sg(dst_reg, R_V0)
+
+    cdp = lambda d: pair(d, R["URRA"], R["CDP"])            # noqa: E731
+    rrp = lambda d: pair(d, R["URRA"], R["RRP"])            # noqa: E731
+    crda = lambda d: pair(d, R["URDA"], R["CRDA"], 0xFFFE)  # noqa: E731
+    ttda = lambda d: pair(d, R["UTDA"], R["TTDA"], 0xFFFE)  # noqa: E731
+
+    # ------------------------------------------------------------------ IRQ
+    a.label("son_update_irq")
+    rg(R_V0, IMR)
+    rg(R_V1, ISR)
+    a.and_(R_V0, R_V0, R_V1)
+    e.li(R_A1, 0)
+    e.br_if(R_V0, "==", 0, "sui_l")
+    e.li(R_A1, 1)
+    a.label("sui_l")
+    e.st("son_irq", R_A1)
+    e.li(R_A0, GLUE_IN_SONIC)
+    a.br("glue_set_irq")
+
+    # ------------------------------------------------------------------ CAM / RRA
+    def desc_size(d: int) -> None:
+        """d = 2 * 4 * width (8, or 16 with DCR.DW)."""
+        sk = e.uid("dsz")
+        e.li(d, 8)
+        rg(R_V5, DCR)
+        e.br_bits(R_V5, DW, sk, set_=False)
+        e.li(d, 16)
+        a.label(sk)
+
+    a.label("son_load_cam")
+    e.enter(R_M0)
+    a.label("slc_lp")
+    rg(R_V0, R["CDC"])
+    e.br_bits(R_V0, 0x1F, "slc_done", set_=False)
+    get(None, cdp, 0)
+    a.andi(R_M0, R_V0, 0xF)
+    a.shli(R_V0, R_M0, 1)
+    a.add(R_M0, R_M0, R_V0)                         # 3 * index
+    for j in range(3):
+        get(None, cdp, j + 1)
+        a.addi(R_V1, R_M0, j) if j else a.mov(R_V1, R_M0)
+        e.stx("son_cam", R_V1, R_V0)
+    rg(R_V0, R["CDC"])
+    a.addi(R_V0, R_V0, -1)
+    a.andl(R_V0, R_V0, 0xFFFF)
+    sg(R["CDC"], R_V0)
+    desc_size(R_V1)
+    rg(R_V0, R["CDP"])
+    a.add(R_V0, R_V0, R_V1)
+    a.andl(R_V0, R_V0, 0xFFFF)
+    sg(R["CDP"], R_V0)
+    a.br("slc_lp")
+    a.label("slc_done")
+    get(R["CE"], cdp, 0)
+    rmw(CR, and_mask=~R["CR_LCAM"])
+    rmw(ISR, or_mask=R["ISR_LCD"])
+    e.call("son_update_irq")
+    e.leave(R_M0)
+
+    a.label("son_read_rra")
+    e.enter()
+    for j, n in enumerate(("CRBA0", "CRBA1", "RBWC0", "RBWC1")):
+        get(R[n], rrp, j)
+    desc_size(R_V1)
+    rg(R_V0, R["RRP"])
+    a.add(R_V0, R_V0, R_V1)
+    a.andl(R_V0, R_V0, 0xFFFF)
+    rg(R_V1, R["REA"])
+    e.br_if(R_V0, "!=", Reg(R_V1), "srr_1")
+    rg(R_V0, R["RSA"])
+    a.label("srr_1")
+    sg(R["RRP"], R_V0)
+    rg(R_V1, R["RWP"])
+    e.br_if(R_V0, "!=", Reg(R_V1), "srr_2")
+    rmw(ISR, or_mask=R["ISR_RBE"])
+    e.call("son_update_irq")
+    a.label("srr_2")
+    e.sti("son_last_rba_full", 0)
+    e.leave()
+
+    # ------------------------------------------------------------------ watchdog timer (WT counts at 5 MHz)
+    a.label("son_wd_delete")
+    e.sti("t_sonwd_lo", -1)
+    e.sti("t_sonwd_hi", -1)
+    a.ret()
+
+    a.label("son_set_next_tick")
+    rg(R_V0, CR)
+    e.br_bits(R_V0, R["CR_STP"], "son_wd_delete")
+    e.enter()
+    e.call("plat_now")
+    e.st("son_wt_lo", R_V0)
+    e.st("son_wt_hi", R_V1)
+    pair(R_A0, R["WT1"], R["WT0"])
+    e.li(R_A1, 1_000_000_000 // 5_000_000)
+    e.call("io_umul32")                             # delay = ticks * 200 ns
+    e.ld(R_V2, "son_wt_lo")
+    e.ld(R_V3, "son_wt_hi")
+    e.add64(R_V0, R_V1, R_V0, R_V1, R_V2, R_V3)
+    e.st("t_sonwd_lo", R_V0)
+    e.st("t_sonwd_hi", R_V1)
+    e.leave()
+
+    a.label("son_update_wt")
+    rg(R_V0, CR)
+    e.br_bits(R_V0, R["CR_STP"], "son_wd_delete")
+    e.enter(R_M0)
+    e.call("plat_now")
+    e.ld(R_V2, "son_wt_lo")
+    e.ld(R_V3, "son_wt_hi")
+    e.sub64(R_A0, R_A1, R_V0, R_V1, R_V2, R_V3)     # now - last_update (>= 0)
+    e.li(R_A2, 0)
+    e.li(R_V3, 5_000_000)
+    e.call("io_udiv96")
+    a.mov(R_M0, R_V0)
+    pair(R_V0, R["WT1"], R["WT0"])
+    a.add(R_V0, R_V0, R_M0)                         # val - trunc(elapsed / 5e6), elapsed <= 0
+    a.shri(R_V1, R_V0, 16)
+    sg(R["WT1"], R_V1)
+    a.andl(R_V0, R_V0, 0xFFFF)
+    sg(R["WT0"], R_V0)
+    e.call("son_set_next_tick")
+    e.leave(R_M0)
+
+    a.label("sonic_wd_fire")
+    e.sti("t_sonwd_lo", -1)
+    e.sti("t_sonwd_hi", -1)
+    rg(R_V0, CR)
+    e.br_bits(R_V0, R["CR_STP"], "swf_r")
+    e.enter()
+    e.li(R_V0, 0xFFFF)
+    sg(R["WT1"], R_V0)
+    sg(R["WT0"], R_V0)
+    e.call("son_set_next_tick")
+    rmw(ISR, or_mask=R["ISR_TC"])
+    e.call("son_update_irq")
+    e.leave()
+    a.label("swf_r")
+    a.ret()
+
+    # ------------------------------------------------------------------ TX buffer (packed bytes)
+    # son_txb_wb(R_A0 = idx, R_A1 = byte) / son_txb_rb(R_A0 = idx) -> R_V0  (clobber V1..V3)
+    a.label("son_txb_wb")
+    a.andi(R_V1, R_A0, 3)
+    a.shli(R_V1, R_V1, 3)
+    e.li(R_V2, 0xFF)
+    a.sll(R_V2, R_V2, R_V1)
+    a.andl(R_V0, R_A1, 0xFF)
+    a.sll(R_V0, R_V0, R_V1)
+    a.shri(R_V1, R_A0, 2)
+    e.ldx(R_V3, "son_txbuf", R_V1)
+    a.andn(R_V3, R_V3, R_V2)
+    a.or_(R_V3, R_V3, R_V0)
+    e.stx("son_txbuf", R_V1, R_V3)
+    a.ret()
+
+    a.label("son_txb_rb")
+    a.shri(R_V1, R_A0, 2)
+    e.ldx(R_V0, "son_txbuf", R_V1)
+    a.andi(R_V1, R_A0, 3)
+    a.shli(R_V1, R_V1, 3)
+    a.srl(R_V0, R_V0, R_V1)
+    a.andl(R_V0, R_V0, 0xFF)
+    a.ret()
+
+    # ------------------------------------------------------------------ transmit
+    #   M0 = ttda, M1 = tx_len, M2 = i, M3 = scratch
+    a.label("son_transmit")
+    e.enter(R_M0, R_M1, R_M2, R_M3, R_M4, R_M5)
+    a.label("stx_lp")
+    rg(R_V0, R["CTDA"])
+    sg(R["TTDA"], R_V0)
+    e.li(R_M1, 0)
+    ttda(R_M0)
+    for off, n in ((1, "TCR"), (2, "TPS"), (3, "TFC"), (4, "TSA0"), (5, "TSA1"), (6, "TFS")):
+        a.mov(R_A0, R_M0)
+        e.li(R_A1, off)
+        e.call("son_get")
+        if n == "TCR":
+            e.andi(R_V0, R_V0, 0xF000)
+        sg(R[n], R_V0)
+    rg(R_V0, TCR)
+    e.br_bits(R_V0, R["TCR_PINT"], "stx_pint")
+    rmw(ISR, and_mask=~R["ISR_PINT"])
+    a.br("stx_frag0")
+    a.label("stx_pint")
+    rmw(ISR, or_mask=R["ISR_PINT"])
+    a.label("stx_frag0")
+    e.li(R_M2, 0)
+    a.label("stx_frag")
+    rg(R_V0, R["TFC"])
+    e.br_if(R_M2, ">=u", Reg(R_V0), "stx_fdone")
+    rg(R_M3, R["TFS"])                              # ln
+    a.add(R_V0, R_M1, R_M3)
+    e.li(R_V1, SONIC_TXBUF_BYTES)
+    e.br_if(R_V0, "<=u", Reg(R_V1), "stx_ln")
+    a.sub(R_M3, R_V1, R_M1)
+    a.label("stx_ln")
+    e.br_if(R_M3, "==", 0, "stx_next")
+    # copy ln bytes from tsa to txbuf[tx_len..]
+    pair(R_M4, R["TSA1"], R["TSA0"])
+    a.mov(R_M5, R_M3)
+    a.label("stx_cp")
+    a.mov(R_A0, R_M4)
+    e.call("son_rd8")
+    a.mov(R_A1, R_V0)
+    a.mov(R_A0, R_M1)
+    e.call("son_txb_wb")
+    a.addi(R_M4, R_M4, 1)
+    a.addi(R_M1, R_M1, 1)
+    a.addi(R_M5, R_M5, -1)
+    e.br_if(R_M5, "!=", 0, "stx_cp")
+    a.label("stx_next")
+    a.addi(R_M2, R_M2, 1)
+    a.andl(R_M2, R_M2, 0xFFFF)
+    rg(R_V0, R["TFC"])
+    e.br_if(R_M2, "==", Reg(R_V0), "stx_frag")
+    a.shli(R_M3, R_M2, 1)
+    a.add(R_M3, R_M3, R_M2)                         # 3 * i
+    for k, n in ((4, "TSA0"), (5, "TSA1"), (6, "TFS")):
+        a.mov(R_A0, R_M0)
+        a.addi(R_A1, R_M3, k)
+        e.call("son_get")
+        sg(R[n], R_V0)
+    a.br("stx_frag")
+    a.label("stx_fdone")
+    rg(R_V0, TCR)
+    e.br_bits(R_V0, R["TCR_CRCI"], "stx_nocrc", set_=False)
+    e.addi(R_M1, R_M1, -4)
+    e.br_if(R_M1, "<", 0, "stx_end")
+    a.label("stx_nocrc")
+    rg(R_V0, RCR)
+    e.andi(R_V0, R_V0, R["RCR_LB1"] | R["RCR_LB0"])
+    e.br_if(R_V0, "==", 0, "stx_ptx")              # no backend: frame dropped
+    rmw(TCR, or_mask=R["TCR_CRSL"])
+    rg(R_V0, CR)
+    e.br_bits(R_V0, R["CR_RXEN"], "stx_ptx", set_=False)
+    e.sti("son_loopback", 1)
+    a.mov(R_A0, R_M1)
+    e.call("son_rx_packet")
+    a.label("stx_ptx")
+    rmw(TCR, or_mask=R["TCR_PTX"])
+    rg(R_A2, TCR)
+    e.andi(R_A2, R_A2, 0x0FFF)
+    a.mov(R_A0, R_M0)
+    e.li(R_A1, 0)
+    e.call("son_put")
+    rg(R_V0, CR)
+    e.br_bits(R_V0, R["CR_HTX"], "stx_end")        # QEMU would loop forever here
+    rg(R_V0, R["TFC"])
+    a.shli(R_A1, R_V0, 1)
+    a.add(R_A1, R_A1, R_V0)
+    a.addi(R_A1, R_A1, 4)
+    a.mov(R_A0, R_M0)
+    e.call("son_get")
+    sg(R["CTDA"], R_V0)
+    e.br_bits(R_V0, R["DESC_EOL"], "stx_lp", set_=False)
+    a.label("stx_end")
+    rmw(CR, and_mask=~R["CR_TXP"])
+    rmw(ISR, or_mask=R["ISR_TXDN"])
+    e.call("son_update_irq")
+    e.leave(R_M0, R_M1, R_M2, R_M3, R_M4, R_M5)
+
+    # ------------------------------------------------------------------ loopback receive
+    # son_crc32(R_A0 = len) -> R_V0 = zlib.crc32(txbuf[:len])
+    a.label("son_crc32")
+    e.enter(R_M0, R_M1, R_M2)
+    a.mov(R_M0, R_A0)
+    e.li(R_M1, 0)
+    e.li(R_M2, -1)
+    a.label("scrc_lp")
+    e.br_if(R_M1, ">=u", Reg(R_M0), "scrc_done")
+    a.mov(R_A0, R_M1)
+    e.call("son_txb_rb")
+    a.xor(R_M2, R_M2, R_V0)
+    for _ in range(8):
+        a.andi(R_V1, R_M2, 1)
+        a.sub(R_V1, 63, R_V1)                       # 0 or 0xFFFFFFFF
+        a.andl(R_V1, R_V1, 0xEDB88320)
+        a.shri(R_M2, R_M2, 1)
+        a.xor(R_M2, R_M2, R_V1)
+    a.addi(R_M1, R_M1, 1)
+    a.br("scrc_lp")
+    a.label("scrc_done")
+    a.xori(R_V0, R_M2, -1)
+    e.leave(R_M0, R_M1, R_M2)
+
+    # son_filter() -> R_V0 = packet type (0 / MC / BC) or -1    (dp8393x_receive_filter)
+    a.label("son_filter")
+    e.enter(R_M0, R_M1, R_M2)
+    e.li(R_A0, 0)
+    e.call("son_txb_rb")
+    a.mov(R_M0, R_V0)                               # buf[0]
+    rg(R_V1, RCR)
+    e.br_bits(R_V1, R["RCR_PRO"], "sfl_1", set_=False)
+    e.br_bits(R_M0, 1, "sfl_1")
+    e.li(R_V0, 0)
+    e.leave(R_M0, R_M1, R_M2)
+    a.label("sfl_1")
+    rg(R_V1, RCR)
+    e.br_bits(R_V1, R["RCR_AMC"], "sfl_2", set_=False)
+    e.br_bits(R_M0, 1, "sfl_2", set_=False)
+    e.li(R_V0, R["RCR_MC"])
+    e.leave(R_M0, R_M1, R_M2)
+    a.label("sfl_2")
+    rg(R_V1, RCR)
+    e.br_bits(R_V1, R["RCR_BRD"], "sfl_cam", set_=False)
+    e.li(R_M1, 0)
+    a.label("sfl_bl")
+    a.mov(R_A0, R_M1)
+    e.call("son_txb_rb")
+    e.br_if(R_V0, "!=", 0xFF, "sfl_cam")
+    a.addi(R_M1, R_M1, 1)
+    e.br_if(R_M1, "<u", 6, "sfl_bl")
+    e.li(R_V0, R["RCR_BC"])
+    e.leave(R_M0, R_M1, R_M2)
+    a.label("sfl_cam")
+    e.li(R_M0, 0)                                   # cam index
+    a.label("sfl_cl")
+    rg(R_V0, R["CE"])
+    a.srl(R_V0, R_V0, R_M0)
+    e.br_bits(R_V0, 1, "sfl_cn", set_=False)
+    e.li(R_M1, 0)                                   # byte index
+    a.label("sfl_cb")
+    a.mov(R_A0, R_M1)
+    e.call("son_txb_rb")
+    a.mov(R_M2, R_V0)
+    # cam[i][j>>1] little-endian byte (j & 1)
+    a.shli(R_V1, R_M0, 1)
+    a.add(R_V1, R_V1, R_M0)
+    a.shri(R_V2, R_M1, 1)
+    a.add(R_V1, R_V1, R_V2)
+    e.ldx(R_V0, "son_cam", R_V1)
+    e.br_bits(R_M1, 1, "sfl_hi", set_=False)
+    a.shri(R_V0, R_V0, 8)
+    a.label("sfl_hi")
+    a.andl(R_V0, R_V0, 0xFF)
+    e.br_if(R_V0, "!=", Reg(R_M2), "sfl_cn")
+    a.addi(R_M1, R_M1, 1)
+    e.br_if(R_M1, "<u", 6, "sfl_cb")
+    e.li(R_V0, 0)
+    e.leave(R_M0, R_M1, R_M2)
+    a.label("sfl_cn")
+    a.addi(R_M0, R_M0, 1)
+    e.br_if(R_M0, "<u", 16, "sfl_cl")
+    e.li(R_V0, -1)
+    e.leave(R_M0, R_M1, R_M2)
+
+    # son_rx_packet(R_A0 = len): qemu_receive_packet (pad to ETH_ZLEN) + dp8393x_receive
+    #   M0 = pkt_size, M1 = rx_len, M2 = padded_len, M3 = packet type / address, M4, M5 scratch
+    a.label("son_rx_packet")
+    e.enter(R_M0, R_M1, R_M2, R_M3, R_M4, R_M5)
+    a.mov(R_M0, R_A0)
+    a.label("srx_pad")
+    e.br_if(R_M0, ">=u", P.ETH_ZLEN, "srx_go")
+    a.mov(R_A0, R_M0)
+    e.li(R_A1, 0)
+    e.call("son_txb_wb")
+    a.addi(R_M0, R_M0, 1)
+    a.br("srx_pad")
+    a.label("srx_go")
+    rmw(RCR, and_mask=~(R["RCR_PRX"] | R["RCR_LBK"] | R["RCR_FAER"] | R["RCR_CRCR"]
+                        | R["RCR_LPKT"] | R["RCR_BC"] | R["RCR_MC"]))
+    e.ld(R_V0, "son_last_rba_full")
+    e.br_if(R_V0, "!=", 0, "srx_ret")
+    a.addi(R_M1, R_M0, 4)
+    a.addi(R_M2, R_M1, -1)
+    rg(R_V0, DCR)
+    e.br_bits(R_V0, DW, "srx_dw")
+    a.ori(R_M2, R_M2, 1)
+    a.br("srx_pl")
+    a.label("srx_dw")
+    a.ori(R_M2, R_M2, 3)
+    a.label("srx_pl")
+    a.addi(R_M2, R_M2, 1)
+    pair(R_V0, R["RBWC1"], R["RBWC0"])
+    a.shli(R_V0, R_V0, 1)
+    e.br_if(R_M2, "<=u", Reg(R_V0), "srx_fits")
+    rmw(ISR, or_mask=R["ISR_RBAE"])
+    e.call("son_update_irq")
+    rmw(RCR, or_mask=R["RCR_LPKT"])
+    a.br("srx_done")
+    a.label("srx_fits")
+    e.call("son_filter")
+    e.br_if(R_V0, "<", 0, "srx_ret")
+    a.mov(R_M3, R_V0)
+    rg(R_V0, R["LLFA"])
+    e.br_bits(R_V0, R["DESC_EOL"], "srx_desc", set_=False)
+    get(R["LLFA"], crda, 5)
+    e.br_bits(R_V0, R["DESC_EOL"], "srx_ret")
+    crda(R_A0)
+    e.li(R_A1, 6)
+    e.li(R_A2, 0)
+    e.call("son_put")
+    rg(R_V0, R["LLFA"])
+    sg(R["CRDA"], R_V0)
+    rmw(ISR, or_mask=R["ISR_PKTRX"])
+    a.label("srx_desc")
+    rg(R_V0, R["CRBA1"])
+    sg(R["TRBA1"], R_V0)
+    rg(R_V0, R["CRBA0"])
+    sg(R["TRBA0"], R_V0)
+    a.mov(R_A0, R_M0)
+    e.call("son_crc32")
+    a.push(R_M3)
+    a.mov(R_M5, R_V0)                               # crc
+    pair(R_M3, R["CRBA1"], R["CRBA0"])              # address
+    e.li(R_M4, 0)
+    a.label("srx_cp")
+    e.br_if(R_M4, ">=u", Reg(R_M0), "srx_crc")
+    a.mov(R_A0, R_M4)
+    e.call("son_txb_rb")
+    a.mov(R_A1, R_V0)
+    a.mov(R_A0, R_M3)
+    e.call("son_wr8")
+    a.addi(R_M3, R_M3, 1)
+    a.addi(R_M4, R_M4, 1)
+    a.br("srx_cp")
+    a.label("srx_crc")
+    for k in range(4):
+        a.mov(R_A0, R_M3)
+        a.andl(R_A1, R_M5, 0xFF)
+        e.call("son_wr8")
+        a.shri(R_M5, R_M5, 8)
+        a.addi(R_M3, R_M3, 1)
+    a.sub(R_M4, R_M2, R_M1)                         # pad bytes (0xFF)
+    a.label("srx_padff")
+    e.br_if(R_M4, "==", 0, "srx_addr")
+    a.mov(R_A0, R_M3)
+    e.li(R_A1, 0xFF)
+    e.call("son_wr8")
+    a.addi(R_M3, R_M3, 1)
+    a.addi(R_M4, R_M4, -1)
+    a.br("srx_padff")
+    a.label("srx_addr")
+    a.shri(R_V0, R_M3, 16)
+    sg(R["CRBA1"], R_V0)
+    a.andl(R_V0, R_M3, 0xFFFF)
+    sg(R["CRBA0"], R_V0)
+    a.pop(R_M3)
+    pair(R_V0, R["RBWC1"], R["RBWC0"])
+    a.shri(R_V1, R_M2, 1)
+    a.sub(R_V0, R_V0, R_V1)
+    a.shri(R_V1, R_V0, 16)
+    sg(R["RBWC1"], R_V1)
+    a.andl(R_V1, R_V0, 0xFFFF)
+    sg(R["RBWC0"], R_V1)
+    rg(R_V1, R["EOBC"])
+    e.br_if(R_V0, ">=u", Reg(R_V1), "srx_e1")
+    rmw(RCR, or_mask=R["RCR_LPKT"])
+    a.label("srx_e1")
+    rg(R_V0, RCR)
+    a.or_(R_V0, R_V0, R_M3)
+    a.ori(R_V0, R_V0, R["RCR_PRX"])
+    e.ld(R_V1, "son_loopback")
+    e.br_if(R_V1, "==", 0, "srx_e2")
+    a.ori(R_V0, R_V0, R["RCR_LBK"])
+    e.sti("son_loopback", 0)
+    a.label("srx_e2")
+    sg(RCR, R_V0)
+    for k, src in enumerate((RCR, None, R["TRBA0"], R["TRBA1"], R["RSC"])):
+        crda(R_A0)
+        e.li(R_A1, k)
+        if src is None:
+            a.mov(R_A2, R_M1)
+        else:
+            rg(R_A2, src)
+        e.call("son_put")
+    get(R["LLFA"], crda, 5)
+    e.br_bits(R_V0, R["DESC_EOL"], "srx_rde")
+    crda(R_A0)
+    e.li(R_A1, 6)
+    e.li(R_A2, 0)
+    e.call("son_put")
+    rg(R_V0, R["LLFA"])
+    sg(R["CRDA"], R_V0)
+    rmw(ISR, or_mask=R["ISR_PKTRX"])
+    a.br("srx_irq")
+    a.label("srx_rde")
+    rmw(ISR, or_mask=R["ISR_RDE"])
+    a.label("srx_irq")
+    e.call("son_update_irq")
+    rg(R_V0, R["RSC"])
+    a.addi(R_V1, R_V0, 1)
+    a.andl(R_V1, R_V1, 0xFF)
+    a.andl(R_V0, R_V0, 0xFF00)
+    a.or_(R_V0, R_V0, R_V1)
+    sg(R["RSC"], R_V0)
+    a.label("srx_done")
+    rg(R_V0, RCR)
+    e.br_bits(R_V0, R["RCR_LPKT"], "srx_ret", set_=False)
+    rg(R_V0, R["RRP"])
+    rg(R_V1, R["RWP"])
+    e.br_if(R_V0, "!=", Reg(R_V1), "srx_rra")
+    e.sti("son_last_rba_full", 1)
+    a.br("srx_ret")
+    a.label("srx_rra")
+    e.call("son_read_rra")
+    a.label("srx_ret")
+    e.leave(R_M0, R_M1, R_M2, R_M3, R_M4, R_M5)
+
+    # ------------------------------------------------------------------ commands
+    a.label("son_command")                          # R_A0 = command (u16)
+    e.enter(R_M0)
+    a.mov(R_M0, R_A0)
+    rg(R_V0, CR)
+    e.br_bits(R_V0, R["CR_RST"], "scm_go", set_=False)
+    e.br_bits(R_M0, R["CR_RST"], "scm_go")
+    rmw(CR, and_mask=~R["CR_RST"])
+    e.leave(R_M0)
+    a.label("scm_go")
+    e.andi(R_V1, R_M0, R["CR_MASK"])
+    rg(R_V0, CR)
+    a.or_(R_V0, R_V0, R_V1)
+    sg(CR, R_V0)
+    steps = [
+        ("CR_TXP", lambda: e.call("son_transmit")),
+        ("CR_RXDIS", lambda: rmw(CR, and_mask=~R["CR_RXEN"])),
+        ("CR_RXEN", lambda: rmw(CR, and_mask=~R["CR_RXDIS"])),
+        ("CR_STP", lambda: (rmw(CR, and_mask=~R["CR_ST"]), e.call("son_update_wt"))),
+        ("CR_ST", lambda: (rmw(CR, and_mask=~R["CR_STP"]), e.call("son_set_next_tick"))),
+        ("CR_RST", lambda: e.call("son_soft_reset")),
+        ("CR_RRRA", lambda: (e.call("son_read_rra"), rmw(CR, and_mask=~R["CR_RRRA"]))),
+        ("CR_LCAM", lambda: e.call("son_load_cam")),
+    ]
+    for bit, fn in steps:
+        sk = e.uid("scm")
+        e.br_bits(R_M0, R[bit], sk, set_=False)
+        fn()
+        a.label(sk)
+    e.leave(R_M0)
+
+    a.label("son_soft_reset")
+    rmw(CR, and_mask=~(R["CR_LCAM"] | R["CR_RRRA"] | R["CR_TXP"] | R["CR_HTX"]),
+        or_mask=R["CR_RST"] | R["CR_RXDIS"])
+    a.br("son_wd_delete")
+
+    # ------------------------------------------------------------------ MMIO
+    # sonic_rd(R_A0 = offset, R_A2 = size) -> R_V0
+    a.label("sonic_rd")
+    e.enter(R_M0, R_M1)
+    a.mov(R_M1, R_A2)
+    a.shri(R_M0, R_A0, 2)
+    e.andi(R_M0, R_M0, 0x3F)
+    e.br_if(R_M0, "==", R["WT0"], "snr_wt")
+    e.br_if(R_M0, "!=", R["WT1"], "snr_cap")
+    a.label("snr_wt")
+    e.call("son_update_wt")
+    a.br("snr_reg")
+    a.label("snr_cap")
+    e.br_if(R_M0, "<u", R["CAP2"], "snr_reg")
+    e.br_if(R_M0, ">u", R["CAP0"], "snr_reg")
+    e.li(R_V0, 0)
+    rg(R_V1, CR)
+    e.br_bits(R_V1, R["CR_RST"], "snr_sz", set_=False)
+    rg(R_V1, R["CEP"])
+    a.andi(R_V1, R_V1, 0xF)
+    a.shli(R_V2, R_V1, 1)
+    a.add(R_V1, R_V1, R_V2)
+    e.li(R_V2, R["CAP0"])
+    a.add(R_V1, R_V1, R_V2)
+    a.sub(R_V1, R_V1, R_M0)                         # 3 * index + (CAP0 - reg)
+    e.ldx(R_V0, "son_cam", R_V1)
+    a.br("snr_sz")
+    a.label("snr_reg")
+    e.ldx(R_V0, "son_regs", R_M0)
+    a.label("snr_sz")
+    e.br_if(R_M1, "!=", 1, "snr_ret")
+    a.shri(R_V0, R_V0, 8)                           # impl.min 2: byte = high half of the u16
+    a.andl(R_V0, R_V0, 0xFF)
+    a.label("snr_ret")
+    e.leave(R_M0, R_M1)
+
+    # sonic_wr(R_A0 = offset, R_A1 = value, R_A2 = size)
+    a.label("sonic_wr")
+    e.enter(R_M0, R_M1)
+    a.shri(R_M0, R_A0, 2)
+    e.andi(R_M0, R_M0, 0x3F)
+    e.br_if(R_A2, "!=", 1, "snw_w16")
+    a.shli(R_A1, R_A1, 8)
+    a.label("snw_w16")
+    a.andl(R_M1, R_A1, 0xFFFF)
+    e.br_if(R_M0, "!=", CR, "snw_n0")
+    a.mov(R_A0, R_M1)
+    e.call("son_command")
+    e.leave(R_M0, R_M1)
+    a.label("snw_n0")
+    for reg in sorted(P._SONIC_WRITE_RO):
+        e.br_if(R_M0, "==", reg, "snw_ret")
+    for reg, mask in ((DCR, 0xBFFF), (R["DCR2"], 0xF017)):
+        sk = e.uid("snw")
+        e.br_if(R_M0, "!=", reg, sk)
+        rg(R_V0, CR)
+        e.br_bits(R_V0, R["CR_RST"], "snw_ret", set_=False)
+        e.andi(R_V0, R_M1, mask)
+        sg(reg, R_V0)
+        a.br("snw_ret")
+        a.label(sk)
+    for reg, mask in P._SONIC_WRITE_MASK.items():
+        sk = e.uid("snw")
+        e.br_if(R_M0, "!=", reg, sk)
+        e.andi(R_V0, R_M1, mask)
+        sg(reg, R_V0)
+        a.br("snw_ret")
+        a.label(sk)
+    e.br_if(R_M0, "!=", IMR, "snw_nimr")
+    e.andi(R_V0, R_M1, 0x7FFF)
+    sg(IMR, R_V0)
+    e.call("son_update_irq")
+    a.br("snw_ret")
+    a.label("snw_nimr")
+    e.br_if(R_M0, "!=", ISR, "snw_nisr")
+    rg(R_V0, ISR)
+    a.and_(R_M1, R_M1, R_V0)
+    a.andn(R_V0, R_V0, R_M1)
+    sg(ISR, R_V0)
+    e.br_bits(R_M1, R["ISR_RBE"], "snw_isr2", set_=False)
+    e.call("son_read_rra")
+    a.label("snw_isr2")
+    e.call("son_update_irq")
+    a.br("snw_ret")
+    a.label("snw_nisr")
+    for reg in sorted(P._SONIC_WRITE_PTR):
+        e.br_if(R_M0, "==", reg, "snw_ptr")
+    for reg in sorted(P._SONIC_WRITE_INV):
+        e.br_if(R_M0, "==", reg, "snw_inv")
+    e.stx("son_regs", R_M0, R_M1)
+    a.br("snw_wt")
+    a.label("snw_ptr")
+    e.li(R_V1, 0xFFFE)
+    rg(R_V0, DCR)
+    e.br_bits(R_V0, DW, "snw_ptr2", set_=False)
+    e.li(R_V1, 0xFFFC)
+    a.label("snw_ptr2")
+    a.and_(R_V0, R_M1, R_V1)
+    e.stx("son_regs", R_M0, R_V0)
+    a.br("snw_ret")
+    a.label("snw_inv")
+    e.li(R_V0, 0xFFFF)
+    a.xor(R_V0, R_V0, R_M1)
+    e.stx("son_regs", R_M0, R_V0)
+    a.br("snw_ret")
+    a.label("snw_wt")
+    e.br_if(R_M0, "==", R["WT0"], "snw_tick")
+    e.br_if(R_M0, "!=", R["WT1"], "snw_ret")
+    a.label("snw_tick")
+    e.call("son_set_next_tick")
+    a.label("snw_ret")
+    e.leave(R_M0, R_M1)
+
+    # sonic_init: guest RAM bound for DMA + dp8393x_reset on zeroed state
+    a.label("sonic_init")
+    e.enter()
+    a.movl(R_V1, QCFG_ADDR)
+    a.addi(R_TMP2, R_V1, QCFG_OFF["ram_size"])
+    a.ld32_phys(R_V0, R_TMP2)
+    a.movl(R_V2, Q_GUEST_RAM_MAX)
+    e.br_if(R_V0, "==", 0, "sin_max")
+    e.br_if(R_V0, "<=u", Reg(R_V2), "sin_ok")
+    a.label("sin_max")
+    a.mov(R_V0, R_V2)
+    a.label("sin_ok")
+    a.andl(R_V0, R_V0, 0xFFFFF000)
+    e.st("son_ramsz", R_V0)
+    for reg, v in ((R["SR"], 0x0004),
+                   (CR, R["CR_RST"] | R["CR_STP"] | R["CR_RXDIS"]),
+                   (TCR, R["TCR_NCRS"] | R["TCR_PTX"]),
+                   (R["EOBC"], 0x02F8),
+                   (RCR, R["RCR_CRS"])):
+        e.li(R_V0, v)
+        sg(reg, R_V0)
+    e.call("son_wd_delete")
+    e.call("son_update_irq")
+    e.leave()
 
 
 # =============================================================================
