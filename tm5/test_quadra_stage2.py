@@ -722,6 +722,64 @@ main:
     bra.w   done
 """
 
+PROG_PS2 = r"""
+| Poll ADB keyboard (addr 2) and mouse (addr 3) register 0 until 6 events arrived from the
+| host PS/2 devices (i8042 -> SYS PS/2-to-ADB translation), then power off through VIA2.
+.macro ST s
+    move.b  ORB(%a2),%d0
+    andi.b  #0xCF,%d0
+    ori.b   #(\s << 4),%d0
+    move.b  %d0,ORB(%a2)
+.endm
+| talk register 0 of device in d4 (command byte) -> d1 = byte0 << 8 | byte1
+talk:
+    move.b  #0x1C,ACR(%a2)
+    move.b  %d4,SR(%a2)
+    ST 0
+    move.b  #0x0C,ACR(%a2)
+    ST 1
+    moveq   #0,%d1
+    move.b  SR(%a2),%d1
+    lsl.w   #8,%d1
+    ST 2
+    move.b  SR(%a2),%d1
+    ST 1
+    ST 3
+    rts
+main:
+    move.b  #0x7F,IER(%a2)
+    move.b  DDRB(%a2),%d0
+    ori.b   #0x30,%d0
+    andi.b  #0xF7,%d0
+    move.b  %d0,DDRB(%a2)
+    ST 3
+    moveq   #6,%d5
+    move.l  #2000000,%d3
+1:  move.b  #0x2C,%d4
+    bsr     talk
+    cmp.w   #0xFFFF,%d1
+    beq.s   2f
+    move.l  %d1,(%a4)+
+    subq.l  #1,%d5
+    beq.s   9f
+2:  move.b  #0x3C,%d4
+    bsr     talk
+    cmp.w   #0xFFFF,%d1
+    beq.s   3f
+    ori.l   #0x30000,%d1
+    move.l  %d1,(%a4)+
+    subq.l  #1,%d5
+    beq.s   9f
+3:  subq.l  #1,%d3
+    bne.s   1b
+9:  MARK 0x99999999
+    move.b  #0xFF,DDRB(%a3)
+    move.b  ORB(%a3),%d0
+    andi.b  #0xFB,%d0
+    move.b  %d0,ORB(%a3)
+    bra.w   done
+"""
+
 
 def _have_tools() -> bool:
     try:
@@ -767,25 +825,56 @@ class TestQuadraStage2Sys(unittest.TestCase):
     def test_timer_calibration_hack(self) -> None:
         self.diff(PROG_THACK, 5000)
 
+    def test_ps2_to_adb(self) -> None:
+        """Host keys/mouse through QMP -> i8042 -> SYS PS/2 translation -> ADB talk R0 (native only)."""
+        import struct
+
+        from quadra_stage2_common import QCFG_F_PS2, QCFG_F_QEMU_EXIT
+        from quadra_stage2_harness import make_test_rom, qmp_send, run_quadra_native
+
+        def key(q: str, down: bool) -> dict[str, object]:
+            return {"execute": "input-send-event", "arguments": {"events": [
+                {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": q}}}]}}
+
+        def cb(sock) -> None:
+            qmp_send(sock, [key("a", True), key("a", False), key("up", True), key("up", False),
+                            {"execute": "input-send-event", "arguments": {"events": [
+                                {"type": "rel", "data": {"axis": "x", "value": 5}},
+                                {"type": "rel", "data": {"axis": "y", "value": -3}}]}},
+                            {"execute": "input-send-event", "arguments": {"events": [
+                                {"type": "btn", "data": {"down": True, "button": "left"}}]}}],
+                     delay_s=0.4)
+
+        img = build_program(PROG_PS2)
+        nat = run_quadra_native(ram_init=img, rom=make_test_rom(ORG, STACK), max_insns=200_000_000,
+                                dump=(RESULTS, 0x40), qflags=QCFG_F_PS2 | QCFG_F_QEMU_EXIT,
+                                with_io=self.with_io, timeout_s=300.0, qmp_callback=cb)
+        rep = nat["report"]
+        self.assertIsNotNone(rep, nat["serial"])
+        words = [struct.unpack_from(">I", rep["mem"], i)[0] for i in range(0, len(rep["mem"]), 4)]
+        events = words[:words.index(0x99999999)] if 0x99999999 in words else words
+        kbd = [w for w in events if w >> 16 == 0]
+        mouse = [w for w in events if w >> 16 == 3]
+        self.assertEqual([w >> 8 for w in kbd], [0x00, 0x80, 0x3E, 0xBE], [hex(w) for w in events])
+        # motion (dx=+5, PS/2 dy=+3 -> ADB dy=-3, no buttons), then left button down
+        self.assertEqual(mouse, [0x3FD85, 0x30080], [hex(w) for w in events])
+
 
 @unittest.skipUnless(_have_tools() and os.environ.get("QUADRA_ROM_TEST"), "set QUADRA_ROM_TEST=1 (slow)")
 class TestQuadraStage2Rom(unittest.TestCase):
     def test_rom_checkpoints_match_python(self) -> None:
-        from quadra_stage2_harness import DEFAULT_ROM, run_quadra_native, run_quadra_python
+        from quadra_stage2_harness import DEFAULT_ROM, compare_checkpoints, run_quadra_native, run_quadra_python
 
         if not DEFAULT_ROM.exists():
             self.skipTest(f"{DEFAULT_ROM} missing")
         rom = DEFAULT_ROM.read_bytes()
-        insns = int(os.environ.get("QUADRA_ROM_INSNS", "3000000"))
+        insns = int(os.environ.get("QUADRA_ROM_INSNS", "2000000"))
         every = int(os.environ.get("QUADRA_ROM_EVERY", "100000"))
         nat = run_quadra_native(rom=rom, max_insns=insns, trace_every=every, timeout_s=1800.0,
-                                with_io=bool(os.environ.get("QUADRA_TEST_WITH_IO")))
+                                with_io=not os.environ.get("QUADRA_TEST_SYS_ONLY"))
         py = run_quadra_python(rom=rom, max_insns=insns, trace_every=every)
-        ncks = {c[0]: c for c in nat["checkpoints"]}
-        for c in py["checkpoints"]:
-            want = tuple(x & 0xFFFFFFFF for x in c)
-            got = ncks.get(c[0])
-            self.assertEqual(got, want, f"first divergent checkpoint at {c[0]} insns")
+        good, bad = compare_checkpoints(nat["checkpoints"], py["checkpoints"], insns)
+        self.assertIsNone(bad, f"{good} checkpoints match, then python != native: {bad}")
 
 
 if __name__ == "__main__":

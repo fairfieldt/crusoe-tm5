@@ -181,6 +181,8 @@ def run_quadra_native(
     timeout_s: float = 120.0,
     stream: bool = False,
     zero_fill: bool = False,
+    qmp_callback=None,
+    qmp_on_marker: bytes = b"M68K:GO",
 ) -> dict[str, object]:
     code, _ = quadra_binary(with_io=with_io)
     disk_mode = QDISK_IDE_SLAVE if hda else QDISK_NONE
@@ -197,13 +199,55 @@ def run_quadra_native(
     with tempfile.TemporaryDirectory(prefix="quadra-s2-") as td:
         ppm = Path(td) / "screen.ppm" if screendump_png else None
         res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=snap, slave_disk_path=hda, stop_marker=b"M68K:END",
-                              screendump_ppm=ppm, timeout_s=timeout_s, stream_serial=stream)
+                              screendump_ppm=ppm, timeout_s=timeout_s, stream_serial=stream,
+                              qmp_callback=qmp_callback, qmp_on_marker=qmp_on_marker if qmp_callback else None)
         if ppm is not None and res.get("screendump_ok") and ppm.exists():
             ppm_to_png(ppm, screendump_png)
     serial = str(res["serial"])
     res["report"] = parse_040_report(serial)
     res["checkpoints"] = parse_checkpoints(serial)
     return res
+
+
+def compare_checkpoints(native: list[tuple[int, ...]], python: list[tuple[int, ...]],
+                        max_insns: int) -> tuple[int, object]:
+    """-> (number of matching checkpoints, first mismatch (python, native) or None).
+    The native core reports at max_insns instead of printing a last checkpoint."""
+    ncks = {c[0]: c for c in native}
+    good = 0
+    for c in python:
+        if c[0] >= max_insns:
+            break
+        want = tuple(x & 0xFFFFFFFF for x in c)
+        if ncks.get(c[0]) != want:
+            return good, (want, ncks.get(c[0]))
+        good += 1
+    return good, None
+
+
+def qmp_send(sock_path: Path, cmds: list[dict[str, object]], delay_s: float = 0.15) -> list[dict[str, object]]:
+    """Run QMP commands (e.g. send-key / input-send-event) against a running emulator."""
+    import time
+
+    from test_m68k_stage2_cms import _qmp_cmd, _qmp_connect
+
+    for _ in range(50):
+        try:
+            s, f = _qmp_connect(sock_path)
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        return []
+    out = []
+    try:
+        for c in cmds:
+            out.append(_qmp_cmd(f, c))
+            time.sleep(delay_s)
+    finally:
+        f.close()
+        s.close()
+    return out
 
 
 def make_test_rom(entry: int, sp: int) -> bytes:
@@ -301,14 +345,8 @@ def _main() -> int:
     print(f"\nnative: stopped={nat['stopped']} elapsed={nat['elapsed_s']:.1f}s report={nat['report'] and hex(nat['report']['pc'])}")
     if args.python and args.trace_every:
         py = run_quadra_python(rom=rom, max_insns=args.insns, trace_every=args.trace_every)
-        ncks = {c[0]: c for c in nat["checkpoints"]}
-        first_bad = None
-        for c in py["checkpoints"]:
-            n = ncks.get(c[0])
-            if n is None or n[1:] != tuple(x & 0xFFFFFFFF for x in c[1:]):
-                first_bad = (c, n)
-                break
-        print(f"python: {len(py['checkpoints'])} checkpoints, native {len(ncks)}; first mismatch: {first_bad}")
+        good, bad = compare_checkpoints(nat["checkpoints"], py["checkpoints"], args.insns)
+        print(f"python: reason={py['reason']} pc={py['pc']:#x}; {good} checkpoints match; first mismatch: {bad}")
     return 0
 
 

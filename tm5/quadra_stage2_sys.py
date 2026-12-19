@@ -51,7 +51,7 @@ Extension config (optional, SYS-only; at QSYS_ADDR = 0x00010080, magic "QSYS")
 
 Deliberate simplifications / known differences (vs. quadra.py)
 ============================================================
-* DIVx-by-zero (vector 5) and CHK (vector 6) instructions are counted by the deterministic
+* DIVx-by-zero (vector 5), CHK (vector 6) and trace (vector 9) are counted by the deterministic
   clock (the Python model gives them back like QEMU); only vector-2 faults are uncounted.
 * Same-instant SYS timers fire in table order, not in QEMU (expire, arm-sequence) order (all
   such callbacks only set independent IFR bits, so the result is identical).
@@ -1449,13 +1449,11 @@ def _emit_adb(a) -> None:
     a.andi(R_V4, R_V4, 0x7F)
     a.testi(R_V1, 1)
     a.br_cc(CC_NE, "mp_l")
-    a.ori(R_V4, R_V4, 0x40)
-    a.ori(R_V4, R_V4, 0x40)            # | 0x80 via two ori (imm7)
+    a.orl(R_V4, R_V4, 0x80)
     a.label("mp_l")
     a.testi(R_V1, 2)
     a.br_cc(CC_NE, "mp_r")
-    a.ori(R_V3, R_V3, 0x40)
-    a.ori(R_V3, R_V3, 0x40)
+    a.orl(R_V3, R_V3, 0x80)
     a.label("mp_r")
     out2(R_V4, R_V3)
 
