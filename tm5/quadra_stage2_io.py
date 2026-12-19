@@ -273,6 +273,9 @@ def build_layout() -> IOLayout:
         F(f"swim_{n}")
     F("swim_iwmregs", 8)
     F("swim_pram", 16)
+    # ---- diagnostic counters (read by quadra_stage2_hud) ----
+    F("hud_scsi")                      # SCSI commands enqueued
+    F("hud_vbl")                       # DAFB VBL timer fires
     return L
 
 
@@ -2173,6 +2176,9 @@ def emit_scsi(e: E) -> None:
     # scsi_new_enqueue(R_A0 = cmdlen) -> R_V0 = datalen (signed)
     a.label("scsi_new_enqueue")
     e.enter(R_M0, R_M1, R_M2, R_M3)
+    e.ld(R_V0, "hud_scsi")
+    a.addi(R_V0, R_V0, 1)
+    e.st("hud_scsi", R_V0)
     a.mov(R_M0, R_A0)
     e.li(R_V0, 0)
     for n in ("canceled", "sense_len", "xfer", "mode", "iov_len", "len", "qiov", "count",
@@ -3388,6 +3394,9 @@ def emit_dafb(e: E) -> None:
     # dafb_vbl_fire: VBL timer expired (io_poll dispatches in deadline order)
     a.label("dafb_vbl_fire")
     e.enter()
+    e.ld(R_V0, "hud_vbl")
+    a.addi(R_V0, R_V0, 1)
+    e.st("hud_vbl", R_V0)
     reg(R_V0, 0x108)
     a.ori(R_V0, R_V0, 4)
     e.st("dafb_regs", R_V0, 0x108 >> 2)

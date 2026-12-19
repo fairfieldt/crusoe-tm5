@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""On-screen diagnostic HUD for the native Quadra 800 platform (QCFG_F_HUD).
+
+There is no serial console on the VAIO, so with QCFG_F_HUD (and QCFG_F_FB) the platform draws a
+column of labelled hex counters straight into the host framebuffer's left border (the area left
+of the centered Mac screen), through the same `fb_store` path the DAFB blit uses (VAIO linear
+Radeon LFB / qemu-tm5 banked VBE window).  It is refreshed from `platform_poll`, i.e. by the
+interpreter itself, so it keeps updating while the 68k runs with interrupts masked or is
+STOPped; only a hang of the native core freezes it (then HB stops).
+
+Refresh: every HUD_PERIOD_NS of platform time with QCFG_F_TSC_CLOCK (real time, 4 Hz), else
+every HUD_POLLS platform polls.  Each refresh gathers the values and redraws only the 6x8-pixel
+character cells whose glyph changed (a per-cell shadow), so a refresh costs a few hundred
+instructions plus ~50 (x scale^2) uncached stores per changed digit.  A DAFB mode change (the
+blit clears the host framebuffer) forces a full redraw.
+
+Geometry: border = (fb_width - mac_width) / 2; scale = min(2, border // 70,
+(fb_height - 8) // (rows * 10)); scale 0 (no border) = HUD off.  The column is centered in the
+border, 11 cells (2-letter label, blank, 8 hex digits) wide, one row per 10*scale lines.
+VAIO 1280x600 with a 640x480 Mac: scale 2 (12x16-pixel cells), x = 94..225.  Emulator 800x600:
+scale 1.
+
+Rows (all values hex; "a|b" = a in the upper 16 bits, b in the lower 16 bits):
+  HB  platform_poll calls (heartbeat)          TS  seconds since start (platform clock)
+  IN  retired 68k instructions >> 20           RT  instructions retired since the last refresh
+  PC  68k PC                                   SR  STOPped<<16 | SR
+  IP  GLUE pending inputs<<8 | IPL             V1  VIA1 IFR,IER,ORB,SR (one byte each)
+  V2  VIA2 IFR,IER,ORA,ORB                     VB  DAFB VBL interrupts
+  TK  Mac Ticks (low memory $16A)              MS  Mac Mouse (low memory $830: v|h)
+  PS  i8042 polls (ps2_poll_adb calls)         OB  i8042 status reads with OBF set (bytes)
+  KB  keyboard bytes                           AX  aux (pointing stick) bytes
+  MP  complete 3-byte mouse packets            RB  last 4 raw PS/2 bytes (newest = low byte)
+  KQ  ADB kbd queue<<16 | mouse dx<<8 | dy     KT  ADB kbd Talk R0: total | with data
+  MT  ADB mouse Talk R0: total | with data     AP  autopoll EN<<28|BLK<<24|cmd<<16|mask
+  AF  ADB autopoll timer fires                 SC  SCSI commands
+  LD  x86 loader i8042 diag (phys 0x1FF04: st0 | cfg0<<8 | aux-ack<<16 | st1<<24)
+"""
+
+from __future__ import annotations
+
+from m68k_stage2_bus import (
+    OFF_HALTED,
+    R_A0,
+    R_A1,
+    R_A2,
+    R_F0,
+    R_F1,
+    R_F2,
+    R_F3,
+    R_M0,
+    R_M1,
+    R_M2,
+    R_M3,
+    R_M4,
+    R_M5,
+    R_PC,
+    R_RET_LO,
+    R_SR,
+    R_T0,
+    R_T1,
+    R_T2,
+    R_T3,
+    R_T4,
+    R_T5,
+    R_TMP,
+    R_V0,
+    R_V1,
+    R_V2,
+    R_V3,
+    R_V4,
+    R_V5,
+)
+from quadra_stage2_common import (
+    Q_GUEST_RAM_PA,
+    Q_HUD_STATE,
+    Q_SHARED,
+    QCFG_F_FB,
+    QCFG_F_HUD,
+    QCFG_F_TSC_CLOCK,
+    SH_POLLS,
+)
+from quadra_stage2_io import E, Reg
+from quadra_stage2_sys import VIA1_BASE, VIA2_BASE, VB, VIER, VIFR, VSR, VA
+from quadra_stage2_sys import A as SYS
+
+HUD_PERIOD_NS = 250_000_000      # TSC mode: 4 Hz
+HUD_POLLS = 256                  # deterministic clock: every N platform polls
+HUD_MAX_SCALE = 2
+LOADER_DIAG_PA = 0x0001FF04
+COLOR_LABEL = 0x00FFD040
+COLOR_VALUE = 0x00FFFFFF
+COLS = 11                        # "XX" + blank + 8 hex digits
+CELL_W, CELL_H, ROW_H = 6, 8, 10
+
+# 5x7 font: 7 rows of 5 pixels ("#" = on).
+_FONT_SRC = {
+    "0": [" ### ", "#   #", "#  ##", "# # #", "##  #", "#   #", " ### "],
+    "1": ["  #  ", " ##  ", "  #  ", "  #  ", "  #  ", "  #  ", " ### "],
+    "2": [" ### ", "#   #", "    #", "   # ", "  #  ", " #   ", "#####"],
+    "3": ["#####", "   # ", "  #  ", "   # ", "    #", "#   #", " ### "],
+    "4": ["   # ", "  ## ", " # # ", "#  # ", "#####", "   # ", "   # "],
+    "5": ["#####", "#    ", "#### ", "    #", "    #", "#   #", " ### "],
+    "6": ["  ## ", " #   ", "#    ", "#### ", "#   #", "#   #", " ### "],
+    "7": ["#####", "    #", "   # ", "  #  ", " #   ", " #   ", " #   "],
+    "8": [" ### ", "#   #", "#   #", " ### ", "#   #", "#   #", " ### "],
+    "9": [" ### ", "#   #", "#   #", " ####", "    #", "   # ", " ##  "],
+    "A": [" ### ", "#   #", "#   #", "#####", "#   #", "#   #", "#   #"],
+    "B": ["#### ", "#   #", "#   #", "#### ", "#   #", "#   #", "#### "],
+    "C": [" ### ", "#   #", "#    ", "#    ", "#    ", "#   #", " ### "],
+    "D": ["###  ", "#  # ", "#   #", "#   #", "#   #", "#  # ", "###  "],
+    "E": ["#####", "#    ", "#    ", "#### ", "#    ", "#    ", "#####"],
+    "F": ["#####", "#    ", "#    ", "#### ", "#    ", "#    ", "#    "],
+    "H": ["#   #", "#   #", "#   #", "#####", "#   #", "#   #", "#   #"],
+    "I": [" ### ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", " ### "],
+    "K": ["#   #", "#  # ", "# #  ", "##   ", "# #  ", "#  # ", "#   #"],
+    "L": ["#    ", "#    ", "#    ", "#    ", "#    ", "#    ", "#####"],
+    "M": ["#   #", "## ##", "# # #", "# # #", "#   #", "#   #", "#   #"],
+    "N": ["#   #", "#   #", "##  #", "# # #", "#  ##", "#   #", "#   #"],
+    "O": [" ### ", "#   #", "#   #", "#   #", "#   #", "#   #", " ### "],
+    "P": ["#### ", "#   #", "#   #", "#### ", "#    ", "#    ", "#    "],
+    "Q": [" ### ", "#   #", "#   #", "#   #", "# # #", "#  # ", " ## #"],
+    "R": ["#### ", "#   #", "#   #", "#### ", "# #  ", "#  # ", "#   #"],
+    "S": [" ####", "#    ", "#    ", " ### ", "    #", "    #", "#### "],
+    "T": ["#####", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  "],
+    "V": ["#   #", "#   #", "#   #", "#   #", "#   #", " # # ", "  #  "],
+    "X": ["#   #", "#   #", " # # ", "  #  ", " # # ", "#   #", "#   #"],
+    " ": ["     "] * 7,
+}
+GLYPHS = "0123456789ABCDEF" + "".join(c for c in _FONT_SRC if c not in "0123456789ABCDEF")
+GLYPH_ID = {c: i for i, c in enumerate(GLYPHS)}
+BLANK = GLYPH_ID[" "]
+assert len(GLYPHS) < 0xFF
+
+
+def glyph_rows(c: str) -> list[int]:
+    """7 row bitmaps, bit 4 = leftmost pixel."""
+    return [int(r.replace("#", "1").replace(" ", "0"), 2) for r in _FONT_SRC[c]]
+
+
+def font_words() -> list[int]:
+    """2 u32 per glyph: rows 0..3 in word 0 bytes 0..3, rows 4..6 in word 1 bytes 0..2."""
+    out = []
+    for c in GLYPHS:
+        r = glyph_rows(c) + [0]
+        out.append(r[0] | r[1] << 8 | r[2] << 16 | r[3] << 24)
+        out.append(r[4] | r[5] << 8 | r[6] << 16 | r[7] << 24)
+    return out
+
+
+# HUD rows: (label, value source).  See the module docstring.
+ROWS = ("HB", "TS", "IN", "RT", "PC", "SR", "IP", "V1", "V2", "VB", "TK", "MS", "PS", "OB", "KB",
+        "AX", "MP", "RB", "KQ", "KT", "MT", "AP", "AF", "SC", "LD")
+N_ROWS = len(ROWS)
+
+# HUD state (Q_HUD_STATE, u32 words)
+_F = {}
+_off = 0
+for _n, _w in (("NEXT", 2), ("CNT", 1), ("MODE", 1), ("RET_LAST", 1), ("RET_HI", 1),
+               ("RET_PREV", 1), ("X0", 1), ("Y0", 1), ("SH", 1), ("STRIDE", 1), ("ON", 1),
+               ("FONT", 2 * len(GLYPHS)), ("CELL", N_ROWS * COLS)):
+    _F[_n] = Q_HUD_STATE + _off
+    _off += 4 * _w
+HUD_STATE_SIZE = _off
+assert HUD_STATE_SIZE <= 0x1000
+
+
+def H(name: str, idx: int = 0) -> int:
+    return _F[name] + 4 * idx
+
+
+def hud_geometry(fb_w: int, fb_h: int, mac_w: int) -> tuple[int, int, int] | None:
+    """Python mirror of the native geometry: -> (x0, y0, scale) or None (no room)."""
+    border = (fb_w - min(mac_w, fb_w)) // 2
+    s = min(HUD_MAX_SCALE, border // 70, max(0, fb_h - 8) // (N_ROWS * ROW_H))
+    if s <= 0:
+        return None
+    return (border - COLS * CELL_W * s) // 2, (fb_h - N_ROWS * ROW_H * s) // 2, s
+
+
+def emit_quadra_hud(a) -> None:
+    e = E(a)
+
+    def ldh(r: int, name: str, idx: int = 0) -> None:
+        a.movl(R_TMP, H(name, idx))
+        a.ld32_cms(r, R_TMP)
+
+    def sth(name: str, r: int, idx: int = 0) -> None:
+        a.movl(R_TMP, H(name, idx))
+        a.st32_cms(R_TMP, r)
+
+    def lds(r: int, name: str, idx: int = 0) -> None:
+        a.movl(R_TMP, SYS(name, idx))
+        a.ld32_cms(r, R_TMP)
+
+    def ldabs(r: int, addr: int) -> None:
+        a.movl(R_TMP, addr)
+        a.ld32_cms(r, R_TMP)
+
+    # ------------------------------------------------------------------ hud_init
+    a.label("hud_init")
+    e.enter()
+    lds(R_V0, "FLAGS")
+    e.br_bits(R_V0, QCFG_F_HUD, "hi_ret", set_=False)
+    a.movl(R_V0, Q_HUD_STATE)
+    a.movl(R_V1, Q_HUD_STATE + HUD_STATE_SIZE)
+    e.li(R_V2, 0)
+    a.label("hi_z")
+    a.st32_cms(R_V0, R_V2)
+    a.addi(R_V0, R_V0, 4)
+    e.br_if(R_V0, "<u", Reg(R_V1), "hi_z")
+    for i, w in enumerate(font_words()):
+        if w:
+            a.movl(R_V0, w)
+            sth("FONT", R_V0, i)
+    e.li(R_V0, -1)
+    sth("MODE", R_V0)
+    a.label("hi_ret")
+    e.leave()
+
+    # ------------------------------------------------------------------ hud_poll (cheap path)
+    # Called from platform_poll after io_poll; preserves everything but V*, A*, TMP*, LR.
+    a.label("hud_poll")
+    lds(R_V0, "FLAGS")
+    e.br_bits(R_V0, QCFG_F_HUD, "hp_ret", set_=False)
+    e.br_bits(R_V0, QCFG_F_FB, "hp_ret", set_=False)
+    e.br_bits(R_V0, QCFG_F_TSC_CLOCK, "hp_tsc")
+    ldh(R_V1, "CNT")
+    a.addi(R_V1, R_V1, -1)
+    e.br_if(R_V1, "<=", 0, "hp_cnt0")
+    sth("CNT", R_V1)
+    a.ret()
+    a.label("hp_cnt0")
+    e.li(R_V1, HUD_POLLS)
+    sth("CNT", R_V1)
+    a.br("hud_draw")
+    a.label("hp_tsc")
+    lds(R_V0, "NOW")
+    lds(R_V1, "NOW", 1)
+    ldh(R_V2, "NEXT")
+    ldh(R_V3, "NEXT", 1)
+    e.br64_lt(R_V0, R_V1, R_V2, R_V3, "hp_ret")
+    a.movl(R_V2, HUD_PERIOD_NS)
+    e.li(R_V3, 0)
+    e.add64(R_V0, R_V1, R_V0, R_V1, R_V2, R_V3)
+    sth("NEXT", R_V0)
+    sth("NEXT", R_V1, 1)
+    a.br("hud_draw")
+    a.label("hp_ret")
+    a.ret()
+
+    # ------------------------------------------------------------------ hud_draw
+    # M0 = x0, M1 = y0, M2 = scale shift (0/1), M3 = fb stride, M4 = row, M5 = row value
+    saved = (R_T0, R_T1, R_T2, R_T3, R_T4, R_T5, R_M0, R_M1, R_M2, R_M3, R_M4, R_M5,
+             R_F0, R_F1, R_F2, R_F3)
+    a.label("hud_draw")
+    e.enter(*saved)
+    # 64-bit retired-instruction count (own wrap tracking: works in both clock modes)
+    ldh(R_V0, "RET_LAST")
+    ldh(R_V1, "RET_HI")
+    e.br_if(R_RET_LO, ">=u", Reg(R_V0), "hd_nw")
+    a.addi(R_V1, R_V1, 1)
+    sth("RET_HI", R_V1)
+    a.label("hd_nw")
+    sth("RET_LAST", R_RET_LO)
+    # geometry from the mode the blit last drew (it clears the host FB on mode changes)
+    e.ld(R_V0, "dafb_fb_phys")
+    e.br_if(R_V0, "==", 0, "hd_ret")
+    e.ld(R_A0, "dafb_drawn_mode")
+    e.br_if(R_A0, "<", 0, "hd_ret")
+    ldh(R_V1, "MODE")
+    e.br_if(R_A0, "==", Reg(R_V1), "hd_geom_ok")
+    sth("MODE", R_A0)
+    e.call("dafb_mode_params")          # V0 depth, V1 width
+    e.li(R_V5, 0)
+    sth("ON", R_V5)
+    e.br_if(R_V0, "==", 0, "hd_ret")
+    e.ld(R_V2, "dafb_fb_w")
+    e.ld(R_V3, "dafb_fb_h")
+    e.br_if(R_V1, "<=u", Reg(R_V2), "hd_w_ok")
+    a.mov(R_V1, R_V2)
+    a.label("hd_w_ok")
+    a.sub(R_V4, R_V2, R_V1)
+    a.shri(R_V4, R_V4, 1)               # border width
+    # scale 2 if border >= 140 and fb_h - 8 >= rows*20, else 1 if border >= 70 and fits, else off
+    e.li(R_M2, 1)
+    e.br_if(R_V4, "<u", 2 * 70, "hd_s1")
+    e.br_if(R_V3, "<u", 8 + N_ROWS * ROW_H * 2, "hd_s1")
+    a.br("hd_s_ok")
+    a.label("hd_s1")
+    e.li(R_M2, 0)
+    e.br_if(R_V4, "<u", 70, "hd_ret")
+    e.br_if(R_V3, "<u", 8 + N_ROWS * ROW_H, "hd_ret")
+    a.label("hd_s_ok")
+    sth("SH", R_M2)
+    e.li(R_V0, COLS * CELL_W)
+    a.sll(R_V0, R_V0, R_M2)
+    a.sub(R_V0, R_V4, R_V0)
+    a.shri(R_V0, R_V0, 1)
+    sth("X0", R_V0)
+    e.li(R_V0, N_ROWS * ROW_H)
+    a.sll(R_V0, R_V0, R_M2)
+    a.sub(R_V0, R_V3, R_V0)
+    a.shri(R_V0, R_V0, 1)
+    sth("Y0", R_V0)
+    e.ld(R_V0, "dafb_fb_stride")
+    sth("STRIDE", R_V0)
+    # invalidate every cell
+    a.movl(R_V0, H("CELL"))
+    a.movl(R_V1, H("CELL", N_ROWS * COLS))
+    e.li(R_V2, -1)
+    a.label("hd_inv")
+    a.st32_cms(R_V0, R_V2)
+    a.addi(R_V0, R_V0, 4)
+    e.br_if(R_V0, "<u", Reg(R_V1), "hd_inv")
+    e.li(R_V5, 1)
+    sth("ON", R_V5)
+    a.label("hd_geom_ok")
+    ldh(R_V0, "ON")
+    e.br_if(R_V0, "==", 0, "hd_ret")
+    ldh(R_M0, "X0")
+    ldh(R_M1, "Y0")
+    ldh(R_M2, "SH")
+    ldh(R_M3, "STRIDE")
+
+    def byte_of(dst: int, src: int, shift: int) -> None:
+        if shift:
+            a.shri(dst, src, shift)
+            a.andl(dst, dst, 0xFF)
+        else:
+            a.andl(dst, src, 0xFF)
+
+    def pack_bytes(addrs: list[int]) -> None:
+        """M5 = byte(addr0)<<24 | byte(addr1)<<16 | ... (u32 SYS words, low byte each)."""
+        e.li(R_M5, 0)
+        for addr in addrs:
+            ldabs(R_V0, addr)
+            a.andl(R_V0, R_V0, 0xFF)
+            a.shli(R_M5, R_M5, 8)
+            a.or_(R_M5, R_M5, R_V0)
+
+    def pack16(hi: int, lo: int) -> None:
+        ldabs(R_M5, hi)
+        a.shli(R_M5, R_M5, 16)
+        ldabs(R_V0, lo)
+        a.andl(R_V0, R_V0, 0xFFFF)
+        a.or_(R_M5, R_M5, R_V0)
+
+    def guest_be32(dst: int, gpa: int) -> None:
+        a.movl(R_TMP, Q_GUEST_RAM_PA + gpa)
+        a.ld32_phys(dst, R_TMP)
+        a.bswap32(dst, dst)
+
+    for row, label in enumerate(ROWS):
+        if label == "HB":
+            ldabs(R_M5, Q_SHARED + SH_POLLS)
+        elif label == "TS":
+            lds(R_A0, "NOW", 1)
+            lds(R_A1, "NOW")
+            a.movl(R_A2, 1_000_000_000)
+            e.call("udiv64_32")
+            a.mov(R_M5, R_V0)
+        elif label == "IN":
+            ldh(R_V0, "RET_HI")
+            a.shli(R_M5, R_V0, 12)
+            a.shri(R_V0, R_RET_LO, 20)
+            a.or_(R_M5, R_M5, R_V0)
+        elif label == "RT":
+            ldh(R_V0, "RET_PREV")
+            a.sub(R_M5, R_RET_LO, R_V0)
+            sth("RET_PREV", R_RET_LO)
+        elif label == "PC":
+            a.mov(R_M5, R_PC)
+        elif label == "SR":
+            a.ld_st(R_V0, OFF_HALTED)
+            a.shli(R_V0, R_V0, 16)
+            a.andl(R_M5, R_SR, 0xFFFF)
+            a.or_(R_M5, R_M5, R_V0)
+        elif label == "IP":
+            lds(R_V0, "GLUE_IPR")
+            a.shli(R_M5, R_V0, 8)
+            lds(R_V0, "GLUE_LVL")
+            a.andl(R_V0, R_V0, 0xFF)
+            a.or_(R_M5, R_M5, R_V0)
+        elif label == "V1":
+            pack_bytes([VIA1_BASE + VIFR, VIA1_BASE + VIER, VIA1_BASE + VB, VIA1_BASE + VSR])
+        elif label == "V2":
+            pack_bytes([VIA2_BASE + VIFR, VIA2_BASE + VIER, VIA2_BASE + VA, VIA2_BASE + VB])
+        elif label == "VB":
+            e.ld(R_M5, "hud_vbl")
+        elif label == "TK":
+            guest_be32(R_V0, 0x168)
+            guest_be32(R_V1, 0x16C)
+            a.shli(R_M5, R_V0, 16)
+            a.shri(R_V1, R_V1, 16)
+            a.or_(R_M5, R_M5, R_V1)
+        elif label == "MS":
+            guest_be32(R_M5, 0x830)
+        elif label == "PS":
+            lds(R_M5, "HUD_PS2P")
+        elif label == "OB":
+            lds(R_M5, "HUD_OBF")
+        elif label == "KB":
+            lds(R_M5, "HUD_KBD")
+        elif label == "AX":
+            lds(R_M5, "HUD_AUX")
+        elif label == "MP":
+            lds(R_M5, "HUD_PKT")
+        elif label == "RB":
+            lds(R_M5, "HUD_RAW")
+        elif label == "KQ":
+            pack_bytes([SYS("KBD_COUNT"), SYS("MS_DX"), SYS("MS_DY")])
+        elif label == "KT":
+            pack16(SYS("HUD_KT"), SYS("HUD_KTD"))
+        elif label == "MT":
+            pack16(SYS("HUD_MT"), SYS("HUD_MTD"))
+        elif label == "AP":
+            lds(R_V0, "AP_EN")
+            a.shli(R_M5, R_V0, 28)
+            lds(R_V0, "AP_BLK")
+            a.andi(R_V0, R_V0, 0xF)
+            a.shli(R_V0, R_V0, 24)
+            a.or_(R_M5, R_M5, R_V0)
+            lds(R_V0, "AP_CMD")
+            a.andl(R_V0, R_V0, 0xFF)
+            a.shli(R_V0, R_V0, 16)
+            a.or_(R_M5, R_M5, R_V0)
+            lds(R_V0, "AP_MASK")
+            a.andl(R_V0, R_V0, 0xFFFF)
+            a.or_(R_M5, R_M5, R_V0)
+        elif label == "AF":
+            lds(R_M5, "HUD_APF")
+        elif label == "SC":
+            e.ld(R_M5, "hud_scsi")
+        elif label == "LD":
+            a.movl(R_TMP, LOADER_DIAG_PA)
+            a.ld32_phys(R_M5, R_TMP)
+        else:  # pragma: no cover
+            raise AssertionError(label)
+        e.li(R_M4, row)
+        e.li(R_T0, GLYPH_ID[label[0]] | GLYPH_ID[label[1]] << 8)
+        e.call("hud_row")
+    a.label("hd_ret")
+    e.leave(*saved)
+
+    # hud_row(M4 = row, M5 = value, T0 = label glyph ids): update the row's 11 cells
+    a.label("hud_row")
+    e.enter()
+    for col in range(COLS):
+        if col == 0:
+            a.andl(R_A0, R_T0, 0xFF)
+        elif col == 1:
+            byte_of(R_A0, R_T0, 8)
+        elif col == 2:
+            e.li(R_A0, BLANK)
+        else:
+            sh = 28 - 4 * (col - 3)
+            if sh:
+                a.shri(R_A0, R_M5, sh)
+                a.andi(R_A0, R_A0, 0xF)
+            else:
+                a.andi(R_A0, R_M5, 0xF)
+        e.li(R_A1, col)
+        if col < 2:
+            a.movl(R_A2, COLOR_LABEL)
+        else:
+            a.movl(R_A2, COLOR_VALUE)
+        e.call("hud_cell")
+    e.leave()
+
+    # hud_cell(A0 = glyph, A1 = col, A2 = color; M4 = row): draw if the cell's glyph changed.
+    # T1/T2 = font rows, T3 = color, T4 = pixel rows left, T5 = line offset,
+    # F0 = scale rows left, F1 = pixels left in line, F2 = bits, F3 = pixel offset
+    a.label("hud_cell")
+    a.shli(R_V0, R_M4, 3)
+    a.shli(R_V1, R_M4, 1)
+    a.add(R_V0, R_V0, R_V1)
+    a.add(R_V0, R_V0, R_M4)
+    a.add(R_V0, R_V0, R_A1)             # idx = row*11 + col
+    a.movl(R_V1, H("CELL"))
+    a.shladd(R_V1, R_V0, R_V1, 2)
+    a.ld32_cms(R_V2, R_V1)
+    e.br_if(R_V2, "!=", Reg(R_A0), "hc_draw")
+    a.ret()
+    a.label("hc_draw")
+    a.st32_cms(R_V1, R_A0)
+    e.enter()
+    a.mov(R_T3, R_A2)
+    a.movl(R_V1, H("FONT"))
+    a.shladd(R_V1, R_A0, R_V1, 3)
+    a.ld32_cms(R_T1, R_V1)
+    a.addi(R_V1, R_V1, 4)
+    a.ld32_cms(R_T2, R_V1)
+    # x = x0 + col*6 << sh ; y = y0 + row*10 << sh ; T5 = y*stride + 4*x
+    a.shli(R_V0, R_A1, 2)
+    a.shli(R_V1, R_A1, 1)
+    a.add(R_V0, R_V0, R_V1)
+    a.sll(R_V0, R_V0, R_M2)
+    a.add(R_V0, R_V0, R_M0)
+    a.shli(R_T5, R_V0, 2)               # 4*x (temporarily)
+    a.shli(R_V0, R_M4, 3)
+    a.shli(R_V1, R_M4, 1)
+    a.add(R_V0, R_V0, R_V1)
+    a.sll(R_V0, R_V0, R_M2)
+    a.add(R_A0, R_V0, R_M1)
+    a.mov(R_A1, R_M3)
+    e.li(R_A2, 0)
+    e.call("hw_mul64")
+    a.add(R_T5, R_T5, R_V0)
+    e.li(R_T4, CELL_H)
+    a.label("hc_row")
+    a.andl(R_F2, R_T1, 0xFF)            # this pixel row's bits
+    a.shri(R_T1, R_T1, 8)
+    a.shli(R_V0, R_T2, 24)
+    a.or_(R_T1, R_T1, R_V0)
+    a.shri(R_T2, R_T2, 8)
+    e.li(R_F0, 1)
+    a.sll(R_F0, R_F0, R_M2)             # scale rows
+    a.label("hc_srow")
+    a.mov(R_F3, R_T5)
+    e.li(R_F1, CELL_W)
+    a.label("hc_px")
+    a.mov(R_A1, R_T3)
+    e.br_bits(R_F2, 0x10, "hc_on")
+    e.li(R_A1, 0)
+    a.label("hc_on")
+    a.shli(R_F2, R_F2, 1)
+    a.mov(R_A0, R_F3)
+    e.call("fb_store")
+    a.addi(R_F3, R_F3, 4)
+    e.br_if(R_M2, "==", 0, "hc_px1")
+    a.shri(R_V0, R_F2, 1)               # (scale 2) same pixel again
+    a.mov(R_A1, R_T3)
+    e.br_bits(R_V0, 0x10, "hc_on2")
+    e.li(R_A1, 0)
+    a.label("hc_on2")
+    a.mov(R_A0, R_F3)
+    e.call("fb_store")
+    a.addi(R_F3, R_F3, 4)
+    a.label("hc_px1")
+    a.addi(R_F1, R_F1, -1)
+    e.br_if(R_F1, "!=", 0, "hc_px")
+    a.shri(R_F2, R_F2, CELL_W)          # restore the row byte for the next scaled row
+    a.add(R_T5, R_T5, R_M3)
+    a.addi(R_F0, R_F0, -1)
+    e.br_if(R_F0, "!=", 0, "hc_srow")
+    a.addi(R_T4, R_T4, -1)
+    e.br_if(R_T4, "!=", 0, "hc_row")
+    e.leave()
+
+
+__all__ = ["emit_quadra_hud", "hud_geometry", "ROWS", "GLYPHS", "font_words", "glyph_rows",
+           "HUD_PERIOD_NS", "HUD_POLLS", "COLOR_LABEL", "COLOR_VALUE", "CELL_W", "CELL_H",
+           "ROW_H", "COLS"]

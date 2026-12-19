@@ -184,6 +184,7 @@ def run_quadra_native(
     zero_fill: bool = False,
     qmp_callback=None,
     qmp_on_marker: bytes = b"M68K:GO",
+    keep_ppm: Path | None = None,
 ) -> dict[str, object]:
     code, _ = quadra_binary(with_io=with_io)
     disk_mode = QDISK_IDE_SLAVE if hda else QDISK_NONE
@@ -206,6 +207,8 @@ def run_quadra_native(
                               qmp_callback=qmp_callback, qmp_on_marker=qmp_on_marker if qmp_callback else None)
         if ppm is not None and res.get("screendump_ok") and ppm.exists():
             ppm_to_png(ppm, screendump_png)
+            if keep_ppm is not None:
+                Path(keep_ppm).write_bytes(ppm.read_bytes())
     serial = str(res["serial"])
     res["report"] = parse_040_report(serial)
     res["checkpoints"] = parse_checkpoints(serial)
@@ -346,6 +349,9 @@ def _main() -> int:
                             screendump_png=Path(args.screendump) if args.screendump else None,
                             with_io=not args.sys_only, timeout_s=args.timeout, stream=True)
     print(f"\nnative: stopped={nat['stopped']} elapsed={nat['elapsed_s']:.1f}s report={nat['report'] and hex(nat['report']['pc'])}")
+    if nat["stopped"] == "EXIT" or nat.get("returncode"):
+        # qemu exited on its own: show why (TM5 `finish()` reasons etc. go to stderr)
+        print(f"qemu returncode={nat.get('returncode')} stderr:\n{str(nat.get('stderr', ''))[-4000:]}")
     if args.python and args.trace_every:
         py = run_quadra_python(rom=rom, max_insns=args.insns, trace_every=args.trace_every)
         good, bad = compare_checkpoints(nat["checkpoints"], py["checkpoints"], args.insns)

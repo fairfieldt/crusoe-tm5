@@ -69,6 +69,7 @@ import struct
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE
 from m68k040_stage2 import OFF4_ACCESS_FAULTS, OFF4_DUMP_ADDR, OFF4_DUMP_LEN, OFF4_POLL_EVERY
 from m68k_stage2_bus import (
+    HW_TSC_TICKS_PER_PS2,
     MAC_CONFIG_GUEST_ADDR,
     OFF_A0,
     OFF_D0,
@@ -213,6 +214,10 @@ def _build_layout() -> dict[str, int]:
         ("PS2_E0", 1), ("PS2_IDX", 1), ("PS2_B0", 1), ("PS2_B1", 1), ("KMAP", 32),
         # misc chips
         ("PRAM", 256), ("PROM", 8), ("DJMEMC", 14), ("IOSB", 7), ("SCRATCH", 8),
+        # PS/2 poll pacing (TSC mode) + diagnostic counters shown by the HUD (quadra_stage2_hud)
+        ("PS2_TSC_LAST", 1), ("HUD_PS2P", 1), ("HUD_OBF", 1), ("HUD_KBD", 1), ("HUD_AUX", 1),
+        ("HUD_PKT", 1), ("HUD_RAW", 1), ("HUD_KT", 1), ("HUD_KTD", 1), ("HUD_MT", 1),
+        ("HUD_MTD", 1), ("HUD_APF", 1),
     ]
     out: dict[str, int] = {}
     off = 0
@@ -300,6 +305,13 @@ def stsh(a, off: int, r: int) -> None:
     assert r != R_TMP
     a.addi(R_TMP, QR_SHARED, off)
     a.st32_cms(R_TMP, r)
+
+
+def inc(a, name: str, r: int = R_V0) -> None:
+    """SYS counter `name` += 1 (clobbers `r`, R_TMP)."""
+    ldv(a, r, name)
+    a.addi(r, r, 1)
+    stv(a, name, r)
 
 
 def li(a, r: int, imm: int) -> None:
@@ -1357,9 +1369,11 @@ def _emit_adb(a) -> None:
     ldv(a, R_V4, "KBD_HANDLER")
     out2(R_V3, R_V4)
     a.label("kr_poll")
+    inc(a, "HUD_KT")
     ldv(a, R_V3, "KBD_COUNT")
     a.cmpi(R_V3, 0)
     a.br_cc(CC_E, "kr_ret0")
+    inc(a, "HUD_KTD")
     ldv(a, R_V4, "KBD_RPTR")
     ldx(a, R_V5, "KBD_BUF", R_V4)
     a.addi(R_V4, R_V4, 1)
@@ -1416,6 +1430,7 @@ def _emit_adb(a) -> None:
     a.label("mr_r0")
     a.cmpi(R_V2, 0)
     a.br_cc(CC_NE, "mr_ret0")
+    inc(a, "HUD_MT")
     # ADBMouse._poll
     ldv(a, R_V1, "MS_BTN")
     ldv(a, R_V2, "MS_LBTN")
@@ -1428,6 +1443,7 @@ def _emit_adb(a) -> None:
     a.cmpi(R_V4, 0)
     a.br_cc(CC_E, "mr_ret0")
     a.label("mp_go")
+    inc(a, "HUD_MTD")
     for r in (R_V3, R_V4):
         hi, lo = a.uid("mp_hi"), a.uid("mp_lo")
         a.cmpi(r, 63)
@@ -1625,6 +1641,7 @@ def _emit_adb(a) -> None:
     # cb_adb: autopoll timer callback (F0/F1 = now)
     a.label("cb_adb")
     a.push_lr(R_LR)
+    inc(a, "HUD_APF")
     ldv(a, R_V0, "AP_BLK")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_NE, "cba_arm")
@@ -2795,12 +2812,14 @@ PS2_E0_TO_ADB = {0x48: 0x3E, 0x50: 0x3D, 0x4B: 0x3B, 0x4D: 0x3C, 0x1C: 0x4C, 0x3
 def _emit_ps2(a) -> None:
     a.label("ps2_poll_adb")
     a.push_lr(R_LR)
+    inc(a, "HUD_PS2P")
     a.addi(R_M2, 63, 16)
     a.label("pa_lp")
     a.cmpi(R_M2, 0)
     a.br_cc(CC_E, "pa_done")
     a.addi(R_M2, R_M2, -1)
     a.movl(R_A2, 0x64)
+    a.mov(0, 63)                       # clear r0 first, like the proven IDE status polls
     a.in8_r0_r40()
     a.nop()
     a.nop()
@@ -2808,12 +2827,20 @@ def _emit_ps2(a) -> None:
     a.testi(R_M3, 1)
     a.br_cc(CC_E, "pa_done")
     a.movl(R_A2, 0x60)
+    a.mov(0, 63)
     a.in8_r0_r40()
     a.nop()
     a.nop()
     a.andl(R_M4, 0, 0xFF)
+    # HUD counters: OBF status reads, per-port byte counts, last 4 raw bytes
+    inc(a, "HUD_OBF")
+    ldv(a, R_V0, "HUD_RAW")
+    a.shli(R_V0, R_V0, 8)
+    a.or_(R_V0, R_V0, R_M4)
+    stv(a, "HUD_RAW", R_V0)
     a.testi(R_M3, 0x20)
-    a.br_cc(CC_NE, "pa_mouse")
+    a.br_cc(CC_NE, "pa_aux")
+    inc(a, "HUD_KBD")
     # keyboard
     a.cmpl(R_M4, 0xE0)
     a.br_cc(CC_NE, "pa_k1")
@@ -2851,6 +2878,8 @@ def _emit_ps2(a) -> None:
     a.call("kbd_put")
     a.br("pa_lp")
     # mouse: 3-byte packets
+    a.label("pa_aux")
+    inc(a, "HUD_AUX")
     a.label("pa_mouse")
     ldv(a, R_V0, "PS2_IDX")
     a.cmpi(R_V0, 0)
@@ -2868,6 +2897,7 @@ def _emit_ps2(a) -> None:
     a.br("pa_lp")
     a.label("pa_m2")
     stvi(a, "PS2_IDX", 0)
+    inc(a, "HUD_PKT")
     ldv(a, R_V1, "PS2_B0")
     ldv(a, R_V2, "PS2_B1")
     a.andi(R_V0, R_V1, 3)              # buttons: bit0 left, bit1 right == ADB bits
@@ -2908,6 +2938,19 @@ def _emit_poll(a) -> None:
     ldv(a, R_V0, "FLAGS")
     a.testi(R_V0, QCFG_F_PS2)
     a.br_cc(CC_E, "pp_loop")
+    # Real time (TSC): pace the i8042 to ~480 Hz like the proven 68000 VAIO path
+    # (m68k_stage2_bus HW_TSC_TICKS_PER_PS2): platform_poll runs at tens-hundreds of kHz on
+    # silicon (STOP idle, R_TICK = 1 after device accesses) and unthrottled ISA 0x64 reads can
+    # starve the Sony keyboard controller.  Deterministic clock: every poll (emulator tests).
+    a.testi(R_V0, QCFG_F_TSC_CLOCK)
+    a.br_cc(CC_E, "pp_ps2")
+    a.emit_rd_hw_time(R_V0, R_V1, R_V2)
+    ldv(a, R_V1, "PS2_TSC_LAST")
+    a.sub(R_V2, R_V0, R_V1)
+    a.cmpl(R_V2, HW_TSC_TICKS_PER_PS2)
+    a.br_cc(CC_B, "pp_loop")
+    stv(a, "PS2_TSC_LAST", R_V0)
+    a.label("pp_ps2")
     a.call("ps2_poll_adb")
     a.label("pp_loop")
     a.call("plat_now")
@@ -2915,6 +2958,7 @@ def _emit_poll(a) -> None:
     a.mov(R_F1, R_V1)
     a.call("run_sys_timers")
     a.call("io_poll")
+    a.call("hud_poll")                 # diagnostic HUD (preserves F0/F1; no-op without QCFG_F_HUD)
     ldv(a, R_V0, "SHUTDOWN")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_NE, "pp_shutdown")
@@ -3269,6 +3313,7 @@ def _emit_init(a) -> None:
     a.call("com1_hex32")
     a.emit_com1_lit_str("\r\n")
     a.call("io_init")
+    a.call("hud_init")
     a.pop_lr_ret()
 
 
@@ -3289,9 +3334,10 @@ def emit_quadra_sys(a) -> None:
 
 
 # Labels SYS needs from the IO half (the platform module stubs any that are missing)
+HUD_LABELS = ("hud_init", "hud_poll")
 IO_LABELS = ("io_init", "io_poll", "io_next_deadline", "esp_rd", "esp_wr", "pdma_rd", "pdma_wr",
              "asc_rd", "asc_wr", "sonic_rd", "sonic_wr", "scc_rd", "scc_wr", "swim_rd", "swim_wr",
              "dafb_rd", "dafb_wr", "vram_written")
 
 __all__ = ["emit_quadra_sys", "build_quadra_sys_config", "QSYS_ADDR", "QSYS_MAGIC", "LAYOUT", "A",
-           "IO_LABELS", "SYS_STATE_SIZE", "MAC_CONFIG_GUEST_ADDR"]
+           "IO_LABELS", "HUD_LABELS", "SYS_STATE_SIZE", "MAC_CONFIG_GUEST_ADDR"]

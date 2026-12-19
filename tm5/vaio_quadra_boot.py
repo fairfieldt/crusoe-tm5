@@ -15,7 +15,10 @@ Payload placement (see `quadra_stage2_common.py`):
 Stage on the VAIO netboot agent ONLY via:
   curl -fsS -X POST --data-binary @/tmp/vaio-quadra.elf \
     "http://192.168.77.2:8099/stage-cycle?once=2&next=netboot&args=mode=stage1-install"
-The watchdog bounds the session (default 30 minutes); when it fires the VAIO returns to netboot.
+The watchdog bounds the session (--wdt-sec, default DEFAULT_WDT_SEC); when it fires the VAIO returns to netboot.
+
+By default the platform draws diagnostic counters (QCFG_F_HUD, see `quadra_stage2_hud.py` for
+the row meanings) in the black border left of the Mac screen; `--no-hud` turns them off.
 
 The ROM is copyrighted: it is read from disk at build time and only ever embedded in the
 locally built ELF, never committed.
@@ -48,6 +51,7 @@ from quadra_stage2_common import (  # noqa: E402
     Q_GUEST_ROM_PA,
     Q_GUEST_ROM_SIZE,
     QCFG_F_FB,
+    QCFG_F_HUD,
     QCFG_F_PS2,
     QCFG_F_TSC_CLOCK,
     QDISK_EXTENTS,
@@ -116,6 +120,7 @@ def build_quadra_boot_config(
     mac_depth: int = 8,
     ram_size: int = Q_GUEST_RAM_MAX,
     ps2: bool = True,
+    hud: bool = True,
 ) -> bytes:
     """128-byte boot config: the 64-byte Mac config block followed by the 64-byte QCFG block."""
     # The DAFB blit (quadra_stage2_io) centers the Mac screen inside fb_width x fb_height
@@ -130,7 +135,7 @@ def build_quadra_boot_config(
         fb_phys=VAIO_RADEON_FB_PHYS,
         fb_stride=VAIO_RADEON_STRIDE,
     )
-    flags = QCFG_F_TSC_CLOCK | QCFG_F_FB | (QCFG_F_PS2 if ps2 else 0)
+    flags = QCFG_F_TSC_CLOCK | QCFG_F_FB | (QCFG_F_PS2 if ps2 else 0) | (QCFG_F_HUD if hud else 0)
     qcfg = build_quadra_config(
         flags=flags,
         ram_size=ram_size,
@@ -157,6 +162,7 @@ def build_vaio_quadra_elf(
     wdt_sec: int = DEFAULT_WDT_SEC,
     mac_width: int = 640,
     mac_height: int = 480,
+    hud: bool = True,
 ) -> dict[str, object]:
     from quadra_stage2_platform import build_quadra_stage2_binary
 
@@ -178,7 +184,8 @@ def build_vaio_quadra_elf(
 
     rom_blob = load_quadra_rom(rom_path)
     disk_blocks = hda_blocks(hda_path)
-    cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height)
+    cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
+                                        hud=hud)
     ram_blob = bytes(4096)  # non-empty so the loader copies it and zeroes the rest of guest RAM
     ram_bss = Q_GUEST_RAM_MAX - len(ram_blob)
 
@@ -264,6 +271,7 @@ def build_vaio_quadra_elf(
         "disk_blocks": disk_blocks,
         "mac_screen": f"{mac_width}x{mac_height}x8",
         "wdt_regcc": hex(wdt_regcc),
+        "hud": hud,
     }
 
 
@@ -277,10 +285,12 @@ def main() -> int:
                     help="ALi M7101 watchdog: session length in seconds (<=63 exact, else rounded up to minutes)")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--no-hud", action="store_true",
+                    help="disable the diagnostic counters drawn in the left screen border (QCFG_F_HUD)")
     args = ap.parse_args()
     info = build_vaio_quadra_elf(
         out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
-        wdt_sec=args.wdt_sec, mac_width=args.width, mac_height=args.height,
+        wdt_sec=args.wdt_sec, mac_width=args.width, mac_height=args.height, hud=not args.no_hud,
     )
     print(f"[vaio_quadra_boot] built {info}")
     return 0

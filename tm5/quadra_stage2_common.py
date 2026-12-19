@@ -70,6 +70,7 @@ Q_SYS_STATE = 0x00B00000         # SYS state, 0x00B00000..0x00B1FFFF (128 KiB, i
 Q_IO_STATE = 0x00B20000          # IO state,  0x00B20000..0x00B7FFFF (384 KiB, incl. SCSI sector buffers)
 Q_SHARED = 0x00B80000            # shared block (below), 0x00B80000..0x00B80FFF
 Q_RESERVED = 0x00B81000          # 0x00B81000..0x00BFFFFF integrator-reserved
+Q_HUD_STATE = 0x00B81000         # diagnostic HUD state (quadra_stage2_hud.py), 0x00B81000..0x00B81FFF
 
 # Shared block offsets (u32 each, relative to Q_SHARED)
 SH_CFG_FLAGS = 0x00              # copy of QCFG flags
@@ -117,6 +118,9 @@ QR_SPARE1 = 25                   # IO-owned  scratch that survives across calls 
 #   io_next_deadline     optional (IO provides it): -> R_V0 = lo, R_V1 = hi of the earliest pending
 #                        IO timer deadline in platform-clock ns (0xFFFFFFFF/0xFFFFFFFF = none), so
 #                        SYS can poll exactly at device deadlines for -icount lockstep.
+# Provided by the HUD module (quadra_stage2_hud.py, emitted with IO; stubbed otherwise):
+#   hud_init                                 (from platform_init, after io_init)
+#   hud_poll                                 (from platform_poll after io_poll; preserves R_F*/R_M*/R_T*)
 # IO handlers never raise bus errors; SYS does all decode-level bus errors.
 # Reads return the value zero-extended in R_V0; multi-byte register values are big-endian as
 # seen by the guest (i.e. R_V0 holds the numeric value).
@@ -150,6 +154,8 @@ QCFG_F_COM1_TRACE = 1 << 2       # verbose device trace on COM1
 QCFG_F_FB = 1 << 3               # blit the Mac framebuffer to the host linear framebuffer
 QCFG_F_PS2 = 1 << 4              # poll the i8042 for keyboard/mouse
 QCFG_F_AUDIO = 1 << 5            # play EASC output through the ALi M5451 (VAIO only, optional)
+QCFG_F_HUD = 1 << 6              # on-screen diagnostic HUD in the host framebuffer's left border
+                                 # (quadra_stage2_hud.py; needs QCFG_F_FB)
 
 # disk_mode values
 QDISK_NONE = 0
