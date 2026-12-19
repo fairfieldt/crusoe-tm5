@@ -16,7 +16,9 @@ All 68040-specific code is emitted only when `build_m68k_stage2_binary(cpu040=Tr
                           asserts >= 128 KiB headroom is left for `platform_emit` code)
   0x00500000..0x0050FFEF  native CMS stack (R_SP = r47, top 0x0050FFF0)
   0x00510000..0x0051FFFF  CPU state block (R_STATE = r19): 68000 layout at +0x000..+0x4BF
-                          (D0..D7, A0..A7, ...) + 68040 block at +0x600.. (see OFF4_*)
+                          (D0..D7, A0..A7, ...) + 68040 block at +0x600.. (see OFF4_*);
+                          FPU: FP0-7 at +0x800, scratch/tables/FSAVE frame +0x880..+0xBFF
+                          (m68k040_fpu.py)
   0x00520000..0x00537FFF  software TLB: 6 x 4096 x u32 arrays (I/R/W tags + host addends)
   0x00B00000..0x00BFFFFF  reserved for the platform (Quadra state/tables)
 
@@ -245,6 +247,8 @@ class M68k040Asm(M68kStage2Asm):
     def fld80_cms(self, wd: int, lo_addr: int, hi_addr: int) -> None:
         """w[wd] = {u64 [lo_addr], u16 [hi_addr]} (raw 80-bit, no conversion)."""
         assert 0 <= wd < 32
+        while any(r in self._recent_writes[-self.lsu_delay:] for r in (lo_addr, hi_addr)):
+            self.nop()
         while any(self._recent_cms_stores[-self.st_cms_delay:]):
             self.nop()
         self.lsu((0x090 << 20) | (wd << 14) | (4 << 8) | ((lo_addr & 63) << 2) | 3)
@@ -256,6 +260,8 @@ class M68k040Asm(M68kStage2Asm):
     def fst80_cms(self, lo_addr: int, hi_addr: int, wx: int) -> None:
         """{u64 [lo_addr], u16 [hi_addr]} = w[wx] (raw 80-bit)."""
         assert 0 <= wx < 32
+        while any(r in self._recent_writes[-self.lsu_delay:] for r in (lo_addr, hi_addr)):
+            self.nop()
         self._wait_fp_until(self._w_fst_ready[wx])
         self.lsu((0x094 << 20) | (12 << 14) | (wx << 8) | ((lo_addr & 63) << 2) | 3)
         self._recent_cms_stores[-1] = True
@@ -289,11 +295,11 @@ def _tlb_lookup(a: M68k040Asm, va: int, key_mask: int, tag_reg: int, add_reg: in
     Clobbers R_V0..R_V4. `key_mask` folds the alignment check into the tag compare
     (misaligned accesses always miss)."""
     a.shri(R_V2, va, 10)
-    a.andl(R_V1, va, key_mask)
     a.andl(R_V2, R_V2, 0x3FFC)
-    a.or_(R_V1, R_V1, R4_SKEY)
+    a.andl(R_V1, va, key_mask)
     a.add(R_V3, R_V2, tag_reg)
     a.add(R_V2, R_V2, add_reg)
+    a.or_(R_V1, R_V1, R4_SKEY)
     a.ld32_cms(R_V4, R_V3)
     a.ld32_cms(R_V0, R_V2)
     a.cmp(R_V4, R_V1)
@@ -1518,6 +1524,7 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.addi(R_T1, R_T1, -1)
     a.cmpi(R_T1, 0)
     a.br_cc(CC_NE, "e4_zero")
+    a.call("fpu_reset")                # FP0-7 = NaN, FPCR/FPSR/FPIAR = 0, FPU constant tables
 
     # 64-byte boot config struct (shared with the 68000 build)
     a.movl(R_T0, MAC_CONFIG_GUEST_ADDR)
@@ -3086,6 +3093,8 @@ def build_m68k040_binary(
 
         emit_040_fpu(a)
     else:
+        a.label("fpu_reset")
+        a.ret()
         a.label("fpu_op")
         a.label("fpu_save_restore")
         a.br("linef_abort")
