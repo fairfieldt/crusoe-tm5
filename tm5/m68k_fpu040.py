@@ -355,6 +355,34 @@ def ext96(x: int) -> int:
     return (((x >> 64) & 0xFFFF) << 80) | (x & MANT)
 
 
+_DYADIC = frozenset(("add", "sub", "mul", "div", "cmp", "sglmul", "sgldiv"))
+
+
+def _unsupported(x: int) -> bool:
+    """68040 unsupported extended input: denormal (exp 0) or unnormal (integer bit clear)."""
+    e = (x >> 64) & 0x7FFF
+    return e != 0x7FFF and (x & MANT) != 0 and (e == 0 or not x & INT_BIT)
+
+
+def _sd_denorm(sc: int, raw: int) -> bool:
+    if sc == 1:
+        return (raw & 0x7F800000) == 0 and (raw & 0x7FFFFF) != 0
+    return (raw & 0x7FF0000000000000) == 0 and (raw & ((1 << 52) - 1)) != 0
+
+
+def _from_frame(b: bytes, tag: int) -> int:
+    """Decode an ETEMP/FPTEMP operand (exponent bit 15 lives in the tag byte, ETE15/FPTE15)."""
+    word = int.from_bytes(b[0:2], "big")
+    mant = int.from_bytes(b[4:12], "big")
+    sign = word & 0x8000
+    f = word & 0x7FFF
+    if tag & 0x10 and f & 0x4000:
+        f -= 0x8000                                    # normalised denormal: negative exponent
+    if f < 0:
+        return (sign << 64) | (mant >> min(-f, 64))    # back to an (exact) extended denormal
+    return (sign << 64) | (f << 64) | mant
+
+
 def tag_of(x: int) -> int:
     """68040 FSAVE operand tag byte: tag<<5 | ete15<<4 (0 norm, 1 zero, 2 inf, 3 NaN, 4 denorm/unnorm)."""
     e = _exp(x)
@@ -539,40 +567,102 @@ class FPU:
             return i
         op, prec = hw
         i = _mk(h_fcall, "f" + op, pc, cur)
-        if sc == 3:
-            def unsupp(st):
-                get(st)
-                raise Exc("fp-unsupported-data", UNSUPP_VEC, i.pc)
-            i.aux = unsupp
-            return i
-        if op == "cmp":
-            def fcmp(st):
-                raw, _ea_ = get(st)
-                fpu.pending = None
-                st.fpiar = i.pc
-                cc, exc = compare(from_raw(sc, raw), st.fp[dn])
+        dyadic = op in _DYADIC
+        setr = self.set_result
+        chk = self._unsupp_in
+
+        def fop(st):
+            raw, ea = get(st)
+            fpu.pending = None
+            dst = st.fp[dn]
+            if sc == 3:
+                chk(st, i, ext, sc, raw, None, dst, ea, dyadic)
+            x = from_raw(sc, raw)
+            if _unsupported(x) or (dyadic and _unsupported(dst)) or (sc in (1, 5) and _sd_denorm(sc, raw)):
+                chk(st, i, ext, sc, raw, x, dst, ea, dyadic)
+            st.fpiar = i.pc
+            if op == "cmp":
+                cc, exc = compare(x, dst)
                 st.fpsr = (st.fpsr & 0x00FF00FF) | (cc << 24) | (exc << 8) | accrued(exc)
-            i.aux = fcmp
-        elif op == "tst":
-            def ftst(st):
-                raw, _ea_ = get(st)
-                fpu.pending = None
-                st.fpiar = i.pc
-                x = from_raw(sc, raw)
+            elif op == "tst":
                 exc = E_SNAN if is_snan(x) else 0
                 st.fpsr = (st.fpsr & 0x00FF00FF) | (cc_of(x) << 24) | (exc << 8) | accrued(exc)
-            i.aux = ftst
-        else:
-            setr = self.set_result
-
-            def fop(st):
-                raw, _ea_ = get(st)
-                fpu.pending = None
-                st.fpiar = i.pc
-                res, exc = arith(op, from_raw(sc, raw), st.fp[dn], st.fpcr, prec)
+            else:
+                res, exc = arith(op, x, dst, st.fpcr, prec)
                 setr(st, dn, res, exc)
-            i.aux = fop
+        i.aux = fop
         return i
+
+    def _busy_frame(self, ext: int, stag: int, dtag: int, etemp: int, fptemp: int, e_byte: int) -> bytes:
+        fr = bytearray(100)
+        fr[0] = 0x41
+        fr[1] = 0x60
+        o = 100 - 52                                   # the last 52 bytes match the UNIMP frame layout
+        fr[o + 12] = stag
+        fr[o + 16:o + 18] = ext.to_bytes(2, "big")
+        fr[o + 20] = dtag
+        fr[o + 24] = e_byte
+        fr[o + 28:o + 40] = fptemp.to_bytes(12, "big")
+        fr[o + 40:o + 52] = etemp.to_bytes(12, "big")
+        return bytes(fr)
+
+    def _unsupp_in(self, st, i, ext: int, sc: int, raw: int, x, dst: int, ea: int, dyadic: bool) -> None:
+        """Unsupported data type (vector 55, format $0, PC = next instruction) for an opclass 0/2 input.
+
+        The FPSP normalises/unpacks the operands in the BUSY frame and FRESTOREs it; the
+        FRESTORE then completes the instruction (see `_complete`)."""
+        cmd = ext
+        if (cmd & 0x7F) == 0x04:
+            cmd |= 0x01                                 # the 040 re-encodes FSQRT as $05
+        e_byte = 0x04                                   # E1
+        if sc == 3:                                     # packed: raw operand, FPSP unpacks it
+            etemp = raw & MANT
+            fptemp = (raw >> 64) & M32
+            stag = 0
+        elif sc in (1, 5) and _sd_denorm(sc, raw):      # single/double denormal: tag 101, raw fraction
+            if sc == 1:
+                etemp = ((raw >> 31) << 95) | ((raw & 0x7FFFFF) << 40)
+            else:
+                etemp = ((raw >> 63) << 95) | ((raw & ((1 << 52) - 1)) << 11)
+            stag = 0xA0
+            fptemp = ext96(dst)
+        else:
+            etemp = ext96(x)
+            stag = tag_of(x)
+            fptemp = ext96(dst)
+        dtag = tag_of(dst) if dyadic else 0
+        if sc == 3:
+            fptemp = ext96(dst) & ~M32 | fptemp         # packed long 0 sits in FPTEMP_LO
+        self.pending = self._busy_frame(cmd, stag, dtag, etemp, fptemp, e_byte)
+        st.fpiar = i.pc
+        exc = Exc("fp-unsupported-data", UNSUPP_VEC, i.pc, fmt=0, spc=i.npc)
+        exc.keep = True
+        raise exc
+
+    def _complete(self, st, fr: bytes) -> None:
+        """FRESTORE of a BUSY frame the FPSP prepared: finish the opclass 0/2 instruction."""
+        o = len(fr) - 52
+        cmd = int.from_bytes(fr[o + 16:o + 18], "big")
+        if cmd & 0x2000 or fr[o + 24] & 0x06:         # move-out, or an E1/E3 exception still pending
+            return
+        opm = cmd & 0x7F
+        if opm == 0x05:
+            opm = 0x04
+        hw = _HW.get(opm)
+        if hw is None:
+            return
+        op, prec = hw
+        src = _from_frame(fr[o + 40:o + 52], fr[o + 12])
+        dst = _from_frame(fr[o + 28:o + 40], fr[o + 20])
+        dn = (cmd >> 7) & 7
+        if op == "cmp":
+            cc, exc = compare(src, dst)
+            st.fpsr = (st.fpsr & 0x00FF00FF) | (cc << 24) | (exc << 8) | (st.fpsr & 0xFF) | accrued(exc)
+        elif op == "tst":
+            st.fpsr = (st.fpsr & 0x00FF00FF) | (cc_of(src) << 24)
+        else:
+            res, exc = arith(op, src, dst, st.fpcr, prec)
+            self.set_result(st, dn, res, exc)
 
     def _unimp(self, st, i, ext: int, src, dst: int, ea: int, packed: bool) -> None:
         """Raise the 68040 unimplemented-FP-instruction exception (vector 11, format $2)."""
@@ -629,10 +719,15 @@ class FPU:
 
         def fmove_out(st):
             x = st.fp[sreg]
-            if sc in (3, 7):
+            if sc in (3, 7) or _unsupported(x):
+                # packed or denormal/unnormal source: unsupported data type, post-instruction
+                # format $3 frame carrying the destination EA; the FPSP converts and stores.
                 a = addr(st)
+                fpu.pending = fpu._busy_frame(ext, tag_of(x), 0, ext96(x), 0, 0x04)
                 st.fpiar = i.pc
-                raise Exc("fp-unsupported-data", UNSUPP_VEC, i.pc, fmt=3, addr=a)
+                exc = Exc("fp-unsupported-data", UNSUPP_VEC, i.pc, fmt=3, addr=a, spc=i.npc)
+                exc.keep = True
+                raise exc
             fpcr = st.fpcr
             if sc == 0:
                 v, exc = to_int(x, 32, fpcr)
@@ -927,7 +1022,11 @@ class FPU:
                     fr = bytearray()
                     for k in range(0, total, 4):
                         fr += m.r32((a + k) & M32).to_bytes(4, "big")
-                    fpu.pending = bytes(fr)
+                    fpu.pending = None
+                    if size == 0x60:
+                        fpu._complete(st, bytes(fr))
+                    else:
+                        fpu.pending = bytes(fr)
             else:
                 raise Exc("format-error", 14, i.pc)
             if addr is None:

@@ -43,12 +43,12 @@ STACK = 0x3F000
 # ---------------------------------------------------------------------------
 
 
-def assemble(src: str, org: int = ORG) -> tuple[bytes, dict[str, int]]:
+def assemble(src: str, org: int = ORG, objs=()) -> tuple[bytes, dict[str, int]]:
     d = tempfile.mkdtemp()
     try:
         Path(d, "a.s").write_text(src)
         subprocess.run([AS, "-m68040", "-o", f"{d}/a.o", f"{d}/a.s"], check=True, capture_output=True, text=True)
-        subprocess.run([LD, "-Ttext", hex(org), "-e", hex(org), "-o", f"{d}/a.elf", f"{d}/a.o"],
+        subprocess.run([LD, "-Ttext", hex(org), "-e", hex(org), "-o", f"{d}/a.elf", f"{d}/a.o", *objs],
                        check=True, capture_output=True, text=True)
         return _flatten(d, org)
     except subprocess.CalledProcessError as e:
@@ -916,13 +916,14 @@ FPRELUDE = PRELUDE.replace("bra.w main", f"lea {FLOG:#x},%a5\n    lea fvals,%a4\
 """
 SNAP_NO_CC = 1        # FPSR condition codes not compared (FMOVE out: QEMU sets them, the 040 does not)
 SNAP_NO_ACCRUED = 2   # FPSR accrued byte not compared
+SNAP_NO_FPSR = 4      # FPSR not compared
 
 
 def fload(k: int, reg: int) -> str:
     return f"fmovem.x {12 * k}(%a4),%fp{reg}"
 
 
-class TestFPUDiff(DiffBase):
+class FPDiffBase(DiffBase):
     """FPU results vs QEMU.  The FPSR exception byte is not compared (QEMU never sets it)."""
 
     def fdiff(self, steps, *, data: str = ""):
@@ -932,6 +933,9 @@ class TestFPUDiff(DiffBase):
             lines += ["fmove.l #0,%fpsr", *asm, f"FSNAP {flags}"]
         src = FPRELUDE + "main:\n" + "\n".join(lines) + "\n" + EPILOGUE + FVALS_DATA + data
         code, syms = assemble(src)
+        return self.fcompare(steps, code, syms)
+
+    def fcompare(self, steps, code: bytes, syms: dict):
         n = len(steps)
         blobs = [(ORG, code)]
         q, qmem = run_qemu(blobs, ORG, syms["done"], [(FLOG, FREC * n)], timeout=60)
@@ -946,6 +950,8 @@ class TestFPUDiff(DiffBase):
                 mask &= ~0x0F000000
             if flags & SNAP_NO_ACCRUED:
                 mask &= ~0xF8
+            if flags & SNAP_NO_FPSR:
+                mask = 0
             fa = struct.unpack(">I", a[96:100])[0] & mask
             fb = struct.unpack(">I", b[96:100])[0] & mask
             if a[:96] != b[:96] or fa != fb:
@@ -956,6 +962,9 @@ class TestFPUDiff(DiffBase):
         self.assertEqual([hex(x) for x in st.d], [hex(x) for x in q["d"]], "D regs")
         return st, q
 
+
+
+class TestFPUDiff(FPDiffBase):
     def test_dyadic_ops_all_operand_pairs(self):
         steps = []
         nv = len(FVALS)
@@ -994,10 +1003,11 @@ class TestFPUDiff(DiffBase):
     def test_conversions_in_and_out(self):
         steps = []
         ints = [0, 1, -1, 127, -128, 255, 32767, -32768, 0x7FFFFFFF, -0x80000000, 0x12345678, 0x01000001]
-        singles = [0x3F800000, 0xBF800000, 0x7F7FFFFF, 0x00800000, 0x00000001, 0x80000000, 0x7F800000,
+        # (single/double denormals trap to the FPSP on the 040: see TestFPSP)
+        singles = [0x3F800000, 0xBF800000, 0x7F7FFFFF, 0x00800000, 0x80000000, 0x7F800000,
                    0xFF800000, 0x7FC00000, 0x3EAAAAAB, 0x4B800001, 0x7FA00000]
         doubles = [0x3FF0000000000000, 0xC00921FB54442D18, 0x7FEFFFFFFFFFFFFF, 0x0010000000000000,
-                   0x0000000000000001, 0x7FF0000000000000, 0x3FB999999999999A, 0x7FF4000000000000]
+                   0x7FF0000000000000, 0x3FB999999999999A, 0x7FF4000000000000]
         for v in ints:
             for sz, lim in (("b", 0xFF), ("w", 0xFFFF), ("l", 0xFFFFFFFF)):
                 steps.append((f"fmove.{sz} #{v}", [f"move.l #{v & 0xFFFFFFFF:#x},%d0", f"fmove.{sz} %d0,%fp3",
@@ -1126,3 +1136,161 @@ done:
 
 _FCOND = ("f", "eq", "ogt", "oge", "olt", "ole", "ogl", "or", "un", "ueq", "ugt", "uge", "ult", "ule", "ne", "t",
           "sf", "seq", "gt", "ge", "lt", "le", "gl", "gle", "ngle", "ngl", "nle", "nlt", "nge", "ngt", "sne", "st")
+
+
+# ---------------------------------------------------------------------------
+# Motorola 68040 FPSP end-to-end tests
+#
+# The real Motorola FPSP (as shipped in Linux, arch/m68k/fpsp040) is built at
+# test time and installed as the guest's vector 11 / 55 handlers; QEMU computes
+# the same operations natively, so results are compared directly.  Point
+# M68K_FPSP040_SRC at a checkout of that directory, e.g.
+#   for f in $(curl -s https://api.github.com/repos/torvalds/linux/contents/arch/m68k/fpsp040 \
+#              | grep -o '"name": "[^"]*"' | cut -d'"' -f4); do
+#     curl -sO https://raw.githubusercontent.com/torvalds/linux/master/arch/m68k/fpsp040/$f; done
+# ---------------------------------------------------------------------------
+
+FPSP_SRC = os.environ.get("M68K_FPSP040_SRC")
+FPSP_ORDER = ("bindec binstr decbin do_func gen_except get_op kernel_ex res_func round sacos sasin satan satanh "
+              "scosh setox sgetem sint slog2 slogn smovecr srem_mod scale ssin ssinh stan stanh sto_res stwotox "
+              "tbldo util x_bsun x_fline x_operr x_ovfl x_snan x_store x_unfl x_unimp x_unsupp bugfix").split()
+# Minimal replacement for the Linux kernel glue (skeleton.S): run in supervisor mode,
+# report any "real_*" (unexpected) exception in D7 and stop.
+FPSP_GLUE = r"""
+#include "fpsp.h"
+	.text
+	.global real_bsun, real_fline, real_inex, real_operr, real_ovfl, real_snan, real_trace, real_unfl
+	.global real_dz, real_unsupp, fpsp_done, fpsp_fmt_error, mem_read, mem_write, fpsp_panic
+real_bsun:
+real_fline:
+real_inex:
+real_operr:
+real_ovfl:
+real_snan:
+real_trace:
+real_unfl:
+real_dz:
+real_unsupp:
+fpsp_panic:
+	movel	#0xdead0000,%d7
+	movew	6(%sp),%d7
+	jmp	done
+fpsp_fmt_error:
+	movel	#0xdeadf000,%d7
+	jmp	done
+fpsp_done:
+	rte
+mem_write:
+mem_read:
+	moveb	(%a0)+,(%a1)+
+	subql	#1,%d0
+	bnes	mem_read
+	rts
+"""
+_fpsp_objs: list[str] | None = None
+
+
+def build_fpsp() -> list[str]:
+    global _fpsp_objs
+    if _fpsp_objs is None:
+        d = tempfile.mkdtemp(prefix="fpsp040-")
+        objs = []
+        Path(d, "glue.S").write_text(FPSP_GLUE)
+        for name, path in [(n, f"{FPSP_SRC}/{n}.S") for n in FPSP_ORDER] + [("glue", f"{d}/glue.S")]:
+            subprocess.run([GCC, "-m68040", "-E", "-x", "assembler-with-cpp", "-I", FPSP_SRC, path,
+                            "-o", f"{d}/{name}.i"], check=True, capture_output=True)
+            subprocess.run([AS, "-m68040", f"{d}/{name}.i", "-o", f"{d}/{name}.o"], check=True, capture_output=True)
+            objs.append(f"{d}/{name}.o")
+        _fpsp_objs = objs
+    return _fpsp_objs
+
+
+def _fpsp_vtab() -> str:
+    vt = ["fpsp_panic"] * 256
+    vt[11], vt[48], vt[51], vt[52], vt[53], vt[54], vt[55] = (
+        "fpsp_fline", "fpsp_bsun", "fpsp_unfl", "fpsp_operr", "fpsp_ovfl", "fpsp_snan", "fpsp_unsupp")
+    return "    .align 4\nvtab:\n" + "".join(f"    .long {x}\n" for x in vt)
+
+
+@unittest.skipUnless(FPSP_SRC and GCC and os.path.isdir(FPSP_SRC or ""), "set M68K_FPSP040_SRC (Linux arch/m68k/fpsp040)")
+class TestFPSP(FPDiffBase):
+    """68040 unimplemented-instruction / unsupported-data-type traps driving the real FPSP."""
+
+    def run_fpsp(self, steps, data: str = "", qemu: bool = True):
+        lines = []
+        for _label, asm, flags in steps:
+            lines += ["fmove.l #0,%fpsr", *asm, f"FSNAP {flags}"]
+        src = (FPRELUDE.replace("bra.w main", "lea vtab,%a0\n    movec %a0,%vbr\n    bra.w main")
+               + "main:\n" + "\n".join(lines) + "\n    .globl done\n" + EPILOGUE + FVALS_DATA
+               + "    .align 4\n" + data + _fpsp_vtab())
+        code, syms = assemble(src, objs=build_fpsp())
+        if qemu:
+            st, _q = self.fcompare(steps, code, syms)
+        else:
+            st = run_model([(ORG, code)], ORG, syms["done"])
+        self.assertEqual(st.d[7] >> 16, 0, f"FPSP took an unexpected exit: d7={st.d[7]:#x}")
+        return st
+
+    def test_unimplemented_instructions_emulated_by_fpsp(self):
+        ops1 = ["fint", "fintrz", "fsinh", "flognp1", "fetoxm1", "ftanh", "fatan", "fasin", "fatanh", "fsin",
+                "ftan", "fetox", "ftwotox", "ftentox", "flogn", "flog10", "flog2", "fcosh", "facos", "fcos",
+                "fgetexp", "fgetman"]
+        vals = [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 16, 17, 19]
+        steps = [(f"{op} v{v}", [fload(v, 1), f"{op}.x %fp1,%fp2"], SNAP_NO_ACCRUED) for op in ops1 for v in vals]
+        for op in ("fmod", "frem", "fscale"):
+            for a in (0, 2, 4, 5, 6, 17):
+                for b in (0, 2, 3, 4, 5, 10, 12):
+                    # QEMU's FREM quotient byte / inexact differ from the FPSP; values must match
+                    steps.append((f"{op} v{a},v{b}", [fload(a, 1), fload(b, 2), f"{op}.x %fp1,%fp2"],
+                                  SNAP_NO_FPSR if op == "frem" else SNAP_NO_ACCRUED))
+        for k in (0, 0xB, 0xC, 0xD, 0xE, 0xF, 0x30, 0x31, 0x32, 0x33, 0x34, 0x3F, 0x10):
+            # FMOVECR: the FPSP sets INEX2/cc for rounded constants, QEMU does not
+            steps.append((f"fmovecr {k:#x}", [f"fmovecr #{k},%fp3"], SNAP_NO_FPSR))
+        steps.append(("fsincos", [fload(3, 1), "fsincos.x %fp1,%fp4:%fp5"], SNAP_NO_ACCRUED))
+        steps.append(("fsin.d (a0)+ / fetox.s #imm", ["lea cbuf,%a0", "move.l #0x3ff00000,(%a0)", "clr.l 4(%a0)",
+                                                     "fsin.d (%a0)+,%fp6", "move.l %a0,%d0",
+                                                     "fetox.s #0x3f000000,%fp7", "fatan.l #-3,%fp0"],
+                      SNAP_NO_ACCRUED))
+        self.run_fpsp(steps, "cbuf: .long 0,0,0,0\n")
+
+    def test_unsupported_denormal_inputs_completed_after_fpsp_frestore(self):
+        den = [(0x0000, 0x4000000000000000), (0x8000, 0x0000000000012345)]
+        data = "dvals:\n" + "".join(f"    .long {e << 16:#010x},{m >> 32:#010x},{m & 0xFFFFFFFF:#010x}\n" for e, m in den)
+        steps = []
+        for k in range(len(den)):
+            for j in (0, 2, 3, 9, 10, 12, 14):
+                for op in ("fadd", "fsub", "fmul", "fdiv", "fcmp", "fsadd"):
+                    if op == "fsadd" and j in (9, 10):
+                        continue      # tiny single-rounded results: QEMU scales them like x87 denormals
+                    fl = SNAP_NO_ACCRUED if op == "fcmp" and j == 14 else 0
+                    steps.append((f"{op} d{k},v{j}", ["lea dvals,%a3", f"fmovem.x {12 * k}(%a3),%fp1", fload(j, 2),
+                                                      f"{op}.x %fp1,%fp2"], fl))
+                    steps.append((f"{op} v{j},d{k}", ["lea dvals,%a3", f"fmovem.x {12 * k}(%a3),%fp2", fload(j, 1),
+                                                      f"{op}.x %fp1,%fp2"], fl))
+            for op in ("fmove", "fabs", "fneg", "ftst") + (("fsqrt",) if k == 0 else ()):
+                steps.append((f"{op} d{k}", ["lea dvals,%a3", f"{op}.x {12 * k}(%a3),%fp3" if op != "ftst"
+                                             else f"ftst.x {12 * k}(%a3)"], 0))
+            for sz in ("s", "d", "x", "l"):
+                steps.append((f"fmove.{sz} out d{k}", ["lea dvals,%a3", f"fmovem.x {12 * k}(%a3),%fp4",
+                                                       f"fmove.{sz} %fp4,cbuf", f"fmove.{sz} cbuf,%fp5"], SNAP_NO_CC))
+        for v in (0x00000001, 0x80400000, 0x007FFFFF):
+            steps.append((f"single denormal {v:#x}", ["fmove.l #3,%fp6", f"fadd.s #{v:#x},%fp6",
+                                                      f"fmove.s #{v:#x},%fp7"], 0))
+        for v in (0x0000000000000001, 0x800FFFFFFFFFFFFF):
+            steps.append((f"double denormal {v:#x}", [f"move.l #{v >> 32:#x},cbuf", f"move.l #{v & 0xFFFFFFFF:#x},cbuf+4",
+                                                      "fmove.l #3,%fp6", "fmul.d cbuf,%fp6", "fmove.d cbuf,%fp7"], 0))
+        self.run_fpsp(steps, data + "cbuf: .long 0,0,0,0\n")
+
+    def test_packed_decimal_via_fpsp(self):
+        data = ("pk15: .long 0x00000001,0x50000000,0x00000000\n"
+                "pkneg: .long 0xc0020003,0x14159265,0x35897932\n"
+                "cbuf: .long 0,0,0,0\ncbuf2: .long 0,0,0,0\n")
+        steps = [("packed", ["fmove.p pk15,%fp0", "fmove.p pkneg,%fp1", "fmove.l #2,%fp2", "fadd.p pk15,%fp2",
+                             "fmove.p %fp0,cbuf{#3}", "fmove.p %fp1,cbuf2{#-4}", "lea cbuf,%a0",
+                             "movem.l (%a0),%d0-%d2", "lea cbuf2,%a0", "movem.l (%a0),%d3-%d5"], 0)]
+        st = self.run_fpsp(steps, data, qemu=False)
+        self.assertEqual(st.fp[0], 0x3FFFC000000000000000)                    # 1.5
+        self.assertEqual(st.fp[1] >> 60, 0xBFFA8)                             # -3.14159...e-2
+        self.assertEqual(st.fp[2], 0x4000E000000000000000)                    # 3.5
+        self.assertEqual(st.d[:3], [0x00000001, 0x50000000, 0])               # 1.50E+0  (k = 3)
+        self.assertEqual(st.d[3:6], [0xC0020003, 0x14000000, 0])              # -3.14E-2 (k = -4)
