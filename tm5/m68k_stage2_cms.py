@@ -212,61 +212,20 @@ def build_mac_config(
     )
 
 
-def emit_m68k_core_helpers(a: M68kStage2Asm) -> None:
-    """Emit core 68000 architectural helpers (regs, stack, SR, exceptions, flags, EA, ALU)."""
+def _is040(a: M68kStage2Asm) -> bool:
+    """True when emitting the `cpu040=True` build (68040 assembler subclass); emit-time gate only."""
+    return bool(getattr(a, "CPU040", False))
 
-    # --- mask_sz(R_A0 = val, R_A1 = size 1/2/4) -> R_V0 ---
-    a.label("mask_sz")
-    a.cmpi(R_A1, 1)
-    a.br_cc(CC_NE, "msz_2")
-    a.andl(R_V0, R_A0, 0xFF)
-    a.ret()
-    a.label("msz_2")
-    a.cmpi(R_A1, 2)
-    a.br_cc(CC_NE, "msz_4")
-    a.andl(R_V0, R_A0, 0xFFFF)
-    a.ret()
-    a.label("msz_4")
-    a.mov(R_V0, R_A0)
-    a.ret()
 
-    # --- sext_sz(R_A0 = val, R_A1 = size 1/2/4) -> R_V0 ---
-    a.label("sext_sz")
-    a.cmpi(R_A1, 1)
-    a.br_cc(CC_NE, "ssz_2")
-    a.sext8(R_V0, R_A0)
-    a.ret()
-    a.label("ssz_2")
-    a.cmpi(R_A1, 2)
-    a.br_cc(CC_NE, "ssz_4")
-    a.sext16(R_V0, R_A0)
-    a.ret()
-    a.label("ssz_4")
-    a.mov(R_V0, R_A0)
-    a.ret()
+def _ld_fault_pc(a: M68kStage2Asm, dst: int) -> None:
+    """dst = address of the current instruction (68000: OFF_FAULT_PC; 68040: R4_IPC = r2)."""
+    if _is040(a):
+        a.mov(dst, 2)
+    else:
+        a.ld_st(dst, OFF_FAULT_PC)
 
-    # --- write_dn_sz(R_A0 = dn 0..7, R_A1 = val, R_A2 = size 1/2/4) ---
-    a.label("write_dn_sz")
-    a.cmpi(R_A2, 4)
-    a.br_cc(CC_NE, "wdn_partial")
-    a.write_d_full(R_A0, R_A1)
-    a.ret()
-    a.label("wdn_partial")
-    a.read_d(R_V0, R_A0)
-    a.cmpi(R_A2, 1)
-    a.br_cc(CC_NE, "wdn_w")
-    a.andl(R_V0, R_V0, 0xFFFFFF00)
-    a.andl(R_V1, R_A1, 0xFF)
-    a.or_(R_V0, R_V0, R_V1)
-    a.write_d_full(R_A0, R_V0)
-    a.ret()
-    a.label("wdn_w")
-    a.andl(R_V0, R_V0, 0xFFFF0000)
-    a.andl(R_V1, R_A1, 0xFFFF)
-    a.or_(R_V0, R_V0, R_V1)
-    a.write_d_full(R_A0, R_V0)
-    a.ret()
 
+def _emit_68000_stack_sr_exc(a: M68kStage2Asm) -> None:
     # --- push16(R_A0 = val) ---
     a.label("push16")
     a.push_lr(R_LR)
@@ -375,6 +334,237 @@ def emit_m68k_core_helpers(a: M68kStage2Asm) -> None:
     a.st_st(OFF_HALTED, R_V0)
     a.pop(R_M0)
     a.pop_lr_ret()
+
+
+def _emit_68000_ea_decode(a: M68kStage2Asm) -> None:
+    # --- ea_decode(R_A0 = mode 0..7, R_A1 = reg 0..7, R_A2 = size 1/2/4) ---
+    # Sets R_EA_KIND (0=Dn, 1=An, 2=mem, 3=imm), R_EA_ADDR, R_EA_VAL.
+    a.label("ea_decode")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.push(R_M2)
+    a.mov(R_M0, R_A0)                  # mode
+    a.mov(R_M1, R_A1)                  # reg
+    a.mov(R_M2, R_A2)                  # size
+
+    a.cmpi(R_M0, 0)
+    a.br_cc(CC_NE, "ead_m1")
+    a.addi(R_EA_KIND, 63, 0)
+    a.mov(R_EA_ADDR, R_M1)
+    a.br("ead_done")
+
+    a.label("ead_m1")
+    a.cmpi(R_M0, 1)
+    a.br_cc(CC_NE, "ead_m2")
+    a.addi(R_EA_KIND, 63, 1)
+    a.mov(R_EA_ADDR, R_M1)
+    a.br("ead_done")
+
+    a.label("ead_m2")
+    a.cmpi(R_M0, 2)
+    a.br_cc(CC_NE, "ead_m3")
+    a.addi(R_EA_KIND, 63, 2)
+    a.read_a(R_EA_ADDR, R_M1)
+    a.br("ead_done")
+
+    a.label("ead_m3")
+    a.cmpi(R_M0, 3)
+    a.br_cc(CC_NE, "ead_m4")
+    # (An)+ with A7 byte step = 2
+    a.addi(R_EA_KIND, 63, 2)
+    a.read_a(R_EA_ADDR, R_M1)
+    a.mov(R_V0, R_M2)
+    a.cmpi(R_M1, 7)
+    a.br_cc(CC_NE, "ead_m3_add")
+    a.cmpi(R_V0, 1)
+    a.br_cc(CC_NE, "ead_m3_add")
+    a.addi(R_V0, 63, 2)
+    a.label("ead_m3_add")
+    a.add(R_V1, R_EA_ADDR, R_V0)
+    a.write_a(R_M1, R_V1)
+    a.br("ead_done")
+
+    a.label("ead_m4")
+    a.cmpi(R_M0, 4)
+    a.br_cc(CC_NE, "ead_m5")
+    # -(An) with A7 byte step = 2
+    a.addi(R_EA_KIND, 63, 2)
+    a.read_a(R_V1, R_M1)
+    a.mov(R_V0, R_M2)
+    a.cmpi(R_M1, 7)
+    a.br_cc(CC_NE, "ead_m4_sub")
+    a.cmpi(R_V0, 1)
+    a.br_cc(CC_NE, "ead_m4_sub")
+    a.addi(R_V0, 63, 2)
+    a.label("ead_m4_sub")
+    a.sub(R_EA_ADDR, R_V1, R_V0)
+    a.write_a(R_M1, R_EA_ADDR)
+    a.br("ead_done")
+
+    a.label("ead_m5")
+    a.cmpi(R_M0, 5)
+    a.br_cc(CC_NE, "ead_m6")
+    # (d16, An)
+    a.addi(R_EA_KIND, 63, 2)
+    a.call("fetch16")
+    a.sext16(R_V0, R_V0)
+    a.read_a(R_V1, R_M1)
+    a.add(R_EA_ADDR, R_V1, R_V0)
+    a.br("ead_done")
+
+    a.label("ead_m6")
+    a.cmpi(R_M0, 6)
+    a.br_cc(CC_NE, "ead_m7")
+    # (d8, An, Xn)
+    a.addi(R_EA_KIND, 63, 2)
+    a.call("fetch16")
+    a.sext8(R_V1, R_V0)                # disp8
+    a.shri(R_V2, R_V0, 12)             # Xn index 0..15 (0..7=Dn, 8..15=An)
+    a.read_reg16(R_V3, R_V2)
+    a.testl(R_V0, 0x0800)
+    a.br_cc(CC_NE, "ead_m6_l")
+    a.sext16(R_V3, R_V3)
+    a.label("ead_m6_l")
+    a.read_a(R_V4, R_M1)
+    a.add(R_EA_ADDR, R_V4, R_V1)
+    a.add(R_EA_ADDR, R_EA_ADDR, R_V3)
+    a.br("ead_done")
+
+    a.label("ead_m7")
+    a.cmpi(R_M1, 0)
+    a.br_cc(CC_NE, "ead_7_1")
+    # (xxx).W
+    a.addi(R_EA_KIND, 63, 2)
+    a.call("fetch16")
+    a.sext16(R_EA_ADDR, R_V0)
+    a.br("ead_done")
+
+    a.label("ead_7_1")
+    a.cmpi(R_M1, 1)
+    a.br_cc(CC_NE, "ead_7_2")
+    # (xxx).L
+    a.addi(R_EA_KIND, 63, 2)
+    a.call("fetch16")
+    a.shli(R_M0, R_V0, 16)
+    a.call("fetch16")
+    a.or_(R_EA_ADDR, R_M0, R_V0)
+    a.br("ead_done")
+
+    a.label("ead_7_2")
+    a.cmpi(R_M1, 2)
+    a.br_cc(CC_NE, "ead_7_3")
+    # (d16, PC)
+    a.addi(R_EA_KIND, 63, 2)
+    a.mov(R_M0, R_PC)
+    a.call("fetch16")
+    a.sext16(R_V0, R_V0)
+    a.add(R_EA_ADDR, R_M0, R_V0)
+    a.br("ead_done")
+
+    a.label("ead_7_3")
+    a.cmpi(R_M1, 3)
+    a.br_cc(CC_NE, "ead_7_4")
+    # (d8, PC, Xn)
+    a.addi(R_EA_KIND, 63, 2)
+    a.mov(R_M0, R_PC)
+    a.call("fetch16")
+    a.sext8(R_V1, R_V0)
+    a.shri(R_V2, R_V0, 12)
+    a.read_reg16(R_V3, R_V2)
+    a.testl(R_V0, 0x0800)
+    a.br_cc(CC_NE, "ead_73_l")
+    a.sext16(R_V3, R_V3)
+    a.label("ead_73_l")
+    a.add(R_EA_ADDR, R_M0, R_V1)
+    a.add(R_EA_ADDR, R_EA_ADDR, R_V3)
+    a.br("ead_done")
+
+    a.label("ead_7_4")
+    # #imm
+    a.addi(R_EA_KIND, 63, 3)
+    a.cmpi(R_M2, 4)
+    a.br_cc(CC_E, "ead_imm32")
+    a.call("fetch16")
+    a.cmpi(R_M2, 1)
+    a.br_cc(CC_NE, "ead_imm16")
+    a.andl(R_EA_VAL, R_V0, 0xFF)
+    a.br("ead_done")
+    a.label("ead_imm16")
+    a.mov(R_EA_VAL, R_V0)
+    a.br("ead_done")
+    a.label("ead_imm32")
+    a.call("fetch16")
+    a.shli(R_M0, R_V0, 16)
+    a.call("fetch16")
+    a.or_(R_EA_VAL, R_M0, R_V0)
+
+    a.label("ead_done")
+    a.pop(R_M2)
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
+
+def emit_m68k_core_helpers(a: M68kStage2Asm) -> None:
+    """Emit core 68000 architectural helpers (regs, stack, SR, exceptions, flags, EA, ALU)."""
+    cpu040 = _is040(a)
+
+    # --- mask_sz(R_A0 = val, R_A1 = size 1/2/4) -> R_V0 ---
+    a.label("mask_sz")
+    a.cmpi(R_A1, 1)
+    a.br_cc(CC_NE, "msz_2")
+    a.andl(R_V0, R_A0, 0xFF)
+    a.ret()
+    a.label("msz_2")
+    a.cmpi(R_A1, 2)
+    a.br_cc(CC_NE, "msz_4")
+    a.andl(R_V0, R_A0, 0xFFFF)
+    a.ret()
+    a.label("msz_4")
+    a.mov(R_V0, R_A0)
+    a.ret()
+
+    # --- sext_sz(R_A0 = val, R_A1 = size 1/2/4) -> R_V0 ---
+    a.label("sext_sz")
+    a.cmpi(R_A1, 1)
+    a.br_cc(CC_NE, "ssz_2")
+    a.sext8(R_V0, R_A0)
+    a.ret()
+    a.label("ssz_2")
+    a.cmpi(R_A1, 2)
+    a.br_cc(CC_NE, "ssz_4")
+    a.sext16(R_V0, R_A0)
+    a.ret()
+    a.label("ssz_4")
+    a.mov(R_V0, R_A0)
+    a.ret()
+
+    # --- write_dn_sz(R_A0 = dn 0..7, R_A1 = val, R_A2 = size 1/2/4) ---
+    a.label("write_dn_sz")
+    a.cmpi(R_A2, 4)
+    a.br_cc(CC_NE, "wdn_partial")
+    a.write_d_full(R_A0, R_A1)
+    a.ret()
+    a.label("wdn_partial")
+    a.read_d(R_V0, R_A0)
+    a.cmpi(R_A2, 1)
+    a.br_cc(CC_NE, "wdn_w")
+    a.andl(R_V0, R_V0, 0xFFFFFF00)
+    a.andl(R_V1, R_A1, 0xFF)
+    a.or_(R_V0, R_V0, R_V1)
+    a.write_d_full(R_A0, R_V0)
+    a.ret()
+    a.label("wdn_w")
+    a.andl(R_V0, R_V0, 0xFFFF0000)
+    a.andl(R_V1, R_A1, 0xFFFF)
+    a.or_(R_V0, R_V0, R_V1)
+    a.write_d_full(R_A0, R_V0)
+    a.ret()
+
+    if not cpu040:
+        # 68040 build: push/pop/set_sr/take_exception/deliver_irq come from m68k040_stage2
+        _emit_68000_stack_sr_exc(a)
 
     # --- eval_cc(R_A0 = cond 0..15) -> R_V0 (0 or 1) ---
     # 68000 CCR bits: C=1 (bit 0), V=2 (bit 1), Z=4 (bit 2), N=8 (bit 3)
@@ -774,173 +964,9 @@ def emit_m68k_core_helpers(a: M68kStage2Asm) -> None:
     a.label("fx_done")
     a.ret()
 
-    # --- ea_decode(R_A0 = mode 0..7, R_A1 = reg 0..7, R_A2 = size 1/2/4) ---
-    # Sets R_EA_KIND (0=Dn, 1=An, 2=mem, 3=imm), R_EA_ADDR, R_EA_VAL.
-    a.label("ea_decode")
-    a.push_lr(R_LR)
-    a.push(R_M0)
-    a.push(R_M1)
-    a.push(R_M2)
-    a.mov(R_M0, R_A0)                  # mode
-    a.mov(R_M1, R_A1)                  # reg
-    a.mov(R_M2, R_A2)                  # size
-
-    a.cmpi(R_M0, 0)
-    a.br_cc(CC_NE, "ead_m1")
-    a.addi(R_EA_KIND, 63, 0)
-    a.mov(R_EA_ADDR, R_M1)
-    a.br("ead_done")
-
-    a.label("ead_m1")
-    a.cmpi(R_M0, 1)
-    a.br_cc(CC_NE, "ead_m2")
-    a.addi(R_EA_KIND, 63, 1)
-    a.mov(R_EA_ADDR, R_M1)
-    a.br("ead_done")
-
-    a.label("ead_m2")
-    a.cmpi(R_M0, 2)
-    a.br_cc(CC_NE, "ead_m3")
-    a.addi(R_EA_KIND, 63, 2)
-    a.read_a(R_EA_ADDR, R_M1)
-    a.br("ead_done")
-
-    a.label("ead_m3")
-    a.cmpi(R_M0, 3)
-    a.br_cc(CC_NE, "ead_m4")
-    # (An)+ with A7 byte step = 2
-    a.addi(R_EA_KIND, 63, 2)
-    a.read_a(R_EA_ADDR, R_M1)
-    a.mov(R_V0, R_M2)
-    a.cmpi(R_M1, 7)
-    a.br_cc(CC_NE, "ead_m3_add")
-    a.cmpi(R_V0, 1)
-    a.br_cc(CC_NE, "ead_m3_add")
-    a.addi(R_V0, 63, 2)
-    a.label("ead_m3_add")
-    a.add(R_V1, R_EA_ADDR, R_V0)
-    a.write_a(R_M1, R_V1)
-    a.br("ead_done")
-
-    a.label("ead_m4")
-    a.cmpi(R_M0, 4)
-    a.br_cc(CC_NE, "ead_m5")
-    # -(An) with A7 byte step = 2
-    a.addi(R_EA_KIND, 63, 2)
-    a.read_a(R_V1, R_M1)
-    a.mov(R_V0, R_M2)
-    a.cmpi(R_M1, 7)
-    a.br_cc(CC_NE, "ead_m4_sub")
-    a.cmpi(R_V0, 1)
-    a.br_cc(CC_NE, "ead_m4_sub")
-    a.addi(R_V0, 63, 2)
-    a.label("ead_m4_sub")
-    a.sub(R_EA_ADDR, R_V1, R_V0)
-    a.write_a(R_M1, R_EA_ADDR)
-    a.br("ead_done")
-
-    a.label("ead_m5")
-    a.cmpi(R_M0, 5)
-    a.br_cc(CC_NE, "ead_m6")
-    # (d16, An)
-    a.addi(R_EA_KIND, 63, 2)
-    a.call("fetch16")
-    a.sext16(R_V0, R_V0)
-    a.read_a(R_V1, R_M1)
-    a.add(R_EA_ADDR, R_V1, R_V0)
-    a.br("ead_done")
-
-    a.label("ead_m6")
-    a.cmpi(R_M0, 6)
-    a.br_cc(CC_NE, "ead_m7")
-    # (d8, An, Xn)
-    a.addi(R_EA_KIND, 63, 2)
-    a.call("fetch16")
-    a.sext8(R_V1, R_V0)                # disp8
-    a.shri(R_V2, R_V0, 12)             # Xn index 0..15 (0..7=Dn, 8..15=An)
-    a.read_reg16(R_V3, R_V2)
-    a.testl(R_V0, 0x0800)
-    a.br_cc(CC_NE, "ead_m6_l")
-    a.sext16(R_V3, R_V3)
-    a.label("ead_m6_l")
-    a.read_a(R_V4, R_M1)
-    a.add(R_EA_ADDR, R_V4, R_V1)
-    a.add(R_EA_ADDR, R_EA_ADDR, R_V3)
-    a.br("ead_done")
-
-    a.label("ead_m7")
-    a.cmpi(R_M1, 0)
-    a.br_cc(CC_NE, "ead_7_1")
-    # (xxx).W
-    a.addi(R_EA_KIND, 63, 2)
-    a.call("fetch16")
-    a.sext16(R_EA_ADDR, R_V0)
-    a.br("ead_done")
-
-    a.label("ead_7_1")
-    a.cmpi(R_M1, 1)
-    a.br_cc(CC_NE, "ead_7_2")
-    # (xxx).L
-    a.addi(R_EA_KIND, 63, 2)
-    a.call("fetch16")
-    a.shli(R_M0, R_V0, 16)
-    a.call("fetch16")
-    a.or_(R_EA_ADDR, R_M0, R_V0)
-    a.br("ead_done")
-
-    a.label("ead_7_2")
-    a.cmpi(R_M1, 2)
-    a.br_cc(CC_NE, "ead_7_3")
-    # (d16, PC)
-    a.addi(R_EA_KIND, 63, 2)
-    a.mov(R_M0, R_PC)
-    a.call("fetch16")
-    a.sext16(R_V0, R_V0)
-    a.add(R_EA_ADDR, R_M0, R_V0)
-    a.br("ead_done")
-
-    a.label("ead_7_3")
-    a.cmpi(R_M1, 3)
-    a.br_cc(CC_NE, "ead_7_4")
-    # (d8, PC, Xn)
-    a.addi(R_EA_KIND, 63, 2)
-    a.mov(R_M0, R_PC)
-    a.call("fetch16")
-    a.sext8(R_V1, R_V0)
-    a.shri(R_V2, R_V0, 12)
-    a.read_reg16(R_V3, R_V2)
-    a.testl(R_V0, 0x0800)
-    a.br_cc(CC_NE, "ead_73_l")
-    a.sext16(R_V3, R_V3)
-    a.label("ead_73_l")
-    a.add(R_EA_ADDR, R_M0, R_V1)
-    a.add(R_EA_ADDR, R_EA_ADDR, R_V3)
-    a.br("ead_done")
-
-    a.label("ead_7_4")
-    # #imm
-    a.addi(R_EA_KIND, 63, 3)
-    a.cmpi(R_M2, 4)
-    a.br_cc(CC_E, "ead_imm32")
-    a.call("fetch16")
-    a.cmpi(R_M2, 1)
-    a.br_cc(CC_NE, "ead_imm16")
-    a.andl(R_EA_VAL, R_V0, 0xFF)
-    a.br("ead_done")
-    a.label("ead_imm16")
-    a.mov(R_EA_VAL, R_V0)
-    a.br("ead_done")
-    a.label("ead_imm32")
-    a.call("fetch16")
-    a.shli(R_M0, R_V0, 16)
-    a.call("fetch16")
-    a.or_(R_EA_VAL, R_M0, R_V0)
-
-    a.label("ead_done")
-    a.pop(R_M2)
-    a.pop(R_M1)
-    a.pop(R_M0)
-    a.pop_lr_ret()
+    if not cpu040:
+        # 68040 build: 020+ ea_decode (scaled index, full extension words) from m68k040_stage2
+        _emit_68000_ea_decode(a)
 
     # --- ea_decode_low(R_A0 = size 1/2/4) — decodes EA from R_INSN[5:3] and R_INSN[2:0] ---
     a.label("ea_decode_low")
@@ -1352,7 +1378,12 @@ def _emit_size_from_bits67(a: M68kStage2Asm, dst: int, prefix: str) -> None:
 
 
 def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
-    """Emit all 16 top-nibble Motorola 68000 opcode handlers (`op_0` .. `op_F`)."""
+    """Emit all 16 top-nibble Motorola 68000 opcode handlers (`op_0` .. `op_F`).
+
+    In the `cpu040=True` build (68040 assembler) a few 020+/040 encodings are diverted at
+    emit time to handlers in `m68k040_stage2` (labels `op0_040`, `op4_040` via `op68_4`, ...);
+    the 68000 build is unchanged."""
+    cpu040 = _is040(a)
 
     # Helper: decode 2-bit size from R_INSN[7:6] into R_OP_SZ (1, 2, 4)
     # Using shift: 1 << ((R_INSN >> 6) & 3) -> 0:1, 1:2, 2:4 (leaf!)
@@ -1373,6 +1404,13 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.andi(R_T0, R_T0, 0x0F)
     a.cmpi(R_T0, 8)
     a.br_cc(CC_E, "op0_bit_static")
+    if cpu040:
+        # CMP2/CHK2/CAS/CAS2 (size field 11) and MOVES (0x0Exx)
+        a.andl(R_T1, R_INSN, 0xC0)
+        a.cmpl(R_T1, 0xC0)
+        a.br_cc(CC_E, "op0_040")
+        a.cmpi(R_T0, 14)
+        a.br_cc(CC_E, "op0_040")
 
     # --- Immediate ALU: T0 in {0=ORI, 2=ANDI, 4=SUBI, 6=ADDI, 10=EORI, 12=CMPI} ---
     a.andl(R_T1, R_INSN, 0xFF)
@@ -1480,7 +1518,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.testl(R_SR, 0x2000)
     a.br_cc(CC_NE, "op0_sr_ok")
     a.addi(R_A0, 63, 8)
-    a.ld_st(R_A1, OFF_FAULT_PC)
+    _ld_fault_pc(a, R_A1)
     a.call("take_exception")
     a.br("main_loop")
     a.label("op0_sr_ok")
@@ -1679,7 +1717,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     # =========================================================================
     # OP 4: Miscellaneous (LEA, CHK, JMP, JSR, MOVEM, LINK, UNLK, TRAP, RTE, RTS, STOP, ...)
     # =========================================================================
-    a.label("op_4")
+    a.label("op68_4" if cpu040 else "op_4")
     # LEA: (insn & 0x01C0) == 0x01C0
     a.andl(R_T0, R_INSN, 0x01C0)
     a.cmpl(R_T0, 0x01C0)
@@ -1787,7 +1825,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.testl(R_SR, 0x2000)
     a.br_cc(CC_NE, "op4_usp_ok")
     a.addi(R_A0, 63, 8)
-    a.ld_st(R_A1, OFF_FAULT_PC)
+    _ld_fault_pc(a, R_A1)
     a.call("take_exception")
     a.br("main_loop")
     a.label("op4_usp_ok")
@@ -1816,7 +1854,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.testl(R_SR, 0x2000)
     a.br_cc(CC_NE, "op4_rte_ok")
     a.addi(R_A0, 63, 8)
-    a.ld_st(R_A1, OFF_FAULT_PC)
+    _ld_fault_pc(a, R_A1)
     a.call("take_exception")
     a.br("main_loop")
     a.label("op4_rte_ok")
@@ -1843,7 +1881,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.testl(R_SR, 0x2000)
     a.br_cc(CC_NE, "op4_stop_ok")
     a.addi(R_A0, 63, 8)
-    a.ld_st(R_A1, OFF_FAULT_PC)
+    _ld_fault_pc(a, R_A1)
     a.call("take_exception")
     a.br("main_loop")
     a.label("op4_stop_ok")
@@ -1871,7 +1909,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.testl(R_SR, 0x2000)
     a.br_cc(CC_NE, "main_loop")
     a.addi(R_A0, 63, 8)
-    a.ld_st(R_A1, OFF_FAULT_PC)
+    _ld_fault_pc(a, R_A1)
     a.call("take_exception")
     a.br("main_loop")
 
@@ -1881,7 +1919,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.br_cc(CC_NE, "op4_movem_chk")
     a.label("op4_illegal")
     a.addi(R_A0, 63, 4)
-    a.ld_st(R_A1, OFF_FAULT_PC)
+    _ld_fault_pc(a, R_A1)
     a.call("take_exception")
     a.br("main_loop")
 
@@ -2097,7 +2135,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.testl(R_SR, 0x2000)
     a.br_cc(CC_NE, "op4_tosr_ok")
     a.addi(R_A0, 63, 8)
-    a.ld_st(R_A1, OFF_FAULT_PC)
+    _ld_fault_pc(a, R_A1)
     a.call("take_exception")
     a.br("main_loop")
     a.label("op4_tosr_ok")
@@ -2230,6 +2268,14 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.andi(R_T1, R_T1, 7)
     a.cmpi(R_T1, 1)
     a.br_cc(CC_E, "op5_dbcc")
+    if cpu040:
+        # TRAPcc: mode 7, reg 2 (.W), 3 (.L), 4 (no operand)
+        a.cmpi(R_T1, 7)
+        a.br_cc(CC_NE, "op5_scc_go")
+        a.andi(R_T2, R_INSN, 7)
+        a.cmpi(R_T2, 2)
+        a.br_cc(CC_AE, "op5_trapcc")
+        a.label("op5_scc_go")
     # Scc <ea>
     a.addi(R_A0, 63, 1)
     a.call("ea_decode_low")
@@ -2272,10 +2318,18 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.label("op_6")
     a.mov(R_T0, R_PC)                  # base_pc (right after opcode word!)
     a.sext8(R_T1, R_INSN)              # disp8
+    if cpu040:
+        a.cmpi(R_T1, -1)               # disp8 == 0xFF -> 32-bit displacement (020+)
+        a.br_cc(CC_E, "op6_disp32")
     a.cmpi(R_T1, 0)
     a.br_cc(CC_NE, "op6_disp_ok")
     a.call("fetch16")
     a.sext16(R_T1, R_V0)
+    if cpu040:
+        a.br("op6_disp_ok")
+        a.label("op6_disp32")
+        a.call("fetch32")
+        a.mov(R_T1, R_V0)
     a.label("op6_disp_ok")
     a.shri(R_T2, R_INSN, 8)
     a.andi(R_T2, R_T2, 15)             # cond
@@ -2347,6 +2401,8 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.call("do_div")
     a.cmpi(R_V1, 2)
     a.br_cc(CC_NE, "op8_div_ovf")
+    if cpu040:
+        a.andl(R_SR, R_SR, 0xFFFE)     # 68040: C cleared on divide-by-zero
     a.addi(R_A0, 63, 5)                # Zero Divide trap (vector 5)
     a.mov(R_A1, R_PC)
     a.call("take_exception")
@@ -2354,7 +2410,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.label("op8_div_ovf")
     a.cmpi(R_V1, 1)
     a.br_cc(CC_NE, "op8_div_ok")
-    a.andl(R_SR, R_SR, 0xFFF0)
+    a.andl(R_SR, R_SR, 0xFFF8 if cpu040 else 0xFFF0)  # 68040 keeps N on overflow
     a.ori(R_SR, R_SR, 2)               # V=1, N=Z=C=0 (matches qemu-system-m68k!)
     a.br("main_loop")
     a.label("op8_div_ok")
@@ -2365,6 +2421,15 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.br("main_loop")
 
     a.label("op8_or")
+    if cpu040:
+        # PACK (opmode 5) / UNPK (opmode 6) with (insn & 0x30) == 0
+        a.cmpi(R_T0, 5)
+        a.br_cc(CC_B, "op8_or_go")
+        a.cmpi(R_T0, 6)
+        a.br_cc(CC_A, "op8_or_go")
+        a.testi(R_INSN, 0x30)
+        a.br_cc(CC_E, "op8_packunpk")
+        a.label("op8_or_go")
     a.call("decode_sz67")
     a.mov(R_A0, R_OP_SZ)
     a.call("ea_decode_low")
@@ -2567,7 +2632,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     # =========================================================================
     a.label("op_A")
     a.addi(R_A0, 63, 10)
-    a.ld_st(R_A1, OFF_FAULT_PC)
+    _ld_fault_pc(a, R_A1)
     a.call("take_exception")
     a.br("main_loop")
 
@@ -2770,6 +2835,9 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.andi(R_T0, R_T0, 3)
     a.cmpi(R_T0, 3)
     a.br_cc(CC_NE, "opE_reg")
+    if cpu040:
+        a.testl(R_INSN, 0x0800)        # 1110 1ttt 11 <ea>: bitfield instructions
+        a.br_cc(CC_NE, "opE_bitfield")
     # Memory shift/rotate by 1 (16-bit word)
     a.addi(R_A0, 63, 2)
     a.call("ea_decode_low")
@@ -2825,8 +2893,10 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.br("main_loop")
 
     # =========================================================================
-    # OP F: Line-F Trap
+    # OP F: Line-F Trap (68040 build: FPU/MMU/cache/MOVE16 handlers in m68k040_stage2)
     # =========================================================================
+    if cpu040:
+        return
     a.label("op_F")
     a.emit_com1_lit_str("M68K:LF PC=")
     a.ld_st(R_A0, OFF_FAULT_PC)
@@ -2836,7 +2906,7 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.call("com1_hex32")
     a.emit_com1_lit_str("\r\n")
     a.addi(R_A0, 63, 11)
-    a.ld_st(R_A1, OFF_FAULT_PC)
+    _ld_fault_pc(a, R_A1)
     a.call("take_exception")
     a.br("main_loop")
 
@@ -3195,8 +3265,20 @@ def emit_stage2_entry_and_loop(
 def build_m68k_stage2_binary(
     *,
     emit_jit_fn: Callable[[M68kStage2Asm], None] | None = None,
+    cpu040: bool = False,
+    platform_emit: Callable[[M68kStage2Asm], None] | None = None,
 ) -> tuple[bytes, dict[str, int]]:
-    """Assemble the complete Stage-2 native TM5800 68000 / Mac Plus binary at `0x00400000`."""
+    """Assemble the complete Stage-2 native TM5800 68000 / Mac Plus binary at `0x00400000`.
+
+    `cpu040=True` builds the 68040 interpreter core instead (see `m68k040_stage2`): the
+    platform (`platform_emit(a)`) supplies phys_r*/phys_w*/phys_map_page/platform_init/
+    platform_poll; without it the flat-mode platform stubs are used. The 68000 build
+    (cpu040=False) ignores `platform_emit` and is byte-identical to the pre-040 binary."""
+    if cpu040:
+        assert emit_jit_fn is None, "the 68040 core is interpreter-only"
+        from m68k040_stage2 import build_m68k040_binary
+
+        return build_m68k040_binary(platform_emit=platform_emit)
     a = M68kStage2Asm()
     emit_stage2_entry_and_loop(a, has_jit=emit_jit_fn is not None)
     emit_m68k_opcodes(a)
