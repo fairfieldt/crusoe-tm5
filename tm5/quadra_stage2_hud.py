@@ -126,10 +126,12 @@ from m68k_stage2_bus import (
     R_V4,
     R_V5,
 )
+from quadra_stage2_bootrec import N_REC_ROWS, emit_bootrec_draw
 from quadra_stage2_common import (
     Q_GUEST_RAM_PA,
     Q_HUD_STATE,
     Q_SHARED,
+    QCFG_F_BOOTREC,
     QCFG_F_FB,
     QCFG_F_HUD,
     QCFG_F_TSC_CLOCK,
@@ -231,7 +233,7 @@ for _n, _w in (("NEXT", 2), ("CNT", 1), ("MODE", 1), ("RET_LAST", 1), ("RET_HI",
                *((("PTD", N_PHASES), ("PTSUM", 1), ("POLL_PREV", 1), ("LINES_PREV", 1),
                   ("DRAWS", 1), ("PAGE", 1), ("ABM", 1), ("ABN", 1), ("AINS", len(AB_MODES)), ("ACNT", len(AB_MODES)),
                   ("AB", len(AB_MODES) * N_PHASES), ("TOP", 8 * N_TOP), ("PSUM", 4), ("PK", 1)) if JIT_TIME else ()), ("X0", 1), ("Y0", 1), ("SH", 1), ("STRIDE", 1), ("ON", 1),
-               ("FONT", 2 * len(GLYPHS)), ("CELL", N_ROWS * COLS)):
+               ("FONT", 2 * len(GLYPHS)), ("CELL", (N_ROWS + (N_REC_ROWS if jit_enabled() else 0)) * COLS)):
     _F[_n] = Q_HUD_STATE + _off
     _off += 4 * _w
 HUD_STATE_SIZE = _off
@@ -603,11 +605,14 @@ def emit_quadra_hud(a) -> None:
         a.movl(R_TMP, addr)
         a.ld32_cms(r, R_TMP)
 
+    rec = getattr(a, "JIT", False)              # boot recorder (quadra_stage2_bootrec.py)
+    shown = QCFG_F_HUD | (QCFG_F_BOOTREC if rec else 0)
+
     # ------------------------------------------------------------------ hud_init
     a.label("hud_init")
     e.enter()
     lds(R_V0, "FLAGS")
-    e.br_bits(R_V0, QCFG_F_HUD, "hi_ret", set_=False)
+    e.br_bits(R_V0, shown, "hi_ret", set_=False)
     a.movl(R_V0, Q_HUD_STATE)
     a.movl(R_V1, Q_HUD_STATE + HUD_STATE_SIZE)
     e.li(R_V2, 0)
@@ -628,7 +633,7 @@ def emit_quadra_hud(a) -> None:
     # Called from platform_poll after io_poll; preserves everything but V*, A*, TMP*, LR.
     a.label("hud_poll")
     lds(R_V0, "FLAGS")
-    e.br_bits(R_V0, QCFG_F_HUD, "hp_ret", set_=False)
+    e.br_bits(R_V0, shown, "hp_ret", set_=False)
     e.br_bits(R_V0, QCFG_F_FB, "hp_ret", set_=False)
     e.br_bits(R_V0, QCFG_F_TSC_CLOCK, "hp_tsc")
     ldh(R_V1, "CNT")
@@ -639,7 +644,7 @@ def emit_quadra_hud(a) -> None:
     a.label("hp_cnt0")
     e.li(R_V1, HUD_POLLS)
     sth("CNT", R_V1)
-    a.br("hud_draw")
+    a.br("hp_draw" if rec else "hud_draw")
     a.label("hp_tsc")
     lds(R_V0, "NOW")
     lds(R_V1, "NOW", 1)
@@ -651,9 +656,19 @@ def emit_quadra_hud(a) -> None:
     e.add64(R_V0, R_V1, R_V0, R_V1, R_V2, R_V3)
     sth("NEXT", R_V0)
     sth("NEXT", R_V1, 1)
-    a.br("hud_draw")
+    a.br("hp_draw" if rec else "hud_draw")
     a.label("hp_ret")
     a.ret()
+    if rec:
+        a.label("hp_draw")
+        lds(R_V0, "FLAGS")
+        e.br_bits(R_V0, QCFG_F_BOOTREC, "hud_draw", set_=False)
+        e.enter()
+        e.br_bits(R_V0, QCFG_F_HUD, "hp_rec", set_=False)
+        e.call("hud_draw")
+        a.label("hp_rec")
+        e.call("rec_draw")
+        e.leave()
 
     # ------------------------------------------------------------------ hud_draw
     # M0 = x0, M1 = y0, M2 = scale shift (0/1), M3 = fb stride, M4 = row, M5 = row value
@@ -996,6 +1011,8 @@ def emit_quadra_hud(a) -> None:
 
     if JIT_TIME:
         _emit_time_pages(a, e, ldh, sth, ldabs, jaddr)
+    if rec:
+        emit_bootrec_draw(a, e, N_ROWS, saved)
 
     # hud_row(M4 = row, M5 = value, T0 = label glyph ids): update the row's 11 cells
     a.label("hud_row")

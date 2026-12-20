@@ -59,6 +59,7 @@ from quadra_stage2_common import (  # noqa: E402
     Q_GUEST_ROM_PA,
     Q_GUEST_ROM_SIZE,
     QCFG_F_FB,
+    QCFG_F_BOOTREC,
     QCFG_F_HUD,
     QCFG_F_PS2,
     QCFG_F_TSC_CLOCK,
@@ -142,6 +143,7 @@ def build_quadra_boot_config(
     ram_size: int = Q_GUEST_RAM_MAX,
     ps2: bool = True,
     hud: bool = True,
+    boot_rec: bool = False,
 ) -> bytes:
     """128-byte boot config: the 64-byte Mac config block followed by the 64-byte QCFG block."""
     # The DAFB blit (quadra_stage2_io) centers the Mac screen inside fb_width x fb_height
@@ -156,7 +158,8 @@ def build_quadra_boot_config(
         fb_phys=VAIO_RADEON_FB_PHYS,
         fb_stride=VAIO_RADEON_STRIDE,
     )
-    flags = QCFG_F_TSC_CLOCK | QCFG_F_FB | (QCFG_F_PS2 if ps2 else 0) | (QCFG_F_HUD if hud else 0)
+    flags = QCFG_F_TSC_CLOCK | QCFG_F_FB | (QCFG_F_PS2 if ps2 else 0) | (QCFG_F_HUD if hud else 0) \
+        | (QCFG_F_BOOTREC if boot_rec else 0)
     qcfg = build_quadra_config(
         flags=flags,
         ram_size=ram_size,
@@ -184,6 +187,7 @@ def build_vaio_quadra_elf(
     mac_width: int = DEFAULT_SCREEN[0],
     mac_height: int = DEFAULT_SCREEN[1],
     hud: bool = True,
+    boot_rec: bool = False,
 ) -> dict[str, object]:
     from quadra_stage2_platform import build_quadra_stage2_binary
 
@@ -206,7 +210,7 @@ def build_vaio_quadra_elf(
     rom_blob = quadra_rom_for_screen(load_quadra_rom(rom_path), mac_width, mac_height)
     disk_blocks = hda_blocks(hda_path)
     cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
-                                        hud=hud)
+                                        hud=hud, boot_rec=boot_rec)
     ram_blob = bytes(4096)  # non-empty so the loader copies it and zeroes the rest of guest RAM
     ram_bss = Q_GUEST_RAM_MAX - len(ram_blob)
 
@@ -294,6 +298,7 @@ def build_vaio_quadra_elf(
         "rom_patched": is_panel_size(mac_width, mac_height),
         "wdt_regcc": hex(wdt_regcc),
         "hud": hud,
+        "boot_rec": boot_rec,
     }
 
 
@@ -313,6 +318,10 @@ def main() -> int:
     ap.add_argument("--no-hud", action="store_true",
                     help="disable the diagnostic counters drawn in the left screen border (QCFG_F_HUD; "
                          "needs a border, i.e. a --screen smaller than the panel)")
+    ap.add_argument("--boot-rec", action="store_true",
+                    help="show the boot recorder (first SCSI commands, full redraws, palette writes: "
+                         "quadra_stage2_bootrec.py) right of the Mac screen, or over it at 1280x600; "
+                         "recording itself is always on in 040 JIT builds (M68K040_JIT=1)")
     args = ap.parse_args()
     width, height = args.screen
     width = args.width or width
@@ -320,6 +329,7 @@ def main() -> int:
     info = build_vaio_quadra_elf(
         out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
         wdt_sec=args.wdt_sec, mac_width=width, mac_height=height, hud=not args.no_hud,
+        boot_rec=args.boot_rec,
     )
     print(f"[vaio_quadra_boot] built {info}")
     return 0

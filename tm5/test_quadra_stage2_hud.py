@@ -19,6 +19,8 @@ import unittest
 from pathlib import Path
 
 from m68k040_jit import JIT_TIME
+from m68k040_stage2 import jit_enabled
+from quadra_stage2_bootrec import N_REC_ROWS, REC_ROWS, REC_TOP, rec_geometry
 from quadra_stage2_hud import (
     CELL_H,
     CELL_W,
@@ -107,10 +109,11 @@ def read_ppm(path: Path) -> tuple[int, int, bytes]:
     return w, h, data[i + 1:i + 1 + 3 * w * h]
 
 
-def read_hud(path: Path, mac_w: int = 640) -> dict[str, str]:
-    """Decode the HUD from a screendump: {label: 8 hex digits} ("?" = unrecognized cell)."""
+def read_hud(path: Path, mac_w: int = 640, *, boot_rec: bool = False) -> dict[str, str]:
+    """Decode the HUD (or the boot recorder) from a screendump: {label: 8 hex digits}
+    ("?" = unrecognized cell)."""
     w, h, px = read_ppm(path)
-    geo = hud_geometry(w, h, mac_w)
+    geo = rec_geometry(w, h, mac_w) if boot_rec else hud_geometry(w, h, mac_w)
     assert geo is not None
     x0, y0, s = geo
     shapes = {}
@@ -130,7 +133,7 @@ def read_hud(path: Path, mac_w: int = 640) -> dict[str, str]:
         return shapes.get(tuple(bits), "?")
 
     out = {}
-    for r in range(HUD_TOP, HUD_TOP + len(ROWS)):
+    for r in range(REC_TOP, N_REC_ROWS) if boot_rec else range(HUD_TOP, HUD_TOP + len(ROWS)):
         text = "".join(cell(r, c) for c in range(COLS))
         out[text[:2]] = text[3:]
     return out
@@ -149,9 +152,12 @@ class TestHudUnit(unittest.TestCase):
         self.assertLessEqual(20 * n, 600 - 8)
         self.assertIsNone(hud_geometry(640, 480, 640))
         self.assertNotEqual(COLOR_LABEL, COLOR_VALUE)
+        self.assertEqual(rec_geometry(1280, 600, 640), (1280 - 94 - 132, 20, 2))       # boot recorder
+        self.assertEqual(rec_geometry(1280, 600, 1280), (1280 - 132 - 8, 20, 2))
+        self.assertTrue(set("".join(REC_ROWS)) <= set(GLYPHS))
 
     def test_hardware_config_sets_hud(self) -> None:
-        from quadra_stage2_common import QCFG_F_HUD, QCFG_F_PS2, QCFG_F_TSC_CLOCK
+        from quadra_stage2_common import QCFG_F_BOOTREC, QCFG_F_HUD, QCFG_F_PS2, QCFG_F_TSC_CLOCK
         from vaio_quadra_boot import build_quadra_boot_config
 
         flags = struct.unpack_from("<I", build_quadra_boot_config(disk_blocks=8), 64 + 4)[0]
@@ -159,6 +165,9 @@ class TestHudUnit(unittest.TestCase):
                          QCFG_F_HUD | QCFG_F_PS2 | QCFG_F_TSC_CLOCK)
         flags = struct.unpack_from("<I", build_quadra_boot_config(disk_blocks=8, hud=False), 64 + 4)[0]
         self.assertFalse(flags & QCFG_F_HUD)
+        for on in (False, True):
+            flags = struct.unpack_from("<I", build_quadra_boot_config(disk_blocks=8, boot_rec=on), 64 + 4)[0]
+            self.assertEqual(bool(flags & QCFG_F_BOOTREC), on)
 
 
 def _have_tools() -> bool:
@@ -170,7 +179,8 @@ def _have_tools() -> bool:
 @unittest.skipUnless(_have_tools(), "m68k-elf binutils / qemu-system-tm5 missing")
 class TestHudEmulator(unittest.TestCase):
     def run_hud(self, tsc: bool, max_insns: int) -> tuple[dict[str, str], dict[str, object]]:
-        from quadra_stage2_common import QCFG_F_HUD, QCFG_F_PS2, QCFG_F_QEMU_EXIT, QCFG_F_TSC_CLOCK
+        from quadra_stage2_common import (QCFG_F_BOOTREC, QCFG_F_HUD, QCFG_F_PS2, QCFG_F_QEMU_EXIT,
+                                          QCFG_F_TSC_CLOCK)
         from quadra_stage2_harness import make_test_rom, qmp_send, run_quadra_native
         from test_quadra_stage2 import ORG, RESULTS, STACK, build_program
 
@@ -185,7 +195,7 @@ class TestHudEmulator(unittest.TestCase):
                                 {"type": "rel", "data": {"axis": "y", "value": -3}}]}}],
                      delay_s=0.4)
 
-        flags = QCFG_F_PS2 | QCFG_F_QEMU_EXIT | QCFG_F_HUD | (QCFG_F_TSC_CLOCK if tsc else 0)
+        flags = QCFG_F_PS2 | QCFG_F_QEMU_EXIT | QCFG_F_HUD | (QCFG_F_TSC_CLOCK | QCFG_F_BOOTREC if tsc else 0)
         with tempfile.TemporaryDirectory(prefix="quadra-hud-") as td:
             png = Path(td) / "hud.png"
             nat = run_quadra_native(ram_init=build_program(PROG_AUTOPOLL), rom=make_test_rom(ORG, STACK),
@@ -195,6 +205,7 @@ class TestHudEmulator(unittest.TestCase):
             ppm = Path(td) / "hud.ppm"
             self.assertTrue(ppm.exists(), nat["serial"][-2000:])
             hud = read_hud(ppm)
+            self.rec = read_hud(ppm, boot_rec=True) if tsc and jit_enabled() else None
         return hud, nat
 
     def check(self, hud: dict[str, str], nat: dict[str, object]) -> None:
@@ -232,6 +243,16 @@ class TestHudEmulator(unittest.TestCase):
         hud, nat = self.run_hud(True, 600_000)
         self.check(hud, nat)
         self.assertGreater(int(hud["TS"], 16), 0)
+        if self.rec is not None:
+            msg = "\n".join(f"{k} {v}" for k, v in self.rec.items())
+            self.assertEqual(list(self.rec), list(REC_ROWS), msg)
+            val = {k: int(v, 16) for k, v in self.rec.items()}
+            self.assertLessEqual(abs((val["TS"] * 1024) // 10**9 - int(hud["TS"], 16)), 1, msg)
+            self.assertEqual(val["PC"] >> 16, 0, msg)
+            self.assertGreaterEqual(val["RN"] >> 16, 1, msg)      # the first draw
+            self.assertGreaterEqual(val["RT"], val["RL"], msg)
+            self.assertGreater(val["RL"], 0, msg)
+            self.assertEqual((val["SC"], val["S0"], val["PL"]), (0, 0, 0), msg)
 
 
 if __name__ == "__main__":

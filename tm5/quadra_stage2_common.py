@@ -156,6 +156,7 @@ QCFG_F_PS2 = 1 << 4              # poll the i8042 for keyboard/mouse
 QCFG_F_AUDIO = 1 << 5            # play EASC output through the ALi M5451 (VAIO only, optional)
 QCFG_F_HUD = 1 << 6              # on-screen diagnostic HUD in the host framebuffer's left border
                                  # (quadra_stage2_hud.py; needs QCFG_F_FB)
+QCFG_F_BOOTREC = 1 << 7          # show the boot recorder (quadra_stage2_bootrec.py, JIT builds; needs QCFG_F_FB)
 
 # disk_mode values
 QDISK_NONE = 0

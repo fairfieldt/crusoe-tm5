@@ -128,6 +128,7 @@ from m68k_stage2_bus import (
     R_V4,
     R_V5,
 )
+from quadra_stage2_bootrec import emit_bootrec, rec_addr
 from quadra_stage2_common import (
     GLUE_IN_ASC,
     GLUE_IN_ESCC,
@@ -754,9 +755,17 @@ def emit_esp(e: E) -> None:
     e.br_bits(R_V0, STAT_INT, "eri_ret")
     e.ori(R_V0, R_V0, STAT_INT)
     rr_st(ESP_RSTAT, R_V0)
-    e.li(R_A0, VIA2_IN_SCSI)
-    e.li(R_A1, 1)
-    a.br("via2_set_in")
+    if getattr(a, "JIT", False):
+        e.enter()
+        e.call("rec_irq")
+        e.li(R_A0, VIA2_IN_SCSI)
+        e.li(R_A1, 1)
+        e.call("via2_set_in")
+        e.leave()
+    else:
+        e.li(R_A0, VIA2_IN_SCSI)
+        e.li(R_A1, 1)
+        a.br("via2_set_in")
     a.label("eri_ret")
     a.ret()
 
@@ -1507,6 +1516,9 @@ def emit_esp(e: E) -> None:
     e.sti("esp_async_len", 0)
     e.ld(R_V0, "rq_status")
     e.st("esp_status", R_V0)
+    if getattr(a, "JIT", False):
+        a.mov(R_A0, R_V0)
+        e.call("rec_done")
     e.sti("esp_ti_size", 0)
     rr(R_M0, ESP_CMD)
     br_cmd_in(R_M0, (CMD_SEL | CMD_DMA, CMD_SEL, CMD_SELATN | CMD_DMA, CMD_SELATN), "ecc_sel")
@@ -1645,6 +1657,8 @@ def emit_esp(e: E) -> None:
     a.br("erc_ret")
     a.label("erc_busreset")
     e.call("scsi_bus_reset")
+    if getattr(a, "JIT", False):
+        e.call("rec_reset")
     e.ld(R_V0, "esp_wregs", ESP_CFG1)
     e.br_bits(R_V0, 0x40, "erc_ret")
     rr_or(ESP_RINTR, INTR_RST)
@@ -1704,6 +1718,8 @@ def emit_esp(e: E) -> None:
     rr(R_M0, ESP_RINTR)
     rr_sti(ESP_RINTR, 0)
     e.call("esp_lower_irq")
+    if getattr(a, "JIT", False):
+        e.call("rec_intr")
     rr(R_V0, ESP_RSTAT)
     a.andi(R_V0, R_V0, STAT_TC | 7)
     rr_st(ESP_RSTAT, R_V0)
@@ -2206,6 +2222,14 @@ def emit_scsi(e: E) -> None:
     e.br_if(R_M0, "==", 0, "sne_kind")
     cdb(R_M1, 0)
     e.st("rq_op", R_M1)
+    if getattr(a, "JIT", False):
+        e.ld(R_V0, "esp_wregs", ESP_WBUSID)
+        a.andi(R_V0, R_V0, 7)
+        a.shli(R_V0, R_V0, 24)
+        a.shli(R_A0, R_M1, 16)
+        a.or_(R_A0, R_A0, R_V0)
+        a.or_(R_A0, R_A0, R_M3)
+        e.call("rec_cmd")
     e.li(R_M2, 0)
     # unit attention?
     e.ld(R_V0, "dev_ua")
@@ -3618,6 +3642,9 @@ def emit_blit(e: E) -> None:
     e.call("plat_now")
     e.ld(R_V2, "poll_lo")
     a.sub(R_V2, R_V0, R_V2)
+    if getattr(a, "JIT", False):
+        a.movl(R_TMP, rec_addr("DUR"))
+        a.st32_cms(R_TMP, R_V2)
     e.li(R_V3, 0)
     e.add64(R_V0, R_V1, R_V0, R_V1, R_V2, R_V3)
     e.ld(R_V2, "t_blit_lo")
@@ -3626,6 +3653,8 @@ def emit_blit(e: E) -> None:
     e.st("t_blit_lo", R_V0)
     e.st("t_blit_hi", R_V1)
     a.label("dbc_paced")
+    if getattr(a, "JIT", False):
+        e.call("rec_blit")
     e.leave()
     a.label("dbc_ret")
     a.ret()
@@ -3739,6 +3768,9 @@ def emit_blit(e: E) -> None:
     e.st("dafb_drawn_ver", R_V0)
     e.li(R_T5, 1)
     a.label("dbl_geom")
+    if getattr(a, "JIT", False):
+        a.movl(R_TMP, rec_addr("FULL"))
+        a.st32_cms(R_TMP, R_T5)
     # clip/center: rows = min(h, fb_h); x0/y0 centering; visible width = min(w, fb_w)
     e.ld(R_V0, "dafb_fb_h")
     e.ld(R_V1, "dafb_fb_w")
@@ -5981,8 +6013,12 @@ def emit_io_core(e: E) -> None:
     a = e.a
     L = e.L
 
+    if getattr(a, "JIT", False):
+        emit_bootrec(e)
     a.label("io_init")
     e.enter()
+    if getattr(a, "JIT", False):
+        e.call("rec_init")
     a.movl(R_V0, L.base)
     a.movl(R_V1, L.cur)
     e.li(R_V2, 0)
