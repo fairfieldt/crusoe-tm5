@@ -16,7 +16,6 @@ Run:
 
 from __future__ import annotations
 
-import copy
 import os
 import random
 import re
@@ -828,6 +827,243 @@ def prog_random(seed: int, n: int = 150) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Faults in the middle of hot blocks, for every way translated code touches memory: aligned, 2 mod 4, odd and
+# page-crossing addresses, unmapped and write-protected pages, data next to translated code.  Runs in user
+# mode (the stack under test is the user's); the handlers sum up all registers, the fault frame and the
+# memory around the address, so a fault that does not leave the state before the instruction shows.
+FAULT_FORMS = (
+    "move.b (%a0),%d0", "move.w (%a0)+,%d1", "move.l (%a0)+,%d1", "move.l -(%a0),%d2", "move.l 8(%a0),%d2",
+    "add.l (%a0)+,%d0", "cmp.w (%a0),%d1", "tst.b (%a0)+", "movea.l (%a0),%a2", "movea.w (%a0)+,%a2",
+    "movea.l (%a0)+,%a0", "btst #3,(%a0)+", "cmpm.b (%a0)+,(%a1)+", "cmpm.w (%a1)+,(%a0)+",
+    "cmpm.l (%a0)+,(%a1)+", "mulu.w (%a0)+,%d0", "cmpi.l #0x12345678,(%a0)+",
+    "move.b %d0,(%a0)", "move.b %d0,-(%a0)", "move.w %d0,(%a0)+", "move.l %d0,(%a0)", "move.l %d0,-(%a0)",
+    "move.l %a0,-(%a0)", "move.l %d1,12(%a0)", "clr.w (%a0)+", "clr.l -(%a0)", "st (%a0)+",
+    "move.l #0x89ABCDEF,(%a0)+", "move.w (%a0)+,(%a0)+", "move.l (%a1)+,(%a0)+", "move.l (%a0)+,(%a1)+",
+    "move.l (%a0)+,-(%a1)", "move.w -(%a1),-(%a0)",
+    "add.l %d0,(%a0)+", "addq.w #1,(%a0)", "subi.b #5,(%a0)+", "neg.l -(%a0)", "not.w (%a0)+", "ori.l #0x55,4(%a0)",
+    "eor.l %d1,-(%a0)", "bset %d1,(%a0)+", "asl.w (%a0)+", "addx.l -(%a0),-(%a1)", "tas (%a0)+",
+    "move.l ([0x10,%a1],%d4.w),%d0", "move.l (%a0)+,([0x10,%a1],%d4.w)", "addq.l #1,([0x10,%a1],%d4.w)",
+    "movem.l %d0-%d4/%a2,(%a0)", "movem.l %d0-%d4/%a2,-(%a0)", "movem.w %d0-%d3,-(%a0)",
+    "movem.l (%a0)+,%d0-%d4/%a2", "movem.w (%a0)+,%d0-%d3/%a3", "movem.l 4(%a0),%d1-%d3",
+    "move.l %d0,-(%sp)", "move.l (%sp)+,%d1", "move.w (%sp)+,%d1", "move.w %d1,-(%sp)", "add.l (%sp)+,%d0",
+    "move.l (%sp)+,(%a1)+", "move.l (%a1)+,-(%sp)", "move.l %sp,-(%sp)", "move.l #0x1234567,-(%sp)", "pea 4(%a0)",
+    "link %a5,#-8", "unlk %a0", "movem.l %d0-%d3,-(%sp)", "movem.l (%sp)+,%d0-%d3", "bsr.s 7f; nop; 7: nop",
+    "move.w %ccr,(%a0)+", "move.w (%a0)+,%ccr", "addq.l #1,0x24102:l", "add.l 0x24102:l,%d0", "move.w %d0,0x24102:l",
+    "eor.w %d1,(-4,%a0,%d4.w)", "subq.b #1,(-4,%a0,%d4.w)", "neg.l (-4,%a0,%d4.l)", "cmp.l (-4,%a0,%d4.l),%d1",
+    "move.l %d0,(-4,%a0,%d4.w)", "movem.l %d0-%d3,(-4,%a0,%d4.w)", "movem.l (-4,%a0,%d4.w),%d0-%d3",
+    "not.l -0x100(%a0)", "addq.l #1,(-4,%a0,%d4.w*1)", "jsr 4(%pc,%d4.w); nop; nop; nop; nop")
+FAULT_ADDRS = ("0x24100", "0x24102", "0x24101", "0x24FFE", "0x24FFD", "0x24FF6", "0x25000", "hole+128", "hole+130", "hole+129")
+
+
+def prog_faults(forms: tuple[str, ...] = FAULT_FORMS) -> str:
+    body = []
+    for i, f in enumerate(forms):
+        body.append(f"""
+    trap #4                             | next form: K = last, first address
+6{i}: trap #1                           | memory contents, then the mapping for K
+    lea 0x26084,%a1                     | %a0 = address, %d5 = K
+    move.b (%a1),(%a1)                  | soft TLB: the handlers used these pages in supervisor mode
+    move.b 0x40:w,0x40:w                | (page 0, so that a wrong small address does not just exit)
+    cmpi.w #5,%d5
+    blt.s 3f
+    move.b 3(%a0),3(%a0)
+    move.b -8(%a0),-8(%a0)
+    move.b (%a0),(%a0)
+3:  bra.s 4f                            | translations start at a branch target > 22 bytes away
+    .space 32
+4:
+    move.l #0x80010203,%d0
+    move.l #0x7FFE8001,%d1
+    moveq #-3,%d2
+    move.l #{0x1111 * (i + 1):#x},%d3
+    moveq #4,%d4
+    lea 0x26200,%a2
+    lea 0x26300,%a3
+    lea 0x26404,%a5
+    move.l %a0,0x10(%a1)
+    move.l %a0,%sp
+    move.l #{(0x80000000, 0x7FFF0000, 0x12345678, 0xFFFFFFFF)[i & 3]:#x},%d6
+    add.l %d6,%d7                       | some flags, X too
+    add.l %d6,%d6
+    {f}
+    scs %d6
+    lea 4(%a2),%a4
+    trap #2                             | sum up registers and memory; next K / address / form
+    bne.w 6{i}b
+""")
+        if i == len(forms) // 2:
+            body.append("    bra 5f\n    .balign 256\nhole: .space 512\n5:\n")
+    addrs = ",".join(FAULT_ADDRS)
+    return f"""    .text
+    .globl _start
+    .equ ROOT, 0x30000
+    .equ PG0,  0x30400
+_start:
+    lea 0x8000,%sp
+    lea vectors,%a0
+    movec %a0,%vbr
+    move.l #0x30202,ROOT
+    move.l #0x30402,0x30200
+    move.l #0x30502,0x30204
+    lea PG0,%a0
+    moveq #1,%d0
+    move.w #127,%d1
+1:  move.l %d0,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,1b
+    move.l #ROOT,%d0
+    movec %d0,%srp
+    movec %d0,%urp
+    pflusha
+    move.l #0x8000,%d0
+    movec %d0,%tc
+    moveq #0,%d7
+    move.w #0,%sr
+{"".join(body)}
+    trap #5
+
+h_form:                                 | trap #4
+    move.w #7,K
+    clr.l AIDX
+    move.l addrs,ADDR
+    rte
+
+h_setup:                                | trap #1
+    move.l ADDR,%a0
+    lea -48(%a0),%a0
+    move.l #0x24680ACE,%d0
+    moveq #31,%d1
+1:  move.l %d0,(%a0)+
+    add.l #0x01F30507,%d0
+    dbra %d1,1b
+    lea 0x26040,%a0
+    moveq #47,%d1
+2:  move.l %d0,(%a0)+
+    add.l #0x13F50709,%d0
+    dbra %d1,2b
+    moveq #0,%d0
+    move.w K,%d0
+    move.l maps(%pc,%d0.w*4),%d1        | low bits of the two page descriptors
+    move.l #0x24000,%d0
+    move.l #0x25000,%d2
+    move.w %d1,%d0
+    swap %d1
+    move.w %d1,%d2
+    bsr map
+    move.l ADDR,%a0
+    move.w K,%d5
+    rte
+    .align 4
+maps: .long 0x00010001,0x00050001,0x00050005,0x00000001,0x00000000,0x00010001,0x00010001,0x00010001
+
+mapall:
+    move.l #0x24001,%d0
+    move.l #0x25001,%d2
+map:                                    | flush only for a change: accesses are to hit the soft TLB
+    cmp.l PG0+0x24*4,%d0
+    bne.s 1f
+    cmp.l PG0+0x25*4,%d2
+    bne.s 1f
+    rts
+1:  move.l %d0,PG0+0x24*4
+    move.l %d2,PG0+0x25*4
+    lea 0x24000,%a0
+    pflush (%a0)
+    lea 0x25000,%a0
+    pflush (%a0)
+    rts
+
+h_access:
+    addq.l #1,count
+    movem.l %d0-%d7/%a0-%a6,-(%sp)
+    move.w 60(%sp),%d0                  | SR, PC, SSW, fault address of the frame
+    bsr mix
+    move.l 62(%sp),%d0
+    bsr mix
+    move.w 72(%sp),%d0
+    bsr mix
+    move.l 80(%sp),%d0
+    bsr mix
+    bsr mixregs
+    bsr mapall
+    movem.l (%sp)+,%d0-%d7/%a0-%a6
+    rte
+
+mix:
+    add.l %d0,CHK
+    move.l CHK,%d0
+    rol.l #5,%d0
+    eori.l #0x5A17,%d0
+    move.l %d0,CHK
+    rts
+mixmem:                                 | %d2 + 1 long words at %a0
+    move.l CHK,%d0
+1:  add.l (%a0)+,%d0
+    rol.l #5,%d0
+    dbra %d2,1b
+    move.l %d0,CHK
+    rts
+mixregs:                                | the 15 registers above the return address, and the USP
+    lea 4(%sp),%a0
+    moveq #14,%d2
+    bsr mixmem
+    move.l %usp,%a0
+    move.l %a0,%d0
+    bra mix
+
+h_next:                                 | trap #2
+    movem.l %d0-%d7/%a0-%a6,-(%sp)
+    move.w 60(%sp),%d0                  | SR
+    bsr mix
+    bsr mixregs
+    bsr mapall
+    move.l ADDR,%a0
+    lea -48(%a0),%a0
+    moveq #31,%d2
+    bsr mixmem
+    lea 0x26040,%a0
+    moveq #47,%d2
+    bsr mixmem
+    subq.w #1,K
+    bpl.s 4f
+    move.l LOGP,%a0                     | one long word per form and address
+    move.l CHK,(%a0)+
+    move.l %a0,LOGP
+    clr.l CHK
+    move.w #7,K
+    addq.l #1,AIDX
+    move.l AIDX,%d0
+    cmp.l #{len(FAULT_ADDRS)},%d0
+    beq.s 5f
+    move.l (addrs,%d0.l*4),ADDR
+4:  movem.l (%sp)+,%d0-%d7/%a0-%a6
+    andi.w #0xFFFB,(%sp)                | Z = 0: again
+    rte
+5:  movem.l (%sp)+,%d0-%d7/%a0-%a6
+    ori.w #4,(%sp)
+    rte
+
+h_done:                                 | trap #5
+    moveq #0,%d0
+    movec %d0,%tc
+    move.l count,%d0
+    move.l CHK,%d1
+    stop #0x2700
+    .align 4
+addrs: .long {addrs}
+K:    .long 0
+AIDX: .long 0
+ADDR: .long 0
+CHK:  .long 0
+LOGP: .long 0x20000
+count: .long 0
+vectors:
+    .long 0,0,h_access
+    .space 29*4
+    .long 0,h_setup,h_next,0,h_form,h_done
+"""
+
+
 # ----------------------------------------------------------------------------- tests
 
 
@@ -913,6 +1149,13 @@ class TestM68k040Jit(unittest.TestCase):
         hot loops."""
         self.check("exc_mid", make_image(assemble(PROG_JIT_EXC)))
 
+    def test_faults_in_memory_instructions(self) -> None:
+        """Every memory access form at every kind of address: a fault finds the state before the instruction."""
+        n = 4 * len(FAULT_FORMS) * len(FAULT_ADDRS)
+        st = self.check("faults", make_image(assemble(prog_faults())), dump=(0x20000, n), ref=False)
+        if JIT_STATS:
+            self.assertGreater(st["XI"], 1000, "the faults were not taken in translated code")
+
     def test_interrupts_in_translated_loops(self) -> None:
         """Timer interrupts must hit exactly the same instruction as in the interpreter."""
         self.check("irq_loop", make_image(assemble(PROG_JIT_IRQ)), poll_every=37, timer=(3, 3), ref=False)
@@ -973,12 +1216,11 @@ class TestM68k040Jit(unittest.TestCase):
         run_flat audits a dump of every JIT run, given the silicon branch of qemu-tm5.)"""
         jit = build_m68k040_binary(jit=True)[0]
         stored = [(t.addr, t.addr + len(t.code)) for t in TEMPLATES.values()]
-        count, bad = audit_templates(TEMPLATES)
-        self.assertGreater(count, 0)
-        self.assertEqual(bad, [])
+        self.assertEqual(audit_templates(TEMPLATES)[1], [])
         for name, blob, skip in (("040 jit", jit, stored), ("040", build_m68k040_binary(jit=False)[0], []),
                                  ("68000", build_m68k_stage2_binary()[0], [])):
             n, bad = audit_code(blob, M040_CODE_BASE, skip=skip)
+            self.assertGreater(n, 0)
             self.assertEqual(bad, [], name)
             self.assertEqual(audit_widths(blob, M040_CODE_BASE), [], name)
             print(f"  [sub-word audit] {name}: {n} loads")
@@ -989,12 +1231,11 @@ class TestM68k040Jit(unittest.TestCase):
             self.assertNotEqual(audit_widths(struct.pack("<II", w0, w1), 0), [], f"{w0:08x} {w1:08x}")
 
         # the bug that hung the real machine (8259ed2): two halves combined without a mask
-        t = TEMPLATES["ld4c"]
-        mask = struct.pack("<I", 0xFFFF)
-        o = next(o for o in range(0, len(t.code), 8) if t.code[o:o + 4] == mask)
-        broken = copy.copy(t)
-        broken.code = t.code[:o] + struct.pack("<II", 0x14B00000, 0xD4B00000) + t.code[o + 8:]
-        self.assertNotEqual(audit_templates({"ld4c": broken})[1], [])
+        syms = build_m68k040_binary(jit=True)[1]
+        o = jit.index(struct.pack("<I", 0xFFFF), syms["jm_rd4_2"] - M040_CODE_BASE)
+        self.assertLess(o, syms["jm_rd4_2"] - M040_CODE_BASE + 256)
+        broken = jit[:o] + struct.pack("<I", 0xFFFFFFFF) + jit[o + 4:]
+        self.assertNotEqual(audit_code(broken, M040_CODE_BASE, skip=stored)[1], [])
 
 
 if __name__ == "__main__":

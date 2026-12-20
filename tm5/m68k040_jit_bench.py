@@ -138,7 +138,6 @@ INDEX = {k: i for i, (k, _) in enumerate(BENCH)}
 
 
 def emit_jit_bench(a) -> None:
-    from types import SimpleNamespace
 
     from m68k040_jit import (
         J_COLD,
@@ -147,9 +146,7 @@ def emit_jit_bench(a) -> None:
         J_TB,
         J_TB_ENTRIES,
         OFF_J,
-        TEMPLATES,
         XA,
-        XH,
         XV,
         cld,
         cst,
@@ -572,8 +569,6 @@ def emit_jit_bench(a) -> None:
         a.code[off:off + 4] = (M040_CODE_BASE + a._labels[lbl]).to_bytes(4, "little")
 
     # ------------------------------------------------------------------ JIT pieces
-    tp = {n: t.body for n, t in TEMPLATES.items()}
-    ns = SimpleNamespace
     # soft-TLB entries for guest page 0x00345000 -> a scratch page
     va, host = 0x00345000, Q_GUEST_VRAM_PA + 0x1000
     idx = (va >> 10) & 0x3FFC
@@ -585,36 +580,24 @@ def emit_jit_bench(a) -> None:
             a.movl(R_V0, val & 0xFFFFFFFF)
         a.addl(R_V1, base, idx)
         a.st32_cms(R_V1, R_V0)
-    a.movl(XA, va + 0x40)
     a.movl(R_T4, 0x11223344)
 
-    def rprobe(_k: int) -> None:
-        tp["prr4"](a, ns(a=XA, h=XH, x="jb_never"))
-        tp["ld4"](a, ns(d=XV, h=XH, x="jb_never"))
-        tp["bsw4"](a, ns(d=XV))
-
-    loop("rprobe", 10, 1, rprobe)
+    def rprobe(_k: int) -> None:               # as the `rd4` / `wr4v` templates
+        a.mov(XA, R_T5)
+        a.call("jm_rd4")
+        a.br_cc(CC_NE, "jb_never")
 
     def wprobe(_k: int) -> None:
-        tp["prw4"](a, ns(a=XA, h=XH, x="jb_never"))
-        tp["st4"](a, ns(h=XH, s=R_T4, x="jb_never"))
+        a.mov(XV, R_T4)
+        a.mov(XA, R_T5)
+        a.call("jm_wr4")
+        a.br_cc(CC_NE, "jb_never")
 
+    a.movl(R_T5, va + 0x40)
+    loop("rprobe", 10, 1, rprobe)
     loop("wprobe", 10, 1, wprobe)
-    a.movl(XA, va + 0x42)
-
-    def rmis(_k: int) -> None:
-        x, k1, c, k2 = (a.uid("bnm") for _ in range(4))
-        tp["prr4"](a, ns(a=XA, h=XH, x=x))
-        a.label(x)                             # (always taken: 2 mod 4)
-        tp["rmis"](a, ns(a=XA, h=XH, x="jb_never", k=k1))
-        a.label(k1)
-        tp["ld4"](a, ns(d=XV, h=XH, x=c))
-        a.label(c)
-        tp["ld4c"](a, ns(d=XV, h=XH, k=k2))
-        a.label(k2)
-        tp["bsw4"](a, ns(d=XV))
-
-    loop("rmis", 10, 1, rmis)
+    a.movl(R_T5, va + 0x42)                    # 2 mod 4
+    loop("rmis", 10, 1, rprobe)
     for base in (R4_RTAG, R4_WTAG):
         a.movl(R_V0, TLB_INVALID)
         a.addl(R_V1, base, idx)

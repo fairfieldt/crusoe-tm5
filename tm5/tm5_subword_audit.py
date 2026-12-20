@@ -30,6 +30,7 @@ from collections.abc import Callable, Iterable
 ZERO, SINK = 63, 62
 R_RET = 41                     # V0: function result
 NOP = 0x14B
+LSU_NOP = 0x03B00600                # memory slot of a 128-bit molecule without an access
 # register-register ALU ops whose low n result bits depend only on the low n operand bits
 _LOWBITS_RR = {0x100, 0x130, 0x118, 0x138, 0x120, 0x110, 0x140, 0x148, 0x150, 0x158}
 _AND_IMM = {0x123}
@@ -46,7 +47,8 @@ _LIT_OPS = _LIT_AND | _LIT_LOW | _LIT_TEST | {0x1F3}
 _FULL_ALU0 = {0x100, 0x103, 0x110, 0x118, 0x11B, 0x120, 0x123, 0x130, 0x133, 0x138, 0x13B, 0x163, 0x170, 0x173}
 _LOADS_STORES = {0x24, 0x2C, 0x40, 0x43, 0x44, 0x47, 0x50, 0x53, 0x54, 0x58, 0x5C,
                  0x80, 0x88, 0x8A, 0x8C, 0x8F, 0x90, 0x94, 0xB8}      # 0x80..: x87 memory forms
-_FULL_ALU1 = {0x048, 0x050, 0x058, 0x07B, 0x088, 0x08B, 0x090, 0x093, 0x098, 0x09B, 0x0A3}
+# (ALU1 also executes ALU0's register and immediate forms, except compares: the packed RV32 code relies on it)
+_FULL_ALU1 = _FULL_ALU0 - {0x163, 0x170, 0x173} | {0x048, 0x050, 0x058, 0x07B, 0x088, 0x08B, 0x090, 0x093, 0x098, 0x09B, 0x0A3}
 
 
 class Atom:
@@ -62,13 +64,16 @@ class Atom:
         self.imm = (w & 0xFF) if imm is None else imm
 
 
-def decode(w0: int, w1: int) -> tuple[list[Atom], int | None]:
-    """(atoms, branch word or None) of a 64-bit molecule."""
+def decode(w0: int, w1: int, w2: int = 0, w3: int = 0) -> tuple[list[Atom], int | None]:
+    """(atoms, branch word or None) of a 64-bit molecule, or a 128-bit one (`words`)."""
     form = (w1 >> 29) & 3
-    if form == 0:
-        raise NotImplementedError("128-bit molecule")
     atoms: list[Atom] = []
     branch = None
+    if form == 0:                                # {branch or literal, ALU0, ALU1, memory}
+        if not w3:
+            raise ValueError(f"128-bit molecule without its second half: {w0:08x} {w1:08x}")
+        atoms, branch = decode(w0, (w1 & 0x1FFFFFFF) | (0x60000000 if w1 >> 31 else 0x40000000))
+        return atoms + decode(w2, (w3 & 0x1FFFFFFF) | 0x20000000)[0], branch
     lo = w1 & 0x1FFFFFFF
     lo_op = (lo >> 20) & 0x1FF
     if form == 2 and lo_op in _LIT_OPS:
@@ -82,9 +87,17 @@ def decode(w0: int, w1: int) -> tuple[list[Atom], int | None]:
     else:
         atoms.append(Atom("sys", w0))
         atoms[-1].op = w0 >> 20
-    if lo_op != NOP:
+    if lo_op != NOP and not (form == 1 and lo == LSU_NOP):
         atoms.append(Atom("lsu" if form == 1 else "alu0", lo))
     return atoms, branch
+
+
+def words(code: bytes, off: int) -> tuple[int, ...]:
+    """The words of the molecule at `off`: 4 for a 128-bit one (16-byte aligned), else 2."""
+    w = struct.unpack_from("<II", code, off)
+    if w[1] and not (w[1] >> 29) & 3 and not off & 15 and off + 16 <= len(code):
+        return struct.unpack_from("<4I", code, off)
+    return w
 
 
 def narrow_or_unknown(a: Atom) -> str | None:
@@ -103,20 +116,23 @@ def narrow_or_unknown(a: Atom) -> str | None:
 
 def audit_widths(code: bytes, base: int, *, only: Iterable[tuple[int, int]] = (),
                  data: Iterable[tuple[int, int]] = ()) -> list[str]:
-    """Narrow or unknown ALU operations (and 128-bit molecules, which decode() cannot check) in
-    `code`.  Words with w1 = 0 (unused memory) and the ranges in `data` are skipped."""
+    """Narrow or unknown ALU operations (and misaligned 128-bit molecules) in `code`.  Words with
+    w1 = 0 (unused memory) and the ranges in `data` are skipped."""
     yes, no, bad = list(only), list(data), []
     for lo, hi in yes or [(base, base + len(code))]:
+        nxt = lo
         for pc in range(lo, hi, 8):
-            if any(p <= pc < q for p, q in no):
+            if pc < nxt or any(p <= pc < q for p, q in no):
                 continue
-            w0, w1 = struct.unpack_from("<II", code, pc - base)
+            m = words(code, pc - base)
+            w0, w1 = m[:2]
             if not w1:                       # unused memory or old CMS data in an alignment gap:
-                continue                     # every molecule we emit has form bits in w1
-            if (w1 >> 29) & 3 == 0:
-                bad.append(f"{pc:#x}: 128-bit molecule {w0:08x} {w1:08x}")
+                continue                     # every molecule we emit has form or operation bits in w1
+            if (w1 >> 29) & 3 == 0 and (len(m) == 2 or not m[3] >> 31 or (m[3] >> 29) & 3):
+                bad.append(f"{pc:#x}: malformed 128-bit molecule {w0:08x} {w1:08x}")
                 continue
-            bad += [f"{pc:#x}: {why} ({w0:08x} {w1:08x})" for a in decode(w0, w1)[0]
+            nxt = pc + 4 * len(m)
+            bad += [f"{pc:#x}: {why} ({w0:08x} {w1:08x})" for a in decode(*m)[0]
                     if (why := narrow_or_unknown(a))]
     return bad
 
@@ -188,20 +204,20 @@ def _step(a: Atom, r: int, n: int) -> tuple[str | None, int | None, bool]:
     return None, None, False
 
 
-def _flow(pc: int, branch: int | None) -> tuple[list[int], bool]:
-    """(successors, is_return) of the molecule at `pc`."""
+def _flow(pc: int, branch: int | None, nxt: int) -> tuple[list[int], bool]:
+    """(successors, is_return) of the molecule at `pc`, the next one being at `nxt`."""
     if branch is None:
-        return [pc + 8], False
+        return [nxt], False
     top = branch >> 29
     tgt = (branch & 0x7FFFFF) << 3
     if top in (5, 6) or (top == 4 and branch & 0x02000000):     # conditional branch / call
-        return [tgt, pc + 8], False
+        return [tgt, nxt], False
     if top == 4:
         return [tgt], False
     return ([], True) if branch in (0, 0x02000000) else ([], False)
 
 
-def follow(read: Callable[[int], tuple[int, int] | None], pc0: int, *, limit: int = 200_000,
+def follow(read: Callable[[int], tuple[int, ...] | None], pc0: int, *, limit: int = 200_000,
            exits: Callable[[int], bool] | None = None) -> list[str]:
     """Violations of every sub-word load in the molecule at `pc0`.  `exits(pc)`: pc is outside the
     code under test and nothing stale may reach it (template ends)."""
@@ -212,7 +228,7 @@ def follow(read: Callable[[int], tuple[int, int] | None], pc0: int, *, limit: in
     for a in atoms:
         n = is_subword_load(a)
         if n and a.d < SINK:
-            work += [(s, a.d, n) for s in _flow(pc0, br)[0]]
+            work += [(s, a.d, n) for s in _flow(pc0, br, pc0 + 4 * len(m))[0]]
     seen: set[tuple[int, int, int]] = set()
     bad: list[str] = []
     while work:
@@ -243,7 +259,7 @@ def follow(read: Callable[[int], tuple[int, int] | None], pc0: int, *, limit: in
                 killed = True
         if not killed:
             facts.append((r, n))
-        succ, is_ret = _flow(pc, br)
+        succ, is_ret = _flow(pc, br, pc + 4 * len(m))
         if is_ret:
             bad += [f"load at {pc0:#x}: function result r{q} has only {v} valid bits at {pc:#x}"
                     for q, v in facts if q == R_RET]
@@ -251,18 +267,23 @@ def follow(read: Callable[[int], tuple[int, int] | None], pc0: int, *, limit: in
     return sorted(set(bad))
 
 
-def reader(code: bytes, base: int) -> Callable[[int], tuple[int, int] | None]:
-    def read(pc: int) -> tuple[int, int] | None:
+def reader(code: bytes, base: int) -> Callable[[int], tuple[int, ...] | None]:
+    def read(pc: int) -> tuple[int, ...] | None:
         o = pc - base
-        return struct.unpack_from("<II", code, o) if 0 <= o <= len(code) - 8 else None  # type: ignore[return-value]
+        return words(code, o) if 0 <= o <= len(code) - 8 else None
     return read
 
 
 def subword_sites(code: bytes, base: int) -> list[int]:
     out = []
+    nxt = 0
     for o in range(0, len(code) - 7, 8):
-        w0, w1 = struct.unpack_from("<II", code, o)
-        if (w1 >> 29) & 3 == 1 and is_subword_load(Atom("lsu", w1 & 0x1FFFFFFF)):
+        if o < nxt:
+            continue
+        m = words(code, o)
+        nxt = o + 4 * len(m)
+        w = m[3] if len(m) == 4 else m[1]
+        if (len(m) == 4 or (w >> 29) & 3 == 1) and is_subword_load(Atom("lsu", w & 0x1FFFFFFF)):
             out.append(base + o)
     return out
 
@@ -285,10 +306,10 @@ def audit_templates(templates: dict) -> tuple[int, list[str]]:
         read = reader(t.code, 0)
         ext = {4 * w for _k, w, _e, _p in t.patches if _k in ("b", "w")} | {4 * w for w, _ in t.ext.values()}
 
-        def rd(pc: int, read=read, ext=ext) -> tuple[int, int] | None:
+        def rd(pc: int, read=read, ext=ext) -> tuple[int, ...] | None:
             m = read(pc)
             if m is not None and pc in ext:          # leaves the template: send it past the end
-                return (m[0] & 0xFF800000) | 0x7FFFFF, m[1]
+                return (m[0] & 0xFF800000) | 0x7FFFFF, *m[1:]
             return m
         for pc in subword_sites(t.code, 0):
             count += 1
