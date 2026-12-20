@@ -3027,6 +3027,8 @@ def _emit_poll(a) -> None:
     ldv(a, R_A0, "GLUE_LVL")
     a.call("com1_hex32")
     a.emit_com1_lit_str("\r\n")
+    if getattr(a, "JIT", False):
+        a.call("jit_trace_line")       # "Q:JS ..." cumulative 68040 JIT counters
 
     a.label("pp_tick")
     # R_TICK = min(poll_every, insns to next deadline, budget left, next checkpoint)

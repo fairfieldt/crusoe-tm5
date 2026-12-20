@@ -140,8 +140,8 @@ class TestHudUnit(unittest.TestCase):
         self.assertTrue(needed <= set(GLYPHS), needed - set(GLYPHS))
         shapes = {tuple(glyph_rows(c)) for c in GLYPHS}
         self.assertEqual(len(shapes), len(GLYPHS))            # all glyphs distinguishable
-        self.assertEqual(hud_geometry(1280, 600, 640), (94, 50, 2))   # VAIO
-        self.assertEqual(hud_geometry(800, 600, 640), (7, 175, 1))    # emulator VBE
+        self.assertEqual(hud_geometry(1280, 600, 640), (94, 10, 2))   # VAIO
+        self.assertEqual(hud_geometry(800, 600, 640), (7, 155, 1))    # emulator VBE
         self.assertIsNone(hud_geometry(640, 480, 640))
         self.assertNotEqual(COLOR_LABEL, COLOR_VALUE)
 

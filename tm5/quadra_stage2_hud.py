@@ -34,6 +34,14 @@ Rows (all values hex; "a|b" = a in the upper 16 bits, b in the lower 16 bits):
   MT  ADB mouse Talk R0: total | with data     AP  autopoll EN<<28|BLK<<24|cmd<<16|mask
   AF  ADB autopoll timer fires                 SC  SCSI commands
   LD  x86 loader i8042 diag (phys 0x1FF04: st0 | cfg0<<8 | aux-ack<<16 | st1<<24)
+68040 JIT (zero in interpreter-only builds; "since refresh" = since the previous HUD refresh,
+16-bit fields saturate at FFFF, 24-bit at FFFFFF):
+  JP  % of instructions retired in translated code since refresh << 24 | block entries from
+      the dispatcher since refresh
+  JX  exits to the dispatcher (TAIL_M: dynamic targets, other pages) | side exits to the
+      interpreter (TAIL_I) since refresh
+  JL  full code-cache flushes (total, low byte) << 24 | dispatcher lookups since refresh
+  JC  compiles | SMC page invalidations since refresh
 """
 
 from __future__ import annotations
@@ -124,6 +132,7 @@ _FONT_SRC = {
     "T": ["#####", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  "],
     "V": ["#   #", "#   #", "#   #", "#   #", "#   #", " # # ", "  #  "],
     "X": ["#   #", "#   #", " # # ", "  #  ", " # # ", "#   #", "#   #"],
+    "J": ["  ###", "    #", "    #", "    #", "    #", "#   #", " ### "],
     " ": ["     "] * 7,
 }
 GLYPHS = "0123456789ABCDEF" + "".join(c for c in _FONT_SRC if c not in "0123456789ABCDEF")
@@ -149,14 +158,16 @@ def font_words() -> list[int]:
 
 # HUD rows: (label, value source).  See the module docstring.
 ROWS = ("HB", "TS", "IN", "RT", "PC", "SR", "IP", "V1", "V2", "VB", "TK", "MS", "PS", "OB", "KB",
-        "AX", "MP", "RB", "KQ", "KT", "MT", "AP", "AF", "SC", "LD")
+        "AX", "MP", "RB", "KQ", "KT", "MT", "AP", "AF", "SC", "LD", "JP", "JX", "JL", "JC")
+# JIT counters sampled by the J* rows (m68k040_jit OFF_J names), deltas against JPREV[i]
+JIT_HUD_VARS = ("ST_JRET", "ST_ENTER", "ST_XM", "ST_XI", "ST_LOOK", "ST_COMPILES", "ST_SMC")
 N_ROWS = len(ROWS)
 
 # HUD state (Q_HUD_STATE, u32 words)
 _F = {}
 _off = 0
 for _n, _w in (("NEXT", 2), ("CNT", 1), ("MODE", 1), ("RET_LAST", 1), ("RET_HI", 1),
-               ("RET_PREV", 1), ("X0", 1), ("Y0", 1), ("SH", 1), ("STRIDE", 1), ("ON", 1),
+               ("RET_PREV", 1), ("RT_D", 1), ("JPREV", len(JIT_HUD_VARS)), ("X0", 1), ("Y0", 1), ("SH", 1), ("STRIDE", 1), ("ON", 1),
                ("FONT", 2 * len(GLYPHS)), ("CELL", N_ROWS * COLS)):
     _F[_n] = Q_HUD_STATE + _off
     _off += 4 * _w
@@ -350,6 +361,26 @@ def emit_quadra_hud(a) -> None:
         a.ld32_phys(dst, R_TMP)
         a.bswap32(dst, dst)
 
+    def jaddr(name: str) -> int:
+        from m68k040_jit import OFF_J
+        from m68k040_stage2 import M040_STATE_BASE
+
+        return M040_STATE_BASE + OFF_J[name]
+
+    def jdelta(dst: int, name: str) -> None:
+        """dst = JIT counter `name` - its value at the previous refresh (clobbers V0..V2)."""
+        i = JIT_HUD_VARS.index(name)
+        ldabs(R_V1, jaddr(name))
+        ldh(R_V2, "JPREV", i)
+        sth("JPREV", R_V1, i)
+        a.sub(dst, R_V1, R_V2)
+
+    def sat(r: int, mx: int) -> None:
+        lbl = a.uid("hsat")
+        e.br_if(r, "<=u", mx, lbl)
+        a.movl(r, mx)
+        a.label(lbl)
+
     for row, label in enumerate(ROWS):
         if label == "HB":
             ldabs(R_M5, Q_SHARED + SH_POLLS)
@@ -368,6 +399,7 @@ def emit_quadra_hud(a) -> None:
             ldh(R_V0, "RET_PREV")
             a.sub(R_M5, R_RET_LO, R_V0)
             sth("RET_PREV", R_RET_LO)
+            sth("RT_D", R_M5)
         elif label == "PC":
             a.mov(R_M5, R_PC)
         elif label == "SR":
@@ -434,6 +466,54 @@ def emit_quadra_hud(a) -> None:
         elif label == "LD":
             a.movl(R_TMP, LOADER_DIAG_PA)
             a.ld32_phys(R_M5, R_TMP)
+        elif label[0] == "J":
+            if not getattr(a, "JIT", False):
+                e.li(R_M5, 0)
+            elif label == "JP":
+                jdelta(R_T1, "ST_JRET")
+                ldh(R_T2, "RT_D")
+                # pct = jit * 100 / total (both scaled down to < 2^24 first)
+                e.br_if(R_T2, "<u", 1 << 24, "hj_small")
+                a.shri(R_T1, R_T1, 8)
+                a.shri(R_T2, R_T2, 8)
+                a.label("hj_small")
+                e.li(R_M5, 0)
+                e.br_if(R_T2, "==", 0, "hj_nopct")
+                a.shli(R_V0, R_T1, 6)
+                a.shli(R_V1, R_T1, 5)
+                a.add(R_V0, R_V0, R_V1)
+                a.shli(R_V1, R_T1, 2)
+                a.add(R_A1, R_V0, R_V1)         # jit * 100
+                e.li(R_A0, 0)
+                a.mov(R_A2, R_T2)
+                e.call("udiv64_32")
+                a.shli(R_M5, R_V0, 24)
+                a.label("hj_nopct")
+                jdelta(R_V0, "ST_ENTER")
+                sat(R_V0, 0xFFFFFF)
+                a.or_(R_M5, R_M5, R_V0)
+            elif label == "JX":
+                jdelta(R_V0, "ST_XM")
+                sat(R_V0, 0xFFFF)
+                a.shli(R_M5, R_V0, 16)
+                jdelta(R_V0, "ST_XI")
+                sat(R_V0, 0xFFFF)
+                a.or_(R_M5, R_M5, R_V0)
+            elif label == "JL":
+                ldabs(R_V0, jaddr("ST_FLUSHES"))
+                a.shli(R_M5, R_V0, 24)
+                jdelta(R_V0, "ST_LOOK")
+                sat(R_V0, 0xFFFFFF)
+                a.or_(R_M5, R_M5, R_V0)
+            elif label == "JC":
+                jdelta(R_V0, "ST_COMPILES")
+                sat(R_V0, 0xFFFF)
+                a.shli(R_M5, R_V0, 16)
+                jdelta(R_V0, "ST_SMC")
+                sat(R_V0, 0xFFFF)
+                a.or_(R_M5, R_M5, R_V0)
+            else:  # pragma: no cover
+                raise AssertionError(label)
         else:  # pragma: no cover
             raise AssertionError(label)
         e.li(R_M4, row)

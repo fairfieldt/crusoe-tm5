@@ -179,6 +179,9 @@ _JV_NAMES = (
     "OP", "SZ", "SRC", "DST", "IMMV", "SK", "SV", "DK", "DV", "DN", "AN", "TGT", "CC",
     "SAVE0", "SAVE1", "SAVE2", "SAVE3", "RG_LD", "XN",
     "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES", "ST_GBAIL", "ST_CHAIN",
+    # run-time counters: JENT = R_RET_LO when translated code was last entered / left; JRET =
+    # instructions retired in translated code; XC/XM/XI = exits through TAIL_C/TAIL_M/TAIL_I
+    "JENT", "ST_JRET", "ST_XC", "ST_XM", "ST_XI", "ST_ENTER", "ST_LOOK",
     *(f"ST_BL{i:X}" for i in range(16)),
 )
 J_VARS_OFF = 0x8000    # state block offset (+0x1000.. is the IDE sector buffer, OFF_IDE_BUF)
@@ -437,8 +440,24 @@ def _define_templates() -> None:
         a.br(p.tc)
         a.br("jit_chain")
 
+    def tail_count(a, xname: str) -> None:
+        """JRET += RET - JENT; JENT = RET; X<n> += 1 (clobbers V0..V3, V5)."""
+        a.addl(R_V1, R_STATE, OFF_J["JENT"])
+        a.addi(R_V2, R_V1, 4)
+        a.addi(R_V3, R_V1, OFF_J[xname] - OFF_J["JENT"])
+        a.ld32_cms(R_V0, R_V1)
+        a.ld32_cms(R_V5, R_V2)
+        a.sub(R_V0, R_RET_LO, R_V0)
+        a.add(R_V5, R_V5, R_V0)
+        a.ld32_cms(R_V0, R_V3)
+        a.st32_cms(R_V1, R_RET_LO)
+        a.st32_cms(R_V2, R_V5)
+        a.addi(R_V0, R_V0, 1)
+        a.st32_cms(R_V3, R_V0)
+
     @template("tail_c")
     def _(a, p):
+        tail_count(a, "ST_XC")
         a.mov(R4_IPC, R_PC)
         a.cmpi(R_TICK, 0)
         a.br_cc(CC_LE, "ml_event")
@@ -451,12 +470,14 @@ def _define_templates() -> None:
 
     @template("tail_i")
     def _(a, p):
+        tail_count(a, "ST_XI")
         a.addi(R_V0, 63, 1)
         a.st_st(OFF_J["FORCE"], R_V0)      # look up the instruction after the exiting one
         a.br("ml_exec_i")
 
     @template("tail_m")
     def _(a, p):
+        tail_count(a, "ST_XM")
         a.mov(R4_IPC, R_PC)                # make the dispatcher look PC up (see emit_jit_dispatch)
         a.br("main_loop")
 
@@ -1556,6 +1577,7 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.label("jd_look")
     a.addi(JD_FORCED, 63, 0)
     a.label("jd_look2")
+    _inc(a, "ST_LOOK")
     a.testl(R_SR, 0xC000)                  # trace: always interpret
     a.br_cc(CC_NE, "ml_exec_i")
     a.andl(R_V1, R_PC, 0xFFFFF001)
@@ -1565,6 +1587,9 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     _tb_probe(a, "ml_exec_i", "jd_new")
     a.cmpl(R_A0, 0x1000)
     a.br_cc(CC_B, "jd_count")
+    a.label("jd_enter")                    # A0 = block entry
+    cst(a, "JENT", R_RET_LO)
+    _inc(a, "ST_ENTER")
     a.mtlr(R_A0)
     a.ret()
 
@@ -1628,8 +1653,8 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.st32_cms(R_A1, R_V0)
     a.cmpl(R_V0, 0x1000)
     a.br_cc(CC_B, "jd_force")
-    a.mtlr(R_V0)
-    a.ret()
+    a.mov(R_A0, R_V0)
+    a.br("jd_enter")
 
     a.label("jd_force")                    # PC is interpreted: look the next instruction up
     a.cmpi(JD_FORCED, 0)
@@ -1713,6 +1738,25 @@ def emit_jit_smc_direct(a: M68k040Asm, size: int) -> None:
     """In the write-miss direct path (V3 = host address) right before the store."""
     a.addi(R_V4, 63, size - 1)
     a.call("jit_smc_w")
+
+
+JS_FIELDS = (("ST_JRET", "JR"), ("ST_ENTER", "EN"), ("ST_LOOK", "LK"), ("ST_XC", "XC"), ("ST_XM", "XM"),
+             ("ST_XI", "XI"), ("ST_CHAIN", "CH"), ("ST_COMPILES", "CP"), ("ST_NOJIT", "NJ"),
+             ("ST_FLUSHES", "FL"), ("ST_SMC", "SM"), ("ST_WFLUSH", "WF"), ("ST_GBAIL", "GB"))
+
+
+def emit_jit_trace_line(a: M68k040Asm) -> None:
+    """`jit_trace_line`: print "Q:JS name=value ..." (cumulative counters) and CRLF.
+    Clobbers V0..V3, A0..A2, TMP*, LR-scratch (com1_hex32 / com1_putc conventions)."""
+    a.label("jit_trace_line")
+    a.push_lr(R_LR)
+    a.emit_com1_lit_str("Q:JS")
+    for n, lbl in JS_FIELDS:
+        a.emit_com1_lit_str(f" {lbl}=")
+        cld(a, R_A0, n)
+        a.call("com1_hex32")
+    a.emit_com1_lit_str("\r\n")
+    a.pop_lr_ret()
 
 
 def emit_jit_report(a: M68k040Asm) -> None:
@@ -3815,4 +3859,5 @@ def emit_jit(a: M68k040Asm) -> None:
     emit_templates(a)
     emit_jit_runtime(a)
     emit_jit_chain(a)
+    emit_jit_trace_line(a)
     emit_jit_compiler(a)
