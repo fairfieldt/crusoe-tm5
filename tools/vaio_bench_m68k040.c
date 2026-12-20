@@ -13,6 +13,8 @@
  * interrupt of timer 1 every 42 ms reads it, so that no wrap (84 ms) is missed.
  *
  * Screen: the DAFB's power-on mode, 640x480x8, 12x16 pixel characters.  Under each rate: repetitions / ms.
+ * Before the benchmark, the FPU page: operations the core gives the TM5800 FPU that neither stock CMS nor the RV32
+ * JIT has shown to work on the hardware (tm5/vaio_fpu_cases.py), expected and actual result of each mismatch.
  * Times and rates are computed with integers only: an FPU fault can spoil the Mandelbrot checksum, but not
  * the timings.
  */
@@ -20,6 +22,7 @@
 #define BENCH_KERNELS_ONLY
 #include "vaio_bench_m68k.c"
 #include "bench_font.h"                 /* generated: FONT_FIRST, FONT_LAST, font5x7[][7] */
+#include "bench_fpu_cases.h"            /* generated: FPU_GROUPS, FPU_CASES */
 
 #ifndef BENCH_POWEROFF
 #define BENCH_POWEROFF 0                /* emulator: switch the Mac off when done (ends the run) */
@@ -39,6 +42,7 @@ static uint64_t now_ticks(void);
 typedef struct {                        /* results for the emulator test (memory dump) */
     uint32_t magic, done, pages, secs_ms;
     struct { uint32_t rate100, ms, chk, reps; } r[2][7];
+    uint32_t fpu_ok, fpu_cases, fpu_traps;
 } BenchLog;
 #define LOG ((volatile BenchLog *)0x00000800UL)
 
@@ -239,6 +243,103 @@ static void mmu_on(void) {
         : : "d"(TABLES), "d"(0xF900C060UL), "d"(0x807FC040UL), "d"(0xC000UL) : "memory");
 }
 
+/* --- FPU page --- */
+
+/* Extended denormals raise "unsupported data type" (vector 55) like on a 68040.  Restoring the frame with the
+ * exception marked as handled makes the core finish the operation with them, on the TM5800 FPU. */
+void fpu_unsupp(void);
+static volatile uint32_t g_fpu_traps;
+__asm__(
+    ".globl fpu_unsupp\n"
+    "fpu_unsupp:\n"
+    "  fsave   -(%sp)\n"
+    "  addq.l  #1, g_fpu_traps\n"
+    "  clr.b   72(%sp)\n"                /* E1, E3: exception handled */
+    "  frestore (%sp)+\n"
+    "  rte\n"
+);
+
+static void fpu_case(int op, uint32_t fpcr, const uint32_t *a, const uint32_t *b, uint32_t *r) {
+#define OP(n, insn)                                                                                      \
+    case n:                                                                                              \
+        __asm__ volatile("fmovem.x (%0), %%fp0\n fmovem.x (%1), %%fp1\n fmove.l %3, %%fpcr\n " insn        \
+                         "\n fmove.l #0, %%fpcr\n"                                                       \
+                         : : "a"(a), "a"(b), "a"(r), "d"(fpcr) : "fp0", "fp1", "memory");                \
+        break
+#define X " %%fp1, %%fp0\n fmovem.x %%fp0, (%2)"
+    r[0] = r[1] = r[2] = 0;
+    switch (op) {
+    OP(0, "fadd.x" X);
+    OP(1, "fsub.x" X);
+    OP(2, "fmul.x" X);
+    OP(3, "fdiv.x" X);
+    OP(4, "fsqrt.x %%fp0\n fmovem.x %%fp0, (%2)");
+    OP(5, "fsadd.x" X);
+    OP(6, "fssub.x" X);
+    OP(7, "fsmul.x" X);
+    OP(8, "fsdiv.x" X);
+    OP(9, "fssqrt.x %%fp0\n fmovem.x %%fp0, (%2)");
+    OP(10, "fsglmul.x" X);
+    OP(11, "fsgldiv.x" X);
+    OP(12, "fmove.s %%fp0, (%2)");
+    OP(13, "fmove.d %%fp0, (%2)");
+    }
+#undef X
+#undef OP
+}
+
+#define FPU_N       (sizeof FPU_CASES / sizeof FPU_CASES[0])
+#define FPU_SHOWN   9                   /* mismatches on the screen */
+
+static void fpu_page(void) {
+    char buf[20];
+    uint32_t r[3], n = 0, ok = 0, shown = 0;
+    ((volatile uint32_t *)0)[55] = (uint32_t)fpu_unsupp;
+    put_at(17, 1, "FPU TEST", 2);
+    put_at(17, 12, BENCH_QUICK ? "QUICK" : BENCH_TAG, 2);
+    for (uint32_t g = 0; g < sizeof FPU_GROUPS / sizeof FPU_GROUPS[0]; g++) {
+        uint32_t gn = 0, gok = 0, line = 45 + 20 * g;
+        put_at(line, 1, FPU_GROUPS[g], 1);
+        for (uint32_t i = 0; i < FPU_N; i++) {
+            if (FPU_CASES[i].group != g) continue;
+            const uint32_t *e = FPU_CASES[i].e;
+            fpu_case(FPU_CASES[i].op, FPU_CASES[i].fpcr, FPU_CASES[i].a, FPU_CASES[i].b, r);
+            gn++;
+            if (r[0] == e[0] && r[1] == e[1] && r[2] == e[2]) {
+                gok++;
+            } else if (shown < FPU_SHOWN) {     /* number of the case, expected, below it actual */
+                uint32_t y = 190 + 30 * shown++;
+                put_dec(buf, i, 3);
+                put_at(y, 1, buf, 3);
+                for (int w = 0; w < 3; w++) {
+                    hex8(buf, e[w]);
+                    put_at(y, 9 + 9 * w, buf, 1);
+                    hex8(buf, r[w]);
+                    put_at(y + 14, 9 + 9 * w, buf, 3);
+                }
+                put_at(y, 5, "EXP", 1);
+                put_at(y + 14, 5, "GOT", 3);
+            }
+        }
+        char *p = put_dec(buf, gok, 1);
+        *p++ = '/';
+        put_dec(p, gn, 1);
+        put_right(line, 28, buf, gok == gn ? 1 : 3);
+        put_at(line, 30, gok == gn ? "OK" : "BAD", gok == gn ? 1 : 3);
+        n += gn;
+        ok += gok;
+    }
+    LOG->fpu_ok = ok;
+    LOG->fpu_cases = n;
+    LOG->fpu_traps = g_fpu_traps;
+    if (!BENCH_POWEROFF) {              /* time to read it: 5 s, 15 s if there is something to read */
+        uint64_t t = now_ticks() + (ok == n ? 5 : 15) * VIA_HZ;
+        while (now_ticks() < t) { }
+    }
+    for (uint32_t y = 0; y < 480; y++)
+        for (int x = 0; x < 160; x++) SCREEN[y * (PITCH / 4) + x] = 0;
+}
+
 /* --- Main --- */
 
 /* pixel lines; a character is 14 high */
@@ -272,6 +373,7 @@ int bench_main(void) {
     LOG->done = 0;
     timer_start();
     screen_init();
+    fpu_page();
     put_at(Y_TITLE, 1, "TM5800 68040 JIT BENCHMARK", 2);
     put_at(Y_TITLE, 29, BENCH_QUICK ? "QUICK" : BENCH_TAG, 2);
     put_at(Y_HEAD, 1, "TEST", 2);
@@ -318,6 +420,11 @@ int bench_main(void) {
     put_right(Y_TOTAL, 46, buf, 1);
     put_at(Y_TOTAL, 47, "S", 1);
     put_at(Y_DONE, 1, "DONE", 2);
+    put_at(Y_DONE, 24, "FPU TEST", 1);
+    char *p = put_dec(buf, LOG->fpu_ok, 1);
+    *p++ = '/';
+    put_dec(p, LOG->fpu_cases, 1);
+    put_right(Y_DONE, 46, buf, LOG->fpu_ok == LOG->fpu_cases ? 1 : 3);
     LOG->done = 1;
     if (BENCH_POWEROFF) {               /* VIA2 port B bit 2 = 0 */
         VIA2(2) = 0x04;

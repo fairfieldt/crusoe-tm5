@@ -16,10 +16,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import vaio_fpu_cases
+
 TOOLS = Path(__file__).resolve().parent.parent / "tools"
 ORG = 0x1000
 STACK = 0x00080000
-LOG, LOG_LEN = 0x800, 16 + 2 * 7 * 16
+LOG, LOG_LEN = 0x800, 16 + 2 * 7 * 16 + 12
 LOG_MAGIC = 0x42454E43
 POLL_EVERY = 25_000              # instructions between platform polls: build_mac_config's default, used on the VAIO
 TESTS = ("SHA-256 MiB/s", "Sieve runs/s", "Dhrystone-class DMIPS", "CoreMark-mix iter/s", "Quicksort Mkeys/s",
@@ -57,6 +59,7 @@ def build_bench(*, quick: bool = False, poweroff: bool = False, tag: str = "", k
 
     with tempfile.TemporaryDirectory(prefix="m68k040_bench_") as td:
         (Path(td) / "bench_font.h").write_text(font_header())
+        (Path(td) / "bench_fpu_cases.h").write_text(vaio_fpu_cases.header())
         elf, raw = Path(td) / "bench.elf", Path(td) / "bench.bin"
         subprocess.run(["m68k-elf-gcc", *CFLAGS, *cflags, f"-DBENCH_QUICK={int(quick)}", f"-DBENCH_POWEROFF={int(poweroff)}",
                         f'-DBENCH_TAG="{tag.upper()[:20]}"', f"-I{td}", "-Wl,--no-warn-rwx-segments",
@@ -74,7 +77,7 @@ def parse_log(mem: bytes) -> dict[str, object] | None:
     if magic != LOG_MAGIC or not done:
         return None
     rows = [struct.unpack_from(">4I", mem, 16 + 16 * i) for i in range(14)]
-    return {"pages": pages, "ms": ms, "rows": [rows[:7], rows[7:]]}
+    return {"pages": pages, "ms": ms, "rows": [rows[:7], rows[7:]], "fpu": struct.unpack_from(">3I", mem, 16 + 16 * 14)}
 
 
 def run_emulator(*, quick: bool, realtime: bool = True, timeout_s: float = 3600.0, png: Path | None = None,
@@ -120,6 +123,7 @@ def main() -> int:
             a, b = bench["rows"][0][i], bench["rows"][1][i]
             ok = " OK" if a[2] == b[2] == (QUICK_CHECKSUMS if args.quick else CHECKSUMS)[i] else " BAD"
             print(f"{name:24}{a[0] / 100:10.2f}{b[0] / 100:10.2f}  {a[2]:08x} {b[2]:08x}{ok}")
+        print(f"FPU cases: {bench['fpu'][0]} of {bench['fpu'][1]} OK, {bench['fpu'][2]} through vector 55")
         print(f"mapped pages {bench['pages']}, {bench['ms'] / 1000:.2f} s")
     return 0
 

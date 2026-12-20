@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import vaio_fpu_cases
 import vaio_quadra_bench as vb
 
 try:
@@ -27,6 +28,9 @@ class QuadraBench(unittest.TestCase):
         for rows in bench["rows"]:
             self.assertEqual(tuple(r[2] for r in rows), vb.QUICK_CHECKSUMS)
         self.assertEqual(bench["pages"], (32 << 20 >> 13) + (1 << 20 >> 13) + (512 << 10 >> 13))
+        ok, n, traps = bench["fpu"]
+        self.assertEqual((ok, n), (len(vaio_fpu_cases.cases()),) * 2, "FPU page")
+        self.assertGreater(traps, 10)          # (the denormal operands)
         # the benchmark's clock (VIA1 timer 2) against the platform clock, which counts instructions here
         ms = res["report"]["ret"] * NS_PER_INSN / 1e6
         self.assertAlmostEqual(bench["ms"], ms, delta=0.002 * ms)
