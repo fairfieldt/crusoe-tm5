@@ -252,6 +252,7 @@ class TestHudEmulator(unittest.TestCase):
             self.assertGreaterEqual(val["RN"] >> 16, 1, msg)      # the first draw
             self.assertGreaterEqual(val["RT"], val["RL"], msg)
             self.assertGreater(val["RL"], 0, msg)
+            self.assertGreaterEqual(val["IT"], val["IL"], msg)
             self.assertEqual((val["SC"], val["S0"], val["PL"]), (0, 0, 0), msg)
 
 

@@ -400,6 +400,10 @@ int main(void) {
         for (x = 0; x < 640; x += 4)
             *(volatile u32 *)(VRAM + 0x1000 + y * 0x400 + x) =
                 ((x + y) & 0xFF) << 24 | ((x ^ y) & 0xFF) << 16 | (y & 0xFF) << 8 | (x & 0xFF);
+    for (n = 0; n < 300000; n++) __asm__ volatile("");      /* let a blit draw this */
+    for (y = 100; y < 200; y++)                              /* then change single pixels */
+        for (x = y & 3; x < 640; x += 1 + (x & 7))
+            VRAM[0x1000 + y * 0x400 + x] ^= 0x5A;
     L(0xE0);
     for (n = 0; n < 2000000; n++) __asm__ volatile("");
     return 0xB117;

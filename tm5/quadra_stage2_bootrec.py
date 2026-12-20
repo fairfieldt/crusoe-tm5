@@ -15,8 +15,10 @@ bits, b in the lower 16 bits.  16-bit durations count 16384 ns and saturate at F
   D1  TimeDBRA ($D00) | TimeSCCDB ($D02)       D2  TimeSCSIDB ($B24) | TimeVIADB ($CEA)
   RN  full screen redraws | of these, longer than the 33 ms blit period
   RL  longest full redraw, us                  RT  total time of all full redraws, us
+  IN  incremental blits (some VRAM page written; only changed pixels are stored)
+  IL  longest incremental blit, us             IT  total time of them, us
   PL  palette (CLUT) byte writes: 300 hex = one complete load
-then for each of the first five SCSI commands, k = 0..4:
+then for each of the first four SCSI commands, k = 0..3:
   Sk  target << 24 | opcode << 16 | status << 8 | LUN (status FF = not completed)
   Ik  time it was issued
   Lk  issue to completion | longest time from a SCSI interrupt to the guest reading it (RINTR),
@@ -47,16 +49,17 @@ from m68k_stage2_bus import (
 )
 
 Q_BOOTREC = 0x00B82000           # (reserved range of quadra_stage2_common)
-N_CMDS = 5
+N_CMDS = 4
 REC_TOP = 2                      # blank rows
-REC_ROWS = ("TS", "PC", "IP", "SC", "BR", "D1", "D2", "RN", "RL", "RT", "PL",
+REC_ROWS = ("TS", "PC", "IP", "SC", "BR", "D1", "D2", "RN", "RL", "RT", "IN", "IL", "IT", "PL",
             *(f"{c}{k}" for k in range(N_CMDS) for c in "SIL"))
 N_REC_ROWS = REC_TOP + len(REC_ROWS)
 REC_REDRAW = 4                   # over the Mac screen: draw every cell again at every 4th refresh
+REC_FULL, REC_INCREMENTAL = 1, 2    # KIND: what the last blit did
 CMD_WORDS = 4                    # target/op/status/lun, issue, completion - issue, longest pickup
 _F: dict[str, int] = {}
-for _n, _w in (("CNT", 1), ("IRQ", 1), ("BRST", 1), ("DUR", 1), ("FULL", 1), ("RN", 1), ("RS", 1), ("RL", 1),
-               ("RT", 1), ("MODE", 1), ("AGE", 1), ("X0", 1), ("CMD", N_CMDS * CMD_WORDS)):
+for _n, _w in (("CNT", 1), ("IRQ", 1), ("BRST", 1), ("DUR", 1), ("KIND", 1), ("RN", 1), ("RS", 1), ("RL", 1),
+               ("RT", 1), ("IN", 1), ("IL", 1), ("IT", 1), ("MODE", 1), ("AGE", 1), ("CMD", N_CMDS * CMD_WORDS)):
     _F[_n] = Q_BOOTREC + 4 * len(_F) if _n != "CMD" else Q_BOOTREC + 0x40
 REC_SIZE = 0x40 + 4 * N_CMDS * CMD_WORDS
 
@@ -194,23 +197,32 @@ def emit_bootrec(e) -> None:
     a.label("rin_ret")
     e.leave()
 
-    a.label("rec_blit")                    # after a blit: FULL = full redraw?, DUR = ns
-    ld(R_V0, "FULL")
+    a.label("rec_blit")                    # after a blit: KIND (0 = nothing to do), DUR = ns
+    ld(R_V0, "KIND")
     e.br_if(R_V0, "==", 0, "rcr_ret")
     e.li(R_V2, 0)
-    st("FULL", R_V2)
+    st("KIND", R_V2)
     ld(R_V1, "DUR")
-    ld(R_V2, "RN")
-    a.addi(R_V2, R_V2, 1)
-    st("RN", R_V2)
     a.shri(R_V3, R_V1, 10)
-    ld(R_V2, "RT")
-    a.add(R_V2, R_V2, R_V3)
-    st("RT", R_V2)
-    ld(R_V2, "RL")
-    e.br_if(R_V3, "<=u", Reg(R_V2), "rcb_l")
-    st("RL", R_V3)
-    a.label("rcb_l")
+
+    def count(n: str, longest: str, total: str) -> None:
+        ld(R_V2, n)
+        a.addi(R_V2, R_V2, 1)
+        st(n, R_V2)
+        ld(R_V2, total)
+        a.add(R_V2, R_V2, R_V3)
+        st(total, R_V2)
+        skip = a.uid("rcb")
+        ld(R_V2, longest)
+        e.br_if(R_V3, "<=u", Reg(R_V2), skip)
+        st(longest, R_V3)
+        a.label(skip)
+
+    e.br_if(R_V0, "==", REC_FULL, "rcb_full")
+    count("IN", "IL", "IT")
+    a.ret()
+    a.label("rcb_full")
+    count("RN", "RL", "RT")
     a.movl(R_V2, _blit_period())
     e.br_if(R_V1, "<=u", Reg(R_V2), "rcr_ret")
     ld(R_V2, "RS")
@@ -341,7 +353,7 @@ def emit_bootrec_draw(a, e, first_row: int, saved: tuple[int, ...]) -> None:
             a.or_(R_M5, R_M5, R_V0)
         elif label == "SC":
             e.ld(R_M5, "hud_scsi")
-        elif label in ("BR", "RL", "RT"):
+        elif label in ("BR", "RL", "RT", "IN", "IL", "IT"):
             ld(R_M5, {"BR": "BRST"}.get(label, label))
         elif label in ("D1", "D2"):
             hi, lo = {"D1": (0xD00, 0xD02), "D2": (0xB24, 0xCEA)}[label]

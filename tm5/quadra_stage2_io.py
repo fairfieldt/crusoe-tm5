@@ -128,7 +128,7 @@ from m68k_stage2_bus import (
     R_V4,
     R_V5,
 )
-from quadra_stage2_bootrec import emit_bootrec, rec_addr
+from quadra_stage2_bootrec import REC_FULL, REC_INCREMENTAL, emit_bootrec, rec_addr
 from quadra_stage2_common import (
     GLUE_IN_ASC,
     GLUE_IN_ESCC,
@@ -3715,6 +3715,9 @@ def emit_blit(e: E) -> None:
     #   T3 = words per row, T4 = rows, T5 = full flag, M0 = depth, M1 = visible width (px),
     #   M2 = VRAM stride, M3 = fb_stride, M4 = x (px) within row, M5 = word counter, F0 = dst ptr,
     #   F1 = word, F2 = px per word, F3 = scratch
+    #   V3 (JIT builds) = old ^ new word, shifted like F1: only changed pixels are stored (a store
+    #   into the VAIO's framebuffer takes ~130 cycles); all ones for a full redraw
+    changed_only = getattr(a, "JIT", False)
     a.label("dafb_blit")
     e.enter(R_T0, R_T1, R_T2, R_T3, R_T4, R_T5, R_M0, R_M1, R_M2, R_M3, R_M4, R_M5,
             R_F0, R_F1, R_F2, R_F3)
@@ -3768,9 +3771,6 @@ def emit_blit(e: E) -> None:
     e.st("dafb_drawn_ver", R_V0)
     e.li(R_T5, 1)
     a.label("dbl_geom")
-    if getattr(a, "JIT", False):
-        a.movl(R_TMP, rec_addr("FULL"))
-        a.st32_cms(R_TMP, R_T5)
     # clip/center: rows = min(h, fb_h); x0/y0 centering; visible width = min(w, fb_w)
     e.ld(R_V0, "dafb_fb_h")
     e.ld(R_V1, "dafb_fb_w")
@@ -3820,6 +3820,12 @@ def emit_blit(e: E) -> None:
         a.ld_st(R_V0, OFF_J["VD_ANY"])
         a.or_(R_V0, R_V0, R_T5)
         e.br_if(R_V0, "==", 0, "dbl_ret")
+        e.li(R_V1, REC_INCREMENTAL)
+        e.br_if(R_T5, "==", 0, "dbl_rec")
+        e.li(R_V1, REC_FULL)
+        a.label("dbl_rec")
+        a.movl(R_TMP, rec_addr("KIND"))
+        a.st32_cms(R_TMP, R_V1)
         e.call("jit_vd_protect")
     a.label("dbl_rows")
     if getattr(a, "JIT", False):
@@ -3849,8 +3855,13 @@ def emit_blit(e: E) -> None:
     a.label("dbl_word")
     e.br_if(R_M5, "==", 0, "dbl_row_next")
     a.ld32_phys(R_F1, R_V4)
+    if changed_only:
+        e.li(R_V3, -1)
     e.br_if(R_T5, "!=", 0, "dbl_dirty")
     a.ld32_phys(R_V0, R_V5)
+    if changed_only:
+        a.xor(R_V3, R_V0, R_F1)
+        a.bswap32(R_V3, R_V3)
     e.br_if(R_V0, "!=", Reg(R_F1), "dbl_dirty")
     a.add(R_M4, R_M4, R_F2)
     a.br("dbl_word_next")
@@ -3868,12 +3879,18 @@ def emit_blit(e: E) -> None:
     e.br_if(R_M4, ">=u", Reg(R_M1), "dbl_skip_rest")
     e.li(R_V2, 32)
     a.sub(R_V2, R_V2, R_M0)
+    if changed_only:
+        a.srl(R_V0, R_V3, R_V2)
+        a.sll(R_V3, R_V3, R_M0)
+        e.br_if(R_V0, "==", 0, "dbl_px_next")
     a.srl(R_V0, R_F1, R_V2)             # index = word_be >> (32 - depth)
     a.shli(R_V0, R_V0, 2)
     a.movl(R_V2, e.L["pal_xrgb"])
     a.add(R_V2, R_V2, R_V0)
     a.ld32_cms(R_V1, R_V2)
     vga_store(R_F0, R_V1)
+    if changed_only:
+        a.label("dbl_px_next")
     a.sll(R_F1, R_F1, R_M0)
     a.addi(R_F0, R_F0, 4)
     a.addi(R_M4, R_M4, 1)
