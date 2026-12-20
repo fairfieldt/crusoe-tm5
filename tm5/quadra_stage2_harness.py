@@ -25,6 +25,7 @@ import tempfile
 from pathlib import Path
 
 from cms_mod_loader import STAGE2_FLAG_TAKEOVER, build_stage2_descriptor
+from m68k040_jit import J_COLD_END, J_HOT
 from m68k040_stage2 import M040_CODE_BASE
 from m68k_stage2_bus import CFG_FLAG_NO_QEMU_EXIT, MAC_CONFIG_GUEST_ADDR
 from m68k_stage2_cms import build_mac_config
@@ -44,13 +45,16 @@ from quadra_stage2_common import (
 )
 from quadra_stage2_sys import QSYS_DEFAULT_RTC, build_quadra_sys_config
 from test_m68k_stage2_cms import (
+    DEFAULT_QEMU,
     build_m68k_loader_mbr,
     ensure_vaio_mbr_snapshot,
     ppm_to_png,
+    qemu_machine_options,
     run_m68k_on_tm5,
 )
 from test_m68k040_stage2 import parse_040_report
 from test_rv32_stage2_cms import LOAD_TABLE_GUEST_ADDR, STAGE2_DESC_GUEST_ADDR  # noqa: F401
+from tm5_subword_audit import audit_code
 
 DEFAULT_ROM = Path("~/.local/state/crusoe-tm5/roms/Quadra800-F1ACAD13.ROM").expanduser()
 MACROM_ADDR = 0x40800000
@@ -211,13 +215,16 @@ def run_quadra_native(
     snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
     with tempfile.TemporaryDirectory(prefix="quadra-s2-") as td:
         ppm = Path(td) / "screen.ppm" if screendump_png else None
+        mem = Path(td) / "code.bin" if "code-dump" in qemu_machine_options(DEFAULT_QEMU) else None
         res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=snap, slave_disk_path=hda, stop_marker=b"M68K:END",
-                              screendump_ppm=ppm, timeout_s=timeout_s, stream_serial=stream,
+                              screendump_ppm=ppm, timeout_s=timeout_s, stream_serial=stream, code_dump=mem,
                               qmp_callback=qmp_callback, qmp_on_marker=qmp_on_marker if qmp_callback else None)
         if ppm is not None and res.get("screendump_ok") and ppm.exists():
             ppm_to_png(ppm, screendump_png)
             if keep_ppm is not None:
                 Path(keep_ppm).write_bytes(ppm.read_bytes())
+        if mem is not None and mem.exists():       # code the JIT emitted: silicon quirk 2.1
+            res["jit_audit"] = audit_code(mem.read_bytes(), M040_CODE_BASE, only=[(J_HOT, J_COLD_END)])
     serial = str(res["serial"])
     res["report"] = parse_040_report(serial)
     res["checkpoints"] = parse_checkpoints(serial)
@@ -366,6 +373,9 @@ def _main() -> int:
                             with_io=not args.sys_only, timeout_s=args.timeout, stream=True,
                             mac_screen=screen)
     print(f"\nnative: stopped={nat['stopped']} elapsed={nat['elapsed_s']:.1f}s report={nat['report'] and hex(nat['report']['pc'])}")
+    loads, bad = nat.get("jit_audit", (0, []))  # type: ignore[misc]
+    if loads:
+        print(f"translated code: {loads} sub-word loads, {len(bad)} with unmasked uses", *bad[:20], sep="\n  ")
     if nat["stopped"] == "EXIT" or nat.get("returncode"):
         # qemu exited on its own: show why (TM5 `finish()` reasons etc. go to stderr)
         print(f"qemu returncode={nat.get('returncode')} stderr:\n{str(nat.get('stderr', ''))[-4000:]}")
@@ -373,7 +383,7 @@ def _main() -> int:
         py = run_quadra_python(rom=rom, max_insns=args.insns, trace_every=args.trace_every, screen=screen)
         good, bad = compare_checkpoints(nat["checkpoints"], py["checkpoints"], args.insns)
         print(f"python: reason={py['reason']} pc={py['pc']:#x}; {good} checkpoints match; first mismatch: {bad}")
-    return 0
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

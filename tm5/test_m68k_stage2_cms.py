@@ -15,6 +15,7 @@ Exercises:
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -402,6 +403,14 @@ def ensure_vaio_mbr_snapshot(
     return snap_path
 
 
+@functools.lru_cache(maxsize=None)
+def qemu_machine_options(qemu: Path) -> frozenset[str]:
+    """Optional vaio-c1msx properties this qemu-system-tm5 has (silicon branch: subword-merge,
+    code-dump)."""
+    r = subprocess.run([str(qemu), "-M", "vaio-c1msx,help"], capture_output=True, text=True, check=False)
+    return frozenset(re.findall(r"^\s*([\w-]+)=", r.stdout, re.M))
+
+
 def run_m68k_on_tm5(
     *,
     disk_bytes: bytes,
@@ -419,8 +428,12 @@ def run_m68k_on_tm5(
     qmp_callback: object | None = None,
     timeout_s: float = 60.0,
     stream_serial: bool = False,
+    code_dump: Path | None = None,
 ) -> dict[str, object]:
-    """Boot a Stage-2 M68k disk image on `qemu-system-tm5 -M vaio-c1msx`."""
+    """Boot a Stage-2 M68k disk image on `qemu-system-tm5 -M vaio-c1msx`.
+
+    Sub-word loads keep the destination's upper bits, as on the real chip, if this QEMU can do it
+    (TM5_SUBWORD_MERGE=0: zero-extend).  `code_dump`: write native code memory there at exit."""
     modded_flash, _container, _report = build_modded_flash(evidence_dir)
 
     with tempfile.TemporaryDirectory(prefix="m68k-stage2-") as tmpdir:
@@ -442,6 +455,10 @@ def run_m68k_on_tm5(
             "vaio-c1msx,cold-reset=on,stock-flash-check=off,"
             "send-f1=on,trace=off,strict=off,bundle-limit=0"
         )
+        if "subword-merge" in qemu_machine_options(qemu) and os.environ.get("TM5_SUBWORD_MERGE") != "0":
+            mopt += ",subword-merge=on"
+        if code_dump is not None:
+            mopt += f",code-dump={code_dump.resolve()}"
         if save_mbr is not None:
             mopt += f",save-mbr={save_mbr.resolve()}"
         if load_mbr is not None:

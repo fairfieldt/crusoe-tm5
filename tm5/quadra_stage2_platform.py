@@ -70,12 +70,17 @@ def build_quadra_stage2_binary(*, with_io: bool = True) -> tuple[bytes, dict[str
 if __name__ == "__main__":
     import sys
 
+    from m68k040_jit import TEMPLATES
+    from m68k040_stage2 import M040_CODE_BASE
     from test_vaio_real_silicon_audit import audit_tm5_blob
+    from tm5_subword_audit import audit_code
 
     raw, syms = build_quadra_stage2_binary(with_io="--sys-only" not in sys.argv)
     if len(raw) & 7:
         raw += bytes(8 - (len(raw) & 7))
     stats = audit_tm5_blob("quadra-stage2", raw)
+    stale = audit_code(raw, M040_CODE_BASE, skip=[(t.addr, t.addr + len(t.code)) for t in TEMPLATES.values()])[1]
+    assert not stale, "\n".join(stale)
     print(
         f"quadra_stage2: {len(raw):,} bytes (core {syms['__core_bytes']:,}), "
         f"{len(syms)} symbols, {syms['__io_stubs']} IO stubs; audit {stats}"

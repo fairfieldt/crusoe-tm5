@@ -16,12 +16,15 @@ Run:
 
 from __future__ import annotations
 
+import copy
 import random
 import re
 import struct
+import tempfile
 import unittest
+from pathlib import Path
 
-from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT
+from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, J_COLD_END, J_HOT, TEMPLATES
 from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
 from m68k_stage2_cms import build_m68k_stage2_binary, build_mac_config
 from test_m68k040_stage2 import (
@@ -46,11 +49,14 @@ from test_m68k_stage2_cms import (
     EVIDENCE_DIR,
     build_m68k_boot_disk,
     ensure_vaio_mbr_snapshot,
+    qemu_machine_options,
     run_m68k_on_tm5,
 )
 from test_vaio_real_silicon_audit import audit_tm5_blob
+from tm5_subword_audit import audit_code, audit_templates
 
 _BINS: dict[bool, bytes] = {}
+AUDITED = {"loads": 0}
 
 
 def stage2_bin(jit: bool) -> bytes:
@@ -67,9 +73,21 @@ def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_0
     cfg += struct.pack("<16I", FLAT_CFG_MAGIC, 4 << 20, dump[0], dump[1], timer[0], timer[1], *([0] * 10))
     disk = build_m68k_boot_disk(stage2_code=stage2_bin(jit), config_bytes=cfg, guest_ram_init=bytes(img))
     snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
-    res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=snap, timeout_s=timeout_s, stop_marker=b"M68K:END")
+    with tempfile.TemporaryDirectory(prefix="m68k040-jit-") as td:
+        code = Path(td) / "code.bin" if jit and "code-dump" in qemu_machine_options(DEFAULT_QEMU) else None
+        res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=snap, timeout_s=timeout_s, stop_marker=b"M68K:END",
+                              code_dump=code)
+        if code is not None:
+            audit_translated(code.read_bytes())
     serial = str(res["serial"])
     return parse_040_report(serial), serial
+
+
+def audit_translated(mem: bytes, base: int = M040_CODE_BASE) -> None:
+    """No translated block may use the upper bits of a sub-word load (silicon quirk 2.1)."""
+    n, bad = audit_code(mem, base, only=[(J_HOT, J_COLD_END)])
+    AUDITED["loads"] += n
+    assert not bad, "\n".join(["sub-word loads in translated code:", *bad[:20]])
 
 
 def jit_stats(serial: str) -> dict[str, int]:
@@ -806,6 +824,29 @@ class TestM68k040Jit(unittest.TestCase):
         stats = audit_tm5_blob("m68k040_stage2(jit)", raw, base=M040_CODE_BASE)
         print(f"  [040 jit audit] {len(raw):,} bytes, core {syms['__core_bytes']:,} bytes, "
               f"{stats['molecules']:,} molecules")
+
+    def test_audit_subword_loads(self) -> None:
+        """Silicon keeps the upper bits of a sub-word load's destination; qemu-tm5 clears them.  No
+        template may leave stale bits in a register and no blob may use them.  (Translated code:
+        run_flat audits a dump of every JIT run, given the silicon branch of qemu-tm5.)"""
+        jit = build_m68k040_binary(jit=True)[0]
+        stored = [(t.addr, t.addr + len(t.code)) for t in TEMPLATES.values()]
+        count, bad = audit_templates(TEMPLATES)
+        self.assertGreater(count, 0)
+        self.assertEqual(bad, [])
+        for name, blob, skip in (("040 jit", jit, stored), ("040", build_m68k040_binary(jit=False)[0], []),
+                                 ("68000", build_m68k_stage2_binary()[0], [])):
+            n, bad = audit_code(blob, M040_CODE_BASE, skip=skip)
+            self.assertEqual(bad, [], name)
+            print(f"  [sub-word audit] {name}: {n} loads")
+
+        # the bug that hung the real machine (8259ed2): two halves combined without a mask
+        t = TEMPLATES["ld4c"]
+        mask = struct.pack("<I", 0xFFFF)
+        o = next(o for o in range(0, len(t.code), 8) if t.code[o:o + 4] == mask)
+        broken = copy.copy(t)
+        broken.code = t.code[:o] + struct.pack("<II", 0x14B00000, 0xD4B00000) + t.code[o + 8:]
+        self.assertNotEqual(audit_templates({"ld4c": broken})[1], [])
 
 
 if __name__ == "__main__":
