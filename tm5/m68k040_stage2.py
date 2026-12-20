@@ -46,6 +46,7 @@ Platform interface (labels the platform defines via `platform_emit`; flat-mode s
 
 from __future__ import annotations
 
+import os
 import struct
 
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE, MASK32
@@ -108,6 +109,7 @@ from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE, CC_NS, CC_S
 
 # --- 68040 CMS RAM memory map ---
 M040_CODE_BASE = 0x00400000
+JIT_DEFAULT = False                    # VLIW JIT in default builds (override: jit= / $M68K040_JIT)
 M040_CODE_LIMIT = 0x00500000
 M040_PLATFORM_HEADROOM = 128 << 10
 M040_STACK_TOP = 0x0050FFF0
@@ -219,6 +221,7 @@ class M68k040Asm(M68kStage2Asm):
     """Stage-2 assembler with 68040 helpers (raw ld16 and 80-bit FPU register load/store)."""
 
     CPU040 = True  # emit-time gate read by m68k_stage2_cms._is040()
+    JIT = False    # emit-time gate: VLIW JIT hooks (build_m68k040_binary(jit=True))
 
     def andi(self, d: int, x: int, imm8: int, *, commit: bool | None = None) -> None:
         assert -128 <= imm8 <= 127, f"andi immediate out of range: {imm8:#x} (use andl)"
@@ -365,8 +368,24 @@ def emit_040_memory(a: M68k040Asm) -> None:
 
     # ---------------- aligned misses: tlb_fill then direct or phys_* ----------------
     def miss_aligned(name: str, acc: int, phys: str, kind: str) -> None:
+        size = {"8": 1, "16": 2, "32": 4}[phys.split("_")[1][1:]]
+
+        def direct_store() -> None:
+            if phys == "phys_w8":
+                a.st8_guest(R_V3, R_A1)
+            elif phys == "phys_w16":
+                a.bswap16_lo(R_V0, R_A1)
+                a.st16_guest(R_V3, R_V0)
+            else:
+                a.bswap32(R_V0, R_A1)
+                a.st32_guest(R_V3, R_V0)
+
         a.label(f"{name}_fill")
         a.push_lr(R_LR)
+        if a.JIT and kind == "w":
+            from m68k040_jit import emit_jit_wmiss_hook
+
+            emit_jit_wmiss_hook(a, name, size, direct_store)
         a.push(R_A0)
         if kind == "w":
             a.push(R_A1)
@@ -387,14 +406,12 @@ def emit_040_memory(a: M68k040Asm) -> None:
         elif phys == "phys_r32":
             a.ld32_phys(R_V0, R_V3)
             a.bswap32(R_V0, R_V0)
-        elif phys == "phys_w8":
-            a.st8_guest(R_V3, R_A1)
-        elif phys == "phys_w16":
-            a.bswap16_lo(R_V0, R_A1)
-            a.st16_guest(R_V3, R_V0)
         else:
-            a.bswap32(R_V0, R_A1)
-            a.st32_guest(R_V3, R_V0)
+            if a.JIT:
+                from m68k040_jit import emit_jit_smc_direct
+
+                emit_jit_smc_direct(a, size)
+            direct_store()
         a.pop_lr_ret()
         a.label(f"{name}_phys")
         a.mov(R_A0, R_V0)
@@ -673,6 +690,10 @@ def emit_040_mmu(a: M68k040Asm) -> None:
     a.br_cc(CC_E, "tf_direct")
     a.cmpi(R_M3, 0)
     a.br_cc(CC_E, "tf_direct")
+    if a.JIT:
+        from m68k040_jit import emit_jit_tlbfill_hook
+
+        emit_jit_tlbfill_hook(a)
     a.add(R_TMP2, R_V5, R4_WTAG)
     a.st32_cms(R_TMP2, R_V4)
     a.add(R_TMP2, R_V5, R4_WADD)
@@ -1560,6 +1581,8 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.push(R_T4)
     a.call("tlb_flush_all")
     a.call("platform_init")
+    if a.JIT:
+        a.call("jit_init")
     a.pop(R_T4)
     a.pop(R_T3)
 
@@ -1598,6 +1621,11 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.cmpi(R_TICK, 0)
     a.br_cc(CC_LE, "ml_event")
     a.label("ml_exec")
+    if a.JIT:
+        from m68k040_jit import emit_jit_dispatch
+
+        emit_jit_dispatch(a)
+        a.label("ml_exec_i")
     a.mov(R4_IPC, R_PC)
     a.mov(R4_SR0, R_SR)
     a.addi(R4_UNDO, 63, 0)
@@ -1750,6 +1778,10 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.cmpi(R_T1, 0)
     a.br_cc(CC_G, "rep_dump_lp")
     a.label("rep_nodump")
+    if a.JIT:
+        from m68k040_jit import emit_jit_report
+
+        emit_jit_report(a)
     a.emit_com1_lit_str("\r\nM68K:END\r\n")
     a.addi(R_A0, 63, 0)
     a.call("qemu_exit")
@@ -3072,16 +3104,30 @@ def emit_040_op_f_nonfpu(a: M68k040Asm) -> None:
 # =============================================================================
 
 
+def jit_enabled(jit: bool | None = None) -> bool:
+    """Resolve the JIT build flag: explicit argument, else $M68K040_JIT (0/1), else JIT_DEFAULT."""
+    if jit is not None:
+        return bool(jit)
+    env = os.environ.get("M68K040_JIT")
+    if env is not None and env.strip() != "":
+        return env.strip() not in ("0", "no", "off", "false")
+    return JIT_DEFAULT
+
+
 def build_m68k040_binary(
     *,
     platform_emit=None,
     emit_fpu: bool = True,
+    jit: bool | None = None,
 ) -> tuple[bytes, dict[str, int]]:
-    """Assemble the 68040 Stage-2 interpreter at M040_CODE_BASE (see module docstring)."""
+    """Assemble the 68040 Stage-2 core at M040_CODE_BASE (see module docstring).
+
+    `jit`: include the VLIW JIT (m68k040_jit.py); None -> `jit_enabled()`."""
     from m68k_stage2_bus import emit_io_helpers
     from m68k_stage2_cms import emit_m68k_core_helpers, emit_m68k_opcodes
 
     a = M68k040Asm()
+    a.JIT = jit_enabled(jit)
     emit_040_entry_and_loop(a)
     emit_m68k_opcodes(a)
     emit_040_op4(a)
@@ -3105,6 +3151,10 @@ def build_m68k040_binary(
     emit_040_mmu(a)
     emit_040_exceptions(a)
     emit_io_helpers(a)
+    if a.JIT:
+        from m68k040_jit import emit_jit
+
+        emit_jit(a)
     core_end = len(a.code)
     if platform_emit is not None:
         platform_emit(a)

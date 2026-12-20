@@ -359,7 +359,9 @@ def run_native(img: bytes, t: Target, timeout_s: float = 600.0, *, entry: int | 
     if t.cpu == "68040":
         from m68k040_stage2 import FLAT_CFG_MAGIC
         code = build_m68k_stage2_binary(cpu040=True)[0]
-        cfg = build_mac_config(mode=0, max_insns=0, vbl_every=1000, init_pc=0, init_sp=0)
+        import os
+        jit_flags = (int(os.environ.get("M68K040_JIT_THRESH", "0")) & 0xFF) << 16
+        cfg = build_mac_config(mode=0, flags=jit_flags, max_insns=0, vbl_every=1000, init_pc=0, init_sp=0)
         cfg += struct.pack("<16I", FLAT_CFG_MAGIC, t.ram, 0, 0, 0, 0, *([0] * 10))
     else:
         code = build_m68k_stage2_binary()[0]
