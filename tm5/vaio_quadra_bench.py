@@ -3,7 +3,8 @@
 
   --out bench.elf   Multiboot ELF for the VAIO, built and launched like vaio_quadra_boot.py's
   --emulate         run it on qemu-system-tm5 and print the results; the platform clock then counts
-                    QTSC cycles per molecule ($QTSC, emulators that have it), so the rates are a model
+                    QTSC cycles per molecule ($QTSC, emulators that have it), so the rates are a model.
+                    QTSC=1 came within 11 % of the VAIO in all seven tests (2026-12-20)
 $M68K040_JIT=1 selects the JIT, as everywhere else.
 """
 
@@ -20,6 +21,7 @@ ORG = 0x1000
 STACK = 0x00080000
 LOG, LOG_LEN = 0x800, 16 + 2 * 7 * 16
 LOG_MAGIC = 0x42454E43
+POLL_EVERY = 25_000              # instructions between platform polls: build_mac_config's default, used on the VAIO
 TESTS = ("SHA-256 MiB/s", "Sieve runs/s", "Dhrystone-class DMIPS", "CoreMark-mix iter/s", "Quicksort Mkeys/s",
          "Mem XOR MiB/s", "FP Mandelbrot MFLOPS")
 CHECKSUMS = (0x2575E4CD, 0x0000561C, 0xD5AEC27B, 0x0C7CE436, 0x7FB12DD5, 0x43DD7E4D, 0xD6084E76)
@@ -83,6 +85,7 @@ def run_emulator(*, quick: bool, realtime: bool = True, timeout_s: float = 3600.
 
     ram, rom = build_bench(quick=quick, poweroff=True, tag=tag)
     res = run_quadra_native(ram_init=ram, rom=rom, max_insns=max_insns, dump=(LOG, LOG_LEN), timeout_s=timeout_s,
+                            poll_every=POLL_EVERY if realtime else 1000,
                             qflags=QCFG_F_QEMU_EXIT | (QCFG_F_TSC_CLOCK if realtime else 0), screendump_png=png)
     rep = res["report"]
     res["bench"] = parse_log(rep["mem"]) if rep else None
