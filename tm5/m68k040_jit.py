@@ -1685,6 +1685,30 @@ def emit_jit_wmiss_hook(a: M68k040Asm, name: str, size: int, store) -> None:
     a.label(miss)
 
 
+def emit_jit_device_store(a: M68k040Asm, host_reg: int, size: int) -> None:
+    """Inline hook for platform code that stores into guest RAM behind the CPU's back (device DMA,
+    HLE patches of low memory): emit it right after the store.  `host_reg` holds the host address
+    written (any register except R_LR); `size` bytes (1..128) must not cross a 4 KiB page.  Drops
+    the page's translations if the bytes overlap translated code.  Preserves every register except
+    R_LR (and the link register); emits nothing in interpreter-only builds."""
+    if not getattr(a, "JIT", False):
+        return
+    if host_reg == R_LR or not 1 <= size <= 128:
+        raise ValueError("emit_jit_device_store: bad host register or size")
+    saved = (R_V0, R_V1, R_V2, R_V3, R_V4, R_V5, R_TMP, R_TMP2)
+    a.push_lr(R_LR)
+    for r in saved:
+        a.push(r)
+    if host_reg != R_V3:
+        a.mov(R_V3, host_reg)
+    a.addi(R_V4, 63, size - 1)
+    a.call("jit_smc_w")
+    for r in reversed(saved):
+        a.pop(r)
+    a.pop(R_LR)
+    a.mtlr(R_LR)
+
+
 def emit_jit_smc_direct(a: M68k040Asm, size: int) -> None:
     """In the write-miss direct path (V3 = host address) right before the store."""
     a.addi(R_V4, 63, size - 1)
