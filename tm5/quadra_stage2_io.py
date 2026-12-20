@@ -151,6 +151,7 @@ from quadra_stage2_common import (
     VIA2_IN_SCSI,
     VIA2_IN_SCSI_DATA,
 )
+from m68k040_jit import PH_BLIT, emit_phase
 from quadra_panel import MACFB_DISPLAY_PANEL, PANEL_SIZES
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE
 
@@ -3659,6 +3660,7 @@ def emit_blit(e: E) -> None:
     a.label("dafb_blit")
     e.enter(R_T0, R_T1, R_T2, R_T3, R_T4, R_T5, R_M0, R_M1, R_M2, R_M3, R_M4, R_M5,
             R_F0, R_F1, R_F2, R_F3)
+    emit_phase(a, PH_BLIT, push=True)
     e.ld(R_A0, "dafb_mode")
     e.call("dafb_mode_params")          # V0 depth, V1 w, V2 h, V3 stride, V4 offset
     e.br_if(R_V0, "==", 0, "dbl_ret")
@@ -3809,6 +3811,7 @@ def emit_blit(e: E) -> None:
     a.addi(R_T4, R_T4, -1)
     a.br("dbl_rows")
     a.label("dbl_ret")
+    emit_phase(a, PH_BLIT, pop=True)
     e.leave(R_T0, R_T1, R_T2, R_T3, R_T4, R_T5, R_M0, R_M1, R_M2, R_M3, R_M4, R_M5,
             R_F0, R_F1, R_F2, R_F3)
 

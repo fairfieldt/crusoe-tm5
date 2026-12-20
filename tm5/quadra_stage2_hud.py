@@ -49,10 +49,24 @@ Rows (all values hex; "a|b" = a in the upper 16 bits, b in the lower 16 bits):
       never flushes translations) << 24 | guest soft-TLB flushes (PFLUSHA, TC / TTR / root
       writes) since refresh, saturating at FF << 16 | odd-address word / long accesses
   JC  compiles | SMC page invalidations since refresh
+Measurement builds ($M68K040_JIT_TIME=1) show these instead of V1, V2, RB, KQ, KT and LD.  T*: share of the
+TSC time since the last refresh, two DECIMAL digits per phase:
+  T1  in %: translated code | dispatcher | interpreted instructions | platform_poll (without the
+      blit and the HUD)
+  T2  in 0.1 % (99 = 9.9 % or more): compiler (without publishing) | publishing code (FLUSHC /
+      INVAL) | chain patching (without publishing) | page walks (soft-TLB fills)
+  T3  in %: screen blit | HUD; low 16 bits (hex): 64-byte code lines published since refresh
+  CI  platform polls since refresh << 16 | TSC cycles per retired 68k instruction (hex)
+  C1  measured once at boot (hex), cycles per 64-byte line of straight-line code (8 = no stall):
+      in the L1 I-cache << 24 | L1 miss, L2 hit << 16 | L2 miss << 8 | 16 * cycles per taken branch
+  C2  measured once at boot (hex): cycles to publish one code line << 16 | cycles per line of an
+      L1-resident loop right after publishing another line << 8 (as C1's first byte: INVAL keeps the
+      I-cache; as its second: INVAL empties it) | cycles per 32-byte data line, L1 miss, L2 hit
 """
 
 from __future__ import annotations
 
+from m68k040_jit import JIT_TIME, N_PHASES, PH_HUD, emit_phase
 from m68k_stage2_bus import (
     OFF_HALTED,
     R_A0,
@@ -166,6 +180,9 @@ def font_words() -> list[int]:
 # HUD rows: (label, value source).  See the module docstring.
 ROWS = ("HB", "TS", "IN", "RT", "PC", "SR", "IP", "V1", "V2", "VB", "TK", "MS", "PS", "OB", "KB",
         "MP", "RB", "KQ", "KT", "MT", "AP", "SC", "LD", "JP", "JX", "JI", "JM", "JF", "JC")
+if JIT_TIME:      # measurement build ($M68K040_JIT_TIME=1): time rows replace input diagnostics
+    ROWS = tuple(r for r in ROWS if r not in ("V1", "V2", "RB", "KQ", "KT", "LD")) \
+        + ("T1", "T2", "T3", "CI", "C1", "C2")
 # JIT counters sampled by the J* rows (m68k040_jit OFF_J names), deltas against JPREV[i]
 JIT_HUD_VARS = ("ST_JRET", "ST_ENTER", "ST_XM", "ST_XI", "ST_XU", "ST_DV", "ST_MA", "ST_COMPILES",
                 "ST_SMC", "TLB_FILLS", "TLB_FLUSHES")
@@ -175,7 +192,8 @@ N_ROWS = len(ROWS)
 _F = {}
 _off = 0
 for _n, _w in (("NEXT", 2), ("CNT", 1), ("MODE", 1), ("RET_LAST", 1), ("RET_HI", 1),
-               ("RET_PREV", 1), ("RT_D", 1), ("JPREV", len(JIT_HUD_VARS)), ("X0", 1), ("Y0", 1), ("SH", 1), ("STRIDE", 1), ("ON", 1),
+               ("RET_PREV", 1), ("RT_D", 1), ("JPREV", len(JIT_HUD_VARS)),
+               *((("PTD", N_PHASES), ("PTSUM", 1), ("POLL_PREV", 1), ("LINES_PREV", 1)) if JIT_TIME else ()), ("X0", 1), ("Y0", 1), ("SH", 1), ("STRIDE", 1), ("ON", 1),
                ("FONT", 2 * len(GLYPHS)), ("CELL", N_ROWS * COLS)):
     _F[_n] = Q_HUD_STATE + _off
     _off += 4 * _w
@@ -273,6 +291,7 @@ def emit_quadra_hud(a) -> None:
              R_F0, R_F1, R_F2, R_F3)
     a.label("hud_draw")
     e.enter(*saved)
+    emit_phase(a, PH_HUD, push=True)
     # 64-bit retired-instruction count (own wrap tracking: works in both clock modes)
     ldh(R_V0, "RET_LAST")
     ldh(R_V1, "RET_HI")
@@ -390,6 +409,32 @@ def emit_quadra_hud(a) -> None:
         a.movl(r, mx)
         a.label(lbl)
 
+    def pct_bytes(first: int, last: int, scale: int) -> None:
+        """M5 = PTD[first..last-1] * scale / PTSUM, two decimal digits each (99 = more)."""
+        e.li(R_M5, 0)
+        for i in range(first, last):
+            ldh(R_A0, "PTD", i)
+            e.li(R_A1, scale)
+            e.li(R_A2, 0)
+            e.call("hw_mul64")                  # V0 lo, V1 hi
+            a.mov(R_A1, R_V0)
+            a.mov(R_A0, R_V1)
+            ldh(R_A2, "PTSUM")
+            a.ori(R_A2, R_A2, 1)
+            e.call("udiv64_32")
+            sat(R_V0, 99)
+            a.mov(R_T3, R_V0)
+            a.mov(R_A1, R_V0)
+            e.li(R_A0, 0)
+            e.li(R_A2, 10)
+            e.call("udiv64_32")                 # BCD = pct + 6 * (pct / 10)
+            a.shli(R_V1, R_V0, 2)
+            a.shli(R_V0, R_V0, 1)
+            a.add(R_V0, R_V0, R_V1)
+            a.add(R_V0, R_V0, R_T3)
+            a.shli(R_M5, R_M5, 8)
+            a.or_(R_M5, R_M5, R_V0)
+
     for row, label in enumerate(ROWS):
         if label == "HB":
             ldabs(R_M5, Q_SHARED + SH_POLLS)
@@ -471,6 +516,48 @@ def emit_quadra_hud(a) -> None:
         elif label == "LD":
             a.movl(R_TMP, LOADER_DIAG_PA)
             a.ld32_phys(R_M5, R_TMP)
+        elif label == "T1":
+            e.li(R_T3, 0)                       # snapshot and clear the phase accumulators
+            for i in range(N_PHASES):
+                e.li(R_V1, 0)
+                ldabs(R_V0, jaddr(f"PT_{i}"))
+                a.st32_cms(R_TMP, R_V1)
+                sth("PTD", R_V0, i)
+                a.add(R_T3, R_T3, R_V0)
+            sth("PTSUM", R_T3)
+            pct_bytes(0, 4, 100)
+        elif label == "T2":
+            pct_bytes(4, 8, 1000)
+        elif label == "T3":
+            pct_bytes(8, 10, 100)
+            a.shli(R_M5, R_M5, 16)
+            ldabs(R_V0, jaddr("PT_LINES"))
+            ldh(R_V1, "LINES_PREV")
+            sth("LINES_PREV", R_V0)
+            a.sub(R_V0, R_V0, R_V1)
+            sat(R_V0, 0xFFFF)
+            a.or_(R_M5, R_M5, R_V0)
+        elif label == "CI":
+            e.li(R_A0, 0)
+            ldh(R_A1, "PTSUM")
+            ldh(R_A2, "RT_D")
+            e.li(R_M5, 0)
+            e.br_if(R_A2, "==", 0, "hci_0")
+            e.call("udiv64_32")
+            sat(R_V0, 0xFFFF)
+            a.mov(R_M5, R_V0)
+            a.label("hci_0")
+            ldabs(R_V1, Q_SHARED + SH_POLLS)
+            ldh(R_V2, "POLL_PREV")
+            sth("POLL_PREV", R_V1)
+            a.sub(R_V0, R_V1, R_V2)
+            sat(R_V0, 0xFFFF)
+            a.shli(R_V0, R_V0, 16)
+            a.or_(R_M5, R_M5, R_V0)
+        elif label == "C1":
+            ldabs(R_M5, jaddr("PT_CAL"))
+        elif label == "C2":
+            ldabs(R_M5, jaddr("PT_CAL2"))
         elif label[0] == "J":
             if not getattr(a, "JIT", False):
                 e.li(R_M5, 0)
@@ -526,6 +613,7 @@ def emit_quadra_hud(a) -> None:
         e.li(R_T0, GLYPH_ID[label[0]] | GLYPH_ID[label[1]] << 8)
         e.call("hud_row")
     a.label("hd_ret")
+    emit_phase(a, PH_HUD, pop=True)
     e.leave(*saved)
 
     # hud_row(M4 = row, M5 = value, T0 = label glyph ids): update the row's 11 cells

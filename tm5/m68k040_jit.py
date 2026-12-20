@@ -83,6 +83,7 @@ CMS RAM (owned by the 68040 core)
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE, MASK32
@@ -171,6 +172,12 @@ JIT_SMC_LIMIT = 32                      # stop translating a page after this man
 CFG_F_JIT_OFF = 1 << 24                 # never compile (dispatcher still runs)
 CFG_JIT_THRESH_SHIFT = 16               # bits 16..23: hotness threshold override (0 = default)
 
+# $M68K040_JIT_TIME=1: measurement build.  The TSC time spent in each phase is accumulated in PT_*
+# (emit_phase) and shown by the HUD rows T1, T2, CI and C1; jit_calib measures fetch costs at boot.
+JIT_TIME = os.environ.get("M68K040_JIT_TIME", "0") not in ("", "0")
+PH_JIT, PH_DISP, PH_INTERP, PH_POLL, PH_COMPILE, PH_PUBLISH, PH_CHAIN, PH_WALK, PH_BLIT, PH_HUD = range(10)
+N_PHASES = 10
+
 # --- JIT variables in the CPU state block ---
 _JV_NAMES = (
     "HOT", "COLD", "THRESH", "BHOST", "PGHOST", "BSTART", "LOOPHEAD", "CSTART", "BVPC", "SAVSP",
@@ -190,6 +197,11 @@ _JV_NAMES = (
     # whoever ran the instruction; soft-TLB fills are OFF4_TLB_MISSES)
     "ST_XU", "ST_XN", "ST_DV", "ST_MA",
     *(f"ST_BL{i:X}" for i in range(16)),
+    # TSC at the last phase switch, address of the current phase's accumulator, accumulators,
+    # phase to return to (nested phases), calibration result
+    *(("PT_LAST", "PT_CUR", *(f"PT_{i}" for i in range(N_PHASES)),
+       *(f"PT_S{i}" for i in range(N_PHASES)), "PT_CAL", "PT_CAL2", "PT_LINES")
+      if JIT_TIME else ()),
 )
 J_VARS_OFF = 0x8000    # state block offset (+0x1000.. is the IDE sector buffer, OFF_IDE_BUF)
 OFF_J = {n: J_VARS_OFF + 4 * i for i, n in enumerate(_JV_NAMES)}
@@ -1117,6 +1129,7 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     # --- jit_publish(A0 = start, A1 = end): Rule-7 FLUSHC/INVAL of every 64-byte line ---
     a.label("jit_publish")
     a.push_lr(R_LR)
+    emit_phase(a, PH_PUBLISH, push=True)
     a.andl(R_V0, R_A0, 0xFFFFFFC0)
     a.addi(R_V1, R_A1, 63)
     a.andl(R_V1, R_V1, 0xFFFFFFC0)
@@ -1131,10 +1144,13 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.mtlr(R_V0)
     a.inval()
     a.fence()
+    if JIT_TIME:
+        emit_jit_count(a, "PT_LINES")
     a.addi(R_V0, R_V0, 64)
     a.br("jpub_lp")
     a.label("jpub_done")
     a.fence()
+    emit_phase(a, PH_PUBLISH, pop=True)
     a.pop_lr_ret()
 
     # --- jit_clear_tb: every TB entry -> host = invalid ---
@@ -1188,6 +1204,12 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     cst(a, "THRESH", R_V2)
     a.call("jit_clear_tb")
     a.call("jit_clear_pages")
+    if JIT_TIME:
+        a.addl(R_V0, R_STATE, OFF_J["PT_0"])
+        cst(a, "PT_CUR", R_V0)
+        a.call("jit_calib")
+        a.rdcsr1_tsc_lo(R_V0)
+        cst(a, "PT_LAST", R_V0)
     a.pop_lr_ret()
 
     # --- jit_clear_pages: every host page: no translations, generation 0 ---
@@ -1621,6 +1643,184 @@ def _tb_probe(a: M68k040Asm, far: str, miss: str) -> None:
     a.br_cc(CC_NE, miss)
 
 
+def emit_phase(a, n: int, *, push: bool = False, pop: bool = False,
+               regs: tuple[int, int, int, int] = (R_V0, R_V1, R_V2, R_V3)) -> None:
+    """Measurement builds: charge the TSC cycles since the last switch to the current phase and make
+    `n` current (push: remember the interrupted phase; pop: end phase `n`, return to it)."""
+    if not (JIT_TIME and getattr(a, "JIT", False)):
+        return
+    r0, r1, r2, r3 = regs
+    a.addl(r0, R_STATE, OFF_J["PT_LAST"])
+    a.rdcsr1_tsc_lo(r1)
+    a.addi(r2, r0, 4)
+    a.ld32_cms(r3, r0)
+    a.st32_cms(r0, r1)
+    a.sub(r1, r1, r3)
+    a.ld32_cms(r3, r2)                     # accumulator of the phase that ends
+    if push:
+        a.addi(r0, r0, OFF_J[f"PT_S{n}"] - OFF_J["PT_LAST"])
+        a.st32_cms(r0, r3)
+        a.addi(r0, r0, OFF_J[f"PT_{n}"] - OFF_J[f"PT_S{n}"])
+    elif pop:
+        a.addi(r0, r0, OFF_J[f"PT_S{n}"] - OFF_J["PT_LAST"])
+        a.ld32_cms(r0, r0)
+    else:
+        a.addi(r0, r0, OFF_J[f"PT_{n}"] - OFF_J["PT_LAST"])
+    a.st32_cms(r2, r0)
+    a.ld32_cms(r0, r3)
+    a.add(r0, r0, r1)
+    a.st32_cms(r3, r0)
+
+
+def emit_jit_calib(a: M68k040Asm) -> None:
+    """jit_calib: fetch and code-installation costs of this machine (values saturate).
+    PT_CAL: cycles per 64-byte line of straight-line code in the L1 I-cache (32 KiB loop) << 24,
+    missing the L1 but not the L2 (192 KiB) << 16, missing the L2 (2 MiB) << 8, and 16 * cycles per
+    taken branch.  PT_CAL2: cycles to publish one line (jit_publish: FLUSHC x2, INVAL) << 16, cycles
+    per line of the 32 KiB loop right after one such publish of another line << 8 (8: INVAL keeps the
+    I-cache), cycles per 32-byte line of data read from the L2 (192 KiB, with ~8 of loop)."""
+    if not JIT_TIME:
+        return
+    end = J_HOT + (2 << 20)
+    back = M040_CODE_BASE + len(a.code)
+    a.label("jcal_back")                   # end of the NOP run: V0 = which measurement
+    for i in range(3):
+        a.cmpi(R_V0, i)
+        a.br_cc(CC_E, f"jcal_r{i}")
+    a.br("jcal_r3")
+    a.label("jit_calib")
+    a.push_lr(R_LR)
+    a.movl(R_V0, J_HOT)
+    a.movl(R_V1, end)
+    a.movl(R_V2, 0x14B00000)
+    a.movl(R_V3, 0xD4B00000)
+    a.label("jcal_fill")
+    a.st32_cms(R_V0, R_V2)
+    a.addi(R_V4, R_V0, 4)
+    a.st32_cms(R_V4, R_V3)
+    a.addi(R_V0, R_V0, 8)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_B, "jcal_fill")
+    a.movl(R_V2, 0x80000000 | back >> 3)   # br jcal_back
+    a.movl(R_V3, 0xF4B00000)
+    a.st32_cms(R_V0, R_V2)
+    a.addi(R_V4, R_V0, 4)
+    a.st32_cms(R_V4, R_V3)
+    a.movl(R_A0, J_HOT)
+    a.addi(R_A1, R_V0, 8)
+    a.call("jit_publish")
+
+    def sweep(i: int, size: int, *, publish: bool = False) -> None:
+        """V5 = cycles of the third run over the last `size` bytes of the NOP area."""
+        a.addi(R_T0, 63, 3)
+        a.label(f"jcal_p{i}")
+        if publish:
+            a.movl(R_A0, J_HOT)
+            a.addi(R_A1, R_A0, 8)
+            a.call("jit_publish")
+        a.movl(R_A0, end - size)
+        a.addi(R_V0, 63, i)
+        a.mtlr(R_A0)
+        a.rdcsr1_tsc_lo(R_V5)
+        a.ret()
+        a.label(f"jcal_r{i}")
+        a.rdcsr1_tsc_lo(R_V1)
+        a.sub(R_V5, R_V1, R_V5)
+        a.addi(R_T0, R_T0, -1)
+        a.cmpi(R_T0, 0)
+        a.br_cc(CC_NE, f"jcal_p{i}")
+
+    def div3072() -> None:                 # x / 3 = x * 5461 >> 14 (x < 2^18)
+        a.shri(R_V5, R_V5, 10)
+        a.mov(R_V1, R_V5)
+        for s in range(2, 14, 2):
+            a.shli(R_V2, R_V5, s)
+            a.add(R_V1, R_V1, R_V2)
+        a.shri(R_V5, R_V1, 14)
+
+    a.push(R_T0)
+    a.push(R_T1)
+    a.addi(R_A2, 63, 0)                    # result
+    sweep(0, 32 << 10)
+    a.shri(R_V5, R_V5, 9)
+    _cal_byte(a)
+    sweep(1, 192 << 10)
+    div3072()
+    _cal_byte(a)
+    sweep(2, 2 << 20)
+    a.shri(R_V5, R_V5, 15)
+    _cal_byte(a)
+    a.addi(R_A1, 63, 64)
+    a.rdcsr1_tsc_lo(R_V5)
+    a.label("jcal_blp")
+    for k in range(64):
+        a.br(f"jcal_b{k}")
+        a.label(f"jcal_b{k}")
+    a.addi(R_A1, R_A1, -1)
+    a.cmpi(R_A1, 0)
+    a.br_cc(CC_NE, "jcal_blp")
+    a.rdcsr1_tsc_lo(R_V1)
+    a.sub(R_V5, R_V1, R_V5)
+    a.shri(R_V5, R_V5, 8)
+    _cal_byte(a)
+    cst(a, "PT_CAL", R_A2)
+
+    a.addi(R_T0, 63, 64)                   # publish one (dirty) line 64 times
+    a.rdcsr1_tsc_lo(R_T1)
+    a.label("jcal_pub")
+    a.movl(R_A0, J_HOT)
+    a.movl(R_V2, 0x14B00000)
+    a.st32_cms(R_A0, R_V2)
+    a.addi(R_A1, R_A0, 8)
+    a.call("jit_publish")
+    a.addi(R_T0, R_T0, -1)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "jcal_pub")
+    a.rdcsr1_tsc_lo(R_V1)
+    a.sub(R_A2, R_V1, R_T1)
+    a.shri(R_A2, R_A2, 6)
+    a.cmpl(R_A2, 0xFFFF)
+    a.br_cc(CC_BE, "jcal_pok")
+    a.movl(R_A2, 0xFFFF)
+    a.label("jcal_pok")
+    sweep(3, 32 << 10, publish=True)
+    a.shri(R_V5, R_V5, 9)
+    _cal_byte(a)
+    a.addi(R_T0, 63, 3)                    # data: the NOP area is ordinary cached memory
+    a.label("jcal_dp")
+    a.movl(R_V0, end - (192 << 10))
+    a.movl(R_V1, end)
+    a.rdcsr1_tsc_lo(R_V5)
+    a.label("jcal_dl")
+    a.ld32_cms(R_V2, R_V0)
+    a.addi(R_V0, R_V0, 32)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_B, "jcal_dl")
+    a.rdcsr1_tsc_lo(R_V2)
+    a.sub(R_V5, R_V2, R_V5)
+    a.addi(R_T0, R_T0, -1)
+    a.cmpi(R_T0, 0)
+    a.br_cc(CC_NE, "jcal_dp")
+    a.shri(R_V5, R_V5, 1)
+    div3072()
+    _cal_byte(a)
+    cst(a, "PT_CAL2", R_A2)
+    a.pop(R_T1)
+    a.pop(R_T0)
+    a.pop_lr_ret()
+
+
+def _cal_byte(a: M68k040Asm) -> None:
+    """A2 = A2 << 8 | min(V5, 255)."""
+    ok = a.uid("jcs")
+    a.cmpl(R_V5, 255)
+    a.br_cc(CC_BE, ok)
+    a.movl(R_V5, 255)
+    a.label(ok)
+    a.shli(R_A2, R_A2, 8)
+    a.or_(R_A2, R_A2, R_V5)
+
+
 def emit_jit_chain(a: M68k040Asm) -> None:
     """`jit_chain` (from a `ch` exit via TAIL_C: V4 = address of its branch word, R_PC = target on the
     exiting block's page, guest state written back, countdown stepped): patch the branch to the
@@ -1631,6 +1831,7 @@ def emit_jit_chain(a: M68k040Asm) -> None:
     differently mapped translation (an SMC invalidation of the page invalidates the source as
     well; translated code itself cannot change the mapping)."""
     a.label("jit_chain")
+    emit_phase(a, PH_CHAIN, regs=(R_V0, R_V1, R_V2, R_V3))
     a.andl(R_V1, R_PC, 0xFFFFF001)
     a.cmp(R_V1, R4_FKEY)
     a.br_cc(CC_NE, "ml_exec")
@@ -1651,6 +1852,7 @@ def emit_jit_chain(a: M68k040Asm) -> None:
     cld(a, R_V0, "ST_CHAIN")
     a.addi(R_V0, R_V0, 1)
     cst(a, "ST_CHAIN", R_V0)
+    emit_phase(a, PH_JIT)
     a.pop(R_A0)
     a.mtlr(R_A0)
     a.ret()
@@ -1667,6 +1869,7 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     straight to the interpreter.  Block exits to `main_loop` set IPC = PC to force a lookup;
     FORCE = 1 (set after a side exit or an untranslatable control-flow target) looks the next
     PC up too; a forced lookup that is itself untranslatable does not force again (JD_FORCED)."""
+    emit_phase(a, PH_DISP)
     a.sub(R_V0, R_PC, R4_IPC)
     a.addi(R_V0, R_V0, -2)
     a.cmpi(R_V0, 21)
@@ -1694,6 +1897,7 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.label("jd_enter")                    # A0 = block entry
     cst(a, "JENT", R_RET_LO)
     _inc(a, "ST_ENTER")
+    emit_phase(a, PH_JIT)
     a.mtlr(R_A0)
     a.ret()
 
@@ -1734,6 +1938,7 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.push(R_A0)
     a.push(JD_FORCED)
     a.mov(R_A0, R_V2)
+    emit_phase(a, PH_COMPILE)
     a.call("jit_compile")                  # -> V0 = entry address or 0
     a.pop(JD_FORCED)
     a.pop(R_A0)
@@ -4204,5 +4409,6 @@ def emit_jit(a: M68k040Asm) -> None:
     emit_templates(a)
     emit_jit_runtime(a)
     emit_jit_chain(a)
+    emit_jit_calib(a)
     emit_jit_trace_line(a)
     emit_jit_compiler(a)

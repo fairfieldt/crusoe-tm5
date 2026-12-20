@@ -682,6 +682,10 @@ def emit_040_mmu(a: M68k040Asm) -> None:
     a.push(R_M3)
     a.mov(R_M0, R_A0)
     a.mov(R_M1, R_A1)
+    if a.JIT:
+        from m68k040_jit import PH_WALK, emit_phase
+
+        emit_phase(a, PH_WALK, push=True)
     a.mov(R4_FA, R_A0)
     # SSW = size | RW(read) | TM
     a.andl(R_V0, R_A1, 0x60)
@@ -765,6 +769,8 @@ def emit_040_mmu(a: M68k040Asm) -> None:
     a.pop(R_M2)
     a.pop(R_M1)
     a.pop(R_M0)
+    if a.JIT:
+        emit_phase(a, PH_WALK, pop=True, regs=(R_V3, R_V4, R_V5, R_TMP2))
     a.pop_lr_ret()
 
     # --- mmu_translate(R_A0 = va, R_A1 = acc) -> R_V0 = status (0 ok), R_V1 = pa, R_V2 = mmusr, R_V3 = wflag ---
@@ -1674,10 +1680,11 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.br_cc(CC_LE, "ml_event")
     a.label("ml_exec")
     if a.JIT:
-        from m68k040_jit import emit_jit_dispatch
+        from m68k040_jit import PH_INTERP, PH_POLL, emit_jit_dispatch, emit_phase
 
         emit_jit_dispatch(a)
         a.label("ml_exec_i")
+        emit_phase(a, PH_INTERP)
     a.mov(R4_IPC, R_PC)
     a.mov(R4_SR0, R_SR)
     a.addi(R4_UNDO, 63, 0)
@@ -1736,6 +1743,8 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
 
     # --- Events: instruction budget, platform poll, interrupt delivery, STOP idle ---
     a.label("ml_event")
+    if a.JIT:
+        emit_phase(a, PH_POLL)
     a.ld_st(R_TICK, OFF4_POLL_EVERY)
     a.ld_st(R_V0, OFF_MAX_INSNS)
     a.cmpi(R_V0, 0)
