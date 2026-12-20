@@ -150,23 +150,23 @@ static void screen_init(void) {
         for (int x = 0; x < 160; x++) SCREEN[y * (PITCH / 4) + x] = 0;
 }
 
-static void put_at(int row, int col, const char *s, int color) {
+static void put_at(int line, int col, const char *s, int color) {
     for (; *s && col < COLS; s++, col++) {
         int c = *s;
         if (c >= 'a' && c <= 'z') c -= 32;
         if (c < FONT_FIRST || c > FONT_LAST) c = ' ';
         for (int y = 0; y < 14; y++) {
             uint8_t bits = font5x7[c - FONT_FIRST][y >> 1];
-            volatile uint8_t *p = (volatile uint8_t *)SCREEN + (row * 16 + 1 + y) * PITCH + col * 12 + 2;
+            volatile uint8_t *p = (volatile uint8_t *)SCREEN + (line + y) * PITCH + col * 12 + 2;
             for (int x = 0; x < 10; x++) p[x] = (bits >> (4 - (x >> 1))) & 1 ? (uint8_t)color : 0;
         }
     }
 }
 
-static void put_right(int row, int end, const char *s, int color) {
+static void put_right(int line, int end, const char *s, int color) {
     int n = 0;
     while (s[n]) n++;
-    put_at(row, end - n, s, color);
+    put_at(line, end - n, s, color);
 }
 
 static void hex8(char *out, uint32_t v) {
@@ -241,6 +241,14 @@ static void mmu_on(void) {
 
 /* --- Main --- */
 
+/* pixel lines; a character is 14 high */
+#define Y_TITLE     17
+#define Y_HEAD      57
+#define Y_TEST(i)   (85 + 50 * (i))
+#define Y_REPS      20                  /* below the rate */
+#define Y_TOTAL     437
+#define Y_DONE      461
+
 static const struct {
     const char *name, *unit;
     uint32_t (*fn)(int, uint32_t *, uint32_t *);
@@ -264,35 +272,35 @@ int bench_main(void) {
     LOG->done = 0;
     timer_start();
     screen_init();
-    put_at(1, 1, "TM5800 68040 JIT BENCHMARK", 2);
-    put_at(1, 29, BENCH_QUICK ? "QUICK" : BENCH_TAG, 2);
-    put_at(4, 1, "TEST", 2);
-    put_right(4, 23, "MMU OFF", 2);
-    put_right(4, 35, "SYS7 MMU", 2);
-    put_at(4, 37, "UNIT", 2);
-    put_at(4, 45, "CHECK", 2);
+    put_at(Y_TITLE, 1, "TM5800 68040 JIT BENCHMARK", 2);
+    put_at(Y_TITLE, 29, BENCH_QUICK ? "QUICK" : BENCH_TAG, 2);
+    put_at(Y_HEAD, 1, "TEST", 2);
+    put_right(Y_HEAD, 23, "MMU OFF", 2);
+    put_right(Y_HEAD, 35, "SYS7 MMU", 2);
+    put_at(Y_HEAD, 37, "UNIT", 2);
+    put_at(Y_HEAD, 45, "CHECK", 2);
     for (int i = 0; i < 7; i++) {
-        put_at(6 + 2 * i, 1, TESTS[i].name, 1);
-        put_at(6 + 2 * i, 37, TESTS[i].unit, 1);
-        put_at(7 + 2 * i, 37, "REPS/MS", 1);
+        put_at(Y_TEST(i), 1, TESTS[i].name, 1);
+        put_at(Y_TEST(i), 37, TESTS[i].unit, 1);
+        put_at(Y_TEST(i) + Y_REPS, 37, "REPS/MS", 1);
     }
     for (int pass = 0; pass < 2; pass++) {
         if (pass) mmu_on();
         for (int i = 0; i < 7; i++) {
             uint32_t ms = 0, rate100 = 0;
-            int row = 6 + 2 * i, ok;
-            put_right(row, pass ? 35 : 23, "RUN", 2);
+            int line = Y_TEST(i), ok;
+            put_right(line, pass ? 35 : 23, "RUN", 2);
             uint32_t chk = TESTS[i].fn(BENCH_QUICK, &ms, &rate100);
             ok = chk == TESTS[i].chk;
-            put_right(row, pass ? 35 : 23, "   ", 0);
+            put_right(line, pass ? 35 : 23, "   ", 0);
             fmt100(buf, rate100);
-            put_right(row, pass ? 35 : 23, buf, ok ? 1 : 3);
+            put_right(line, pass ? 35 : 23, buf, ok ? 1 : 3);
             char *p = put_dec(buf, g_reps, 1);
             *p++ = '/';
             put_dec(p, ms, 1);
-            put_right(row + 1, pass ? 35 : 23, buf, 1);
+            put_right(line + Y_REPS, pass ? 35 : 23, buf, 1);
             if (!ok) hex8(buf, chk);    /* (the quick sizes have other checksums) */
-            put_at(row + (ok ? 0 : pass), 45, ok ? "OK" : buf, ok ? 1 : 3);
+            put_at(line + (ok ? 0 : pass * Y_REPS), 45, ok ? "OK" : buf, ok ? 1 : 3);
             LOG->r[pass][i].rate100 = rate100;
             LOG->r[pass][i].ms = ms;
             LOG->r[pass][i].chk = chk;
@@ -302,14 +310,14 @@ int bench_main(void) {
     }
     LOG->pages = g_pages;
     LOG->secs_ms = (uint32_t)(now_ticks() * 1000 / VIA_HZ);
-    put_at(21, 1, "MEASURED", 1);
+    put_at(Y_TOTAL, 1, "MEASURED", 1);
     fmt100(buf, (total + 5) / 10);
-    put_right(21, 23, buf, 1);
-    put_at(21, 24, "S  SINCE START", 1);
+    put_right(Y_TOTAL, 23, buf, 1);
+    put_at(Y_TOTAL, 24, "S  SINCE START", 1);
     fmt100(buf, (LOG->secs_ms + 5) / 10);
-    put_right(21, 46, buf, 1);
-    put_at(21, 47, "S", 1);
-    put_at(23, 1, "DONE", 2);
+    put_right(Y_TOTAL, 46, buf, 1);
+    put_at(Y_TOTAL, 47, "S", 1);
+    put_at(Y_DONE, 1, "DONE", 2);
     LOG->done = 1;
     if (BENCH_POWEROFF) {               /* VIA2 port B bit 2 = 0 */
         VIA2(2) = 0x04;
