@@ -92,6 +92,17 @@ Every entry below was **forgiven by `qemu-system-tm5` and/or `tm5.py`** but caus
 - **Stock CMS 4.3.0#7 evidence:** `FE2S|4` at `0x110708` -> `0x084 k=2`; `FE2X` at `0x11ba70` and `FE2X|4` at `0x9a0b0` -> `0x08C k=3`. The RV32 runtime uses the same pairs.
 - **Check:** `test_vaio_real_silicon_audit.FpFormatAudit` (part of `audit_tm5_blob`, so of every image build) follows the register formats along fall-through code.
 
+### 2.7 FPU Behaviour Confirmed on the VAIO (317 of 317 Cases)
+The FPU page of the 68040 benchmark (`tm5/vaio_fpu_cases.py`, commit `39f90f2`) ran on the VAIO on 2026-12-20. All 317 results equal expected values computed with exact rational arithmetic. Until then these points had emulator evidence only:
+- **Denormal operands** in extended format go through the hardware operations correctly (from the vector-55 path of the 68040 core).
+- **Infinities** as operands of hardware operations give the IEEE results.
+- **`FSQRT` at distance 5** to its consumer is far enough.
+- **24-bit precision** (`FSxxx`, `FSGLMUL`, `FSGLDIV`) rounds correctly.
+- **`FMOVE.S` / `FMOVE.D` to memory** pack correctly with `FST` (see 2.6).
+- **`FLD80`** (`x=4`) works with `CMIT=1`.
+
+The page checks results, not exception flags of the host FPU or timing below the distances the core uses.
+
 ---
 
 ## 3. Hardware TLB, Micro-TLB & IRAM Exception Handling
