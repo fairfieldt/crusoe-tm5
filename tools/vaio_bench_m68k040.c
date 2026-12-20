@@ -12,7 +12,9 @@
  * Timer: VIA1 timer 2, a 16-bit counter running at 783,360 Hz, which the platform derives from the TSC.  An
  * interrupt of timer 1 every 42 ms reads it, so that no wrap (84 ms) is missed.
  *
- * Screen: the DAFB's power-on mode, 640x480x8, 12x16 pixel characters.
+ * Screen: the DAFB's power-on mode, 640x480x8, 12x16 pixel characters.  Under each rate: repetitions / ms.
+ * Times and rates are computed with integers only: an FPU fault can spoil the Mandelbrot checksum, but not
+ * the timings.
  */
 
 #define BENCH_KERNELS_ONLY
@@ -31,6 +33,8 @@
 #define COLS     53
 
 #define VIA_HZ   783360u
+
+static uint64_t now_ticks(void);
 
 typedef struct {                        /* results for the emulator test (memory dump) */
     uint32_t magic, done, pages, secs_ms;
@@ -91,7 +95,6 @@ void t1_tick(void) {
 
 static void timer_start(void) {
     volatile uint32_t *vec = (volatile uint32_t *)0;
-    g_timer_hz = VIA_HZ;
     __asm__ volatile("move.w #0x2700, %%sr" : : : "memory");
     for (int i = 25; i <= 30; i++) vec[i] = (uint32_t)t1_irq;   /* autovectors 1-6 */
     VIA1(11) = 0x40;                    /* ACR: T1 free-running, T2 counts the clock */
@@ -113,6 +116,26 @@ static uint64_t now_ticks(void) {
     t = g_ticks;
     __asm__ volatile("move.w #0x2000, %%sr" : : : "memory");
     return t;
+}
+
+static uint32_t g_reps;                 /* of the last run_timed */
+
+static uint32_t run_timed(uint32_t min_ms, uint32_t work_num, uint32_t work_den, uint32_t (*rep_fn)(void *ctx),
+                          void *ctx, uint32_t *out_ms, uint32_t *out_rate100) {
+    uint32_t reps = 0, first_chk = 0, min_ticks = min_ms * (VIA_HZ / 1000), dt;
+    uint64_t t0 = now_ticks();
+    do {
+        uint32_t c = rep_fn(ctx);
+        if (reps == 0) first_chk = c;
+        g_sink ^= c;
+        reps++;
+        dt = (uint32_t)(now_ticks() - t0);
+    } while (dt < min_ticks);
+    g_reps = reps;
+    *out_ms = (uint32_t)(((uint64_t)dt * 1000 + VIA_HZ / 2) / VIA_HZ);
+    uint64_t den = (uint64_t)dt * work_den;
+    *out_rate100 = (uint32_t)(((uint64_t)reps * work_num * (100ull * VIA_HZ) + den / 2) / den);
+    return first_chk;
 }
 
 /* --- Screen --- */
@@ -149,6 +172,21 @@ static void put_right(int row, int end, const char *s, int color) {
 static void hex8(char *out, uint32_t v) {
     for (int i = 0; i < 8; i++) out[i] = "0123456789ABCDEF"[(v >> (28 - 4 * i)) & 15];
     out[8] = 0;
+}
+
+static char *put_dec(char *out, uint32_t v, int min_digits) {
+    char tmp[10];
+    int n = 0;
+    while (v || n < min_digits) { tmp[n++] = (char)('0' + v % 10); v /= 10; }
+    while (n) *out++ = tmp[--n];
+    *out = 0;
+    return out;
+}
+
+static void fmt100(char *out, uint32_t v) {     /* v / 100 with two decimals */
+    out = put_dec(out, v / 100, 1);
+    *out++ = '.';
+    put_dec(out, v % 100, 2);
 }
 
 /* --- MMU --- */
@@ -205,7 +243,7 @@ static void mmu_on(void) {
 
 static const struct {
     const char *name, *unit;
-    uint32_t (*fn)(int, double *, double *);
+    uint32_t (*fn)(int, uint32_t *, uint32_t *);
     uint32_t chk;
 } TESTS[7] = {
     {"SHA-256",    "MIB/S",  bench_sha256,    0x2575e4cd},
@@ -236,33 +274,39 @@ int bench_main(void) {
     for (int i = 0; i < 7; i++) {
         put_at(6 + 2 * i, 1, TESTS[i].name, 1);
         put_at(6 + 2 * i, 37, TESTS[i].unit, 1);
+        put_at(7 + 2 * i, 37, "REPS/MS", 1);
     }
     for (int pass = 0; pass < 2; pass++) {
         if (pass) mmu_on();
         for (int i = 0; i < 7; i++) {
-            double dt = 0.0, rate = 0.0;
+            uint32_t ms = 0, rate100 = 0;
             int row = 6 + 2 * i, ok;
             put_right(row, pass ? 35 : 23, "RUN", 2);
-            uint32_t chk = TESTS[i].fn(BENCH_QUICK, &dt, &rate);
+            uint32_t chk = TESTS[i].fn(BENCH_QUICK, &ms, &rate100);
             ok = chk == TESTS[i].chk;
             put_right(row, pass ? 35 : 23, "   ", 0);
-            fmt_fixed(buf, rate, 2);
+            fmt100(buf, rate100);
             put_right(row, pass ? 35 : 23, buf, ok ? 1 : 3);
+            char *p = put_dec(buf, g_reps, 1);
+            *p++ = '/';
+            put_dec(p, ms, 1);
+            put_right(row + 1, pass ? 35 : 23, buf, 1);
             if (!ok) hex8(buf, chk);    /* (the quick sizes have other checksums) */
             put_at(row + (ok ? 0 : pass), 45, ok ? "OK" : buf, ok ? 1 : 3);
-            LOG->r[pass][i].rate100 = (uint32_t)(rate * 100.0 + 0.5);
-            LOG->r[pass][i].ms = (uint32_t)(dt * 1000.0 + 0.5);
+            LOG->r[pass][i].rate100 = rate100;
+            LOG->r[pass][i].ms = ms;
             LOG->r[pass][i].chk = chk;
-            total += (uint32_t)(dt * 1000.0 + 0.5);
+            LOG->r[pass][i].reps = g_reps;
+            total += ms;
         }
     }
     LOG->pages = g_pages;
-    LOG->secs_ms = (uint32_t)(now_sec() * 1000.0);
+    LOG->secs_ms = (uint32_t)(now_ticks() * 1000 / VIA_HZ);
     put_at(21, 1, "MEASURED", 1);
-    fmt_fixed(buf, (double)total / 1000.0, 2);
+    fmt100(buf, (total + 5) / 10);
     put_right(21, 23, buf, 1);
     put_at(21, 24, "S  SINCE START", 1);
-    fmt_fixed(buf, (double)LOG->secs_ms / 1000.0, 2);
+    fmt100(buf, (LOG->secs_ms + 5) / 10);
     put_right(21, 46, buf, 1);
     put_at(21, 47, "S", 1);
     put_at(23, 1, "DONE", 2);

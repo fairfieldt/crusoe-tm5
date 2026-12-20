@@ -26,7 +26,8 @@
  *   0x00F80014 (R32):    Stage-2 JIT compiled block count (0 = interpreter)
  *
  * tools/vaio_bench_m68k040.c (Quadra 800 platform) includes this file with BENCH_KERNELS_ONLY for the
- * kernels and run_timed; it has its own entry code, timer and screen output.
+ * kernels; it has its own entry code, timer, screen output and an integer run_timed (there the FPU is
+ * under test too, and must not be able to spoil the times).
  */
 
 #include <stddef.h>
@@ -151,6 +152,7 @@ static void put_u32(uint32_t v) {
 
 #endif
 
+#ifndef BENCH_KERNELS_ONLY
 static void fmt_fixed(char *out, double val, int dec) {
     if (val < 0.0) val = 0.0;
     uint32_t scale = (dec == 3) ? 1000u : 100u;
@@ -178,6 +180,8 @@ static void fmt_fixed(char *out, double val, int dec) {
     out[pos] = 0;
 }
 
+#endif
+
 /* --- Monotonic 64-bit extended timer over 32-bit MMIO_TIMER_TICK --- */
 
 #ifndef BENCH_KERNELS_ONLY
@@ -201,15 +205,19 @@ static uint64_t now_ticks(void) {
     g_total_ticks += (uint64_t)delta;
     return g_total_ticks;
 }
-#else
-static uint64_t now_ticks(void);
-#endif
 
 static double now_sec(void) {
     return (double)now_ticks() / (double)g_timer_hz;
 }
 
+#endif
+
 static volatile uint32_t g_sink = 0;
+
+#ifndef BENCH_KERNELS_ONLY
+typedef double bench_num;
+#define WORK(f64, num, den) (f64)
+#define MIN_TIME(quick)     ((quick) ? 0.05 : 0.50)
 
 static uint32_t run_timed(
     double min_sec,
@@ -234,6 +242,13 @@ static uint32_t run_timed(
     *out_rate = ((double)reps * work_per_rep) / dt;
     return first_chk;
 }
+#else
+typedef uint32_t bench_num;             /* *out_sec in ms, *out_rate in 1/100 */
+#define WORK(f64, num, den) (num), (den)
+#define MIN_TIME(quick)     ((quick) ? 50 : 500)
+static uint32_t run_timed(uint32_t min_ms, uint32_t work_num, uint32_t work_den, uint32_t (*rep_fn)(void *ctx),
+                          void *ctx, uint32_t *out_ms, uint32_t *out_rate100);
+#endif
 
 /* =========================================================================
  * 1. Integer ALU / Bitwise / High-Register Pressure: SHA-256 (FIPS 180-4)
@@ -286,14 +301,14 @@ static uint32_t sha_rep(void *v) {
     return st[0] ^ st[3] ^ st[7];
 }
 
-static uint32_t bench_sha256(int quick, double *out_sec, double *out_rate) {
+static uint32_t bench_sha256(int quick, bench_num *out_sec, bench_num *out_rate) {
     arena_reset();
     size_t sz = quick ? (128 * 1024) : (512 * 1024);
     uint8_t *buf = (uint8_t *)arena_alloc(sz);
     for (size_t i = 0; i < sz; i++) buf[i] = (uint8_t)((i * 131 + 17) ^ (i >> 7));
     ShaCtx ctx = { buf, sz };
     g_sink ^= sha_rep(&ctx);
-    return run_timed(quick ? 0.05 : 0.50, (double)sz / (1024.0 * 1024.0), sha_rep, &ctx, out_sec, out_rate);
+    return run_timed(MIN_TIME(quick), WORK((double)sz / (1024.0 * 1024.0), sz, 1048576u), sha_rep, &ctx, out_sec, out_rate);
 }
 
 /* =========================================================================
@@ -318,13 +333,13 @@ static uint32_t sieve_rep(void *v) {
     return sieve_once(c->flags, c->limit);
 }
 
-static uint32_t bench_sieve(int quick, double *out_sec, double *out_rate) {
+static uint32_t bench_sieve(int quick, bench_num *out_sec, bench_num *out_rate) {
     arena_reset();
     uint32_t limit = quick ? 100000u : 250000u;
     uint8_t *flags = (uint8_t *)arena_alloc(limit);
     SieveCtx ctx = { flags, limit };
     g_sink ^= sieve_rep(&ctx);
-    return run_timed(quick ? 0.05 : 0.50, 1.0, sieve_rep, &ctx, out_sec, out_rate);
+    return run_timed(MIN_TIME(quick), WORK(1.0, 1, 1), sieve_rep, &ctx, out_sec, out_rate);
 }
 
 /* =========================================================================
@@ -394,10 +409,10 @@ static uint32_t __attribute__((noinline)) dhry_run(int loops) {
 
 static uint32_t dhry_rep(void *v) { return dhry_run(*(int *)v); }
 
-static uint32_t bench_dhry(int quick, double *out_sec, double *out_rate) {
+static uint32_t bench_dhry(int quick, bench_num *out_sec, bench_num *out_rate) {
     int loops = quick ? 10000 : 50000;
     g_sink ^= dhry_run(1000);
-    return run_timed(quick ? 0.05 : 0.50, (double)loops / 1757.0, dhry_rep, &loops, out_sec, out_rate);
+    return run_timed(MIN_TIME(quick), WORK((double)loops / 1757.0, (uint32_t)loops, 1757), dhry_rep, &loops, out_sec, out_rate);
 }
 
 /* =========================================================================
@@ -450,11 +465,11 @@ static uint32_t cm_rep(void *v) {
     return chk;
 }
 
-static uint32_t bench_coremark(int quick, double *out_sec, double *out_rate) {
+static uint32_t bench_coremark(int quick, bench_num *out_sec, bench_num *out_rate) {
     CmCtx ctx;
     ctx.iters = quick ? 10 : 40;
     g_sink ^= cm_rep(&ctx);
-    return run_timed(quick ? 0.05 : 0.50, (double)ctx.iters, cm_rep, &ctx, out_sec, out_rate);
+    return run_timed(MIN_TIME(quick), WORK((double)ctx.iters, (uint32_t)ctx.iters, 1), cm_rep, &ctx, out_sec, out_rate);
 }
 
 /* =========================================================================
@@ -493,13 +508,13 @@ static uint32_t qs_rep(void *v) {
     return chk;
 }
 
-static uint32_t bench_qsort(int quick, double *out_sec, double *out_rate) {
+static uint32_t bench_qsort(int quick, bench_num *out_sec, bench_num *out_rate) {
     arena_reset();
     int n = quick ? 10000 : 40000;
     uint32_t *arr = (uint32_t *)arena_alloc((size_t)n * sizeof(uint32_t));
     QsCtx ctx = { arr, n };
     g_sink ^= qs_rep(&ctx);
-    return run_timed(quick ? 0.05 : 0.50, (double)n / 1e6, qs_rep, &ctx, out_sec, out_rate);
+    return run_timed(MIN_TIME(quick), WORK((double)n / 1e6, (uint32_t)n, 1000000u), qs_rep, &ctx, out_sec, out_rate);
 }
 
 /* =========================================================================
@@ -519,7 +534,7 @@ static uint32_t mem_rep(void *v) {
     return chk ^ c->src[0] ^ c->src[c->words/2] ^ c->src[c->words-1];
 }
 
-static uint32_t bench_mem_bw(int quick, double *out_sec, double *out_rate) {
+static uint32_t bench_mem_bw(int quick, bench_num *out_sec, bench_num *out_rate) {
     arena_reset();
     size_t sz = 1024 * 1024;
     uint32_t *src = (uint32_t *)arena_alloc(sz);
@@ -529,7 +544,7 @@ static uint32_t bench_mem_bw(int quick, double *out_sec, double *out_rate) {
     MemCtx ctx = { src, dst, words };
     g_sink ^= mem_rep(&ctx);
     for (size_t i = 0; i < words; i++) ctx.src[i] = (uint32_t)(i * 0x9e3779b1u);
-    return run_timed(quick ? 0.05 : 0.50, 8.0 * (double)sz / (1024.0 * 1024.0), mem_rep, &ctx, out_sec, out_rate);
+    return run_timed(MIN_TIME(quick), WORK(8.0 * (double)sz / (1024.0 * 1024.0), 8 * sz, 1048576u), mem_rep, &ctx, out_sec, out_rate);
 }
 
 /* =========================================================================
@@ -564,10 +579,10 @@ static uint32_t fp_rep(void *v) {
     return chk;
 }
 
-static uint32_t bench_fp_mandel(int quick, double *out_sec, double *out_rate) {
+static uint32_t bench_fp_mandel(int quick, bench_num *out_sec, bench_num *out_rate) {
     FpCtx ctx = { quick ? 48 : 80, quick ? 36 : 60, 0 };
     g_sink ^= fp_rep(&ctx);
-    return run_timed(quick ? 0.05 : 0.50, (double)ctx.flops / 1e6, fp_rep, &ctx, out_sec, out_rate);
+    return run_timed(MIN_TIME(quick), WORK((double)ctx.flops / 1e6, (uint32_t)ctx.flops, 1000000u), fp_rep, &ctx, out_sec, out_rate);
 }
 
 #ifndef BENCH_KERNELS_ONLY
