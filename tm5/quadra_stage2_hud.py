@@ -62,11 +62,22 @@ TSC time since the last refresh, two DECIMAL digits per phase:
   C2  measured once at boot (hex): cycles to publish one code line << 16 | cycles per line of an
       L1-resident loop right after publishing another line << 8 (as C1's first byte: INVAL keeps the
       I-cache; as its second: INVAL empties it) | cycles per 32-byte data line, L1 miss, L2 hit
+Measurement builds show three pages, 4 s each: the rows above; rows 00..: microbenchmarks (decode with
+m68k040_jit_bench.py); rows A0..: run-time variants.  From AB_START_S on, the variants of
+m68k040_jit.AB_MODES run for 6 s each, again and again; the first 2 s of each are not counted.
+  A0..A7  16 * cycles per 68k instruction (without the HUD) << 16 | refreshes counted: A0 normal,
+          A1 no screen blit, A2 interpreter only, A3 time stamps in every block, A4 no chaining,
+          A5 code aligned to 64 bytes, A6 threshold 64, A7 8 more NOPs (one line) in each prologue
+  B0..B6  variant A0, 16 * cycles per instruction spent in: translated | dispatcher, interpreter |
+          poll, compiler | publishing, chaining | page walks, blit | HUD, 0 | 0, 0
+  C0..C6  the same for A3, where C5 = block prologues | block bodies, C6 = block exits (C0 upper half:
+          entry from the dispatcher only; stamp cost: benchmark "stamp")
 """
 
 from __future__ import annotations
 
-from m68k040_jit import JIT_TIME, N_PHASES, PH_HUD, emit_phase
+from m68k040_jit import AB_MODES, JIT_TIME, N_PHASES, PH_HUD, emit_phase
+from m68k040_jit_bench import N_WORDS as N_BENCH_WORDS
 from m68k_stage2_bus import (
     OFF_HALTED,
     R_A0,
@@ -183,6 +194,9 @@ ROWS = ("HB", "TS", "IN", "RT", "PC", "SR", "IP", "V1", "V2", "VB", "TK", "MS", 
 if JIT_TIME:      # measurement build ($M68K040_JIT_TIME=1): time rows replace input diagnostics
     ROWS = tuple(r for r in ROWS if r not in ("V1", "V2", "RB", "KQ", "KT", "LD")) \
         + ("T1", "T2", "T3", "CI", "C1", "C2")
+HUD_PAGE_DRAWS = 16              # measurement build: refreshes per page (4 s)
+AB_START_S = 40                  # ... start cycling through m68k040_jit.AB_MODES after this many seconds
+AB_DRAWS, AB_SKIP = 24, 8        # ... refreshes per variant (6 s), of which the first are not counted
 # JIT counters sampled by the J* rows (m68k040_jit OFF_J names), deltas against JPREV[i]
 JIT_HUD_VARS = ("ST_JRET", "ST_ENTER", "ST_XM", "ST_XI", "ST_XU", "ST_DV", "ST_MA", "ST_COMPILES",
                 "ST_SMC", "TLB_FILLS", "TLB_FLUSHES")
@@ -193,7 +207,9 @@ _F = {}
 _off = 0
 for _n, _w in (("NEXT", 2), ("CNT", 1), ("MODE", 1), ("RET_LAST", 1), ("RET_HI", 1),
                ("RET_PREV", 1), ("RT_D", 1), ("JPREV", len(JIT_HUD_VARS)),
-               *((("PTD", N_PHASES), ("PTSUM", 1), ("POLL_PREV", 1), ("LINES_PREV", 1)) if JIT_TIME else ()), ("X0", 1), ("Y0", 1), ("SH", 1), ("STRIDE", 1), ("ON", 1),
+               *((("PTD", N_PHASES), ("PTSUM", 1), ("POLL_PREV", 1), ("LINES_PREV", 1),
+                  ("DRAWS", 1), ("PAGE", 1), ("ABM", 1), ("ABN", 1), ("AINS", len(AB_MODES)), ("ACNT", len(AB_MODES)),
+                  ("AB", len(AB_MODES) * N_PHASES)) if JIT_TIME else ()), ("X0", 1), ("Y0", 1), ("SH", 1), ("STRIDE", 1), ("ON", 1),
                ("FONT", 2 * len(GLYPHS)), ("CELL", N_ROWS * COLS)):
     _F[_n] = Q_HUD_STATE + _off
     _off += 4 * _w
@@ -212,6 +228,166 @@ def hud_geometry(fb_w: int, fb_h: int, mac_w: int) -> tuple[int, int, int] | Non
     if s <= 0:
         return None
     return (border - COLS * CELL_W * s) // 2, (fb_h - N_ROWS * ROW_H * s) // 2, s
+
+
+def _emit_time_pages(a, e, ldh, sth, ldabs, jaddr) -> None:
+    """Measurement build: page switching, the microbenchmark page and the variant (A/B) page."""
+    nm = len(AB_MODES)
+
+    # hud_ab (after the phase snapshot in PTD / PTSUM): charge it to the current variant and
+    # switch variants
+    a.label("hud_ab")
+    e.enter()
+    ldh(R_V0, "ABN")
+    e.br_if(R_V0, "!=", 0, "hab_on")
+    ldabs(R_V1, SYS("NOW", 1))                  # first seconds: no cycling (NOW >= AB_START_S)
+    ldabs(R_V2, SYS("NOW"))
+    e.li(R_V3, (AB_START_S * 1_000_000_000) >> 32)
+    e.li(R_V4, (AB_START_S * 1_000_000_000) & 0xFFFFFFFF)
+    e.br64_lt(R_V2, R_V1, R_V4, R_V3, "hab_ret")
+    a.label("hab_on")
+    a.addi(R_V0, R_V0, 1)
+    sth("ABN", R_V0)
+    e.br_if(R_V0, "<=", AB_SKIP, "hab_ret")
+    ldh(R_V5, "ABM")
+    for name, src in (("AINS", "RT_D"), ("ACNT", None)):
+        a.movl(R_V1, H(name))
+        a.shladd(R_V1, R_V5, R_V1, 2)
+        a.ld32_cms(R_V2, R_V1)
+        if src:
+            ldh(R_V3, src)
+            a.shri(R_V3, R_V3, 8)
+            a.add(R_V2, R_V2, R_V3)
+        else:
+            a.addi(R_V2, R_V2, 1)
+        a.st32_cms(R_V1, R_V2)
+    a.movl(R_V1, H("AB"))
+    for _ in range(N_PHASES):
+        a.shladd(R_V1, R_V5, R_V1, 2)
+    for i in range(N_PHASES):
+        ldh(R_V3, "PTD", i)
+        a.shri(R_V3, R_V3, 8)
+        a.ld32_cms(R_V2, R_V1)
+        a.add(R_V2, R_V2, R_V3)
+        a.st32_cms(R_V1, R_V2)
+        a.addi(R_V1, R_V1, 4)
+    e.br_if(R_V0, "<", AB_DRAWS, "hab_ret")
+    e.li(R_V1, 1)                               # next variant (ABN stays != 0)
+    sth("ABN", R_V1)
+    a.addi(R_V5, R_V5, 1)
+    e.br_if(R_V5, "<", nm, "hab_m")
+    e.li(R_V5, 0)
+    a.label("hab_m")
+    sth("ABM", R_V5)
+    for m, (flags, thresh) in enumerate(AB_MODES):
+        e.br_if(R_V5, "!=", m, f"hab_s{m}")
+        e.li(R_V1, flags)
+        if thresh is None:
+            ldabs(R_V2, jaddr("THRESH0"))
+        else:
+            e.li(R_V2, thresh)
+        a.label(f"hab_s{m}")
+    a.movl(R_TMP, jaddr("AB"))
+    a.st32_cms(R_TMP, R_V1)
+    a.movl(R_TMP, jaddr("THRESH"))
+    a.st32_cms(R_TMP, R_V2)
+    e.call("jit_flush_all")
+    a.label("hab_ret")
+    e.leave()
+
+    # hud_cpi: V0 = 16 * A1 / AINS[A0]: cycles per instruction in 1/16 (A1 = cycles >> 8)
+    a.label("hud_cpi")
+    e.enter()
+    a.movl(R_V1, H("AINS"))
+    a.shladd(R_V1, R_A0, R_V1, 2)
+    a.ld32_cms(R_A2, R_V1)
+    a.shri(R_A0, R_A1, 28)
+    a.shli(R_A1, R_A1, 4)
+    e.li(R_V0, 0)
+    e.br_if(R_A2, "==", 0, "hcp_0")
+    e.call("udiv64_32")
+    e.br_if(R_V0, "<=u", 0xFFFF, "hcp_0")
+    a.movl(R_V0, 0xFFFF)
+    a.label("hcp_0")
+    e.leave()
+
+    # hud_pages (after the rows of page 0): draw page 1 / 2, switch pages
+    a.label("hud_pages")
+    e.enter()
+    ldh(R_V0, "PAGE")
+    e.br_if(R_V0, "==", 0, "hpg_next")
+    e.li(R_M4, 0)
+    e.br_if(R_V0, "!=", 1, "hpg_2")
+    a.label("hpg_1l")                           # microbenchmarks: rows 00..
+    a.movl(R_V1, jaddr("BN_0"))
+    a.shladd(R_V1, R_M4, R_V1, 2)
+    a.ld32_cms(R_M5, R_V1)
+    a.mov(R_A0, R_M4)
+    e.call("hud_hexrow")
+    e.br_if(R_M4, "<", N_BENCH_WORDS, "hpg_1l")
+    a.br("hpg_blank")
+    a.label("hpg_2")
+    for m in range(nm):                         # A0..: cycles / insn (without the HUD) | refreshes
+        e.li(R_T3, 0)
+        for i in range(N_PHASES):
+            if i != PH_HUD:
+                ldh(R_V0, "AB", m * N_PHASES + i)
+                a.add(R_T3, R_T3, R_V0)
+        e.li(R_A0, m)
+        a.mov(R_A1, R_T3)
+        e.call("hud_cpi")
+        a.shli(R_M5, R_V0, 16)
+        ldh(R_V0, "ACNT", m)
+        a.andl(R_V0, R_V0, 0xFFFF)
+        a.or_(R_M5, R_M5, R_V0)
+        e.li(R_A0, 0xA0 + m)
+        e.call("hud_hexrow")
+    for m, base in ((0, 0xB0), (3, 0xC0)):      # per phase: baseline, time-stamp variant
+        for i in range(0, N_PHASES, 2):
+            e.li(R_A0, m)
+            ldh(R_A1, "AB", m * N_PHASES + i)
+            e.call("hud_cpi")
+            a.shli(R_M5, R_V0, 16)
+            if i + 1 < N_PHASES:
+                e.li(R_A0, m)
+                ldh(R_A1, "AB", m * N_PHASES + i + 1)
+                e.call("hud_cpi")
+                a.or_(R_M5, R_M5, R_V0)
+            e.li(R_A0, base + i // 2)
+            e.call("hud_hexrow")
+    a.label("hpg_blank")
+    e.br_if(R_M4, ">=", N_ROWS, "hpg_next")
+    for col in range(COLS):
+        e.li(R_A0, BLANK)
+        e.li(R_A1, col)
+        e.call("hud_cell")
+    a.addi(R_M4, R_M4, 1)
+    a.br("hpg_blank")
+    a.label("hpg_next")
+    ldh(R_V0, "DRAWS")
+    a.addi(R_V0, R_V0, 1)
+    e.br_if(R_V0, "<", HUD_PAGE_DRAWS, "hpg_same")
+    ldh(R_V1, "PAGE")
+    a.addi(R_V1, R_V1, 1)
+    e.br_if(R_V1, "<", 3, "hpg_p")
+    e.li(R_V1, 0)
+    a.label("hpg_p")
+    sth("PAGE", R_V1)
+    e.li(R_V0, 0)
+    a.label("hpg_same")
+    sth("DRAWS", R_V0)
+    e.leave()
+
+    # hud_hexrow(A0 = row label 00..FF, M4 = row, M5 = value): draw, M4 += 1
+    a.label("hud_hexrow")
+    e.enter()
+    a.shri(R_T0, R_A0, 4)
+    a.andi(R_V0, R_A0, 15)
+    a.shli(R_V0, R_V0, 8)
+    a.or_(R_T0, R_T0, R_V0)
+    e.call("hud_row")
+    a.addi(R_M4, R_M4, 1)
+    e.leave()
 
 
 def emit_quadra_hud(a) -> None:
@@ -525,6 +701,12 @@ def emit_quadra_hud(a) -> None:
                 sth("PTD", R_V0, i)
                 a.add(R_T3, R_T3, R_V0)
             sth("PTSUM", R_T3)
+            e.call("hud_ab")
+            for i in range(10, N_PHASES):       # shown as one: translated code
+                ldh(R_V0, "PTD", i)
+                ldh(R_V1, "PTD")
+                a.add(R_V0, R_V0, R_V1)
+                sth("PTD", R_V0)
             pct_bytes(0, 4, 100)
         elif label == "T2":
             pct_bytes(4, 8, 1000)
@@ -611,10 +793,20 @@ def emit_quadra_hud(a) -> None:
             raise AssertionError(label)
         e.li(R_M4, row)
         e.li(R_T0, GLYPH_ID[label[0]] | GLYPH_ID[label[1]] << 8)
+        if JIT_TIME:
+            ldh(R_V0, "PAGE")
+            e.br_if(R_V0, "!=", 0, f"hd_np{row}")
         e.call("hud_row")
+        if JIT_TIME:
+            a.label(f"hd_np{row}")
+    if JIT_TIME:
+        e.call("hud_pages")
     a.label("hd_ret")
     emit_phase(a, PH_HUD, pop=True)
     e.leave(*saved)
+
+    if JIT_TIME:
+        _emit_time_pages(a, e, ldh, sth, ldabs, jaddr)
 
     # hud_row(M4 = row, M5 = value, T0 = label glyph ids): update the row's 11 cells
     a.label("hud_row")

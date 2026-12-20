@@ -176,7 +176,14 @@ CFG_JIT_THRESH_SHIFT = 16               # bits 16..23: hotness threshold overrid
 # (emit_phase) and shown by the HUD rows T1, T2, CI and C1; jit_calib measures fetch costs at boot.
 JIT_TIME = os.environ.get("M68K040_JIT_TIME", "0") not in ("", "0")
 PH_JIT, PH_DISP, PH_INTERP, PH_POLL, PH_COMPILE, PH_PUBLISH, PH_CHAIN, PH_WALK, PH_BLIT, PH_HUD = range(10)
-N_PHASES = 10
+BLOCK_PHASES = ("prologue", "body", "exit")   # phases 10..12: PH_JIT split up, only with AB_STAMP
+N_PHASES = 10 + len(BLOCK_PHASES)
+# run-time variants (variable AB), cycled by the HUD at idle: (flags, threshold or None = configured)
+AB_NOBLIT, AB_STAMP, AB_NOCHAIN, AB_ALIGN, AB_PAD = 1, 2, 4, 8, 16
+AB_MODES = ((0, None), (AB_NOBLIT, None), (0, 0xFFFFFFFF), (AB_STAMP, None), (AB_NOCHAIN, None),
+            (AB_ALIGN, None), (0, 64), (AB_PAD, None))
+
+from m68k040_jit_bench import N_WORDS, emit_jit_bench  # noqa: E402
 
 # --- JIT variables in the CPU state block ---
 _JV_NAMES = (
@@ -200,7 +207,8 @@ _JV_NAMES = (
     # TSC at the last phase switch, address of the current phase's accumulator, accumulators,
     # phase to return to (nested phases), calibration result
     *(("PT_LAST", "PT_CUR", *(f"PT_{i}" for i in range(N_PHASES)),
-       *(f"PT_S{i}" for i in range(N_PHASES)), "PT_CAL", "PT_CAL2", "PT_LINES")
+       *(f"PT_S{i}" for i in range(N_PHASES)), "PT_CAL", "PT_CAL2", "PT_LINES",
+       "AB", "THRESH0", *(f"BN_{i}" for i in range(N_WORDS)))
       if JIT_TIME else ()),
 )
 J_VARS_OFF = 0x8000    # state block offset (+0x1000.. is the IDE sector buffer, OFF_IDE_BUF)
@@ -416,6 +424,17 @@ def _define_templates() -> None:
     def _(a, p):
         a.cmpi(R_TICK, p.n)
         a.br_cc(CC_L, "ml_exec_i")
+
+    if JIT_TIME:
+        for k in range(len(BLOCK_PHASES)):
+            @template(f"stm{k}")
+            def _(a, p, k=k):
+                a.call(f"jstamp_{k}")
+
+        @template("nops")
+        def _(a, p):
+            for _i in range(8):
+                a.nop()
 
     for k in range(1, 5):
         prm = " ".join(f"r:r{i} i:o{i}" for i in range(k))
@@ -1202,12 +1221,17 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.movl(R_V2, 0xFFFFFFFF)
     a.label("jin_on")
     cst(a, "THRESH", R_V2)
+    if JIT_TIME:
+        cst(a, "THRESH0", R_V2)
+        a.movl(R_V0, int(os.environ.get("M68K040_JIT_AB", "0"), 0))   # (tests: start in a variant)
+        cst(a, "AB", R_V0)
     a.call("jit_clear_tb")
     a.call("jit_clear_pages")
     if JIT_TIME:
         a.addl(R_V0, R_STATE, OFF_J["PT_0"])
         cst(a, "PT_CUR", R_V0)
         a.call("jit_calib")
+        a.call("jit_bench")
         a.rdcsr1_tsc_lo(R_V0)
         cst(a, "PT_LAST", R_V0)
     a.pop_lr_ret()
@@ -1810,6 +1834,27 @@ def emit_jit_calib(a: M68k040Asm) -> None:
     a.pop_lr_ret()
 
 
+def emit_jit_stamps(a: M68k040Asm) -> None:
+    if not JIT_TIME:
+        return
+    for k in range(len(BLOCK_PHASES)):     # (V4 = chain slot stays live in exits)
+        a.label(f"jstamp_{k}")
+        emit_phase(a, 10 + k)
+        a.ret()
+
+
+def _ab_stamp(a: M68k040Asm, k: int) -> None:
+    """In the compiler: emit time stamp k if the AB_STAMP variant is on."""
+    if not JIT_TIME:
+        return
+    skip = a.uid("abs")
+    cld(a, R_V0, "AB")
+    a.testi(R_V0, AB_STAMP)
+    a.br_cc(CC_E, skip)
+    T(a, f"stm{k}")
+    a.label(skip)
+
+
 def _cal_byte(a: M68k040Asm) -> None:
     """A2 = A2 << 8 | min(V5, 255)."""
     ok = a.uid("jcs")
@@ -1831,7 +1876,11 @@ def emit_jit_chain(a: M68k040Asm) -> None:
     differently mapped translation (an SMC invalidation of the page invalidates the source as
     well; translated code itself cannot change the mapping)."""
     a.label("jit_chain")
-    emit_phase(a, PH_CHAIN, regs=(R_V0, R_V1, R_V2, R_V3))
+    emit_phase(a, PH_CHAIN)
+    if JIT_TIME:
+        cld(a, R_V1, "AB")
+        a.testi(R_V1, AB_NOCHAIN)
+        a.br_cc(CC_NE, "ml_exec")
     a.andl(R_V1, R_PC, 0xFFFFF001)
     a.cmp(R_V1, R4_FKEY)
     a.br_cc(CC_NE, "ml_exec")
@@ -3006,6 +3055,14 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     cst(a, "BVPC", R_PC)
     for r in (C_N, C_KIND, C_USE, C_DEF):
         a.addi(r, 63, 0)
+    if JIT_TIME:
+        cld(a, R_V0, "AB")
+        a.testi(R_V0, AB_ALIGN)
+        a.br_cc(CC_E, "jc_noalign")
+        for r in (C_JH, C_JC):
+            a.addi(r, r, 63)
+            a.andl(r, r, 0xFFFFFFC0)
+        a.label("jc_noalign")
     cst(a, "BSTART", C_JH)
     cst(a, "LOOPHEAD", C_JH)
     # cold: three one-molecule trampolines to the write-back tails (emitted at the end, when the
@@ -3095,16 +3152,32 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
         cld(a, R_A0, tail)
         a.mov(R_A1, C_JH)
         a.call("jc_tramp")
+        _ab_stamp(a, 2)
         a.mov(R_A0, C_DEF)
         a.addi(R_A1, 63, 0)
         a.call("jc_regs")
         a.call(f"em_{tail.lower()}")
     # prologue (block entry): countdown check, load the guest registers, jump to the body
+    if JIT_TIME:
+        cld(a, R_V0, "AB")
+        a.testi(R_V0, AB_ALIGN)
+        a.br_cc(CC_E, "jc_noalign2")
+        a.addi(C_JH, C_JH, 63)
+        a.andl(C_JH, C_JH, 0xFFFFFFC0)
+        a.label("jc_noalign2")
     cst(a, "SAVE0", C_JH)                  # block entry
+    _ab_stamp(a, 0)
     T(a, "pro", Rg(C_N))
+    if JIT_TIME:
+        cld(a, R_V0, "AB")
+        a.testi(R_V0, AB_PAD)
+        a.br_cc(CC_E, "jc_nopad")
+        T(a, "nops")
+        a.label("jc_nopad")
     a.or_(R_A0, C_USE, C_DEF)
     a.addi(R_A1, 63, 1)
     a.call("jc_regs")
+    _ab_stamp(a, 1)
     cld(a, R_V0, "LOOPHEAD")
     T(a, "jmp", Rg(R_V0))
     a.mov(C_JC, C_JH)
@@ -4410,5 +4483,8 @@ def emit_jit(a: M68k040Asm) -> None:
     emit_jit_runtime(a)
     emit_jit_chain(a)
     emit_jit_calib(a)
+    if JIT_TIME:
+        emit_jit_stamps(a)
+        emit_jit_bench(a)
     emit_jit_trace_line(a)
     emit_jit_compiler(a)

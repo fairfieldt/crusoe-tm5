@@ -151,7 +151,7 @@ from quadra_stage2_common import (
     VIA2_IN_SCSI,
     VIA2_IN_SCSI_DATA,
 )
-from m68k040_jit import PH_BLIT, emit_phase
+from m68k040_jit import AB_NOBLIT, JIT_TIME, OFF_J, PH_BLIT, emit_phase
 from quadra_panel import MACFB_DISPLAY_PANEL, PANEL_SIZES
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE
 
@@ -3587,6 +3587,9 @@ def emit_blit(e: E) -> None:
     e.br_bits(R_V0, QCFG_F_FB, "dbc_ret", set_=False)
     e.ld(R_V0, "dafb_fb_phys")
     e.br_if(R_V0, "==", 0, "dbc_ret")
+    if JIT_TIME and getattr(a, "JIT", False):
+        a.ld_st(R_V0, OFF_J["AB"])
+        e.br_bits(R_V0, AB_NOBLIT, "dbc_ret")
     e.ld(R_V0, "poll_lo")
     e.ld(R_V1, "poll_hi")
     e.ld(R_V2, "t_blit_lo")

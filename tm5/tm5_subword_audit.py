@@ -104,15 +104,15 @@ def narrow_or_unknown(a: Atom) -> str | None:
 def audit_widths(code: bytes, base: int, *, only: Iterable[tuple[int, int]] = (),
                  data: Iterable[tuple[int, int]] = ()) -> list[str]:
     """Narrow or unknown ALU operations (and 128-bit molecules, which decode() cannot check) in
-    `code`.  All-zero molecules (unused memory) and the ranges in `data` are skipped."""
+    `code`.  Words with w1 = 0 (unused memory) and the ranges in `data` are skipped."""
     yes, no, bad = list(only), list(data), []
     for lo, hi in yes or [(base, base + len(code))]:
         for pc in range(lo, hi, 8):
             if any(p <= pc < q for p, q in no):
                 continue
             w0, w1 = struct.unpack_from("<II", code, pc - base)
-            if not w0 | w1:
-                continue
+            if not w1:                       # unused memory or old CMS data in an alignment gap:
+                continue                     # every molecule we emit has form bits in w1
             if (w1 >> 29) & 3 == 0:
                 bad.append(f"{pc:#x}: 128-bit molecule {w0:08x} {w1:08x}")
                 continue
