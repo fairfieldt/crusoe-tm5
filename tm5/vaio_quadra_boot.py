@@ -193,13 +193,14 @@ def build_vaio_quadra_elf(
     hud: bool = True,
     boot_rec: bool = False,
     addr32: bool = True,
+    panel8: bool = False,
 ) -> dict[str, object]:
     from quadra_stage2_platform import build_quadra_stage2_binary
 
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=4)
     stage1_install_p1, stage1_install_hi, stage1_install_s4 = build_stage1_install_payload()
 
-    stage2_bin, syms = build_quadra_stage2_binary(addr32=addr32)
+    stage2_bin, syms = build_quadra_stage2_binary(addr32=addr32, panel8=panel8)
     if len(stage2_bin) & 7:
         stage2_bin += bytes(8 - (len(stage2_bin) & 7))
     audit_stats = _audit_stage2_blob("quadra-040", stage2_bin)
@@ -305,6 +306,7 @@ def build_vaio_quadra_elf(
         "hud": hud,
         "boot_rec": boot_rec,
         "addr32": addr32,
+        "panel8": panel8,
     }
 
 
@@ -331,6 +333,8 @@ def main() -> int:
     ap.add_argument("--addr24", action="store_true",
                     help="start with empty PRAM: the Mac defaults to 24-bit addressing and uses only 8 MiB "
                          "(default: 32-bit addressing, all of RAM; quadra_stage2_common.PRAM_ADDR32)")
+    ap.add_argument("--panel8", action="store_true",
+                    help="switch the panel to 8 bpp while the Mac is at 8 bpp or below (quadra_stage2_panel8.py)")
     args = ap.parse_args()
     width, height = args.screen
     width = args.width or width
@@ -338,7 +342,7 @@ def main() -> int:
     info = build_vaio_quadra_elf(
         out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
         wdt_sec=args.wdt_sec, mac_width=width, mac_height=height, hud=not args.no_hud,
-        boot_rec=args.boot_rec, addr32=not args.addr24,
+        boot_rec=args.boot_rec, addr32=not args.addr24, panel8=args.panel8,
     )
     print(f"[vaio_quadra_boot] built {info}")
     return 0

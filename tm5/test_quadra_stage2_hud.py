@@ -178,7 +178,7 @@ def _have_tools() -> bool:
 
 @unittest.skipUnless(_have_tools(), "m68k-elf binutils / qemu-system-tm5 missing")
 class TestHudEmulator(unittest.TestCase):
-    def run_hud(self, tsc: bool, max_insns: int) -> tuple[dict[str, str], dict[str, object]]:
+    def run_hud(self, tsc: bool, max_insns: int, *, panel8: bool = False) -> tuple[dict[str, str], dict[str, object]]:
         from quadra_stage2_common import (QCFG_F_BOOTREC, QCFG_F_HUD, QCFG_F_PS2, QCFG_F_QEMU_EXIT,
                                           QCFG_F_TSC_CLOCK)
         from quadra_stage2_harness import make_test_rom, qmp_send, run_quadra_native
@@ -203,7 +203,7 @@ class TestHudEmulator(unittest.TestCase):
                                     screendump_png=png, timeout_s=600.0, qmp_callback=cb,
                                     # events that come before the program runs are lost on it: its first
                                     # Talk would take the mouse motion.  (Happened on a loaded host.)
-                                    trace_every=max_insns // 12, qmp_on_marker=b"Q:CK",
+                                    trace_every=max_insns // 12, qmp_on_marker=b"Q:CK", panel8=panel8,
                                     keep_ppm=Path(td) / "hud.ppm")
             ppm = Path(td) / "hud.ppm"
             self.assertTrue(ppm.exists(), nat["serial"][-2000:])

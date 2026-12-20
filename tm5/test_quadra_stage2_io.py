@@ -138,7 +138,8 @@ def run_python(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
 def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray | None,
                poll_every: int = 1000, screendump_at: int = 0, screendump_ppm: Path | None = None,
                timeout_s: float = 600.0, screen: tuple[int, int] = (640, 480),
-               vbe: tuple[int, int] | None = None, realtime_hz: int = 0) -> dict[str, object]:
+               vbe: tuple[int, int] | None = None, realtime_hz: int = 0,
+               panel8: bool = False) -> dict[str, object]:
     """Full native platform (SYS + IO) on qemu-system-tm5.  With `screendump_at`, a QMP screendump
     of the host framebuffer (`vbe`, default 800x600x32 VBE) is taken when the SYS trace prints its checkpoint at
     `screendump_at` retired instructions (the program must keep the screen static afterwards).
@@ -151,7 +152,7 @@ def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
     from test_m68k_stage2_cms import _qmp_screendump, ensure_vaio_mbr_snapshot, run_m68k_on_tm5
 
     rom = make_test_rom(entry, STACK)
-    code, _ = quadra_binary(with_io=True)
+    code, _ = quadra_binary(with_io=True, panel8=panel8)
     fb = (vbe or (VBE_W, VBE_H)) if screendump_ppm is not None or realtime_hz else None
     with tempfile.TemporaryDirectory(prefix="qio-hda-") as td:
         hda = None
@@ -206,12 +207,14 @@ def diff_runs(nat: dict[str, object], py: dict[str, object]) -> list[str]:
 def differential(csrc: str, *, max_insns: int, disk: bytearray | None = None, poll_every: int = 1000,
                  screendump_at: int = 0, screendump_ppm: Path | None = None,
                  screen: tuple[int, int] = (640, 480),
-                 vbe: tuple[int, int] | None = None) -> tuple[dict, dict, list[str]]:
+                 vbe: tuple[int, int] | None = None,
+                 panel8: bool = False) -> tuple[dict, dict, list[str]]:
     code, entry = compile_prog(csrc)
     ram = make_ram(code)
     py = run_python(ram, entry, max_insns=max_insns, disk=disk, screen=screen)
     nat = run_native(ram, entry, max_insns=max_insns, disk=disk, poll_every=poll_every,
-                     screendump_at=screendump_at, screendump_ppm=screendump_ppm, screen=screen, vbe=vbe)
+                     screendump_at=screendump_at, screendump_ppm=screendump_ppm, screen=screen, vbe=vbe,
+                     panel8=panel8)
     return nat, py, diff_runs(nat, py)
 
 

@@ -162,6 +162,7 @@ from m68k040_jit import (
     emit_phase,
 )
 from quadra_panel import MACFB_DISPLAY_PANEL, PANEL_SIZES
+from quadra_stage2_panel8 import emit_p8_word, emit_panel8, p8_addr
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE
 
 try:  # optional contract constant (added by the IO agent); fall back to the same value
@@ -3403,6 +3404,8 @@ def emit_dafb(e: E) -> None:
         a.emit_com1_lit_str(" ")
     a.emit_com1_lit_str("\r\n")
     a.label("dfi_ret")
+    if getattr(a, "PANEL8", False):
+        e.call("p8_init")
     e.leave(R_M0, R_M1, R_M2)
 
     # dafb_update_irq: irq.set(STAT & MASK)
@@ -3607,11 +3610,14 @@ def emit_dafb(e: E) -> None:
     a.ret()
 
     emit_blit(e)
+    if getattr(a, "PANEL8", False):
+        emit_panel8(e)
 
 
 def emit_blit(e: E) -> None:
     """Framebuffer blit: diff guest VRAM against the shadow, convert, store to the host LFB."""
     a = e.a
+    panel8 = getattr(a, "PANEL8", False)
 
     # dafb_blit_check (from io_poll, after the timers): pace + blit
     a.label("dafb_blit_check")
@@ -3670,6 +3676,10 @@ def emit_blit(e: E) -> None:
     #   banked (emulator runs, QCFG_F_QEMU_EXIT): Bochs VBE 64 KiB bank window at 0xA0000
     #   (qemu-system-tm5 does not route TM5 stores to the std-VGA PCI LFB BAR)
     a.label("fb_store")
+    if panel8:
+        a.movl(R_TMP, p8_addr("ON"))
+        a.ld32_cms(R_V0, R_TMP)
+        e.br_if(R_V0, "!=", 0, "p8_store")
     e.ld(R_V0, "dafb_fb_kind")
     e.br_if(R_V0, "!=", 0, "fbs_banked")
     e.ld(R_V0, "dafb_fb_phys")
@@ -3729,6 +3739,10 @@ def emit_blit(e: E) -> None:
     a.mov(R_M1, R_V1)
     a.mov(R_M2, R_V3)
     a.mov(R_T4, R_V2)
+    if panel8:
+        a.mov(R_T0, R_V4)
+        e.call("p8_sync")               # panel depth and palette; may ask for a clear and redraw
+        a.mov(R_V4, R_T0)
     a.movl(R_T0, Q_GUEST_VRAM_PA)
     a.add(R_T0, R_T0, R_V4)
     a.movl(R_T1, Q_IO_FB_SHADOW_PA)
@@ -3746,12 +3760,20 @@ def emit_blit(e: E) -> None:
     e.ld(R_V2, "dafb_fb_h")
     e.br_if(R_T4, ">=u", Reg(R_V2), "dbl_same_mode")
     a.label("dbl_clr")
+    if panel8:
+        a.movl(R_TMP, p8_addr("ON"))
+        a.ld32_cms(R_V0, R_TMP)
+        e.br_if(R_V0, "==", 0, "dbl_clr32")
+        e.call("p8_clear")
+        a.br("dbl_same_mode")
+        a.label("dbl_clr32")
+    rows = R_F2 if panel8 else R_V2     # (a bank switch, emulator only, changes V2: the rest is not cleared)
     e.li(R_F0, 0)
-    e.ld(R_V2, "dafb_fb_h")
+    e.ld(rows, "dafb_fb_h")
     e.ld(R_V3, "dafb_fb_w")
     e.li(R_V4, 0)
     a.label("dbl_clr_row")
-    e.br_if(R_V2, "==", 0, "dbl_same_mode")
+    e.br_if(rows, "==", 0, "dbl_same_mode")
     a.mov(R_F1, R_F0)
     a.mov(R_V5, R_V3)
     a.label("dbl_clr_px")
@@ -3762,7 +3784,7 @@ def emit_blit(e: E) -> None:
     a.br("dbl_clr_px")
     a.label("dbl_clr_next")
     a.add(R_F0, R_F0, R_M3)
-    a.addi(R_V2, R_V2, -1)
+    a.addi(rows, rows, -1)
     a.br("dbl_clr_row")
     a.label("dbl_same_mode")
     e.ld(R_V0, "dafb_pal_ver")
@@ -3867,6 +3889,10 @@ def emit_blit(e: E) -> None:
     a.br("dbl_word_next")
     a.label("dbl_dirty")
     a.st32_guest(R_V5, R_F1)
+    if panel8:
+        a.movl(R_TMP, p8_addr("ON"))
+        a.ld32_cms(R_V0, R_TMP)
+        e.br_if(R_V0, "!=", 0, "dbl_p8")
     a.bswap32(R_F1, R_F1)               # big-endian view: first pixel in the top bits
     # dst = T2 + 4*x
     a.shli(R_F0, R_M4, 2)
@@ -3903,6 +3929,10 @@ def emit_blit(e: E) -> None:
     a.andl(R_V0, R_F1, 0x00FFFFFF)
     vga_store(R_F0, R_V0)
     a.addi(R_M4, R_M4, 1)
+    if panel8:
+        a.br("dbl_word_next")
+        a.label("dbl_p8")
+        emit_p8_word(e, changed_only)
     a.label("dbl_word_next")
     a.addi(R_V4, R_V4, 4)
     a.addi(R_V5, R_V5, 4)

@@ -23,6 +23,11 @@ then for each of the first four SCSI commands, k = 0..3:
   Ik  time it was issued
   Lk  issue to completion | longest time from a SCSI interrupt to the guest reading it (RINTR),
       up to the next command
+In --panel8 builds the last five rows are instead:
+  P8  times the panel was switched << 8 | STATE (quadra_stage2_panel8: 1 = at 8 bpp, 2 = back at 32 bpp,
+      E1..E6 = refused, stays at 32 bpp)
+  R0, R1, R2  CRTC_GEN_CNTL, CRTC_PITCH, CRTC_OFFSET as read before the last switch to 8 bpp
+  R3  CRTC_GEN_CNTL as read back after the last switch
 """
 
 from __future__ import annotations
@@ -62,6 +67,13 @@ for _n, _w in (("CNT", 1), ("IRQ", 1), ("BRST", 1), ("DUR", 1), ("KIND", 1), ("R
                ("RT", 1), ("IN", 1), ("IL", 1), ("IT", 1), ("MODE", 1), ("AGE", 1), ("CMD", N_CMDS * CMD_WORDS)):
     _F[_n] = Q_BOOTREC + 4 * len(_F) if _n != "CMD" else Q_BOOTREC + 0x40
 REC_SIZE = 0x40 + 4 * N_CMDS * CMD_WORDS
+
+
+def rec_rows(panel8: bool = False) -> tuple[str, ...]:
+    """The 8 bpp panel build shows P8_REC_ROWS (quadra_stage2_panel8) in place of I2 .. L3."""
+    from quadra_stage2_panel8 import P8_REC_ROWS
+
+    return (*REC_ROWS[:-len(P8_REC_ROWS)], *P8_REC_ROWS) if panel8 else REC_ROWS
 
 
 def rec_addr(name: str, idx: int = 0) -> int:
@@ -243,6 +255,7 @@ def emit_bootrec_draw(a, e, first_row: int, saved: tuple[int, ...]) -> None:
     from quadra_stage2_common import Q_GUEST_RAM_PA
     from quadra_stage2_hud import CELL_W, COLS, GLYPH_ID, H, ROW_H
     from quadra_stage2_io import Reg
+    from quadra_stage2_panel8 import P8_REC_ROWS, p8_addr
     from quadra_stage2_sys import A as SYS
 
     def ldabs(r: int, addr: int) -> None:
@@ -274,6 +287,8 @@ def emit_bootrec_draw(a, e, first_row: int, saved: tuple[int, ...]) -> None:
             a.label(ok)
         a.shli(R_M5, hi, 16)
         a.or_(R_M5, R_M5, lo)
+
+    rows = rec_rows(getattr(a, "PANEL8", False))
 
     a.label("rec_draw")
     e.enter(*saved)
@@ -336,9 +351,15 @@ def emit_bootrec_draw(a, e, first_row: int, saved: tuple[int, ...]) -> None:
     a.addi(R_V0, R_V0, 4)
     e.br_if(R_V0, "<u", Reg(R_V1), "rcd_inv")
     a.label("rcd_rows")
-    for row, label in enumerate(REC_ROWS):
+    for row, label in enumerate(rows):
         k = int(label[1]) if label[0] in "SIL" and label[1].isdigit() else -1
-        if label == "TS":
+        if label in P8_REC_ROWS:
+            ldabs(R_M5, p8_addr(P8_REC_ROWS[label]))
+            if label == "P8":
+                ldabs(R_V0, p8_addr("SW"))
+                a.shli(R_V0, R_V0, 8)
+                a.or_(R_M5, R_M5, R_V0)
+        elif label == "TS":
             e.call("rec_now")
             a.mov(R_M5, R_V0)
         elif label == "PC":

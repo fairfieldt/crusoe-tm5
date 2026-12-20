@@ -65,12 +65,13 @@ VBE_W, VBE_H = 800, 600
 _BIN: dict[str, tuple[bytes, dict[str, int]]] = {}
 
 
-def quadra_binary(*, with_io: bool = True, addr32: bool = False) -> tuple[bytes, dict[str, int]]:
-    key = ("io" if with_io else "sys") + ("32" if addr32 else "")
+def quadra_binary(*, with_io: bool = True, addr32: bool = False,
+                  panel8: bool = False) -> tuple[bytes, dict[str, int]]:
+    key = ("io" if with_io else "sys") + ("32" if addr32 else "") + ("p8" if panel8 else "")
     if key not in _BIN:
         from quadra_stage2_platform import build_quadra_stage2_binary
 
-        raw, syms = build_quadra_stage2_binary(with_io=with_io, addr32=addr32)
+        raw, syms = build_quadra_stage2_binary(with_io=with_io, addr32=addr32, panel8=panel8)
         if len(raw) & 7:
             raw += bytes(8 - (len(raw) & 7))
         _BIN[key] = (raw, syms)
@@ -195,13 +196,14 @@ def run_quadra_native(
     keep_ppm: Path | None = None,
     mac_screen: tuple[int, int] = (640, 480),
     addr32: bool = False,
+    panel8: bool = False,
 ) -> dict[str, object]:
     """`mac_screen` is QCFG mac_width x mac_height; a native panel size (quadra_panel) needs the
     patched ROM (quadra.patch_quadra_rom) and gets a VBE framebuffer of the same size (full-bleed).
-    `addr32`: PRAM preset to 32-bit addressing, as vaio_quadra_boot builds it."""
+    `addr32`: PRAM preset to 32-bit addressing, as vaio_quadra_boot builds it.  `panel8`: quadra_stage2_panel8."""
     import quadra_panel
 
-    code, _ = quadra_binary(with_io=with_io, addr32=addr32)
+    code, _ = quadra_binary(with_io=with_io, addr32=addr32, panel8=panel8)
     disk_mode = QDISK_IDE_SLAVE if hda else QDISK_NONE
     blocks = hda.stat().st_size // 512 if hda else 0
     vbe = mac_screen if quadra_panel.is_panel_size(*mac_screen) else (VBE_W, VBE_H)
