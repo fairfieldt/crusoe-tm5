@@ -29,9 +29,10 @@ def _env(**more: str) -> dict[str, str]:
 def _qemu_has_model() -> bool:
     q = Path(os.environ.get("QEMU_TM5", str(QEMU_TM5)))
     try:
-        return b"QHWTLB" in q.read_bytes()
+        data = q.read_bytes()
     except OSError:
         return False
+    return b"QHWTLB" in data and b"hwt-fast-bru00" in data     # (the model with both delivery modes)
 
 
 class HwTlbBuild(unittest.TestCase):
@@ -60,7 +61,7 @@ class HwTlbBuild(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("m68k-elf-gcc"), "m68k-elf-gcc missing")
-@unittest.skipUnless(_qemu_has_model(), "qemu-system-tm5 without the HW TLB model ($QHWTLB)")
+@unittest.skipUnless(_qemu_has_model(), "qemu-system-tm5 without the HW TLB model ($QHWTLB, both delivery modes)")
 class HwTlbSelfTest(unittest.TestCase):
     def test_selftest_page(self) -> None:
         code = (
@@ -85,16 +86,30 @@ class HwTlbSelfTest(unittest.TestCase):
         for rows in res["rows"]:
             self.assertEqual(tuple(r[2] for r in rows), vb.QUICK_CHECKSUMS)
         self.assertEqual(res["fpu"][0], res["fpu"][1])
-        verdicts = dict(zip(TESTS, res["judge"]))
-        # everything has a fixed answer on the model but the timing
-        self.assertEqual(verdicts, {t: 2 if t == "MISS COST" else 0 for t in TESTS},
-                         "\n".join(f"{t:12}" + " ".join(f"{w:08x}" for w in r) for t, r in zip(TESTS, res["hwt"])))
-        hwt = dict(zip(TESTS, res["hwt"]))
-        # the divert of a load without a soft-TLB entry keeps every register (word 2: differences)
-        self.assertEqual(hwt["NO ENTRY"][1:4], [0x5555AAAA, 0, 0])
-        # nothing reached a fast vector or stock CMS
-        for t, r in hwt.items():
-            self.assertEqual(r[11], 0, t)
+        for m, mode in enumerate(("native", "translated")):
+            hwt = dict(zip(TESTS, res["hwt"][m]))
+            dump = "\n".join(f"{mode} {t:12}" + " ".join(f"{w:08x}" for w in r) for t, r in hwt.items())
+            verdicts = dict(zip(TESTS, res["judge"][m]))
+            # everything has a fixed answer on the model but the timing and the replacement
+            self.assertEqual(verdicts, {t: 2 if t in ("CAPACITY", "MISS COST") else 0 for t in TESTS}, dump)
+            # the divert of a load without a soft-TLB entry keeps every register (word 2: differences)
+            self.assertEqual(hwt["NO ENTRY"][1:4], [0x5555AAAA, 0, 0], dump)
+            # every crossing access diverted and the store left memory as it was
+            self.assertEqual(hwt["PAGE CROSS"][3], 0x87, dump)
+            for i, (t, r) in enumerate(hwt.items()):
+                self.assertEqual(r[29], m + 1, t)
+                self.assertEqual(r[26:28], [0, 0], f"{mode} {t}: forwarded to stock CMS / without a stub")
+                # the trap that set the mode came in the previous test's mode (Stage-2 starts translated)
+                self.assertEqual(r[30] >> 24, 0x7F if (m, i) == (0, 0) else (0xFF, 0x7F)[m if i else 1 - m], t)
+                if m == 0:      # native: the fast vectors only, exception PCs 0xFF......
+                    self.assertEqual(r[16], 0, t)
+                    self.assertIn(r[22] >> 24, (0, 0xFF), t)
+                else:           # translated: vec1 only, 0x7F......
+                    self.assertEqual(r[17:21] + [r[11]], [0] * 5, t)
+                    self.assertIn(r[22] >> 24, (0, 0x7F), t)
+            # a store miss: native mode has no micro-TLB trap; translated mode loses the first handler's counts
+            # when the retried store traps again (quirks 3.2)
+            self.assertEqual(hwt["STORE MISS"][4:8], [1, 1, 0, 0] if m == 0 else [0, 0, 0, 1], dump)
 
 
 if __name__ == "__main__":

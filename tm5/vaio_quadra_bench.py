@@ -6,7 +6,8 @@
                     QTSC cycles per molecule ($QTSC, emulators that have it), so the rates are a model.
                     QTSC=1 came within 11 % of the VAIO in all seven tests (2026-12-20)
 $M68K040_JIT=1 selects the JIT, as everywhere else.  $M68K040_HWTLB=1 (with the JIT) adds the hardware TLB
-self-test page (m68k040_hwtlb.py) before the FPU page; the emulator needs its HW TLB model ($QHWTLB=1) for it.
+self-test pages (m68k040_hwtlb.py) before the FPU page: results and traps, in the native and then the translated
+delivery mode; the emulator needs its HW TLB model ($QHWTLB=1) for them.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import tempfile
 from pathlib import Path
 
 import vaio_fpu_cases
-from m68k040_hwtlb import HWTLB as _HWTLB
+from m68k040_hwtlb import HWTLB as _HWTLB, TESTS as _HWT_TESTS
 from m68k040_stage2 import jit_enabled
 
 HWTLB = _HWTLB and jit_enabled()          # the self-test exists only in JIT builds
@@ -26,7 +27,11 @@ HWTLB = _HWTLB and jit_enabled()          # the self-test exists only in JIT bui
 TOOLS = Path(__file__).resolve().parent.parent / "tools"
 ORG = 0x1000
 STACK = 0x00080000
-LOG, LOG_LEN = 0x800, 16 + 2 * 7 * 16 + 12 + 14 * 16 * 4 + 14 * 4
+HWT_N, HWT_W = 15, 32                     # HWTLB builds: tests and result words a test, in two modes
+assert HWT_N == len(_HWT_TESTS)
+LOG_BASE_LEN = 16 + 2 * 7 * 16 + 12
+# (HWTLB builds: the log with the self-test results does not fit below ORG; it lies under the stack)
+LOG, LOG_LEN = (0x00070000, LOG_BASE_LEN + 2 * HWT_N * HWT_W * 4 + 2 * HWT_N * 4) if HWTLB else (0x800, LOG_BASE_LEN)
 LOG_MAGIC = 0x42454E43
 POLL_EVERY = 25_000              # instructions between platform polls: build_mac_config's default, used on the VAIO
 TESTS = ("SHA-256 MiB/s", "Sieve runs/s", "Dhrystone-class DMIPS", "CoreMark-mix iter/s", "Quicksort Mkeys/s",
@@ -67,7 +72,7 @@ def build_bench(*, quick: bool = False, poweroff: bool = False, tag: str = "", k
         (Path(td) / "bench_fpu_cases.h").write_text(vaio_fpu_cases.header())
         elf, raw = Path(td) / "bench.elf", Path(td) / "bench.bin"
         if HWTLB:
-            cflags = (*cflags, "-DHWTLB")
+            cflags = (*cflags, "-DHWTLB", f"-DLOG_ADDR=0x{LOG:08X}UL")
         subprocess.run(["m68k-elf-gcc", *CFLAGS, *cflags, f"-DBENCH_QUICK={int(quick)}", f"-DBENCH_POWEROFF={int(poweroff)}",
                         f'-DBENCH_TAG="{tag.upper()[:20]}"', f"-I{td}", "-Wl,--no-warn-rwx-segments",
                         "-T", str(TOOLS / "vaio_bench_m68k040.ld"), str(TOOLS / "vaio_bench_m68k040.c"),
@@ -84,8 +89,13 @@ def parse_log(mem: bytes) -> dict[str, object] | None:
     if magic != LOG_MAGIC or not done:
         return None
     rows = [struct.unpack_from(">4I", mem, 16 + 16 * i) for i in range(14)]
-    hwt = [list(struct.unpack_from(">16I", mem, 16 + 16 * 14 + 12 + 64 * n)) for n in range(14)]
-    hwt_judge = list(struct.unpack_from(">14I", mem, 16 + 16 * 14 + 12 + 64 * 14))
+    hwt = hwt_judge = None
+    if HWTLB:
+        o = LOG_BASE_LEN
+        hwt = [[list(struct.unpack_from(f">{HWT_W}I", mem, o + 4 * HWT_W * (HWT_N * m + n))) for n in range(HWT_N)]
+               for m in range(2)]
+        o += 4 * HWT_W * HWT_N * 2
+        hwt_judge = [list(struct.unpack_from(f">{HWT_N}I", mem, o + 4 * HWT_N * m)) for m in range(2)]
     return {"pages": pages, "ms": ms, "rows": [rows[:7], rows[7:]], "fpu": struct.unpack_from(">3I", mem, 16 + 16 * 14),
             "hwt": hwt, "hwt_judge": hwt_judge}
 
@@ -136,8 +146,10 @@ def main() -> int:
         print(f"FPU cases: {bench['fpu'][0]} of {bench['fpu'][1]} OK, {bench['fpu'][2]} through vector 55")
         if HWTLB:
             from m68k040_hwtlb import TESTS as HWT_TESTS
-            for name, r, j in zip(HWT_TESTS, bench["hwt"], bench["hwt_judge"]):
-                print(f"HWTLB {name:12}{('OK', 'BAD', 'INFO', 'SKIP', '-')[min(j, 4)]:5}" + " ".join(f"{w:08x}" for w in r))
+            for m, mode in enumerate(("native", "translated")):
+                for name, r, j in zip(HWT_TESTS, bench["hwt"][m], bench["hwt_judge"][m]):
+                    print(f"HWTLB {mode:10} {name:12}{('OK', 'BAD', 'INFO', 'SKIP', '-')[min(j, 4)]:5}"
+                          + " ".join(f"{w:08x}" for w in r))
         print(f"mapped pages {bench['pages']}, {bench['ms'] / 1000:.2f} s")
     return 0
 

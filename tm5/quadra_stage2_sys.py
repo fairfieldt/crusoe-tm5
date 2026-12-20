@@ -2612,7 +2612,7 @@ def _emit_bus(a) -> None:
     a.br("bus_error_raise")
 
     # ---- I/O slice decode ----
-    from m68k040_hwtlb import HWTLB, HWT_VARS, IO_HWT, V_RES
+    from m68k040_hwtlb import HWTLB, HWT_VARS, IO_HWT, N_RES, V_RES
 
     hwt = HWTLB and getattr(a, "JIT", False)
 
@@ -2629,7 +2629,7 @@ def _emit_bus(a) -> None:
             (0x18000, f"{p}_be"), (0x1A000, f"{p}_iosb"), (0x1E000, f"{p}_be"),
         ]
         if hwt:                         # $M68K040_HWTLB: the self-test register (m68k040_hwtlb)
-            table[-1:] = [(IO_HWT, f"{p}_be"), (IO_HWT + 0x40, f"{p}_hwt"), (0x1E000, f"{p}_be")]
+            table[-1:] = [(IO_HWT, f"{p}_be"), (IO_HWT + 4 * N_RES, f"{p}_hwt"), (0x1E000, f"{p}_be")]
         for lim, lbl in table:
             a.movl(R_V0, lim)
             a.cmp(R_V5, R_V0)
@@ -2644,7 +2644,7 @@ def _emit_bus(a) -> None:
             a.movl(R_V0, IO_HWT)
             a.sub(R_V1, R_V5, R_V0)
             if rd:
-                a.andi(R_V1, R_V1, 0x3C)
+                a.andi(R_V1, R_V1, 4 * N_RES - 4)
                 a.addl(R_V1, R_V1, HWT_VARS + V_RES)
                 a.ld32_cms(R_V0, R_V1)
                 a.ret()
