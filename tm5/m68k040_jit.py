@@ -179,9 +179,25 @@ PH_JIT, PH_DISP, PH_INTERP, PH_POLL, PH_COMPILE, PH_PUBLISH, PH_CHAIN, PH_WALK, 
 BLOCK_PHASES = ("prologue", "body", "exit")   # phases 10..12: PH_JIT split up, only with AB_STAMP
 N_PHASES = 10 + len(BLOCK_PHASES)
 # run-time variants (variable AB), cycled by the HUD at idle: (flags, threshold or None = configured)
-AB_NOBLIT, AB_STAMP, AB_NOCHAIN, AB_ALIGN, AB_PAD = 1, 2, 4, 8, 16
+AB_NOBLIT, AB_STAMP, AB_NOCHAIN, AB_ALIGN, AB_PAD, AB_PROF, AB_SMALL, AB_PROBE = (
+    1, 2, 4, 8, 16, 32, 64, 128)
 AB_MODES = ((0, None), (AB_NOBLIT, None), (0, 0xFFFFFFFF), (AB_STAMP, None), (AB_NOCHAIN, None),
-            (AB_ALIGN, None), (0, 64), (AB_PAD, None))
+            (AB_ALIGN, None), (0, 64), (AB_PAD, None), (AB_PROF, None), (AB_SMALL, None),
+            (AB_PROBE, None))
+AB_ORDER = (0, 8, 10, 9, 3, 1, 2, 4, 5, 6, 7)   # the HUD's order
+assert sorted(AB_ORDER) == list(range(len(AB_MODES)))
+# AB_SMALL: code cache limited to this many bytes (hot, cold)
+SMALL_HOT, SMALL_COLD = 128 << 10, 160 << 10
+# AB_PROF: one 16-byte record per block start {guest PC, executions, TSC cycles, instructions}, in
+# otherwise unused CMS RAM; linear probing by PC.  The record of a block stays the same when it is
+# compiled again.  Cycles include the block's chain exits but not page walks, interpreter, dispatcher.
+PROF_TAB = 0x00B90000
+PROF_LOG2 = 14                          # records (record 0: every block that found no free one)
+PROF_PROBES = 32
+# AB_PROBE: every platform poll times a walk over 32 private lines, 128 bytes apart, just before and
+# just after platform_poll: which of the two (translated code or the poll) evicts them, and how far
+PROBE_RING = PROF_TAB + (16 << PROF_LOG2)
+PROBE_LINES = 32
 
 from m68k040_jit_bench import N_WORDS, emit_jit_bench  # noqa: E402
 
@@ -208,7 +224,7 @@ _JV_NAMES = (
     # phase to return to (nested phases), calibration result
     *(("PT_LAST", "PT_CUR", *(f"PT_{i}" for i in range(N_PHASES)),
        *(f"PT_S{i}" for i in range(N_PHASES)), "PT_CAL", "PT_CAL2", "PT_LINES",
-       "AB", "THRESH0", *(f"BN_{i}" for i in range(N_WORDS)))
+       "AB", "THRESH0", "PR_SLOT", "PR_RET", "L2CFG", "PB_IN", "PB_OUT", "PB_N", *(f"BN_{i}" for i in range(N_WORDS)))
       if JIT_TIME else ()),
 )
 J_VARS_OFF = 0x8000    # state block offset (+0x1000.. is the IDE sector buffer, OFF_IDE_BUF)
@@ -430,6 +446,15 @@ def _define_templates() -> None:
             @template(f"stm{k}")
             def _(a, p, k=k):
                 a.call(f"jstamp_{k}")
+
+        @template("profe", "l:s")
+        def _(a, p):
+            a.movl(R_V4, p.s)
+            a.call("jprof_enter")
+
+        @template("profx")
+        def _(a, p):
+            a.call("jprof_exit")
 
         @template("nops")
         def _(a, p):
@@ -1225,6 +1250,11 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
         cst(a, "THRESH0", R_V2)
         a.movl(R_V0, int(os.environ.get("M68K040_JIT_AB", "0"), 0))   # (tests: start in a variant)
         cst(a, "AB", R_V0)
+        a.call("jprof_clear")
+        for i in range(PROBE_LINES):           # ring i -> 5 i + 3 (every line once)
+            a.movl(R_V0, PROBE_RING + 128 * i)
+            a.movl(R_V1, PROBE_RING + 128 * ((5 * i + 3) % PROBE_LINES))
+            a.st32_cms(R_V0, R_V1)
     a.call("jit_clear_tb")
     a.call("jit_clear_pages")
     if JIT_TIME:
@@ -1841,6 +1871,107 @@ def emit_jit_stamps(a: M68k040Asm) -> None:
         a.label(f"jstamp_{k}")
         emit_phase(a, 10 + k)
         a.ret()
+    # --- per-block profile (AB_PROF) ---
+    # jprof_enter (block entry, V4 = record): end the current phase, charge what follows to the record
+    a.label("jprof_enter")
+    a.addl(R_V0, R_STATE, OFF_J["PT_LAST"])
+    a.rdcsr1_tsc_lo(R_V1)
+    a.addi(R_V2, R_V0, 4)                  # PT_CUR
+    a.ld32_cms(R_V3, R_V0)
+    a.st32_cms(R_V0, R_V1)
+    a.sub(R_V1, R_V1, R_V3)
+    a.ld32_cms(R_V3, R_V2)
+    a.addi(R_V0, R_V4, 8)
+    a.st32_cms(R_V2, R_V0)
+    a.ld32_cms(R_V0, R_V3)
+    a.add(R_V0, R_V0, R_V1)
+    a.st32_cms(R_V3, R_V0)
+    a.addl(R_V0, R_STATE, OFF_J["PR_SLOT"])
+    a.addi(R_V1, R_V0, OFF_J["PR_RET"] - OFF_J["PR_SLOT"])
+    a.st32_cms(R_V0, R_V4)
+    a.st32_cms(R_V1, R_RET_LO)
+    a.addi(R_V1, R_V4, 4)
+    a.ld32_cms(R_V0, R_V1)
+    a.addi(R_V0, R_V0, 1)
+    a.st32_cms(R_V1, R_V0)
+    a.ret()
+    # jprof_exit (write-back tails): count the instructions retired since jprof_enter
+    a.label("jprof_exit")
+    a.addl(R_V0, R_STATE, OFF_J["PR_SLOT"])
+    a.addi(R_V1, R_V0, OFF_J["PR_RET"] - OFF_J["PR_SLOT"])
+    a.ld32_cms(R_V2, R_V0)
+    a.ld32_cms(R_V3, R_V1)
+    a.addi(R_V2, R_V2, 12)
+    a.sub(R_V3, R_RET_LO, R_V3)
+    a.ld32_cms(R_V0, R_V2)
+    a.add(R_V0, R_V0, R_V3)
+    a.st32_cms(R_V2, R_V0)
+    a.ret()
+    # jprof_slot (compiler): V0 = record of the block at PC
+    a.label("jprof_slot")
+    a.shri(R_V1, R_PC, 1)
+    a.shri(R_V0, R_PC, 1 + PROF_LOG2)
+    a.xor(R_V1, R_V1, R_V0)
+    a.addi(R_V3, 63, PROF_PROBES)
+    a.label("jps_lp")
+    a.andl(R_V1, R_V1, (1 << PROF_LOG2) - 1)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "jps_next")
+    a.shli(R_V0, R_V1, 4)
+    a.addl(R_V0, R_V0, PROF_TAB)
+    a.ld32_cms(R_V2, R_V0)
+    a.cmp(R_V2, R_PC)
+    a.br_cc(CC_E, "jps_ret")
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_E, "jps_new")
+    a.label("jps_next")
+    a.addi(R_V1, R_V1, 1)
+    a.addi(R_V3, R_V3, -1)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "jps_lp")
+    a.movl(R_V0, PROF_TAB)
+    a.ret()
+    a.label("jps_new")
+    a.st32_cms(R_V0, R_PC)
+    a.label("jps_ret")
+    a.ret()
+    # jprobe_in / jprobe_out: walk the ring if AB_PROBE is on; clobbers V1..V5 only
+    for name, var in (("jprobe_in", "PB_IN"), ("jprobe_out", "PB_OUT")):
+        a.label(name)
+        a.addl(R_V1, R_STATE, OFF_J["AB"])
+        a.ld32_cms(R_V1, R_V1)
+        a.testl(R_V1, AB_PROBE)
+        a.br_cc(CC_E, f"{name}_r")
+        a.movl(R_V1, PROBE_RING)
+        a.rdcsr1_tsc_lo(R_V2)
+        for _ in range(PROBE_LINES):
+            a.ld32_cms(R_V1, R_V1)
+        a.mov(R_V1, R_V1)
+        a.rdcsr1_tsc_lo(R_V3)
+        a.sub(R_V3, R_V3, R_V2)
+        for v, d in ((var, R_V3), *((("PB_N", None),) if var == "PB_IN" else ())):
+            a.addl(R_V4, R_STATE, OFF_J[v])
+            a.ld32_cms(R_V5, R_V4)
+            a.addi(R_V5, R_V5, 1) if d is None else a.add(R_V5, R_V5, d)
+            a.st32_cms(R_V4, R_V5)
+        a.label(f"{name}_r")
+        a.ret()
+    # jprof_clear: empty table;  jprof_zero: zero the counts, keep the records
+    for name, keep in (("jprof_clear", False), ("jprof_zero", True)):
+        a.label(name)
+        a.movl(R_V0, PROF_TAB)
+        a.movl(R_V1, PROF_TAB + (16 << PROF_LOG2))
+        a.addi(R_V2, 63, 0)
+        a.label(f"{name}_l")
+        if not keep:
+            a.st32_cms(R_V0, R_V2)
+        for o in (4, 8, 12):
+            a.addi(R_V3, R_V0, o)
+            a.st32_cms(R_V3, R_V2)
+        a.addi(R_V0, R_V0, 16)
+        a.cmp(R_V0, R_V1)
+        a.br_cc(CC_B, f"{name}_l")
+        a.ret()
 
 
 def _ab_stamp(a: M68k040Asm, k: int) -> None:
@@ -1852,6 +1983,22 @@ def _ab_stamp(a: M68k040Asm, k: int) -> None:
     a.testi(R_V0, AB_STAMP)
     a.br_cc(CC_E, skip)
     T(a, f"stm{k}")
+    a.label(skip)
+
+
+def _ab_prof(a: M68k040Asm, name: str) -> None:
+    """In the compiler: emit the profile template `name` if the AB_PROF variant is on."""
+    if not JIT_TIME:
+        return
+    skip = a.uid("abp")
+    cld(a, R_V0, "AB")
+    a.testi(R_V0, AB_PROF)
+    a.br_cc(CC_E, skip)
+    if name == "profe":
+        a.call("jprof_slot")
+        T(a, name, Rg(R_V0))
+    else:
+        T(a, name)
     a.label(skip)
 
 
@@ -3028,6 +3175,15 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     _inc(a, "ST_COMPILES")
     cld(a, C_JH, "HOT")
     cld(a, C_JC, "COLD")
+    if JIT_TIME:
+        cld(a, R_V1, "AB")
+        a.testi(R_V1, AB_SMALL)
+        a.br_cc(CC_E, "jc_big")
+        for c, lim in ((C_JH, J_HOT + SMALL_HOT), (C_JC, J_COLD + SMALL_COLD)):
+            a.movl(R_V0, lim)
+            a.cmp(c, R_V0)
+            a.br_cc(CC_AE, "jc_flush")
+        a.label("jc_big")
     a.movl(R_V0, J_HOT_END - J_SPACE_MARGIN)
     a.cmp(C_JH, R_V0)
     a.br_cc(CC_AE, "jc_flush")
@@ -3153,6 +3309,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
         a.mov(R_A1, C_JH)
         a.call("jc_tramp")
         _ab_stamp(a, 2)
+        _ab_prof(a, "profx")
         a.mov(R_A0, C_DEF)
         a.addi(R_A1, 63, 0)
         a.call("jc_regs")
@@ -3167,6 +3324,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
         a.label("jc_noalign2")
     cst(a, "SAVE0", C_JH)                  # block entry
     _ab_stamp(a, 0)
+    _ab_prof(a, "profe")
     T(a, "pro", Rg(C_N))
     if JIT_TIME:
         cld(a, R_V0, "AB")

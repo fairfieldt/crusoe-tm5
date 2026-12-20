@@ -1752,7 +1752,14 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.cmp(R_RET_LO, R_V0)
     a.br_cc(CC_AE, "done_report")
     a.label("ml_ev_poll")
+    if a.JIT:
+        from m68k040_jit import JIT_TIME
+
+        if JIT_TIME:
+            a.call("jprobe_in")
     a.call("platform_poll")
+    if a.JIT and JIT_TIME:
+        a.call("jprobe_out")
     a.andi(R_V0, R_V0, 7)
     a.cmpi(R_V0, 7)                    # level 7 = NMI (not maskable)
     a.br_cc(CC_E, "ml_ev_irq")
