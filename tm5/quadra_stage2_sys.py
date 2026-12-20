@@ -2150,6 +2150,9 @@ def _emit_via1(a) -> None:
     a.addl(R_V2, QR_RAM, 0xD00)
     a.movl(R_V1, 0xD716007E)           # TIMEDBRA = 0x7E00, TIMESCCB = 0x16D7 (big-endian)
     a.st32_guest(R_V2, R_V1)
+    if getattr(a, "JIT", False):  # guest RAM store behind the CPU's back: drop stale JIT code
+        from m68k040_jit import emit_jit_device_store
+        emit_jit_device_store(a, R_V2, 4)
     a.br("th_set4")
     a.label(no)
     a.ret()

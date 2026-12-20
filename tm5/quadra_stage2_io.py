@@ -5145,6 +5145,9 @@ def emit_sonic(e: E) -> None:
     a.movl(R_V1, Q_GUEST_RAM_PA)
     a.add(R_V1, R_V1, R_A0)
     a.st8_guest(R_V1, R_A1)
+    if getattr(a, "JIT", False):  # guest RAM store behind the CPU's back: drop stale JIT code
+        from m68k040_jit import emit_jit_device_store
+        emit_jit_device_store(a, R_V1, 1)
     a.label("swr8_r")
     a.ret()
 
