@@ -201,6 +201,9 @@ class TestHudEmulator(unittest.TestCase):
             nat = run_quadra_native(ram_init=build_program(PROG_AUTOPOLL), rom=make_test_rom(ORG, STACK),
                                     max_insns=max_insns, dump=(RESULTS, 0x40), qflags=flags,
                                     screendump_png=png, timeout_s=600.0, qmp_callback=cb,
+                                    # events that come before the program runs are lost on it: its first
+                                    # Talk would take the mouse motion.  (Happened on a loaded host.)
+                                    trace_every=max_insns // 12, qmp_on_marker=b"Q:CK",
                                     keep_ppm=Path(td) / "hud.ppm")
             ppm = Path(td) / "hud.ppm"
             self.assertTrue(ppm.exists(), nat["serial"][-2000:])
