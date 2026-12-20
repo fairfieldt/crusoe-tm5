@@ -318,6 +318,9 @@ def _tlb_lookup(a: M68k040Asm, va: int, key_mask: int, tag_reg: int, add_reg: in
 
 
 def emit_040_memory(a: M68k040Asm) -> None:
+    if a.JIT:
+        from m68k040_jit import emit_jit_count
+
     # ---------------- reads ----------------
     a.label("mem_r8")
     _tlb_lookup(a, R_A0, 0xFFFFF000, R4_RTAG, R4_RADD, "mr8_miss")
@@ -416,6 +419,8 @@ def emit_040_memory(a: M68k040Asm) -> None:
             direct_store()
         a.pop_lr_ret()
         a.label(f"{name}_phys")
+        if a.JIT:
+            emit_jit_count(a, "ST_DV")
         a.mov(R_A0, R_V0)
         a.call(phys)
         a.pop_lr_ret()
@@ -428,6 +433,8 @@ def emit_040_memory(a: M68k040Asm) -> None:
     a.testi(R_A0, 1)
     a.br_cc(CC_E, "mr16_fill")
     # odd word: two byte reads
+    if a.JIT:
+        emit_jit_count(a, "ST_MA")
     a.push_lr(R_LR)
     a.push(R_A0)
     a.call("mem_r8")
@@ -458,6 +465,8 @@ def emit_040_memory(a: M68k040Asm) -> None:
     a.or_(R_V0, R_V1, R_V0)
     a.pop_lr_ret()
     a.label("mr32_odd")
+    if a.JIT:
+        emit_jit_count(a, "ST_MA")
     a.call("mem_r8")                   # byte 0
     a.pop(R_A0)
     a.push(R_A0)
@@ -484,6 +493,8 @@ def emit_040_memory(a: M68k040Asm) -> None:
     a.label("mw16_miss")
     a.testi(R_A0, 1)
     a.br_cc(CC_E, "mw16_fill")
+    if a.JIT:
+        emit_jit_count(a, "ST_MA")
     a.push_lr(R_LR)
     a.push(R_A0)
     a.push(R_A1)
@@ -515,6 +526,8 @@ def emit_040_memory(a: M68k040Asm) -> None:
     a.call("mem_w16")
     a.pop_lr_ret()
     a.label("mw32_odd")
+    if a.JIT:
+        emit_jit_count(a, "ST_MA")
     a.shri(R_A1, R_A1, 24)
     a.call("mem_w8")
     a.pop(R_A1)
@@ -1640,6 +1653,10 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.ld16_raw(R_V0, R_V2)
     a.bswap16_lo(R_INSN, R_V0)
     a.label("ml_dispatch")
+    if a.JIT:
+        from m68k040_jit import emit_jit_prof_hook
+
+        emit_jit_prof_hook(a)              # debug builds only ($M68K040_JIT_PROF)
     a.shri(R_V0, R_INSN, 12)
     a.cmpi(R_V0, 8)
     a.br_cc(CC_AE, "d4_hi")

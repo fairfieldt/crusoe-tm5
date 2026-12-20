@@ -28,19 +28,26 @@ Rows (all values hex; "a|b" = a in the upper 16 bits, b in the lower 16 bits):
   V2  VIA2 IFR,IER,ORA,ORB                     VB  DAFB VBL interrupts
   TK  Mac Ticks (low memory $16A)              MS  Mac Mouse (low memory $830: v|h)
   PS  i8042 polls (ps2_poll_adb calls)         OB  i8042 status reads with OBF set (bytes)
-  KB  keyboard bytes                           AX  aux (pointing stick) bytes
-  MP  complete 3-byte mouse packets            RB  last 4 raw PS/2 bytes (newest = low byte)
+  KB  keyboard bytes | aux (pointing stick) bytes
+  MP  complete 3-byte mouse packets | ADB autopoll timer fires
+  RB  last 4 raw PS/2 bytes (newest = low byte)
   KQ  ADB kbd queue<<16 | mouse dx<<8 | dy     KT  ADB kbd Talk R0: total | with data
   MT  ADB mouse Talk R0: total | with data     AP  autopoll EN<<28|BLK<<24|cmd<<16|mask
-  AF  ADB autopoll timer fires                 SC  SCSI commands
+  SC  SCSI commands
   LD  x86 loader i8042 diag (phys 0x1FF04: st0 | cfg0<<8 | aux-ack<<16 | st1<<24)
 68040 JIT (zero in interpreter-only builds; "since refresh" = since the previous HUD refresh,
 16-bit fields saturate at FFFF, 24-bit at FFFFFF):
   JP  % of instructions retired in translated code since refresh << 24 | block entries from
       the dispatcher since refresh
-  JX  exits to the dispatcher (TAIL_M: dynamic targets, other pages) | side exits to the
-      interpreter (TAIL_I) since refresh
-  JL  full code-cache flushes (total, low byte) << 24 | dispatcher lookups since refresh
+  JX  exits to the dispatcher (dynamic targets, other pages) | lookups that hit an
+      untranslatable instruction, since refresh
+  JI  side exits: translated memory accesses handed to the interpreter since refresh (32 bits).
+      Causes: a soft-TLB miss (JM high), a device access (JM low), an odd address (JF low), a
+      store over translated code (JC low)
+  JM  soft-TLB fills | device (MMIO) accesses since refresh (interpreted ones included)
+  JF  full code-cache flushes since start (low byte; always "cache full": guest CINV / CPUSH
+      never flushes translations) << 24 | guest soft-TLB flushes (PFLUSHA, TC / TTR / root
+      writes) since refresh, saturating at FF << 16 | odd-address word / long accesses
   JC  compiles | SMC page invalidations since refresh
 """
 
@@ -158,9 +165,10 @@ def font_words() -> list[int]:
 
 # HUD rows: (label, value source).  See the module docstring.
 ROWS = ("HB", "TS", "IN", "RT", "PC", "SR", "IP", "V1", "V2", "VB", "TK", "MS", "PS", "OB", "KB",
-        "AX", "MP", "RB", "KQ", "KT", "MT", "AP", "AF", "SC", "LD", "JP", "JX", "JL", "JC")
+        "MP", "RB", "KQ", "KT", "MT", "AP", "SC", "LD", "JP", "JX", "JI", "JM", "JF", "JC")
 # JIT counters sampled by the J* rows (m68k040_jit OFF_J names), deltas against JPREV[i]
-JIT_HUD_VARS = ("ST_JRET", "ST_ENTER", "ST_XM", "ST_XI", "ST_LOOK", "ST_COMPILES", "ST_SMC")
+JIT_HUD_VARS = ("ST_JRET", "ST_ENTER", "ST_XM", "ST_XI", "ST_XU", "ST_DV", "ST_MA", "ST_COMPILES",
+                "ST_SMC", "TLB_FILLS", "TLB_FLUSHES")
 N_ROWS = len(ROWS)
 
 # HUD state (Q_HUD_STATE, u32 words)
@@ -363,9 +371,10 @@ def emit_quadra_hud(a) -> None:
 
     def jaddr(name: str) -> int:
         from m68k040_jit import OFF_J
-        from m68k040_stage2 import M040_STATE_BASE
+        from m68k040_stage2 import M040_STATE_BASE, OFF4_TLB_FLUSHES, OFF4_TLB_MISSES
 
-        return M040_STATE_BASE + OFF_J[name]
+        off = {"TLB_FILLS": OFF4_TLB_MISSES, "TLB_FLUSHES": OFF4_TLB_FLUSHES}.get(name)
+        return M040_STATE_BASE + (OFF_J[name] if off is None else off)
 
     def jdelta(dst: int, name: str) -> None:
         """dst = JIT counter `name` - its value at the previous refresh (clobbers V0..V2)."""
@@ -432,11 +441,9 @@ def emit_quadra_hud(a) -> None:
         elif label == "OB":
             lds(R_M5, "HUD_OBF")
         elif label == "KB":
-            lds(R_M5, "HUD_KBD")
-        elif label == "AX":
-            lds(R_M5, "HUD_AUX")
+            pack16(SYS("HUD_KBD"), SYS("HUD_AUX"))
         elif label == "MP":
-            lds(R_M5, "HUD_PKT")
+            pack16(SYS("HUD_PKT"), SYS("HUD_APF"))
         elif label == "RB":
             lds(R_M5, "HUD_RAW")
         elif label == "KQ":
@@ -459,8 +466,6 @@ def emit_quadra_hud(a) -> None:
             lds(R_V0, "AP_MASK")
             a.andl(R_V0, R_V0, 0xFFFF)
             a.or_(R_M5, R_M5, R_V0)
-        elif label == "AF":
-            lds(R_M5, "HUD_APF")
         elif label == "SC":
             e.ld(R_M5, "hud_scsi")
         elif label == "LD":
@@ -492,24 +497,25 @@ def emit_quadra_hud(a) -> None:
                 jdelta(R_V0, "ST_ENTER")
                 sat(R_V0, 0xFFFFFF)
                 a.or_(R_M5, R_M5, R_V0)
-            elif label == "JX":
-                jdelta(R_V0, "ST_XM")
+            elif label == "JI":
+                jdelta(R_M5, "ST_XI")
+            elif label in ("JX", "JM", "JC"):
+                hi, lo = {"JX": ("ST_XM", "ST_XU"), "JM": ("TLB_FILLS", "ST_DV"),
+                          "JC": ("ST_COMPILES", "ST_SMC")}[label]
+                jdelta(R_V0, hi)
                 sat(R_V0, 0xFFFF)
                 a.shli(R_M5, R_V0, 16)
-                jdelta(R_V0, "ST_XI")
+                jdelta(R_V0, lo)
                 sat(R_V0, 0xFFFF)
                 a.or_(R_M5, R_M5, R_V0)
-            elif label == "JL":
+            elif label == "JF":
                 ldabs(R_V0, jaddr("ST_FLUSHES"))
                 a.shli(R_M5, R_V0, 24)
-                jdelta(R_V0, "ST_LOOK")
-                sat(R_V0, 0xFFFFFF)
+                jdelta(R_V0, "TLB_FLUSHES")
+                sat(R_V0, 0xFF)
+                a.shli(R_V0, R_V0, 16)
                 a.or_(R_M5, R_M5, R_V0)
-            elif label == "JC":
-                jdelta(R_V0, "ST_COMPILES")
-                sat(R_V0, 0xFFFF)
-                a.shli(R_M5, R_V0, 16)
-                jdelta(R_V0, "ST_SMC")
+                jdelta(R_V0, "ST_MA")
                 sat(R_V0, 0xFFFF)
                 a.or_(R_M5, R_M5, R_V0)
             else:  # pragma: no cover

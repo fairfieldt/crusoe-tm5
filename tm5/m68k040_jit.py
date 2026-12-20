@@ -129,6 +129,8 @@ from m68k_stage2_bus import (
     R_V5,
 )
 from m68k040_stage2 import (
+    OFF4_TLB_FLUSHES,
+    OFF4_TLB_MISSES,
     M040_CODE_BASE,
     R4_IPC,
     R4_FADD,
@@ -176,12 +178,17 @@ _JV_NAMES = (
     "S_JH", "S_JC", "S_KIND", "S_USE", "S_DEF", "S_HOST", "S_NPC",
     "PEND_N", "PEND_R0", "PEND_I0", "PEND_R1", "PEND_I1",
     "EA_SZ", "EA_OUT", "EA_BASE", "EA_CONST", "EA_CHK", "EA_AN", "FORCE",
+    "FX", "FX_X", "FX_OD",
     "OP", "SZ", "SRC", "DST", "IMMV", "SK", "SV", "DK", "DV", "DN", "AN", "TGT", "CC",
     "SAVE0", "SAVE1", "SAVE2", "SAVE3", "RG_LD", "XN",
     "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES", "ST_GBAIL", "ST_CHAIN",
     # run-time counters: JENT = R_RET_LO when translated code was last entered / left; JRET =
     # instructions retired in translated code; XC/XM/XI = exits through TAIL_C/TAIL_M/TAIL_I
     "JENT", "ST_JRET", "ST_XC", "ST_XM", "ST_XI", "ST_ENTER", "ST_LOOK",
+    # why instructions are interpreted: XU = untranslatable instruction looked up, XN = not hot yet
+    # (counting); DV = device (MMIO) accesses, MA = odd-address word/long accesses (all of them,
+    # whoever ran the instruction; soft-TLB fills are OFF4_TLB_MISSES)
+    "ST_XU", "ST_XN", "ST_DV", "ST_MA",
     *(f"ST_BL{i:X}" for i in range(16)),
 )
 J_VARS_OFF = 0x8000    # state block offset (+0x1000.. is the IDE sector buffer, OFF_IDE_BUF)
@@ -315,6 +322,7 @@ def _instance(t: Template, alt: str | None) -> TemplateAsm:
 
 
 def _build_template(t: Template) -> TemplateAsm:
+    t.patches, t.relocs, t.ext = [], [], {}    # (several builds in one process)
     base = _instance(t, None)
     words = [int.from_bytes(base.code[i:i + 4], "little") for i in range(0, len(base.code), 4)]
     for pi, (n, k) in enumerate(t.params):
@@ -577,6 +585,55 @@ def _define_templates() -> None:
                 a.br_cc(CC_NE, p.x)
                 a.add(p.h, p.a, R_V0)
 
+    # out-of-line continuation of a failed W probe (V0 = addend, V1 = expected tag, V4 = tag):
+    # a page that holds translations (tag | JIT_WTAG_CODE) is still writable from translated
+    # code if the z bytes miss every translated 128-byte chunk (`jit_wchk`); else side exit x
+    @template("wcode", "r:a r:h i:z1 b:x b:k")
+    def _(a, p):
+        a.ori(R_V1, R_V1, JIT_WTAG_CODE)
+        a.cmp(R_V4, R_V1)
+        a.br_cc(CC_NE, p.x)
+        a.add(R_V3, p.a, R_V0)
+        a.addi(R_V4, 63, p.z1)
+        a.call("jit_wchk")
+        a.cmpi(R_V5, 0)
+        a.br_cc(CC_NE, p.x)
+        a.mov(p.h, R_V3)
+        a.br(p.k)
+
+    # same for 4-byte accesses, whose probe also rejects addresses = 2 mod 4 (the 68k stack is
+    # only word aligned): accept them unless they cross the page (`ld4` / `st4` split them)
+    @template("rmis", "r:a r:h b:x b:k")
+    def _(a, p):
+        a.andl(R_V1, R_V1, 0xFFFFFFFD)
+        a.andl(R_V2, p.a, 0xFFF)
+        a.cmp(R_V4, R_V1)
+        a.br_cc(CC_NE, p.x)
+        a.cmpl(R_V2, 0xFFE)
+        a.br_cc(CC_E, p.x)
+        a.add(p.h, p.a, R_V0)
+        a.br(p.k)
+
+    @template("wmis", "r:a r:h i:z1 b:x b:k")
+    def _(a, p):
+        a.andl(R_V1, R_V1, 0xFFFFFFFD)
+        a.andl(R_V2, p.a, 0xFFF)
+        a.add(R_V3, p.a, R_V0)
+        a.cmpl(R_V2, 0xFFE)
+        a.br_cc(CC_E, p.x)
+        a.cmp(R_V4, R_V1)
+        a.br_cc(CC_E, "ok")
+        a.ori(R_V1, R_V1, JIT_WTAG_CODE)
+        a.cmp(R_V4, R_V1)
+        a.br_cc(CC_NE, p.x)
+        a.addi(R_V4, 63, p.z1)
+        a.call("jit_wchk")
+        a.cmpi(R_V5, 0)
+        a.br_cc(CC_NE, p.x)
+        a.label("ok")
+        a.mov(p.h, R_V3)
+        a.br(p.k)
+
     # MOVEM range check: the n bytes at a must lie in a's page
     @template("pgchk", "r:a i:n b:x")
     def _(a, p):
@@ -595,9 +652,25 @@ def _define_templates() -> None:
         a.ld16_raw(p.d, p.h)
         a.bswap16_lo(p.d, p.d)
 
-    @template("ld4", "r:d r:h")
+    # 4-byte accesses: naturally aligned only (silicon Rule 6); h = 2 mod 4 branches to the cold
+    # split version (x), which resumes after `ld4` / `st4` (k)
+    @template("ld4", "r:d r:h b:x")
     def _(a, p):
+        a.testi(p.h, 2)
+        a.br_cc(CC_NE, p.x)
         a.ld32_phys(p.d, p.h)
+
+    @template("ld4c", "r:d r:h b:k")
+    def _(a, p):
+        a.addi(R_V3, p.h, 2)
+        a.ld16_raw(R_V2, p.h)
+        a.ld16_raw(R_V3, R_V3)
+        a.shli(R_V3, R_V3, 16)
+        a.or_(p.d, R_V2, R_V3)
+        a.br(p.k)
+
+    @template("bsw4", "r:d")
+    def _(a, p):
         a.bswap32(p.d, p.d)
 
     @template("st1", "r:h r:s")
@@ -609,10 +682,20 @@ def _define_templates() -> None:
         a.bswap16_lo(R_V5, p.s)
         a.st16_guest(p.h, R_V5)
 
-    @template("st4", "r:h r:s")
+    @template("st4", "r:h r:s b:x")
     def _(a, p):
         a.bswap32(R_V5, p.s)
+        a.testi(p.h, 2)
+        a.br_cc(CC_NE, p.x)
         a.st32_guest(p.h, R_V5)
+
+    @template("st4c", "r:h b:k")
+    def _(a, p):
+        a.addi(R_V3, p.h, 2)
+        a.shri(R_V4, R_V5, 16)
+        a.st16_guest(p.h, R_V5)
+        a.st16_guest(R_V3, R_V4)
+        a.br(p.k)
 
     # ---- data register merges ----
     for z in (1, 2):
@@ -899,10 +982,11 @@ def li(a: M68k040Asm, r: int, v: int) -> None:
         a.movl(r, v)
 
 
-def T(a: M68k040Asm, name: str, *args) -> None:
-    """Emit template `name` at C_JH: args are ints (constants) or Rg(reg) (copied at run time)."""
+def T(a: M68k040Asm, name: str, *args, via: str | None = None) -> None:
+    """Emit template `name` at C_JH: args are ints (constants) or Rg(reg) (copied at run time).
+    `via`: emitter routine to call instead of em_<name> (supplies the remaining parameters)."""
     t = TEMPLATES[name]
-    assert len(args) == len(t.params), f"{name}: expected {len(t.params)} args, got {len(args)}"
+    assert via or len(args) == len(t.params), f"{name}: expected {len(t.params)} args, got {len(args)}"
     for k, v in enumerate(args):
         if isinstance(v, Rg):
             assert int(v) not in QREGS[:k], f"{name}: arg {k} reads an already-written Q register"
@@ -913,7 +997,7 @@ def T(a: M68k040Asm, name: str, *args) -> None:
                 a.mov(q, int(v))
         else:
             li(a, q, v)
-    a.call(f"em_{name}")
+    a.call(via or f"em_{name}")
 
 
 def emit_templates(a: M68k040Asm) -> None:
@@ -1393,6 +1477,25 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.label("jsw_ret")
     a.ret()
 
+    # --- jit_wchk(V3 = host address, V4 = size - 1) -> V5 = overlapping translated chunks
+    #     (0: the store cannot touch translated code).  Preserves V3, A*, X*; clobbers V0..V2, V4.
+    a.label("jit_wchk")
+    a.shri(R_V0, R_V3, 12)
+    a.shli(R_V0, R_V0, 3)
+    a.addl(R_V0, R_V0, J_PAGES)
+    a.ld32_cms(R_V1, R_V0)                 # chunk mask (the page is below J_HOST_MAX: it is tagged)
+    a.add(R_V4, R_V3, R_V4)
+    a.shri(R_V4, R_V4, 7)
+    a.andi(R_V4, R_V4, 31)
+    a.addi(R_V5, 63, 1)
+    a.sll(R_V4, R_V5, R_V4)
+    a.shri(R_V2, R_V3, 7)
+    a.andi(R_V2, R_V2, 31)
+    a.sll(R_V2, R_V5, R_V2)
+    a.or_(R_V2, R_V2, R_V4)
+    a.and_(R_V5, R_V2, R_V1)
+    a.ret()
+
     # --- jit_inval_host(A0 = host address, A1 = length): device writes that bypass the CPU ---
     a.label("jit_inval_host")
     a.push_lr(R_LR)
@@ -1605,6 +1708,7 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     cld(a, R_V0, "THRESH")
     a.cmpi(R_V0, 1)
     a.br_cc(CC_BE, "jd_compile")
+    _inc(a, "ST_XN")
     a.br("ml_exec_i")
 
     a.label("jd_count")
@@ -1620,6 +1724,7 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.br_cc(CC_AE, "jd_compile")
     a.addi(R_A1, R_V3, 8)
     a.st32_cms(R_A1, R_A0)
+    _inc(a, "ST_XN")
     a.br("ml_exec_i")
 
     a.label("jd_compile")                  # V3 = entry, V2 = host, V5 = page generation, A0 = count
@@ -1657,6 +1762,7 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.br("jd_enter")
 
     a.label("jd_force")                    # PC is interpreted: look the next instruction up
+    _inc(a, "ST_XU")
     a.cmpi(JD_FORCED, 0)
     a.br_cc(CC_NE, "ml_exec_i")
     a.addi(R_V0, 63, 1)
@@ -1734,15 +1840,101 @@ def emit_jit_device_store(a: M68k040Asm, host_reg: int, size: int) -> None:
     a.mtlr(R_LR)
 
 
+def emit_jit_count(a: M68k040Asm, name: str) -> None:
+    """Count an interpreter slow-path event (clobbers R_TMP, R_TMP2)."""
+    cld(a, R_TMP2, name)
+    a.addi(R_TMP2, R_TMP2, 1)
+    cst(a, name, R_TMP2)
+
+
 def emit_jit_smc_direct(a: M68k040Asm, size: int) -> None:
     """In the write-miss direct path (V3 = host address) right before the store."""
     a.addi(R_V4, 63, size - 1)
     a.call("jit_smc_w")
 
 
+# --- debug profile (env M68K040_JIT_PROF=<first retired instruction>; never in normal builds):
+# histogram of interpreted instructions by PC in a 32K-entry table {pc, count, opcode, 0} at
+# J_PROF (outside the normal JIT map: emulator only), printed as "Q:PF pc count opcode" lines
+# (count >= J_PROF_MIN) by the final report.
+J_PROF = 0x00C00000
+J_PROF_N = 32768
+J_PROF_MIN = 64
+
+
+def jit_prof_start() -> int | None:
+    import os
+
+    v = os.environ.get("M68K040_JIT_PROF", "").strip()
+    return int(v, 0) if v else None
+
+
+def emit_jit_prof_hook(a: M68k040Asm) -> None:
+    """At `ml_dispatch` (R_INSN = opcode, R4_IPC = its PC): count the interpreted instruction."""
+    start = jit_prof_start()
+    if start is None:
+        return
+    skip = a.uid("jpf")
+    new = a.uid("jpfn")
+    for r in (R_V1, R_V2, R_V3):
+        a.push(r)
+    a.movl(R_V1, start)
+    a.cmp(R_RET_LO, R_V1)
+    a.br_cc(CC_B, skip)
+    a.shri(R_V1, R4_IPC, 1)
+    a.andl(R_V1, R_V1, J_PROF_N - 1)
+    a.shli(R_V1, R_V1, 4)
+    a.addl(R_V1, R_V1, J_PROF)
+    a.ld32_cms(R_V2, R_V1)
+    a.addi(R_V3, R_V1, 4)
+    a.cmp(R_V2, R4_IPC)
+    a.br_cc(CC_NE, new)
+    a.ld32_cms(R_V2, R_V3)
+    a.addi(R_V2, R_V2, 1)
+    a.st32_cms(R_V3, R_V2)
+    a.br(skip)
+    a.label(new)
+    a.st32_cms(R_V1, R4_IPC)
+    a.addi(R_V2, 63, 1)
+    a.st32_cms(R_V3, R_V2)
+    a.addi(R_V3, R_V1, 8)
+    a.st32_cms(R_V3, R_INSN)
+    a.label(skip)
+    for r in (R_V3, R_V2, R_V1):
+        a.pop(r)
+
+
+def emit_jit_prof_report(a: M68k040Asm) -> None:
+    if jit_prof_start() is None:
+        return
+    a.movl(R_T0, J_PROF)
+    a.movl(R_T1, J_PROF + 16 * J_PROF_N)
+    a.label("jpr_lp")
+    a.addi(R_V0, R_T0, 4)
+    a.ld32_cms(R_T2, R_V0)
+    a.cmpl(R_T2, J_PROF_MIN)
+    a.br_cc(CC_B, "jpr_nx")
+    a.emit_com1_lit_str("\r\nQ:PF ")
+    a.ld32_cms(R_A0, R_T0)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str(" ")
+    a.mov(R_A0, R_T2)
+    a.call("com1_hex32")
+    a.emit_com1_lit_str(" ")
+    a.addi(R_V0, R_T0, 8)
+    a.ld32_cms(R_A0, R_V0)
+    a.call("com1_hex32")
+    a.label("jpr_nx")
+    a.addi(R_T0, R_T0, 16)
+    a.cmp(R_T0, R_T1)
+    a.br_cc(CC_B, "jpr_lp")
+
+
 JS_FIELDS = (("ST_JRET", "JR"), ("ST_ENTER", "EN"), ("ST_LOOK", "LK"), ("ST_XC", "XC"), ("ST_XM", "XM"),
              ("ST_XI", "XI"), ("ST_CHAIN", "CH"), ("ST_COMPILES", "CP"), ("ST_NOJIT", "NJ"),
-             ("ST_FLUSHES", "FL"), ("ST_SMC", "SM"), ("ST_WFLUSH", "WF"), ("ST_GBAIL", "GB"))
+             ("ST_FLUSHES", "FL"), ("ST_SMC", "SM"), ("ST_WFLUSH", "WF"), ("ST_GBAIL", "GB"),
+             ("ST_XU", "XU"), ("ST_XN", "XN"), ("ST_DV", "DV"), ("ST_MA", "MA"),
+             (OFF4_TLB_MISSES, "TM"), (OFF4_TLB_FLUSHES, "TF"))
 
 
 def emit_jit_trace_line(a: M68k040Asm) -> None:
@@ -1753,7 +1945,7 @@ def emit_jit_trace_line(a: M68k040Asm) -> None:
     a.emit_com1_lit_str("Q:JS")
     for n, lbl in JS_FIELDS:
         a.emit_com1_lit_str(f" {lbl}=")
-        cld(a, R_A0, n)
+        a.ld_st(R_A0, n if isinstance(n, int) else OFF_J[n])
         a.call("com1_hex32")
     a.emit_com1_lit_str("\r\n")
     a.pop_lr_ret()
@@ -1768,10 +1960,12 @@ def emit_jit_report(a: M68k040Asm) -> None:
     a.emit_com1_lit_str("\r\nM68K:JIT")
     for n, lbl in (("ST_BLOCKS", "BLK"), ("ST_INSNS", "INS"), ("ST_COMPILES", "CMP"),
                    ("ST_NOJIT", "NOJ"), ("ST_FLUSHES", "FLU"), ("ST_SMC", "SMC"),
-                   ("ST_WFLUSH", "WFL"), ("ST_GBAIL", "GB"), ("ST_CHAIN", "CHN"), ("HOT", "HOT"), ("COLD", "COLD")):
+                   ("ST_WFLUSH", "WFL"), ("ST_GBAIL", "GB"), ("ST_CHAIN", "CHN"), ("ST_JRET", "JR"),
+                   ("ST_XI", "XI"), ("HOT", "HOT"), ("COLD", "COLD")):
         a.emit_com1_lit_str(f" {lbl}=")
         cld(a, R_A0, n)
         a.call("com1_hex32")
+    emit_jit_prof_report(a)
 
 
 # =============================================================================
@@ -1831,8 +2025,24 @@ def _inc(a: M68k040Asm, name: str) -> None:
 
 
 def emit_jit_compiler(a: M68k040Asm) -> None:
-    pro_reserve = tlen("pro") + 4 * tlen("ldg4")
-    tail_reserve = 4 * tlen("stg4") + max(tlen("tail_i"), tlen("tail_m"), tlen("tail_c")) + 2
+    # one-molecule unconditional branch (patched trampolines)
+    import struct as _st
+
+    _ta = M68k040Asm()
+    _ta.br_abs(0)
+    assert len(_ta.code) == 8
+    br_w0, br_w1 = _st.unpack("<II", bytes(_ta.code))
+
+    # jc_tramp(A0 = trampoline address, A1 = target): write `br target` (published with the block)
+    a.label("jc_tramp")
+    a.shri(R_V0, R_A1, 3)
+    a.andl(R_V0, R_V0, 0x7FFFFF)
+    a.orl(R_V0, R_V0, br_w0)
+    a.st32_cms(R_A0, R_V0)
+    a.addi(R_V1, R_A0, 4)
+    a.movl(R_V0, br_w1)
+    a.st32_cms(R_V1, R_V0)
+    a.ret()
 
     # ------------------------------------------------------------------ small helpers
     # jc_use(A0 = guest reg 0..15) -> V0 = host register; marks use (preserves A0..A2)
@@ -2064,6 +2274,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
 
     # ------------------------------------------------------------------ probes / loads / stores
     # jc_probe(A0 = address reg, A1 = host out reg, A2 = size | 0x10 for a write probe)
+    # (| 0x20: MOVEM, DN = bytes written from the address on)
     a.label("jc_probe")
     a.push_lr(R_LR)
     a.push(R_A0)
@@ -2073,6 +2284,49 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.pop(R_A2)
     a.pop(R_A1)
     a.pop(R_A0)
+    a.andi(R_V1, R_A2, 0x17)
+    a.cmpi(R_V1, 4)
+    a.br_cc(CC_B, "jpb_hot")               # 1/2-byte loads: miss = side exit
+    # others: miss -> `rmis` / `wcode` / `wmis` in the cold region, resuming after the probe
+    a.mov(QREGS[0], R_A0)
+    a.mov(QREGS[1], R_A1)
+    a.mov(QREGS[3], R_V0)                  # side exit
+    a.andi(R_V1, R_A2, 7)
+    a.testi(R_A2, 0x20)
+    a.br_cc(CC_E, "jpb_z")
+    cld(a, R_V1, "DN")
+    a.label("jpb_z")
+    a.addi(QREGS[2], R_V1, -1)             # bytes - 1
+    assert len({tlen(f"pr{rw}{z}") for rw in "rw" for z in (1, 2, 4)}) == 1
+    a.addl(QREGS[4], C_JH, 8 * tlen("prw4"))
+    a.andi(R_A2, R_A2, 0x1F)
+    a.push(R_A0)
+    a.push(R_A1)
+    a.push(R_A2)
+    a.mov(R_A1, R_A2)
+    a.call("jc_swap")
+    a.push(C_JH)
+    a.mov(R_V1, R_A1)
+    a.cmpi(R_V1, 4)
+    a.br_cc(CC_E, "jpb_r4")
+    a.cmpi(R_V1, 0x14)
+    a.br_cc(CC_E, "jpb_w4")
+    a.call("em_wcode")
+    a.br("jpb_cd")
+    a.label("jpb_w4")
+    a.call("em_wmis")
+    a.br("jpb_cd")
+    a.label("jpb_r4")
+    a.mov(QREGS[2], QREGS[3])
+    a.mov(QREGS[3], QREGS[4])
+    a.call("em_rmis")
+    a.label("jpb_cd")
+    a.call("jc_swap")
+    a.pop(R_V0)                            # probe miss target
+    a.pop(R_A2)
+    a.pop(R_A1)
+    a.pop(R_A0)
+    a.label("jpb_hot")
     a.mov(QREGS[0], R_A0)
     a.mov(QREGS[1], R_A1)
     a.mov(QREGS[2], R_V0)
@@ -2086,13 +2340,37 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.label("jc_load")
     a.mov(QREGS[0], R_A0)
     a.mov(QREGS[1], R_A1)
-    _chain(a, R_A2, [(z, f"em_ld{z}") for z in (1, 2, 4)], "jc_panic")
+    _chain(a, R_A2, [(1, "em_ld1"), (2, "em_ld2"), (4, "jc_ld4")], "jc_panic")
+
+    # jc_ld4(Q0 = d, Q1 = h) / jc_st4(Q0 = h, Q1 = s): 4-byte access + its cold split version
+    a.label("jc_ld4")
+    a.push_lr(R_LR)
+    a.addl(QREGS[2], C_JH, 8 * tlen("ld4"))
+    a.call("jc_swap")
+    a.push(C_JH)
+    a.call("em_ld4c")
+    a.call("jc_swap")
+    a.pop(QREGS[2])
+    a.call("em_ld4")
+    a.call("em_bsw4")
+    a.pop_lr_ret()
+    a.label("jc_st4")
+    a.push_lr(R_LR)
+    a.push(QREGS[1])
+    a.addl(QREGS[1], C_JH, 8 * tlen("st4"))
+    a.call("jc_swap")
+    a.mov(QREGS[2], C_JH)
+    a.call("em_st4c")
+    a.call("jc_swap")
+    a.pop(QREGS[1])
+    a.call("em_st4")
+    a.pop_lr_ret()
 
     # jc_store(A0 = host reg, A1 = src reg, A2 = size)
     a.label("jc_store")
     a.mov(QREGS[0], R_A0)
     a.mov(QREGS[1], R_A1)
-    _chain(a, R_A2, [(z, f"em_st{z}") for z in (1, 2, 4)], "jc_panic")
+    _chain(a, R_A2, [(1, "em_st1"), (2, "em_st2"), (4, "jc_st4")], "jc_panic")
 
     # jc_wreg(A0 = dst data reg, A1 = src reg, A2 = size): Dn.size = src
     a.label("jc_wreg")
@@ -2255,7 +2533,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.label("jce_index")                   # brief extension word; base EA_BASE (63 = PC), EA_CONST
     a.call("jc_fetch16")
     a.testl(R_V0, 0x100)
-    a.br_cc(CC_NE, "jc_bail")              # full format: interpreter
+    a.br_cc(CC_NE, "jce_full")
     a.push(R_V0)
     a.shri(R_A0, R_V0, 12)
     a.call("jc_use")
@@ -2284,6 +2562,106 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     cld(a, R_V1, "EA_OUT")
     a.addi(R_V0, 63, 1)
     a.pop_lr_ret()
+
+    # full extension word: base / index suppress, base displacement, memory indirect (pre / post
+    # indexed) + outer displacement.  EA_OUT doubles as the host register of the pointer load;
+    # its probe side-exits before the instruction changed any guest state.
+    a.label("jce_full")
+    cst(a, "FX", R_V0)
+    a.testl(R_V0, 0x80)                    # BS: no base
+    a.br_cc(CC_E, "jcf_bs")
+    a.addi(R_V1, 63, 63)
+    cst(a, "EA_BASE", R_V1)
+    a.addi(R_V1, 63, 0)
+    cst(a, "EA_CONST", R_V1)
+    a.label("jcf_bs")
+    a.addi(R_V1, 63, 0)
+    cst(a, "FX_X", R_V1)
+    a.testi(R_V0, 0x40)                    # IS: no index
+    a.br_cc(CC_NE, "jcf_is")
+    a.shri(R_A0, R_V0, 12)
+    a.call("jc_use")
+    a.mov(R_A0, R_V0)
+    cst(a, "FX_X", R_V0)
+    a.call("jc_chk_pend")
+    a.label("jcf_is")
+    cld(a, R_V0, "FX")
+    a.shri(R_V0, R_V0, 4)
+    a.call("jcf_disp")                     # base displacement
+    cld(a, R_V1, "EA_CONST")
+    a.add(R_V0, R_V0, R_V1)
+    cst(a, "EA_CONST", R_V0)
+    cld(a, R_V0, "FX")
+    a.andi(R_V1, R_V0, 7)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "jcf_last")              # no memory indirection
+    a.call("jcf_disp")                     # outer displacement
+    cst(a, "FX_OD", R_V0)
+    cld(a, R_V0, "FX")
+    a.testi(R_V0, 4)
+    a.br_cc(CC_NE, "jcf_post")
+    a.call("jcf_index")                    # pre-indexed: [base + bd + index] + od
+    a.call("jcf_load")
+    a.addi(R_V0, 63, 0)
+    cst(a, "FX_X", R_V0)
+    a.br("jcf_od")
+    a.label("jcf_post")                    # post-indexed: [base + bd] + index + od
+    cld(a, R_V0, "FX_X")
+    a.push(R_V0)
+    a.addi(R_V0, 63, 0)
+    cst(a, "FX_X", R_V0)
+    a.call("jcf_index")
+    a.call("jcf_load")
+    a.pop(R_V0)
+    cst(a, "FX_X", R_V0)
+    a.label("jcf_od")
+    cld(a, R_V0, "EA_OUT")
+    cst(a, "EA_BASE", R_V0)
+    cld(a, R_V0, "FX_OD")
+    cst(a, "EA_CONST", R_V0)
+    a.label("jcf_last")
+    a.call("jcf_index")
+    a.br("jce_out")
+
+    a.label("jcf_index")                   # EA_OUT = EA_BASE + FX_X (scaled; 0 = none) + EA_CONST
+    cld(a, QREGS[0], "EA_OUT")
+    cld(a, QREGS[1], "EA_BASE")
+    cld(a, QREGS[2], "FX_X")
+    cld(a, QREGS[3], "EA_CONST")
+    cld(a, R_A2, "FX")
+    a.shri(R_A2, R_A2, 9)
+    a.andi(R_A2, R_A2, 7)                  # W/L << 2 | scale
+    a.cmpi(QREGS[2], 0)
+    a.br_cc(CC_NE, "jce_idx_sel")
+    a.mov(QREGS[2], QREGS[3])
+    a.br("em_addl")
+
+    a.label("jcf_load")                    # EA_OUT = long at EA_OUT
+    a.push_lr(R_LR)
+    cld(a, R_A0, "EA_OUT")
+    a.mov(R_A1, R_A0)
+    a.addi(R_A2, 63, 4)
+    a.call("jc_probe")
+    cld(a, R_A0, "EA_OUT")
+    a.mov(R_A1, R_A0)
+    a.addi(R_A2, 63, 4)
+    a.call("jc_load")
+    a.pop_lr_ret()
+
+    a.label("jcf_disp")                    # V0 bits 1..0: 2 = word, 3 = long, else none -> V0 = value
+    a.andi(R_V0, R_V0, 3)
+    a.cmpi(R_V0, 2)
+    a.br_cc(CC_A, "jc_fetch32")
+    a.br_cc(CC_E, "jcf_dw")
+    a.addi(R_V0, 63, 0)
+    a.ret()
+    a.label("jcf_dw")
+    a.push_lr(R_LR)
+    a.call("jc_fetch16")
+    a.shli(R_V0, R_V0, 16)
+    a.srai(R_V0, R_V0, 16)
+    a.pop_lr_ret()
+
     a.label("jce_idx_sel")
     _chain(a, R_A2, [(sc, f"em_idxw{sc}") for sc in range(4)] + [(4 + sc, f"em_idxl{sc}") for sc in range(4)],
            "jc_panic")
@@ -2423,15 +2801,16 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     for r in (C_N, C_KIND, C_USE, C_DEF):
         a.addi(r, 63, 0)
     cst(a, "BSTART", C_JH)
-    a.addl(C_JH, C_JH, pro_reserve * 8)
     cst(a, "LOOPHEAD", C_JH)
+    # cold: three one-molecule trampolines to the write-back tails (emitted at the end, when the
+    # set of written registers is known), then side-exit stubs, tails and the prologue
     cst(a, "CSTART", C_JC)
     cst(a, "TAIL_I", C_JC)
-    a.addl(C_JC, C_JC, tail_reserve * 8)
+    a.addi(C_JC, C_JC, 8)
     cst(a, "TAIL_M", C_JC)
-    a.addl(C_JC, C_JC, tail_reserve * 8)
+    a.addi(C_JC, C_JC, 8)
     cst(a, "TAIL_C", C_JC)
-    a.addl(C_JC, C_JC, tail_reserve * 8)
+    a.addi(C_JC, C_JC, 8)
 
     a.label("jc_loop")
     a.cmpi(C_N, JIT_MAX_INSNS)
@@ -2504,66 +2883,31 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.addi(C_N, C_N, 1)
     a.label("jc_done")
     cst(a, "SAVE1", C_JH)                  # hot end
+    a.mov(C_JH, C_JC)                      # tails and prologue go to the cold region
     # write-back tails (all registers written anywhere in the block)
-    cld(a, C_JH, "TAIL_I")
-    a.mov(R_A0, C_DEF)
-    a.addi(R_A1, 63, 0)
-    a.call("jc_regs")
-    a.call("em_tail_i")
-    cld(a, C_JH, "TAIL_M")
-    a.mov(R_A0, C_DEF)
-    a.addi(R_A1, 63, 0)
-    a.call("jc_regs")
-    a.call("em_tail_m")
-    cld(a, C_JH, "TAIL_C")
-    a.mov(R_A0, C_DEF)
-    a.addi(R_A1, 63, 0)
-    a.call("jc_regs")
-    a.call("em_tail_c")
-    # prologue, right-aligned against LOOPHEAD
-    a.or_(R_V0, C_USE, C_DEF)
-    a.addi(R_V1, 63, 0)
-    a.label("jcd_pc")
-    a.cmpi(R_V0, 0)
-    a.br_cc(CC_E, "jcd_pc_done")
-    a.andi(R_V2, R_V0, 1)
-    a.add(R_V1, R_V1, R_V2)
-    a.shri(R_V0, R_V0, 1)
-    a.br("jcd_pc")
-    a.label("jcd_pc_done")                 # V1 = registers to load
-    a.addi(R_V3, 63, tlen("pro"))
-    a.shri(R_V2, R_V1, 2)
-    a.label("jcd_g4")
-    a.cmpi(R_V2, 0)
-    a.br_cc(CC_E, "jcd_g4_done")
-    a.addi(R_V3, R_V3, tlen("ldg4"))
-    a.addi(R_V2, R_V2, -1)
-    a.br("jcd_g4")
-    a.label("jcd_g4_done")
-    a.andi(R_V2, R_V1, 3)
-    for k in (1, 2, 3):
-        nx = a.uid("jcdr")
-        a.cmpi(R_V2, k)
-        a.br_cc(CC_NE, nx)
-        a.addi(R_V3, R_V3, tlen(f"ldg{k}"))
-        a.label(nx)
-    a.shli(R_V3, R_V3, 3)
-    cld(a, C_JH, "LOOPHEAD")
-    a.sub(C_JH, C_JH, R_V3)
+    for tail in ("TAIL_I", "TAIL_M", "TAIL_C"):
+        cld(a, R_A0, tail)
+        a.mov(R_A1, C_JH)
+        a.call("jc_tramp")
+        a.mov(R_A0, C_DEF)
+        a.addi(R_A1, 63, 0)
+        a.call("jc_regs")
+        a.call(f"em_{tail.lower()}")
+    # prologue (block entry): countdown check, load the guest registers, jump to the body
     cst(a, "SAVE0", C_JH)                  # block entry
     T(a, "pro", Rg(C_N))
     a.or_(R_A0, C_USE, C_DEF)
     a.addi(R_A1, 63, 1)
     a.call("jc_regs")
     cld(a, R_V0, "LOOPHEAD")
-    a.cmp(C_JH, R_V0)
-    a.br_cc(CC_NE, "jc_fail")              # (prologue length mismatch: never happens)
+    T(a, "jmp", Rg(R_V0))
+    a.mov(C_JC, C_JH)
     cld(a, C_JH, "SAVE1")
     # SMC tracking, publication, bookkeeping
     cld(a, R_A0, "BHOST")
     a.mov(R_A1, C_HOST)
     a.call("jit_mark_code")
-    cld(a, R_A0, "SAVE0")
+    cld(a, R_A0, "BSTART")
     a.mov(R_A1, C_JH)
     a.call("jit_publish")
     cld(a, R_A0, "CSTART")
@@ -3301,7 +3645,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.call("jc_probe")
     cld(a, R_V1, "SAVE3")
     T(a, "li", XV, Rg(R_V1))
-    T(a, "st4", XI, XV)
+    T(a, "st4", XI, XV, via="jc_st4")
     cld(a, R_V0, "SAVE2")
     T(a, "addi", Rg(R_V0), Rg(R_V0), -4)
     a.pop_lr_ret()
@@ -3405,7 +3749,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.addi(R_A2, 63, 0x14)
     a.call("jc_probe")
     cld(a, R_V1, "SAVE3")
-    T(a, "st4", XI, Rg(R_V1))
+    T(a, "st4", XI, Rg(R_V1), via="jc_st4")
     cld(a, R_V0, "SAVE2")
     T(a, "addi", Rg(R_V0), Rg(R_V0), -4)
     a.br("jc_next")
@@ -3511,7 +3855,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     cld(a, R_V0, "OP")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_NE, "j4m_pr")
-    a.ori(R_A2, R_A2, 0x10)
+    a.ori(R_A2, R_A2, 0x30)                # store probe of DN bytes
     a.label("j4m_pr")
     a.call("jc_probe")
     a.call("jc_stub")
@@ -3561,7 +3905,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     T(a, "st2", Rg(R_V1), Rg(R_V2))
     a.br("j4m_adv")
     a.label("j4m_st4")
-    T(a, "st4", Rg(R_V1), Rg(R_V2))
+    T(a, "st4", Rg(R_V1), Rg(R_V2), via="jc_st4")
     a.br("j4m_adv")
     a.label("j4m_ld2")
     T(a, "ld2", Rg(R_V2), Rg(R_V1))
@@ -3569,7 +3913,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     T(a, "sxw", Rg(R_V2), Rg(R_V2))
     a.br("j4m_adv")
     a.label("j4m_ld4")
-    T(a, "ld4", Rg(R_V2), Rg(R_V1))
+    T(a, "ld4", Rg(R_V2), Rg(R_V1), via="jc_ld4")
     a.label("j4m_adv")
     cld(a, R_V1, "SZ")
     a.add(C_Z, C_Z, R_V1)
@@ -3637,7 +3981,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.addi(R_A1, 63, XH)
     a.addi(R_A2, 63, 4)
     a.call("jc_probe")
-    T(a, "ld4", XV, XH)
+    T(a, "ld4", XV, XH, via="jc_ld4")
     a.call("jc_stub")
     T(a, "odd", XV, Rg(R_V0))
     T(a, "addi", Rg(C_X), Rg(C_X), 4)
@@ -3702,7 +4046,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.addi(R_A1, 63, XI)
     a.addi(R_A2, 63, 0x14)
     a.call("jc_probe")
-    T(a, "st4", XI, Rg(C_X))
+    T(a, "st4", XI, Rg(C_X), via="jc_st4")
     T(a, "addi", Rg(C_Y), Rg(C_Y), -4)
     T(a, "mov", Rg(C_X), Rg(C_Y))
     cld(a, R_V0, "SAVE3")
@@ -3725,7 +4069,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.addi(R_A1, 63, XH)
     a.addi(R_A2, 63, 4)
     a.call("jc_probe")
-    T(a, "ld4", XV, XH)
+    T(a, "ld4", XV, XH, via="jc_ld4")
     T(a, "addi", Rg(C_Y), Rg(C_X), 4)
     T(a, "mov", Rg(C_X), XV)
     a.br("jc_next")

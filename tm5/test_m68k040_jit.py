@@ -151,6 +151,153 @@ funcB:
 funcB_end:
 """
 
+# Code and data sharing a page: translated stores into the page's data chunks stay in translated
+# code (`wcode`), a store into a translated chunk still invalidates.
+PROG_JIT_MIXED = r"""    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a6
+    moveq #0,%d0
+    moveq #0,%d2
+    move.w #199,%d1
+    lea data,%a0
+1:  addq.l #1,%d0
+    move.l %d0,(%a0)
+    move.w %d0,4(%a0)
+    move.b %d0,7(%a0)
+    add.l (%a0),%d2
+    add.l 4(%a0),%d2
+    dbra %d1,1b
+    move.l %d2,(%a6)+
+    moveq #0,%d3
+    move.w #49,%d4
+2:  bsr.s sub
+    addq.w #1,p2+2
+    move.l %d3,data+8
+    dbra %d4,2b
+    move.l %d3,(%a6)+
+    move.l %d0,(%a6)+
+    move.l data+8,(%a6)+
+    stop #0x2700
+sub:
+p2: addi.w #1,%d3
+    rts
+    .balign 256
+data: .space 64
+"""
+
+# 32-bit accesses at addresses = 2 mod 4 (Mac OS runs half the time with such a stack): pushes,
+# pops, calls, LINK/UNLK, PEA, MOVEM, read-modify-write, inside pages and across a page boundary,
+# and a split store that hits translated code.
+def prog_fullext() -> str:
+    """Every full-format index EA shape (BS/IS, bd size, pre/post-indexed, od size, index size and
+    scale) as raw words, An- and PC-based, through MOVE.L / LEA / ADD.W / MOVE to memory / JSR, in
+    a hot loop.  All pointers lead to 0x21000..; suppressed bases use absolute displacements."""
+    out = ["    .text", "    .globl _start", "_start:", "    lea 0x7FFE,%sp", "    lea 0x20000,%a6",
+           "    lea 0x21000,%a2", "    move.w #511,%d7",
+           "1:  move.l #0x21100,(%a2)+", "    dbra %d7,1b",     # pointer table 0x21000..0x217FF
+           "    move.l #0x21104,0x2110A", "    moveq #0,%d0", "    moveq #39,%d7", "    lea 0x21200,%a2",
+           "    lea targ,%a3", "    move.l %a3,0x21300", "2:  move.l #0x00010008,%d2", "    move.l #0x30,%d3"]
+
+    def w(v: int) -> str:
+        return f"    .word {v & 0xFFFF:#06x}"
+
+    n = 0
+    for iis in (0, 1, 2, 3, 5, 6, 7):
+        for bs, is_, bd in ((0, 0, 1), (0, 0, 2), (0, 1, 3), (1, 0, 3), (0, 0, 3), (1, 1, 3), (0, 1, 2)):
+            if is_ and iis >= 5:
+                continue
+            xw, sc = n & 1, n % 4
+            ext = (3 << 12 if xw else 2 << 12) | (xw << 11) | (sc << 9) | 0x100 | (bs << 7) | (is_ << 6) | (bd << 4) | iis
+            disp = 0x21210 if bs else 0x14
+            words = [ext] + ([disp & 0xFFFF] if bd == 2 else [disp >> 16, disp & 0xFFFF] if bd == 3 else [])
+            od = 0x24 + n % 2 * 2
+            words += [od] if iis & 3 == 2 else [0, od] if iis & 3 == 3 else []
+            op = (0x2832, 0x49F2, 0xD872, 0x2232)[n % 4]       # move.l / lea / add.w / move.l to d4,a4,d4,d1
+            out += [w(op)] + [w(x) for x in words]
+            out += ["    add.l %a4,%d0" if n % 4 == 1 else "    add.l %d1,%d0" if n % 4 == 3 else "    add.l %d4,%d0",
+                    "    rol.l #1,%d0"]
+            if n % 3 == 0:                                      # store through the same EA: move.l %d3,<ea>
+                out += [w(0x2583)] + [w(x) for x in words] if iis == 0 else []
+            n += 1
+    out += ["    jsr ([0x21300])",                              # [bd] with BS, IS
+            "    move.l ([0xF8,%a2],4),%d1", "    add.l %d1,%d0",
+            "    movea.l (tbl,%pc,%d3.l),%a0", "    movea.l ([ptr,%pc]),%a1", "    add.l %a1,%d0",
+            "    move.l (%a2)+,([0x21200],8)", "    subq.l #4,%a2",
+            "    dbra %d7,2b", "    move.l %d0,(%a6)+", "    move.l %sp,(%a6)+", "    stop #0x2700",
+            "targ: addq.l #7,%d0", "    rts", "    .balign 4", "ptr: .long tbl", "tbl: .space 128,0x35"]
+    return "\n".join(out) + "\n"
+
+
+PROG_JIT_MISAL = r"""    .text
+    .globl _start
+_start:
+    lea 0x7FFE,%sp
+    lea 0x20000,%a6
+    lea 0x21002,%a4
+    moveq #0,%d0
+    move.l #0x12345678,%d1
+    move.w #149,%d7
+1:  move.l %d1,-(%sp)
+    move.l %d7,-(%sp)
+    bsr.s sub
+    move.l (%sp)+,%d2
+    add.l (%sp)+,%d0
+    add.l %d2,%d0
+    rol.l #3,%d1
+    movem.l %d0-%d2/%a4,-(%sp)
+    movem.l (%sp)+,%d3-%d5/%a3
+    eor.l %d5,%d0
+    add.l %d4,(%a4)
+    addq.l #5,4(%a4)
+    move.l (%a4),8(%a4)
+    move.l 8(%a4),%d6
+    sub.l %d6,%d0
+    neg.l 12(%a4)
+    movem.l %d0-%d4,16(%a4)
+    movem.l 16(%a4),%d3-%d6/%a0
+    add.l %a0,%d0
+    dbra %d7,1b
+    move.l %d0,(%a6)+
+    | walk 4-byte accesses over a page boundary
+    move.w #49,%d7
+2:  lea 0x22FF2,%a0
+    moveq #7,%d6
+3:  move.l %d0,(%a0)
+    add.l (%a0)+,%d0
+    rol.l #1,%d0
+    dbra %d6,3b
+    dbra %d7,2b
+    move.l %d0,(%a6)+
+    | split store into translated code (the two halves of the immediate + opcode of p3)
+    lea p3,%a1
+    moveq #0,%d5
+    move.w #30,%d7
+4:  bsr.s sub2
+    move.l (%a1),%d3
+    addq.w #1,%d3
+    move.l %d3,(%a1)
+    dbra %d7,4b
+    move.l %d5,(%a6)+
+    move.l %sp,(%a6)+
+    stop #0x2700
+sub:
+    link %a5,#-10
+    move.l %d1,-6(%a5)
+    pea 4(%a5)
+    move.l (%sp)+,%d3
+    add.l %d3,%d0
+    add.l -6(%a5),%d0
+    unlk %a5
+    rts
+    .balign 4
+    nop
+sub2:
+p3: addi.w #1,%d5
+    rts
+"""
+
 # MMU context switches: two table sets map VA 0x38000 (code) and 0x39000 (data) to different
 # physical pages; hot calls alternate between the address spaces (URP/SRP + PFLUSHA).
 PROG_JIT_MMU = r"""    .text
@@ -520,6 +667,23 @@ class TestM68k040Jit(unittest.TestCase):
         """Patched immediates in hot loops, stores into the running block, code copied over code."""
         st = self.check("smc", make_image(assemble(PROG_JIT_SMC)))
         self.assertGreater(st.get("SMC", 0), 0, "no SMC invalidation happened")
+
+    def test_mixed_code_data_page(self) -> None:
+        """Stores to data next to translated code in the same page; a store into the code."""
+        st = self.check("mixed", make_image(assemble(PROG_JIT_MIXED)))
+        self.assertGreater(st.get("SMC", 0), 0, "no SMC invalidation happened")
+
+    def test_misaligned_long_accesses(self) -> None:
+        """Long accesses at 2 mod 4 run in translated code; page-crossing ones are interpreted."""
+        st = self.check("misal", make_image(assemble(PROG_JIT_MISAL)), dump=(0x20000, 0x4000))
+        self.assertGreater(st.get("SMC", 0), 0, "no SMC invalidation happened")
+        self.assertLess(st["XI"], 700, "long accesses at 2 mod 4 leave translated code")
+
+    def test_full_format_index(self) -> None:
+        """Full extension words incl. memory indirection run in translated code."""
+        st = self.check("fullext", make_image(assemble(prog_fullext())), dump=(0x20000, 0x4000))
+        self.assertLess(st["XI"], 100, "full-format EAs leave translated code")
+        self.assertLess(st["NOJ"], 12, "full-format EAs are not translated")
 
     def test_block_chaining(self) -> None:
         """Early exits from in-block loops, nested loops, same-page and cross-page calls."""

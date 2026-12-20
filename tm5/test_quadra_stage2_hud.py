@@ -200,11 +200,12 @@ class TestHudEmulator(unittest.TestCase):
         val = {k: int(v, 16) for k, v in hud.items()}
         self.assertGreater(val["HB"], 0, msg)
         self.assertGreater(val["PS"], 0, msg)
-        self.assertGreaterEqual(val["KB"], 2, msg)            # 'a' make + break
-        self.assertGreaterEqual(val["AX"], 3, msg)            # one 3-byte motion packet
-        self.assertGreaterEqual(val["MP"], 1, msg)
-        self.assertEqual(val["OB"], val["KB"] + val["AX"], msg)
-        self.assertGreater(val["AF"], 0, msg)                 # autopoll timer runs
+        kbd, aux = val["KB"] >> 16, val["KB"] & 0xFFFF
+        self.assertGreaterEqual(kbd, 2, msg)                  # 'a' make + break
+        self.assertGreaterEqual(aux, 3, msg)                  # one 3-byte motion packet
+        self.assertGreaterEqual(val["MP"] >> 16, 1, msg)
+        self.assertEqual(val["OB"], kbd + aux, msg)
+        self.assertGreater(val["MP"] & 0xFFFF, 0, msg)        # autopoll timer runs
         self.assertGreaterEqual(val["MT"] & 0xFFFF, 1, msg)   # mouse Talk R0 with data
         self.assertEqual((val["AP"] >> 16) & 0xFF, 0x3C, msg)  # autopoll command = mouse talk R0
         self.assertEqual(val["SC"], 0, msg)
