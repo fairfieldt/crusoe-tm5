@@ -68,6 +68,7 @@ from quadra_stage2_common import (  # noqa: E402
     QCFG_F_PS2,
     QCFG_F_TSC_CLOCK,
     QDISK_EXTENTS,
+    QDISK_NONE,
     build_quadra_config,
 )
 from vaio_m68k_boot import (  # noqa: E402
@@ -167,7 +168,7 @@ def build_quadra_boot_config(
     qcfg = build_quadra_config(
         flags=flags,
         ram_size=ram_size,
-        disk_mode=QDISK_EXTENTS,
+        disk_mode=QDISK_EXTENTS if disk_blocks else QDISK_NONE,
         disk_blocks=disk_blocks,
         fb_phys=fb_phys,
         fb_stride=VAIO_RADEON_STRIDE,
@@ -185,7 +186,7 @@ def build_vaio_quadra_elf(
     *,
     out_path: Path,
     rom_path: Path = DEFAULT_QUADRA_ROM,
-    hda_path: Path,
+    hda_path: Path | None,
     d_drive_file: str = DEFAULT_D_DRIVE_FILE,
     wdt_sec: int = DEFAULT_WDT_SEC,
     mac_width: int = DEFAULT_SCREEN[0],
@@ -194,7 +195,9 @@ def build_vaio_quadra_elf(
     boot_rec: bool = False,
     addr32: bool = True,
     panel8: bool = False,
+    bare_metal: tuple[bytes, bytes] | None = None,
 ) -> dict[str, object]:
+    """`bare_metal`: (guest RAM image, ROM) to run instead of the Quadra ROM and disk (vaio_quadra_bench.py)."""
     from quadra_stage2_platform import build_quadra_stage2_binary
 
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=4)
@@ -213,11 +216,15 @@ def build_vaio_quadra_elf(
         arg1=0,
     )
 
-    rom_blob = quadra_rom_for_screen(load_quadra_rom(rom_path), mac_width, mac_height)
-    disk_blocks = hda_blocks(hda_path)
+    if bare_metal:
+        ram_blob, rom_blob = bare_metal
+        disk_blocks = 0
+    else:
+        ram_blob = bytes(4096)  # non-empty so the loader copies it and zeroes the rest of guest RAM
+        rom_blob = quadra_rom_for_screen(load_quadra_rom(rom_path), mac_width, mac_height)
+        disk_blocks = hda_blocks(hda_path)
     cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
                                         hud=hud, boot_rec=boot_rec)
-    ram_blob = bytes(4096)  # non-empty so the loader copies it and zeroes the rest of guest RAM
     ram_bss = Q_GUEST_RAM_MAX - len(ram_blob)
 
     wdt_regcc = wdt_regcc_for_seconds(wdt_sec)

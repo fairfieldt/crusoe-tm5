@@ -24,20 +24,26 @@
  *                        or 8254 PIT @ 1,193,182 Hz when HW TSC flag is off)
  *   0x00F80010 (R32):    timer frequency in Hz
  *   0x00F80014 (R32):    Stage-2 JIT compiled block count (0 = interpreter)
+ *
+ * tools/vaio_bench_m68k040.c (Quadra 800 platform) includes this file with BENCH_KERNELS_ONLY for the
+ * kernels and run_timed; it has its own entry code, timer and screen output.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef BENCH_KERNELS_ONLY
 #define MMIO_PUTC       (*(volatile uint8_t  *)0x00F80000UL)
 #define MMIO_TIMER_TICK (*(volatile uint32_t *)0x00F8000CUL)
 #define MMIO_TIMER_HZ   (*(volatile uint32_t *)0x00F80010UL)
 #define MMIO_JIT_BLOCKS (*(volatile uint32_t *)0x00F80014UL)
+#endif
 
 #ifndef BENCH_QUICK
 #define BENCH_QUICK 0
 #endif
 
+#ifndef BENCH_KERNELS_ONLY
 extern uint8_t __bss_start[], __bss_end[];
 
 int bench_main(void);
@@ -60,6 +66,7 @@ __asm__(
     "3:\n"
     "  bra.s   3b\n"
 );
+#endif
 
 /* --- Minimal freestanding libc + arena allocator (3 MiB @ 0x00100000..0x003FFFFF) --- */
 
@@ -104,6 +111,7 @@ static inline void clobber_mem(void *p) {
     __asm__ volatile("" : : "r"(p) : "memory");
 }
 
+#ifndef BENCH_KERNELS_ONLY
 /* --- Console output helpers (COM1 + 80x25 VGA text) --- */
 
 static void putc_out(char c) {
@@ -141,6 +149,8 @@ static void put_u32(uint32_t v) {
     while (n--) putc_out(buf[n]);
 }
 
+#endif
+
 static void fmt_fixed(char *out, double val, int dec) {
     if (val < 0.0) val = 0.0;
     uint32_t scale = (dec == 3) ? 1000u : 100u;
@@ -170,10 +180,13 @@ static void fmt_fixed(char *out, double val, int dec) {
 
 /* --- Monotonic 64-bit extended timer over 32-bit MMIO_TIMER_TICK --- */
 
+#ifndef BENCH_KERNELS_ONLY
 static uint32_t g_last_tick = 0;
 static uint64_t g_total_ticks = 0;
+#endif
 static uint32_t g_timer_hz = 13438281u;
 
+#ifndef BENCH_KERNELS_ONLY
 static void timer_init(void) {
     g_timer_hz = MMIO_TIMER_HZ;
     if (g_timer_hz == 0) g_timer_hz = 13438281u;
@@ -188,6 +201,9 @@ static uint64_t now_ticks(void) {
     g_total_ticks += (uint64_t)delta;
     return g_total_ticks;
 }
+#else
+static uint64_t now_ticks(void);
+#endif
 
 static double now_sec(void) {
     return (double)now_ticks() / (double)g_timer_hz;
@@ -554,6 +570,7 @@ static uint32_t bench_fp_mandel(int quick, double *out_sec, double *out_rate) {
     return run_timed(quick ? 0.05 : 0.50, (double)ctx.flops / 1e6, fp_rep, &ctx, out_sec, out_rate);
 }
 
+#ifndef BENCH_KERNELS_ONLY
 int bench_main(void) {
     int quick = BENCH_QUICK;
     timer_init();
@@ -612,3 +629,4 @@ int bench_main(void) {
     puts_out("\nDONE\n");
     return 0;
 }
+#endif

@@ -1,0 +1,275 @@
+/*
+ * vaio_bench_m68k040.c - the kernels of vaio_bench_m68k.c, bare metal on the native Stage-2 Quadra 800
+ * platform (68040 JIT).  Built and packed by tm5/vaio_quadra_bench.py.
+ *
+ * Every kernel runs twice:
+ *   MMU OFF   TC = 0, no transparent translation
+ *   SYS7 MMU  the translation System 7.5.3 sets up with 32-bit addressing (read from a booted system):
+ *             TC = $C000 (8 KiB pages); RAM, ROM and the $50F00000 I/O mapped 1:1, RAM and ROM
+ *             copyback; ITT0/DTT0 = $F900C060 (video), ITT1/DTT1 = $807FC040; CACR = $80008000;
+ *             supervisor mode.  The tables lie at the top of RAM.
+ *
+ * Timer: VIA1 timer 2, a 16-bit counter running at 783,360 Hz, which the platform derives from the TSC.  An
+ * interrupt of timer 1 every 42 ms reads it, so that no wrap (84 ms) is missed.
+ *
+ * Screen: the DAFB's power-on mode, 640x480x8, 12x16 pixel characters.
+ */
+
+#define BENCH_KERNELS_ONLY
+#include "vaio_bench_m68k.c"
+#include "bench_font.h"                 /* generated: FONT_FIRST, FONT_LAST, font5x7[][7] */
+
+#ifndef BENCH_POWEROFF
+#define BENCH_POWEROFF 0                /* emulator: switch the Mac off when done (ends the run) */
+#endif
+
+#define VIA1(n)  (*(volatile uint8_t *)(0x50F00000UL + ((n) << 9)))
+#define VIA2(n)  (*(volatile uint8_t *)(0x50F02000UL + ((n) << 9)))
+#define DAFB(o)  (*(volatile uint32_t *)(0xF9800000UL + (o)))
+#define SCREEN   ((volatile uint32_t *)0xF9001000UL)
+#define PITCH    0x400
+#define COLS     53
+
+#define VIA_HZ   783360u
+
+typedef struct {                        /* results for the emulator test (memory dump) */
+    uint32_t magic, done, pages, secs_ms;
+    struct { uint32_t rate100, ms, chk, reps; } r[2][7];
+} BenchLog;
+#define LOG ((volatile BenchLog *)0x00000800UL)
+
+extern uint8_t __bss_start[], __bss_end[];
+int bench_main(void);
+void t1_irq(void);
+void t1_tick(void);
+
+__asm__(
+    ".section .text.entry, \"ax\"\n"
+    ".globl _start\n"
+    "_start:\n"
+    "  move.w  #0x2700, %sr\n"
+    "  lea     0x00080000, %sp\n"
+    "  lea     __bss_start, %a0\n"
+    "  lea     __bss_end, %a1\n"
+    "1:\n"
+    "  cmpa.l  %a1, %a0\n"
+    "  bcc.s   2f\n"
+    "  clr.b   (%a0)+\n"
+    "  bra.s   1b\n"
+    "2:\n"
+    "  jsr     bench_main\n"
+    "3:\n"
+    "  bra.s   3b\n"
+    ".globl t1_irq\n"
+    "t1_irq:\n"
+    "  movem.l %d0-%d1/%a0-%a1, -(%sp)\n"
+    "  jsr     t1_tick\n"
+    "  movem.l (%sp)+, %d0-%d1/%a0-%a1\n"
+    "  rte\n"
+);
+
+/* --- Timer --- */
+
+static uint64_t g_ticks;
+static uint16_t g_last;
+
+static void timer_read(void) {          /* (interrupts off) */
+    uint8_t h, l;
+    do {
+        h = VIA1(9);
+        l = VIA1(8);
+    } while (h != VIA1(9));
+    uint16_t now = (uint16_t)(h << 8 | l);
+    g_ticks += (uint16_t)(g_last - now);
+    g_last = now;
+}
+
+void t1_tick(void) {
+    VIA1(13) = 0x40;
+    timer_read();
+}
+
+static void timer_start(void) {
+    volatile uint32_t *vec = (volatile uint32_t *)0;
+    g_timer_hz = VIA_HZ;
+    __asm__ volatile("move.w #0x2700, %%sr" : : : "memory");
+    for (int i = 25; i <= 30; i++) vec[i] = (uint32_t)t1_irq;   /* autovectors 1-6 */
+    VIA1(11) = 0x40;                    /* ACR: T1 free-running, T2 counts the clock */
+    VIA1(14) = 0x7F;
+    VIA1(13) = 0x7F;
+    VIA1(14) = 0xC0;                    /* IER: T1 only */
+    VIA1(8) = 0xFF;
+    VIA1(9) = 0xFF;
+    g_last = 0xFFFF;
+    VIA1(4) = 0xFF;
+    VIA1(5) = 0x7F;
+    __asm__ volatile("move.w #0x2000, %%sr" : : : "memory");
+}
+
+static uint64_t now_ticks(void) {
+    uint64_t t;
+    __asm__ volatile("move.w #0x2700, %%sr" : : : "memory");
+    timer_read();
+    t = g_ticks;
+    __asm__ volatile("move.w #0x2000, %%sr" : : : "memory");
+    return t;
+}
+
+/* --- Screen --- */
+
+static const uint8_t COLORS[4][3] = {{0, 0, 0}, {255, 255, 255}, {255, 220, 80}, {255, 90, 90}};
+
+static void screen_init(void) {
+    DAFB(0x200) = 0;
+    for (int i = 0; i < 256; i++)
+        for (int c = 0; c < 3; c++) DAFB(0x210) = COLORS[i & 3][c];
+    for (int y = 0; y < 480; y++)
+        for (int x = 0; x < 160; x++) SCREEN[y * (PITCH / 4) + x] = 0;
+}
+
+static void put_at(int row, int col, const char *s, int color) {
+    for (; *s && col < COLS; s++, col++) {
+        int c = *s;
+        if (c >= 'a' && c <= 'z') c -= 32;
+        if (c < FONT_FIRST || c > FONT_LAST) c = ' ';
+        for (int y = 0; y < 14; y++) {
+            uint8_t bits = font5x7[c - FONT_FIRST][y >> 1];
+            volatile uint8_t *p = (volatile uint8_t *)SCREEN + (row * 16 + 1 + y) * PITCH + col * 12 + 2;
+            for (int x = 0; x < 10; x++) p[x] = (bits >> (4 - (x >> 1))) & 1 ? (uint8_t)color : 0;
+        }
+    }
+}
+
+static void put_right(int row, int end, const char *s, int color) {
+    int n = 0;
+    while (s[n]) n++;
+    put_at(row, end - n, s, color);
+}
+
+static void hex8(char *out, uint32_t v) {
+    for (int i = 0; i < 8; i++) out[i] = "0123456789ABCDEF"[(v >> (28 - 4 * i)) & 15];
+    out[8] = 0;
+}
+
+/* --- MMU --- */
+
+#define TABLES   0x01FC0000UL           /* root table, then pointer tables, then page tables */
+#define CM_COPYBACK 0x20
+#define CM_SERIAL   0x40
+#define CM_NOCACHE  0x60
+
+static uint32_t g_next_table, g_pages;
+
+static uint32_t new_table(uint32_t size) {
+    uint32_t t = g_next_table;
+    g_next_table += size;
+    for (uint32_t i = 0; i < size; i += 4) *(volatile uint32_t *)(t + i) = 0;
+    return t;
+}
+
+static void map(uint32_t from, uint32_t len, uint32_t mode) {
+    volatile uint32_t *root = (volatile uint32_t *)TABLES;
+    for (uint32_t a = from; a < from + len; a += 0x2000) {
+        volatile uint32_t *r = root + (a >> 25);
+        if (!(*r & 2)) *r = new_table(512) | 0x2;
+        volatile uint32_t *p = (volatile uint32_t *)(*r & ~511u) + ((a >> 18) & 127);
+        if (!(*p & 2)) *p = new_table(128) | 0x2;
+        volatile uint32_t *e = (volatile uint32_t *)(*p & ~127u) + ((a >> 13) & 31);
+        *e = a | mode | 0x1;
+        g_pages++;
+    }
+}
+
+static void mmu_on(void) {
+    g_next_table = TABLES;
+    new_table(512);
+    map(0x00000000, 0x02000000, CM_COPYBACK);
+    map(0x40800000, 0x00100000, CM_COPYBACK);
+    map(0x50F00000, 0x00040000, CM_SERIAL);
+    map(0x50F40000, 0x00040000, CM_NOCACHE);
+    __asm__ volatile(
+        "cpusha  %%bc\n"
+        "movec   %0, %%srp\n"
+        "movec   %0, %%urp\n"
+        "movec   %1, %%itt0\n"
+        "movec   %1, %%dtt0\n"
+        "movec   %2, %%itt1\n"
+        "movec   %2, %%dtt1\n"
+        "pflusha\n"
+        "movec   %3, %%tc\n"
+        "pflusha\n"
+        : : "d"(TABLES), "d"(0xF900C060UL), "d"(0x807FC040UL), "d"(0xC000UL) : "memory");
+}
+
+/* --- Main --- */
+
+static const struct {
+    const char *name, *unit;
+    uint32_t (*fn)(int, double *, double *);
+    uint32_t chk;
+} TESTS[7] = {
+    {"SHA-256",    "MIB/S",  bench_sha256,    0x2575e4cd},
+    {"SIEVE",      "RUNS/S", bench_sieve,     0x0000561c},
+    {"DHRYSTONE",  "DMIPS",  bench_dhry,      0xd5aec27b},
+    {"COREMARK",   "ITER/S", bench_coremark,  0x0c7ce436},
+    {"QUICKSORT",  "MKEY/S", bench_qsort,     0x7fb12dd5},
+    {"MEM XOR",    "MIB/S",  bench_mem_bw,    0x43dd7e4d},
+    {"MANDELBROT", "MFLOPS", bench_fp_mandel, 0xd6084e76},
+};
+
+int bench_main(void) {
+    char buf[20];
+    uint32_t total = 0;
+
+    __asm__ volatile("movec %0, %%cacr" : : "d"(0x80008000UL));
+    LOG->magic = 0x42454E43;
+    LOG->done = 0;
+    timer_start();
+    screen_init();
+    put_at(1, 1, "TM5800 68040 JIT BENCHMARK", 2);
+    put_at(1, 29, BENCH_QUICK ? "QUICK" : BENCH_TAG, 2);
+    put_at(4, 1, "TEST", 2);
+    put_right(4, 23, "MMU OFF", 2);
+    put_right(4, 35, "SYS7 MMU", 2);
+    put_at(4, 37, "UNIT", 2);
+    put_at(4, 45, "CHECK", 2);
+    for (int i = 0; i < 7; i++) {
+        put_at(6 + 2 * i, 1, TESTS[i].name, 1);
+        put_at(6 + 2 * i, 37, TESTS[i].unit, 1);
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) mmu_on();
+        for (int i = 0; i < 7; i++) {
+            double dt = 0.0, rate = 0.0;
+            int row = 6 + 2 * i, ok;
+            put_right(row, pass ? 35 : 23, "RUN", 2);
+            uint32_t chk = TESTS[i].fn(BENCH_QUICK, &dt, &rate);
+            ok = chk == TESTS[i].chk;
+            put_right(row, pass ? 35 : 23, "   ", 0);
+            fmt_fixed(buf, rate, 2);
+            put_right(row, pass ? 35 : 23, buf, ok ? 1 : 3);
+            if (!ok) hex8(buf, chk);    /* (the quick sizes have other checksums) */
+            put_at(row + (ok ? 0 : pass), 45, ok ? "OK" : buf, ok ? 1 : 3);
+            LOG->r[pass][i].rate100 = (uint32_t)(rate * 100.0 + 0.5);
+            LOG->r[pass][i].ms = (uint32_t)(dt * 1000.0 + 0.5);
+            LOG->r[pass][i].chk = chk;
+            total += (uint32_t)(dt * 1000.0 + 0.5);
+        }
+    }
+    LOG->pages = g_pages;
+    LOG->secs_ms = (uint32_t)(now_sec() * 1000.0);
+    put_at(21, 1, "MEASURED", 1);
+    fmt_fixed(buf, (double)total / 1000.0, 2);
+    put_right(21, 23, buf, 1);
+    put_at(21, 24, "S  SINCE START", 1);
+    fmt_fixed(buf, (double)LOG->secs_ms / 1000.0, 2);
+    put_right(21, 46, buf, 1);
+    put_at(21, 47, "S", 1);
+    put_at(23, 1, "DONE", 2);
+    LOG->done = 1;
+    if (BENCH_POWEROFF) {               /* VIA2 port B bit 2 = 0 */
+        VIA2(2) = 0x04;
+        VIA2(0) = 0x00;
+    }
+    return 0;
+}
