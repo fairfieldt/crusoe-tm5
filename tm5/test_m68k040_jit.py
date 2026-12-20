@@ -53,7 +53,7 @@ from test_m68k_stage2_cms import (
     run_m68k_on_tm5,
 )
 from test_vaio_real_silicon_audit import audit_tm5_blob
-from tm5_subword_audit import audit_code, audit_templates
+from tm5_subword_audit import audit_code, audit_templates, audit_widths
 
 _BINS: dict[bool, bytes] = {}
 AUDITED = {"loads": 0}
@@ -86,6 +86,7 @@ def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_0
 def audit_translated(mem: bytes, base: int = M040_CODE_BASE) -> None:
     """No translated block may use the upper bits of a sub-word load (silicon quirk 2.1)."""
     n, bad = audit_code(mem, base, only=[(J_HOT, J_COLD_END)])
+    bad += audit_widths(mem, base, only=[(J_HOT, J_COLD_END)])
     AUDITED["loads"] += n
     assert not bad, "\n".join(["sub-word loads in translated code:", *bad[:20]])
 
@@ -838,7 +839,13 @@ class TestM68k040Jit(unittest.TestCase):
                                  ("68000", build_m68k_stage2_binary()[0], [])):
             n, bad = audit_code(blob, M040_CODE_BASE, skip=skip)
             self.assertEqual(bad, [], name)
+            self.assertEqual(audit_widths(blob, M040_CODE_BASE), [], name)
             print(f"  [sub-word audit] {name}: {n} loads")
+
+        # narrow ALU forms merge as well; none may creep in: or.8 / or.16 rr, ori.16, andl.16, sel
+        for w0, w1 in ((0x14B00000, 0xD3800005), (0x14B00000, 0xD3800006), (0x14B00000, 0xD3A04105),
+                       (0x00001234, 0xDA204100), (0x14B00000, 0xDA004107), (0x09220105, 0xD4B00000)):
+            self.assertNotEqual(audit_widths(struct.pack("<II", w0, w1), 0), [], f"{w0:08x} {w1:08x}")
 
         # the bug that hung the real machine (8259ed2): two halves combined without a mask
         t = TEMPLATES["ld4c"]

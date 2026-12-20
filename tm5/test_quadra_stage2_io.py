@@ -671,13 +671,14 @@ class QuadraIODifferential(unittest.TestCase):
         from m68k040_stage2 import M040_CODE_BASE
         from quadra_stage2_harness import quadra_binary
         from test_vaio_real_silicon_audit import audit_tm5_blob
-        from tm5_subword_audit import audit_code
+        from tm5_subword_audit import audit_code, audit_widths
 
         raw, syms = quadra_binary(with_io=True)
         self.assertEqual(syms["__io_stubs"], 0)
         audit_tm5_blob("quadra-stage2-io", raw)
         stored = [(t.addr, t.addr + len(t.code)) for t in TEMPLATES.values()]
         self.assertEqual(audit_code(raw, M040_CODE_BASE, skip=stored)[1], [])
+        self.assertEqual(audit_widths(raw, M040_CODE_BASE), [])
 
     def test_esp_scsi_disk(self) -> None:
         disk = make_disk(4096)

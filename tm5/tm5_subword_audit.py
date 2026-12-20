@@ -11,6 +11,8 @@ shifts that remove the stale bits end it, copies and ALU ops spread it, and a co
 wider store, right-aligned shift-out, special register or function result (V0 at a return) that
 can see stale bits is a violation.
 
+    audit_widths(code, base)          no narrow (8/16-bit) ALU, shift or select form: their results
+                                      merge into the old register too, and we use none of them
     audit_code(code, base)            every sub-word load in a finished blob (branches resolved)
     audit_templates(TEMPLATES)        copy-and-patch templates: additionally nothing stale may
                                       leave a template, because the next one is unknown
@@ -36,6 +38,15 @@ _LIT_AND = {0x1A3}
 _LIT_LOW = {0x183, 0x1BB, 0x19B, 0x1B3}
 _LIT_TEST, _IMM_TEST = {0x1E3}, {0x163}
 _LIT_OPS = _LIT_AND | _LIT_LOW | _LIT_TEST | {0x1F3}
+
+
+# Every ALU operation our code may contain: full-width (32-bit) forms only.  An 8/16-bit ALU, shift or
+# select result also merges into the old register on silicon (CMS 4.3.0#7: docs/P95-TM5-NARROW-WRITES.md
+# on branch p95-emu-narrow); audit_widths rejects those and anything not listed here.
+_FULL_ALU0 = {0x100, 0x103, 0x110, 0x118, 0x11B, 0x120, 0x123, 0x130, 0x133, 0x138, 0x13B, 0x163, 0x170, 0x173}
+_LOADS_STORES = {0x24, 0x2C, 0x40, 0x43, 0x44, 0x47, 0x50, 0x53, 0x54, 0x58, 0x5C,
+                 0x80, 0x88, 0x8A, 0x8C, 0x8F, 0x90, 0x94, 0xB8}      # 0x80..: x87 memory forms
+_FULL_ALU1 = {0x048, 0x050, 0x058, 0x07B, 0x088, 0x08B, 0x090, 0x093, 0x098, 0x09B, 0x0A3}
 
 
 class Atom:
@@ -74,6 +85,40 @@ def decode(w0: int, w1: int) -> tuple[list[Atom], int | None]:
     if lo_op != NOP:
         atoms.append(Atom("lsu" if form == 1 else "alu0", lo))
     return atoms, branch
+
+
+def narrow_or_unknown(a: Atom) -> str | None:
+    """Why this ALU operation is not a known full-width one (None: it is).  Width field: the two low
+    opcode bits of immediate forms, the two low bits of the word of register forms; 3 = 32 bits."""
+    if a.unit == "lit":
+        return None                              # decode() only takes the 32-bit literal forms
+    if a.unit == "lsu":                          # sub-word loads of these: followed by audit_code
+        return None if a.op in _LOADS_STORES else f"memory op {a.op:#x}"
+    if a.unit == "sys":                          # CSR reads are 32 bits wide with width code 3
+        return None if a.op not in (0x460, 0x4E0) or a.k == 3 else f"CSR read width code {a.k}"
+    if a.op & 3 == 0 and a.k != 3:
+        return f"{a.unit} op {a.op:#x} width code {a.k}"
+    return None if a.op in (_FULL_ALU0 if a.unit == "alu0" else _FULL_ALU1) else f"{a.unit} op {a.op:#x}"
+
+
+def audit_widths(code: bytes, base: int, *, only: Iterable[tuple[int, int]] = (),
+                 data: Iterable[tuple[int, int]] = ()) -> list[str]:
+    """Narrow or unknown ALU operations (and 128-bit molecules, which decode() cannot check) in
+    `code`.  All-zero molecules (unused memory) and the ranges in `data` are skipped."""
+    yes, no, bad = list(only), list(data), []
+    for lo, hi in yes or [(base, base + len(code))]:
+        for pc in range(lo, hi, 8):
+            if any(p <= pc < q for p, q in no):
+                continue
+            w0, w1 = struct.unpack_from("<II", code, pc - base)
+            if not w0 | w1:
+                continue
+            if (w1 >> 29) & 3 == 0:
+                bad.append(f"{pc:#x}: 128-bit molecule {w0:08x} {w1:08x}")
+                continue
+            bad += [f"{pc:#x}: {why} ({w0:08x} {w1:08x})" for a in decode(w0, w1)[0]
+                    if (why := narrow_or_unknown(a))]
+    return bad
 
 
 def is_subword_load(a: Atom) -> int:

@@ -54,7 +54,7 @@ from test_m68k_stage2_cms import (
 )
 from test_m68k040_stage2 import parse_040_report
 from test_rv32_stage2_cms import LOAD_TABLE_GUEST_ADDR, STAGE2_DESC_GUEST_ADDR  # noqa: F401
-from tm5_subword_audit import audit_code
+from tm5_subword_audit import audit_code, audit_widths
 
 DEFAULT_ROM = Path("~/.local/state/crusoe-tm5/roms/Quadra800-F1ACAD13.ROM").expanduser()
 MACROM_ADDR = 0x40800000
@@ -224,7 +224,9 @@ def run_quadra_native(
             if keep_ppm is not None:
                 Path(keep_ppm).write_bytes(ppm.read_bytes())
         if mem is not None and mem.exists():       # code the JIT emitted: silicon quirk 2.1
-            res["jit_audit"] = audit_code(mem.read_bytes(), M040_CODE_BASE, only=[(J_HOT, J_COLD_END)])
+            cache = [(J_HOT, J_COLD_END)]
+            loads, bad = audit_code(mem.read_bytes(), M040_CODE_BASE, only=cache)
+            res["jit_audit"] = loads, bad + audit_widths(mem.read_bytes(), M040_CODE_BASE, only=cache)
     serial = str(res["serial"])
     res["report"] = parse_040_report(serial)
     res["checkpoints"] = parse_checkpoints(serial)
