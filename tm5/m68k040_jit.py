@@ -1585,6 +1585,9 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.label("jd_count")
     a.cmpi(R_A0, 0)
     a.br_cc(CC_E, "jd_force")              # not translatable
+    a.andl(R_V1, R_A0, 0xFF)
+    a.cmpl(R_V1, 0xFF)
+    a.br_cc(CC_E, "ml_exec_i")             # saturated (threshold above 254 / JIT off)
     a.addi(R_A0, R_A0, 1)
     cld(a, R_V0, "THRESH")
     a.andl(R_V1, R_A0, 0xFF)

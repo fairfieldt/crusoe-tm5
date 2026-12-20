@@ -21,7 +21,7 @@ import re
 import struct
 import unittest
 
-from m68k040_jit import CFG_JIT_THRESH_SHIFT
+from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT
 from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
 from m68k_stage2_cms import build_m68k_stage2_binary, build_mac_config
 from test_m68k040_stage2 import (
@@ -61,8 +61,8 @@ def stage2_bin(jit: bool) -> bytes:
 
 def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_000,
              poll_every: int = 1000, dump: tuple[int, int] = DUMP, timer: tuple[int, int] = (0, 0),
-             timeout_s: float = 120.0) -> tuple[dict[str, object] | None, str]:
-    flags = (thresh & 0xFF) << CFG_JIT_THRESH_SHIFT
+             timeout_s: float = 120.0, flags: int = 0) -> tuple[dict[str, object] | None, str]:
+    flags |= (thresh & 0xFF) << CFG_JIT_THRESH_SHIFT
     cfg = build_mac_config(mode=0, flags=flags, max_insns=max_insns, vbl_every=poll_every, init_pc=0, init_sp=0)
     cfg += struct.pack("<16I", FLAT_CFG_MAGIC, 4 << 20, dump[0], dump[1], timer[0], timer[1], *([0] * 10))
     disk = build_m68k_boot_disk(stage2_code=stage2_bin(jit), config_bytes=cfg, guest_ram_init=bytes(img))
@@ -553,6 +553,29 @@ class TestM68k040Jit(unittest.TestCase):
             self.check(name, make_image(assemble(src)), ref=False, min_blocks=0, **kw)  # type: ignore[arg-type]
         code, entry = compile_c(C_WORKLOAD_1)
         self.check("c_workload", make_image(code, entry=entry), ref=False, min_blocks=20)
+
+    def test_runtime_off_and_high_threshold(self) -> None:
+        """CFG_F_JIT_OFF and threshold 255: hot loops (> 4096 lookups of one PC) stay interpreted
+        and identical; counts saturate instead of overflowing into the code-address range."""
+        img = make_image(assemble(PROG_JIT_CHAIN.replace("    stop #0x2700\n", """    move.l #6000,%d0
+7:  addq.l #3,%d1
+    subq.l #1,%d0
+    bne.s 7b
+    stop #0x2700
+""", 1)))
+        base, s0 = run_flat(img, jit=False)
+        assert base is not None, s0[-2000:]
+        base.pop("tlbm", None)
+        for kw in ({"flags": CFG_F_JIT_OFF}, {"thresh": 255}):
+            got, s1 = run_flat(img, jit=True, **kw)  # type: ignore[arg-type]
+            self.assertIsNotNone(got, s1[-2000:])
+            assert got is not None
+            got.pop("tlbm", None)
+            self.assertEqual(got, base, f"{kw}: differs from the interpreter\n{s1[-2000:]}")
+            st = jit_stats(s1)
+            if "flags" in kw:
+                self.assertEqual(st.get("BLK"), 0, "JIT off but blocks were compiled")
+            print(f"  [jit runtime {kw}] identical, BLK={st.get('BLK')}")
 
     def test_audit_jit_blob(self) -> None:
         raw, syms = build_m68k040_binary(jit=True)
