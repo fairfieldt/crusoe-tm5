@@ -24,7 +24,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, J_COLD_END, J_HOT, JIT_TIME, TEMPLATES
+from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, J_COLD_END, J_HOT, TEMPLATES
 from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
 from m68k_stage2_cms import build_m68k_stage2_binary, build_mac_config
 from test_m68k040_stage2 import (
@@ -958,9 +958,7 @@ class TestM68k040Jit(unittest.TestCase):
 
     def test_audit_jit_blob(self) -> None:
         raw, syms = build_m68k040_binary(jit=True)
-        # (the measurement build reads one configuration register: the L2's, at boot)
-        stats = audit_tm5_blob("m68k040_stage2(jit)", raw, base=M040_CODE_BASE, allow_config_ld=JIT_TIME)
-        self.assertEqual(stats.get("ld_config", 0), int(JIT_TIME))
+        stats = audit_tm5_blob("m68k040_stage2(jit)", raw, base=M040_CODE_BASE)
         print(f"  [040 jit audit] {len(raw):,} bytes, core {syms['__core_bytes']:,} bytes, "
               f"{stats['molecules']:,} molecules")
 

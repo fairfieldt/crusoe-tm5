@@ -2,14 +2,15 @@
 """Boot-time microbenchmarks of the JIT measurement build ($M68K040_JIT_TIME=1).
 
 `jit_bench` (called from jit_init, before any guest code runs) measures what single operations cost
-on this machine.  Two sets, chosen at build time: $M68K040_JIT_BENCH=1 single operations (BENCH1),
-=2 (default) the L2 cache (BENCH2).  BENCH lists the ones built in; result i is a 16-bit number in BN_<i/2> (even i: upper half), shown on
-HUD page 2 as rows labelled with the hex number i/2.  Units: 1/16 TSC cycle per operation.  Except
-where the name says "total", the molecules themselves (1 cycle each) are already subtracted: the number
-is the extra stall, 0 = none.  FFFF = saturated.
+on this machine.  Three sets, chosen at build time with $M68K040_JIT_BENCH: 1 = single operations
+(BENCH1), 2 = the L2 cache (BENCH2), 3 (default) = replays of real translated code (_REPLAY).
+Result i of the set is a 16-bit number in BN_<i/2> (even i: upper half), shown on HUD page 2 as rows
+labelled with the hex number i/2; FFFF = saturated.  Sets 1 and 2 count 1/16 TSC cycle per operation,
+with the molecules themselves (1 cycle each) already subtracted unless the name says "total": the
+number is the extra stall, 0 = none.  Set 3 counts whole TSC cycles per run, molecules included.
 
     python3 tm5/m68k040_jit_bench.py 00=00120034 01=...      decode HUD rows (same $M68K040_JIT_BENCH)
-    python3 tm5/m68k040_jit_bench.py [--ref FILE] P0=... X0=... T0=... TS=... XS=... NS=... RE=...
+    python3 tm5/m68k040_jit_bench.py [--ref FILE] P0=... X0=... T0=... M0=... TS=... XS=... NS=... RE=...
 """
 
 from __future__ import annotations
@@ -107,8 +108,34 @@ BENCH2: list[tuple[str, str]] = [
     ("lin", "load, random line of 128K, right after one IN from port 0x64"),
     *((k, f"linear read of 192K, per 64-byte line: {t}") for k, _, t in _LINEAR),
 ]
-BENCH_SET = int(os.environ.get("M68K040_JIT_BENCH", "2"))
-BENCH = {1: BENCH1, 2: BENCH2}[BENCH_SET]
+# Replays: the JIT's own translation of some guest code, run over and over with the same guest state.
+# (key, ROM address or the code's words, instructions, A7 mod 4, what).  The words run in guest RAM;
+# a branch to itself ends them.  A0 and A1 point to separate zeroed buffers (A0 at A7 mod 4).
+_PUSH, _POP, _LOOP = 0x2F00, 0x201F, 0x60FE
+_REPLAY = (
+    ("w3", (0x2F0A, 0x2F02, 0x246F, 0x000A, _LOOP), 4, 2, "block 408099B0: 2 long pushes, MOVEA.L 10(A7),A2"),
+    ("w3", (0x2F0A, 0x2F02, 0x246F, 0x000A, _LOOP), 4, 0, "block 408099B0: 2 long pushes, MOVEA.L 10(A7),A2"),
+    ("pop5", 0x40809A0A, 8, 2, "ROM 40809A0A (5 long pops, RTS)"),
+    ("pop5", 0x40809A0A, 8, 0, "ROM 40809A0A (5 long pops, RTS)"),
+    ("mpop", 0x4080DDE4, 3, 2, "ROM 4080DDE4 (byte pop + store, MOVEM pop of 10, RTS)"),
+    ("mpop", 0x4080DDE4, 3, 0, "ROM 4080DDE4 (byte pop + store, MOVEM pop of 10, RTS)"),
+    ("nomo", (0x11DF, 0x1EFC, 0x4E75), 2, 2, "4080DDE4 without the MOVEM"),
+    ("mpsh", (0x48E7, 0x1F3E, _LOOP), 2, 2, "MOVEM push of 10"),
+    ("mpsh", (0x48E7, 0x1F3E, _LOOP), 2, 0, "MOVEM push of 10"),
+    ("psh8", (*[_PUSH] * 8, _LOOP), 9, 2, "8 x MOVE.L D0,-(A7)"),
+    ("psh8", (*[_PUSH] * 8, _LOOP), 9, 0, "8 x MOVE.L D0,-(A7)"),
+    ("pop8", (*[_POP] * 8, _LOOP), 9, 2, "8 x MOVE.L (A7)+,D0"),
+    ("pop8", (*[_POP] * 8, _LOOP), 9, 0, "8 x MOVE.L (A7)+,D0"),
+    ("sto8", (*[0x2280] * 8, _LOOP), 9, 0, "8 x MOVE.L D0,(A1), one address"),
+    ("reg8", (*[0xD081] * 8, _LOOP), 9, 0, "8 x ADD.L D1,D0 (no memory)"),
+    ("none", (_LOOP,), 1, 0, "one branch: block entry, exit and the measurement itself"),
+)
+_STATES = ("warm", "L1 emptied", "L1+L2 emptied")
+BENCH3: list[tuple[str, str]] = [
+    (f"{k}{sp}{'w12'[i]}", f"cycles, {t}, A7 = {sp} mod 4, {s}")
+    for k, _, _, sp, t in _REPLAY for i, s in enumerate(_STATES)]
+BENCH_SET = int(os.environ.get("M68K040_JIT_BENCH", "3"))
+BENCH = {1: BENCH1, 2: BENCH2, 3: BENCH3}[BENCH_SET]
 N_BENCH = len(BENCH)
 N_WORDS = (N_BENCH + 1) // 2
 INDEX = {k: i for i, (k, _) in enumerate(BENCH)}
@@ -390,9 +417,6 @@ def emit_jit_bench(a) -> None:
     for r in saved:
         a.push(r)
     a.addi(R_F2, 63, 0)
-    a.movl(R_V0, 0x45C)                    # L2 configuration register (CMS reads it at 0x0a5f10)
-    a.lsu((0x40 << 20) | (R_V1 << 14) | (6 << 8) | (R_V0 << 2) | 3)
-    cst(a, "L2CFG", R_V1)
 
     def jumps(key: str, n: int, br: int = 0, entry: int = 0, sh: int = 6, base: int = J_HOT,
               delta: int = 0) -> None:
@@ -424,6 +448,11 @@ def emit_jit_bench(a) -> None:
     if BENCH_SET == 2:
         _cache_bench(a, jumps, loads, loop)
         return _bench_end(a, saved, done)
+    if BENCH_SET == 3:
+        done.update(INDEX)
+        a.call("jit_replay")
+        _bench_end(a, saved, done)
+        return _emit_replay(a)
     for key, n, br, entry, sh in (("j32_0", 512, 0, 0, 6), ("j32_7", 512, 7, 0, 6), ("j256_0", 4096, 0, 0, 6),
                                   ("j256_3", 4096, 3, 0, 6), ("j256_7", 4096, 7, 0, 6),
                                   ("j256_47", 4096, 7, 4, 6), ("j256_31", 1024, 31, 0, 8),
@@ -675,6 +704,273 @@ def emit_jit_bench(a) -> None:
     _bench_end(a, saved, done)
 
 
+def _emit_replay(a) -> None:
+    """BENCH3.  Each entry: cycles from entering the translation until ml_event (the countdown ends with
+    the last instruction), averaged over the second half of the runs; raw cycles, the few molecules of
+    measurement included (entry "none" has little else)."""
+    from cms_mod_loader import CC_AE, CC_B, CC_E, CC_NE
+    from m68k040_jit import J_COLD, OFF_J, _JV_NAMES, _tb_probe, cld, cst
+    from m68k040_stage2 import (
+        OFF4_TLB_FLUSHES,
+        OFF4_TLB_MISSES,
+        OFF_D0,
+        R4_FADD,
+        R4_FKEY,
+        R4_IPC,
+    )
+    from m68k_stage2_bus import (
+        R_A0, R_A1, R_A2, R_F0, R_F2, R_LR, R_M2, R_PC, R_RET_LO, R_SR, R_STATE, R_T0, R_TICK,
+        R_V0, R_V1, R_V2, R_V5,
+    )
+    from quadra_stage2_common import Q_GUEST_RAM_PA, Q_GUEST_ROM_PA
+
+    base = 0x00100000                      # guest RAM used: base .. base + 0x8000
+    chain, data, big = J_COLD + 0x100000, J_COLD + 0x120000, J_COLD + 0x140000
+    log2_reps = (6, 4, 3)
+
+    a.label("jit_replay")
+    a.push_lr(R_LR)
+    a.movl(R_V0, Q_GUEST_ROM_PA + 0x99B0)  # only with a real ROM (not in the CPU tests)
+    a.ld32_phys(R_V0, R_V0)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jrp_out")
+    keep = (R_PC, R_SR, R_TICK, R_RET_LO, R4_IPC, R4_FKEY, R4_FADD)
+    for r in keep:
+        a.push(r)
+    for n in ("AB", "THRESH"):
+        cld(a, R_V0, n)
+        a.push(R_V0)
+    for i in range(16):
+        a.ld_st(R_V0, OFF_D0 + 4 * i)
+        a.push(R_V0)
+    a.addi(R_V0, 63, 0)
+    cst(a, "AB", R_V0)
+    cst(a, "RP_I", R_V0)
+    a.addi(R_V0, 63, 1)
+    cst(a, "THRESH", R_V0)
+    # the chain that empties the L1 I-cache (run once here)
+    a.movl(R_A0, 2048)
+    a.addi(R_A1, 63, 0)
+    a.addi(R_A2, 63, 0)
+    a.addi(R_V0, 63, 6)
+    a.movl(R_V1, chain)
+    a.addi(R_V2, 63, 0)
+    a.call("jb_code")
+    a.call("jrp_clear")                    # (RTS pops 0)
+    prog = base + 0x100
+    for _k, code, n, sp, _t in _REPLAY:
+        if isinstance(code, int):
+            pc = code
+        else:
+            pc, prog = prog, prog + 0x40
+            for i, w in enumerate(code):
+                a.movl(R_V0, Q_GUEST_RAM_PA + pc + 2 * i)
+                a.movl(R_V1, (w >> 8) | (w & 0xFF) << 8)
+                a.st16_guest(R_V0, R_V1)
+        a.movl(R_A0, pc)
+        a.addi(R_A1, 63, n)
+        a.movl(R_A2, sp)
+        a.call("jrp_run")
+    # leave no trace: guest RAM, translations, soft TLB, counters
+    a.call("jrp_clear")
+    a.call("jit_flush_all")
+    a.call("tlb_flush_all")
+    a.call("jit_vd_clear")
+    a.addi(R_V0, 63, 0)
+    for n in _JV_NAMES:
+        if n.startswith("ST_") or n in ("FORCE", "VD_ANY", "VD_MULTI"):
+            cst(a, n, R_V0)
+    a.st_st(OFF4_TLB_FLUSHES, R_V0)
+    a.st_st(OFF4_TLB_MISSES, R_V0)
+    for i in reversed(range(16)):
+        a.pop(R_V0)
+        a.st_st(OFF_D0 + 4 * i, R_V0)
+    for n in ("THRESH", "AB"):
+        a.pop(R_V0)
+        cst(a, n, R_V0)
+    for r in reversed(keep):
+        a.pop(r)
+    a.label("jrp_out")
+    a.pop_lr_ret()
+
+    a.label("jrp_clear")                   # zero the guest RAM used
+    a.movl(R_V0, Q_GUEST_RAM_PA + base)
+    a.movl(R_V1, Q_GUEST_RAM_PA + base + 0x8000)
+    a.addi(R_V2, 63, 0)
+    a.label("jrp_clr")
+    a.st32_guest(R_V0, R_V2)
+    a.addi(R_V0, R_V0, 4)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_B, "jrp_clr")
+    a.ret()
+
+    # jrp_run(A0 = guest PC, A1 = instructions, A2 = A7 mod 4): the three numbers of one entry
+    a.label("jrp_run")
+    a.push_lr(R_LR)
+    cst(a, "RP_PC", R_A0)
+    cst(a, "RP_N", R_A1)
+    cst(a, "RP_SP", R_A2)
+    a.addi(R_V0, 63, 0)
+    cst(a, "RP_K", R_V0)
+    a.label("jrp_state")
+    cld(a, R_V1, "RP_K")
+    for k, lg in enumerate(log2_reps):
+        nx = a.uid("jrp")
+        a.cmpi(R_V1, k)
+        a.br_cc(CC_NE, nx)
+        a.addi(R_V0, 63, 1 << lg)
+        a.label(nx)
+    cst(a, "RP_REPS", R_V0)
+    a.shri(R_V0, R_V0, 1)
+    cst(a, "RP_HALF", R_V0)
+    a.addi(R_V0, 63, 0)
+    cst(a, "RP_SUM", R_V0)
+    cst(a, "RP_ENT", R_V0)
+    a.label("jrp_lp")
+    cld(a, R_V0, "RP_K")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jrp_warm")
+    a.cmpi(R_V0, 1)
+    a.br_cc(CC_E, "jrp_l1")
+    a.movl(R_A0, big)                      # 1 MiB of reads: the L2
+    a.movl(R_A1, big + (1 << 20))
+    a.call("jrp_read")
+    a.label("jrp_l1")                      # 128K of reads, 128K of code: the L1s
+    a.movl(R_A0, data)
+    a.movl(R_A1, data + (128 << 10))
+    a.call("jrp_read")
+    a.call("jrp_chain")
+    a.label("jrp_warm")
+    a.addi(R_V0, 63, 0)                    # guest state
+    for i in range(16):
+        if i not in (8, 9, 15):
+            a.st_st(OFF_D0 + 4 * i, R_V0)
+    cld(a, R_V1, "RP_SP")
+    a.addl(R_V2, R_V1, base + 0x3000)
+    a.st_st(OFF_D0 + 4 * 8, R_V2)
+    a.movl(R_V2, base + 0x5000)
+    a.st_st(OFF_D0 + 4 * 9, R_V2)
+    a.addl(R_V2, R_V1, base + 0x7800)      # (mid-page: no access crosses a page)
+    a.st_st(OFF_D0 + 4 * 15, R_V2)
+    cld(a, R_PC, "RP_PC")
+    cld(a, R_TICK, "RP_N")
+    a.mov(R4_IPC, R_PC)
+    a.movl(R_SR, 0x2700)
+    a.addi(R_V0, 63, 1)
+    cst(a, "RP_ON", R_V0)
+    cst(a, "JENT", R_RET_LO)
+    cld(a, R_A0, "RP_ENT")
+    a.cmpi(R_A0, 0)
+    a.br_cc(CC_E, "jrp_first")
+    a.fence()
+    a.addl(R_V1, R_STATE, OFF_J["RP_T0"])
+    a.mtlr(R_A0)
+    a.rdcsr1_tsc_lo(R_V0)
+    a.st32_cms(R_V1, R_V0)
+    a.ret()
+    a.label("jrp_first")                   # through the dispatcher, which compiles it
+    a.addi(R_TICK, R_TICK, 1)
+    a.br("main_loop")
+
+    a.label("jrp_back")                    # from ml_event while RP_ON is set
+    a.rdcsr1_tsc_lo(R_V5)
+    a.addi(R_V0, 63, 0)
+    cst(a, "RP_ON", R_V0)
+    cld(a, R_V1, "RP_ENT")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jrp_count")
+    cld(a, R_PC, "RP_PC")
+    a.andl(R_V0, R_PC, 0xFFFFF000)
+    a.cmp(R_V0, R4_FKEY)
+    a.br_cc(CC_NE, "jrp_again")
+    _tb_probe(a, "jrp_again", "jrp_again")
+    a.cmpl(R_A0, 0x1000)
+    a.br_cc(CC_B, "jrp_again")
+    cst(a, "RP_ENT", R_A0)
+    a.br("jrp_lp")
+    a.label("jrp_again")                   # e.g. a TLB miss on the first fetch: interpreted once
+    cld(a, R_V0, "RP_REPS")
+    a.addi(R_V0, R_V0, -1)
+    cst(a, "RP_REPS", R_V0)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "jrp_lp")               # no translation after all runs: FFFF
+    a.movl(R_V5, 0xFFFF)
+    a.call("jrp_put")
+    a.br("jrp_next")
+    a.label("jrp_count")
+    cld(a, R_V1, "RP_T0")
+    a.sub(R_V5, R_V5, R_V1)
+    cld(a, R_V0, "RP_REPS")
+    a.addi(R_V0, R_V0, -1)
+    cst(a, "RP_REPS", R_V0)
+    cld(a, R_V1, "RP_HALF")
+    a.cmp(R_V0, R_V1)
+    skip = a.uid("jrp")
+    a.br_cc(CC_AE, skip)
+    cld(a, R_V2, "RP_SUM")
+    a.add(R_V2, R_V2, R_V5)
+    cst(a, "RP_SUM", R_V2)
+    a.label(skip)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "jrp_lp")
+    cld(a, R_V5, "RP_SUM")
+    cld(a, R_V1, "RP_HALF")
+    a.label("jrp_div")
+    a.shri(R_V1, R_V1, 1)
+    a.cmpi(R_V1, 0)
+    dv = a.uid("jrp")
+    a.br_cc(CC_E, dv)
+    a.shri(R_V5, R_V5, 1)
+    a.br("jrp_div")
+    a.label(dv)
+    a.call("jrp_put")
+    a.label("jrp_next")
+    cld(a, R_V1, "RP_K")
+    a.addi(R_V1, R_V1, 1)
+    cst(a, "RP_K", R_V1)
+    a.cmpi(R_V1, len(_STATES))
+    a.br_cc(CC_NE, "jrp_state")
+    a.pop_lr_ret()
+
+    a.label("jrp_put")                     # V5 -> the next 16-bit result
+    ok = a.uid("jrp")
+    a.cmpl(R_V5, 0xFFFF)
+    a.br_cc(CC_B, ok)
+    a.movl(R_V5, 0xFFFF)
+    a.label(ok)
+    cld(a, R_V0, "RP_I")
+    a.addi(R_V1, R_V0, 1)
+    cst(a, "RP_I", R_V1)
+    a.shri(R_V1, R_V0, 1)
+    a.shli(R_V1, R_V1, 2)
+    a.add(R_V1, R_V1, R_STATE)
+    a.addl(R_V1, R_V1, OFF_J["BN_0"])
+    a.ld32_cms(R_V2, R_V1)
+    a.testi(R_V0, 1)
+    lo = a.uid("jrp")
+    a.br_cc(CC_NE, lo)
+    a.shli(R_V5, R_V5, 16)
+    a.label(lo)
+    a.or_(R_V2, R_V2, R_V5)
+    a.st32_cms(R_V1, R_V2)
+    a.ret()
+
+    a.label("jrp_read")                    # A0 .. A1, every 32 bytes
+    a.ld32_cms(R_V0, R_A0)
+    a.addi(R_A0, R_A0, 32)
+    a.cmp(R_A0, R_A1)
+    a.br_cc(CC_B, "jrp_read")
+    a.ret()
+
+    a.label("jrp_chain")                   # one pass over jb_code's chain
+    a.push_lr(R_LR)
+    a.movl(R_F0, chain)
+    a.addi(R_M2, 63, 0)
+    a.addi(R_F2, 63, 0)
+    a.addi(R_T0, 63, 1)
+    a.br("jb_pass")                        # (its end pops LR and returns)
+
+
 def _cache_bench(a, jumps, loads, loop) -> None:
     """BENCH2: size and associativity of the L2, what empties it, which memory it holds."""
     from m68k040_jit import J_COLD, J_HOT
@@ -767,29 +1063,38 @@ def _ld8_raw(a, d: int, addr: int) -> None:
     a.lsu((0x40 << 20) | (d << 14) | (16 << 8) | (addr << 2) | 1)
 
 
-def decode(rows: dict[int, int]) -> str:
+def decode(rows: dict[int, int], mol: dict[str, int]) -> str:
+    """mol: the same numbers from the emulator with the TSC counting molecules (BENCH3)."""
     out = []
     for i, (key, text) in enumerate(BENCH):
         if i // 2 not in rows:
             continue
         v = rows[i // 2] >> 16 if i % 2 == 0 else rows[i // 2] & 0xFFFF
+        if BENCH_SET == 3:
+            m = mol.get(key)
+            out.append(f"{key:9s} {'none' if v == 0xFFFF else v:>6}"
+                       + (f"  {m:5d} molecules, stall {v - m:5d}" if m else "") + f"  {text}")
+            continue
         out.append(f"{key:9s} {'>4095' if v == 0xFFFF else format(v / 16, '.1f'):>8s}  {text}")
     return "\n".join(out)
 
 
-def decode_profile(rows: dict[str, int], ref: dict[int, tuple[float, float, float]]) -> str:
-    """The block profile pages (P<k>, X<k>, T<k>, TS, XS, NS); ref: guest PC -> (molecules per
-    execution, instructions per execution, executions per 68k instruction) in the emulator."""
-    out = ["k  guest PC  executions  cycles/exec  insns/exec  cycles/insn  % of JIT time  emulator mol/exec  stall/exec"]
+def decode_profile(rows: dict[str, int], ref: dict[int, tuple[float, ...]]) -> str:
+    """The block profile pages (P<k>, X<k>, T<k>, M<k>, TS, XS, NS); ref: guest PC -> (molecules per
+    execution, instructions per execution, executions per 68k instruction, fewest molecules of one
+    execution) in the emulator, profiling code included there as well."""
+    out = ["k  guest PC  executions  cycles/exec  insns/exec  cycles/insn  % of JIT time  emulator mol/exec  stall/exec"
+           "  fewest cycles  emulator fewest  % within 32  % 512+ above"]
     for k in "0123456789ABCDEF":
         if "T" + k not in rows or "P" + k not in rows:
             continue
         pc, t, x = rows["P" + k], rows["T" + k], rows.get("X" + k, 0)
         cyc, ins = t >> 16, (t & 0xFFFF) / 16
         share = f"{100 * x * cyc / (rows['TS'] << 8):.1f}" if rows.get("TS") else "?"
-        mol = ref.get(pc, (None,))[0]
+        mol, *_, low = ref.get(pc, (None, None))
         out.append(f"{k}  {pc:08X}  {x:10d}  {cyc:11d}  {ins:10.1f}  {cyc / max(ins, 0.1):11.1f}  {share:>13s}  "
-                   + (f"{mol:17.0f}  {cyc - mol:10.0f}" if mol is not None else f"{'-':>17s}  {'-':>10s}"))
+                   + (f"{mol:17.0f}  {cyc - mol:10.0f}" if mol is not None else f"{'-':>17s}  {'-':>10s}")
+                   + (f"  {m >> 16:13d}  {'-' if low is None else round(low):>15}  {m >> 8 & 255:11d}  {m & 255:12d}" if (m := rows.get("M" + k)) else ""))
     if all(k in rows for k in ("TS", "XS", "NS")):
         ts, xs, ns = rows["TS"] << 8, max(rows["XS"], 1), max(rows["NS"], 1)
         out.append(f"all blocks: {xs} executions, {ts / xs:.0f} cycles/exec, {ns / xs:.2f} insns/exec, "
@@ -801,17 +1106,20 @@ def decode_profile(rows: dict[str, int], ref: dict[int, tuple[float, float, floa
 
 
 def main(argv: list[str]) -> None:
-    ref = {}
-    if argv and argv[0] == "--ref":            # lines: PC molecules/exec insns/exec execs/insn
-        with open(argv[1]) as f:
+    ref, mol = {}, {}
+    if argv and argv[0] == "--ref":            # lines: PC, then decode_profile's four numbers,
+        with open(argv[1]) as f:               # or: = benchmark molecules
             for pc, *v in (ln.split() for ln in f if ln.strip()):
-                ref[int(pc, 16)] = tuple(map(float, v))
+                if pc == "=":
+                    mol[v[0]] = int(v[1])
+                else:
+                    ref[int(pc, 16)] = tuple(map(float, v))
         argv = argv[2:]
     rows = {k: int(v, 16) for k, v in (s.split("=") for s in argv)}
     bench = {int(k, 16): v for k, v in rows.items() if k[0] in "0123456789"}
     if bench:
-        print(decode(bench))
-    if any(k[0] in "PXT" for k in rows) or "RE" in rows:
+        print(decode(bench, mol))
+    if any(k[0] in "PXTM" for k in rows) or "RE" in rows:
         print(decode_profile(rows, ref))
 
 

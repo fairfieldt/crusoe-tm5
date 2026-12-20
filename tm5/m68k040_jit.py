@@ -188,15 +188,18 @@ AB_ORDER = (0, 8, 10, 9, 3, 1, 2, 4, 5, 6, 7)   # the HUD's order
 assert sorted(AB_ORDER) == list(range(len(AB_MODES)))
 # AB_SMALL: code cache limited to this many bytes (hot, cold)
 SMALL_HOT, SMALL_COLD = 128 << 10, 160 << 10
-# AB_PROF: one 16-byte record per block start {guest PC, executions, TSC cycles, instructions}, in
-# otherwise unused CMS RAM; linear probing by PC.  The record of a block stays the same when it is
-# compiled again.  Cycles include the block's chain exits but not page walks, interpreter, dispatcher.
+# AB_PROF: one 32-byte record per block start, in otherwise unused CMS RAM: guest PC, executions, TSC
+# cycles, instructions; then, counting only executions that retire as many instructions as the first one
+# did (other ways through the block are left out): that number << 16 | fewest cycles, executions, those
+# less than 32 cycles above the fewest so far, those at least 512 above.  Linear probing by PC; a block
+# compiled again keeps its record.  Cycles include the block's chain exits but not page walks,
+# interpreter, dispatcher.
 PROF_TAB = 0x00B90000
-PROF_LOG2 = 14                          # records (record 0: every block that found no free one)
+PROF_LOG2 = 13                          # records (record 0: every block that found no free one)
 PROF_PROBES = 32
 # AB_PROBE: every platform poll times a walk over 32 private lines, 128 bytes apart, just before and
 # just after platform_poll: which of the two (translated code or the poll) evicts them, and how far
-PROBE_RING = PROF_TAB + (16 << PROF_LOG2)
+PROBE_RING = PROF_TAB + (32 << PROF_LOG2)
 PROBE_LINES = 32
 
 from m68k040_jit_bench import N_WORDS, emit_jit_bench  # noqa: E402
@@ -226,7 +229,9 @@ _JV_NAMES = (
     # phase to return to (nested phases), calibration result
     *(("PT_LAST", "PT_CUR", *(f"PT_{i}" for i in range(N_PHASES)),
        *(f"PT_S{i}" for i in range(N_PHASES)), "PT_CAL", "PT_CAL2", "PT_LINES",
-       "AB", "THRESH0", "PR_SLOT", "PR_RET", "L2CFG", "PB_IN", "PB_OUT", "PB_N", *(f"BN_{i}" for i in range(N_WORDS)))
+       "AB", "THRESH0", "PR_SLOT", "PR_RET", "PR_CYC", "PR_INS", "PB_IN", "PB_OUT", "PB_N",
+       "RP_ON", "RP_I", "RP_PC", "RP_N", "RP_SP", "RP_ENT", "RP_K", "RP_REPS", "RP_HALF", "RP_SUM", "RP_T0",
+       *(f"BN_{i}" for i in range(N_WORDS)))
       if JIT_TIME else ()),
 )
 VD_TAB_OFF = 0xC000    # state block: one word per 4 KiB page of VRAM (1024): 0, or 1 + the W soft-TLB
@@ -1941,6 +1946,14 @@ def emit_jit_calib(a: M68k040Asm) -> None:
     a.pop_lr_ret()
 
 
+def _rec_inc(a: M68k040Asm, off: int) -> None:
+    """[V3 + off] += 1 (clobbers TMP, V5)."""
+    a.addi(R_TMP, R_V3, off)
+    a.ld32_cms(R_V5, R_TMP)
+    a.addi(R_V5, R_V5, 1)
+    a.st32_cms(R_TMP, R_V5)
+
+
 def emit_jit_stamps(a: M68k040Asm) -> None:
     if not JIT_TIME:
         return
@@ -1963,6 +1976,50 @@ def emit_jit_stamps(a: M68k040Asm) -> None:
     a.ld32_cms(R_V0, R_V3)
     a.add(R_V0, R_V0, R_V1)
     a.st32_cms(R_V3, R_V0)
+    # the previous execution is complete: V5 = its instructions (0: it left on the countdown check),
+    # V1 = its cycles
+    cld(a, R_V3, "PR_SLOT")
+    cld(a, R_V1, "PR_CYC")
+    cld(a, R_V5, "PR_INS")
+    a.addi(R_V0, R_V4, 8)
+    a.cmpi(R_V5, 0)
+    a.br_cc(CC_E, "jpe_first")
+    a.addi(R_V2, R_V3, 8)
+    a.addi(R_V3, R_V3, 16)
+    a.ld32_cms(R_V2, R_V2)
+    a.sub(R_V1, R_V2, R_V1)
+    a.cmpl(R_V1, 0xFFFF)
+    a.br_cc(CC_B, "jpe_c")
+    a.movl(R_V1, 0xFFFF)
+    a.label("jpe_c")
+    a.ld32_cms(R_V2, R_V3)                 # instructions << 16 | fewest cycles; 0: none counted yet
+    a.shli(R_V5, R_V5, 16)
+    a.or_(R_V1, R_V1, R_V5)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_E, "jpe_min")
+    a.xor(R_V5, R_V1, R_V2)
+    a.cmpl(R_V5, 0x10000)
+    a.br_cc(CC_AE, "jpe_first")            # another way through the block: not counted
+    a.cmp(R_V1, R_V2)
+    a.br_cc(CC_AE, "jpe_nm")
+    a.label("jpe_min")
+    a.mov(R_V2, R_V1)
+    a.label("jpe_nm")
+    a.st32_cms(R_V3, R_V2)
+    a.sub(R_V1, R_V1, R_V2)
+    _rec_inc(a, 4)
+    a.cmpi(R_V1, 32)
+    a.br_cc(CC_AE, "jpe_h")
+    _rec_inc(a, 8)
+    a.label("jpe_h")
+    a.cmpl(R_V1, 512)
+    a.br_cc(CC_B, "jpe_first")
+    _rec_inc(a, 12)
+    a.label("jpe_first")
+    a.ld32_cms(R_V1, R_V0)
+    cst(a, "PR_CYC", R_V1)
+    a.addi(R_V1, 63, 0)
+    cst(a, "PR_INS", R_V1)
     a.addl(R_V0, R_STATE, OFF_J["PR_SLOT"])
     a.addi(R_V1, R_V0, OFF_J["PR_RET"] - OFF_J["PR_SLOT"])
     a.st32_cms(R_V0, R_V4)
@@ -1980,6 +2037,7 @@ def emit_jit_stamps(a: M68k040Asm) -> None:
     a.ld32_cms(R_V3, R_V1)
     a.addi(R_V2, R_V2, 12)
     a.sub(R_V3, R_RET_LO, R_V3)
+    cst(a, "PR_INS", R_V3)
     a.ld32_cms(R_V0, R_V2)
     a.add(R_V0, R_V0, R_V3)
     a.st32_cms(R_V2, R_V0)
@@ -1994,7 +2052,7 @@ def emit_jit_stamps(a: M68k040Asm) -> None:
     a.andl(R_V1, R_V1, (1 << PROF_LOG2) - 1)
     a.cmpi(R_V1, 0)
     a.br_cc(CC_E, "jps_next")
-    a.shli(R_V0, R_V1, 4)
+    a.shli(R_V0, R_V1, 5)
     a.addl(R_V0, R_V0, PROF_TAB)
     a.ld32_cms(R_V2, R_V0)
     a.cmp(R_V2, R_PC)
@@ -2037,15 +2095,16 @@ def emit_jit_stamps(a: M68k040Asm) -> None:
     for name, keep in (("jprof_clear", False), ("jprof_zero", True)):
         a.label(name)
         a.movl(R_V0, PROF_TAB)
-        a.movl(R_V1, PROF_TAB + (16 << PROF_LOG2))
+        a.movl(R_V1, PROF_TAB + (32 << PROF_LOG2))
         a.addi(R_V2, 63, 0)
+        cst(a, "PR_INS", R_V2)
         a.label(f"{name}_l")
         if not keep:
             a.st32_cms(R_V0, R_V2)
-        for o in (4, 8, 12):
+        for o in range(4, 32, 4):
             a.addi(R_V3, R_V0, o)
             a.st32_cms(R_V3, R_V2)
-        a.addi(R_V0, R_V0, 16)
+        a.addi(R_V0, R_V0, 32)
         a.cmp(R_V0, R_V1)
         a.br_cc(CC_B, f"{name}_l")
         a.ret()

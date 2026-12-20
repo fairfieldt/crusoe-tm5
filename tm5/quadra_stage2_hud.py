@@ -64,7 +64,7 @@ TSC time since the last refresh, two DECIMAL digits per phase:
       L1-resident loop right after publishing another line << 8 (as C1's first byte: INVAL keeps the
       I-cache; as its second: INVAL empties it) | cycles per 32-byte data line, L1 miss, L2 hit
 Measurement builds leave the first two rows blank and show five pages, 4 s each: the rows above;
-rows 00..: microbenchmarks (decode with m68k040_jit_bench.py) and L2 = L2 configuration register;
+rows 00..: microbenchmarks (decode with m68k040_jit_bench.py);
 rows A0..: run-time variants; two pages with the block profile (variant A8).  From AB_START_S on,
 the variants of m68k040_jit.AB_MODES run for 6 s each in the order AB_ORDER (A0 A8 AA A9 A3 A1 ...),
 again and again; the first 2 s of each are not counted.
@@ -77,14 +77,17 @@ again and again; the first 2 s of each are not counted.
           poll, compiler | publishing, chaining | page walks, blit | HUD, 0 | 0, 0
   C0..C6  the same for A3, where C5 = block prologues | block bodies, C6 = block exits (C0 upper half:
           entry from the dispatcher only; stamp cost: benchmark "stamp")
-Block profile: the last 4 s of each A8 run, the 16 blocks with the most TSC cycles, k = 0..F:
+Block profile: the last 4 s of each A8 run, the 12 blocks with the most TSC cycles, k = 0..B:
   Pk  guest PC of the block                    Xk  executions (chained entries included)
   Tk  cycles per execution << 16 | 16 * 68k instructions per execution (both hex, FFFF = more)
+  Mk  fewest cycles of one execution << 16 | % of executions less than 32 cycles above that << 8 |
+      % of executions 512 cycles or more above it (both percentages in hex); only executions that
+      retire as many instructions as the first one counted (one way through the block)
   TS  sum over all blocks: cycles >> 8         XS  executions   NS  68k instructions   RS  blocks run
   RE  cache probe (variant AA): 16 * stall cycles per line when 32 private lines, last touched at the
       previous poll, are read again just before a poll << 16 | just after it (0 = still in L1D,
       ~0090 = L2, ~0650 = evicted from the L2)
-  Cycles of a block include ~14 cycles of profiling code, chained exits and code-cache stalls, not
+  Cycles of a block include 100 to 150 cycles of profiling code, chained exits and code-cache stalls, not
   the page walks, interpreted instructions and dispatcher it leads to.
 """
 
@@ -209,7 +212,7 @@ if JIT_TIME:      # measurement build ($M68K040_JIT_TIME=1): time rows replace i
     ROWS = tuple(r for r in ROWS if r not in ("V1", "V2", "RB", "KQ", "KT", "LD", "PS", "OB")) \
         + ("T1", "T2", "T3", "CI", "C1", "C2")
 HUD_TOP = 2 if JIT_TIME else 0   # first rows left blank (the camera crops them)
-N_TOP, TOP_PER_PAGE = 16, 8      # measurement build: blocks listed by the profile pages
+N_TOP, TOP_PER_PAGE = 12, 6      # measurement build: blocks listed by the profile pages
 N_PAGES = 3 + N_TOP // TOP_PER_PAGE
 HUD_PAGE_DRAWS = 16              # measurement build: refreshes per page (4 s)
 AB_START_S = 40                  # ... start cycling through m68k040_jit.AB_MODES after this many seconds
@@ -226,7 +229,7 @@ for _n, _w in (("NEXT", 2), ("CNT", 1), ("MODE", 1), ("RET_LAST", 1), ("RET_HI",
                ("RET_PREV", 1), ("RT_D", 1), ("JPREV", len(JIT_HUD_VARS)),
                *((("PTD", N_PHASES), ("PTSUM", 1), ("POLL_PREV", 1), ("LINES_PREV", 1),
                   ("DRAWS", 1), ("PAGE", 1), ("ABM", 1), ("ABN", 1), ("AINS", len(AB_MODES)), ("ACNT", len(AB_MODES)),
-                  ("AB", len(AB_MODES) * N_PHASES), ("TOP", 4 * N_TOP), ("PSUM", 4), ("PK", 1)) if JIT_TIME else ()), ("X0", 1), ("Y0", 1), ("SH", 1), ("STRIDE", 1), ("ON", 1),
+                  ("AB", len(AB_MODES) * N_PHASES), ("TOP", 8 * N_TOP), ("PSUM", 4), ("PK", 1)) if JIT_TIME else ()), ("X0", 1), ("Y0", 1), ("SH", 1), ("STRIDE", 1), ("ON", 1),
                ("FONT", 2 * len(GLYPHS)), ("CELL", N_ROWS * COLS)):
     _F[_n] = Q_HUD_STATE + _off
     _off += 4 * _w
@@ -337,7 +340,7 @@ def _emit_time_pages(a, e, ldh, sth, ldabs, jaddr) -> None:
     for i in range(4):
         a.addi(R_T0 + i, 63, 0)
     a.movl(R_V0, PROF_TAB)
-    a.movl(R_V1, PROF_TAB + (16 << PROF_LOG2))
+    a.movl(R_V1, PROF_TAB + (32 << PROF_LOG2))
     a.label("hpf_s")
     a.addi(R_V2, R_V0, 4)
     a.addi(R_V3, R_V0, 8)
@@ -352,7 +355,7 @@ def _emit_time_pages(a, e, ldh, sth, ldabs, jaddr) -> None:
     e.br_if(R_V5, "==", 0, "hpf_z")
     a.addi(R_T3, R_T3, 1)
     a.label("hpf_z")
-    a.addi(R_V0, R_V0, 16)
+    a.addi(R_V0, R_V0, 32)
     e.br_if(R_V0, "<u", Reg(R_V1), "hpf_s")
     for i in range(4):
         sth("PSUM", R_T0 + i, i)
@@ -361,19 +364,19 @@ def _emit_time_pages(a, e, ldh, sth, ldabs, jaddr) -> None:
     a.movl(R_T1, PROF_TAB)
     e.li(R_T2, 0)
     a.movl(R_V0, PROF_TAB + 8)
-    a.movl(R_V1, PROF_TAB + 8 + (16 << PROF_LOG2))
+    a.movl(R_V1, PROF_TAB + 8 + (32 << PROF_LOG2))
     a.label("hpf_m")
     a.ld32_cms(R_V2, R_V0)
     e.br_if(R_V2, "<=u", Reg(R_T2), "hpf_n")
     a.mov(R_T2, R_V2)
     a.addi(R_T1, R_V0, -8)
     a.label("hpf_n")
-    a.addi(R_V0, R_V0, 16)
+    a.addi(R_V0, R_V0, 32)
     e.br_if(R_V0, "<u", Reg(R_V1), "hpf_m")
-    a.shli(R_V1, R_T0, 4)
+    a.shli(R_V1, R_T0, 5)
     a.addl(R_V1, R_V1, H("TOP"))
     e.li(R_V3, 0)
-    for i in range(4):                          # (cycles last: 0 = not chosen again)
+    for i in range(8):                          # (cycles last: 0 = not chosen again)
         a.addi(R_V0, R_T1, 4 * i)
         a.ld32_cms(R_V2, R_V0)
         a.st32_cms(R_V1, R_V2)
@@ -415,27 +418,46 @@ def _emit_time_pages(a, e, ldh, sth, ldabs, jaddr) -> None:
     a.addi(R_A0, R_M4, -HUD_TOP)
     e.call("hud_hexrow")
     e.br_if(R_M4, "<", HUD_TOP + N_BENCH_WORDS, "hpg_1l")
-    ldabs(R_M5, jaddr("L2CFG"))
-    e.li(R_T0, GLYPH_ID["L"] | GLYPH_ID["2"] << 8)
-    e.call("hud_row")
-    a.addi(R_M4, R_M4, 1)
     a.br("hpg_blank")
     a.label("hpg_2")
     e.br_if(R_V0, "==", 2, "hpg_ab")
-    # profile: three rows per block: P<k> guest PC, X<k> executions,
-    # T<k> cycles per execution << 16 | 16 * instructions per execution
+    # profile: four rows per block (P<k>, X<k>, T<k>, M<k>: see the module docstring)
     a.addi(R_V0, R_V0, -3)
-    assert TOP_PER_PAGE == 8
-    a.shli(R_V0, R_V0, 3)
+    assert TOP_PER_PAGE == 6
+    a.shli(R_V1, R_V0, 2)
+    a.shladd(R_V0, R_V0, R_V1, 1)
     sth("PK", R_V0)                             # k (hud_row clobbers T1..T5)
     a.label("hpg_pl")
-    for i in range(3):
+    for i in range(4):
         ldh(R_T2, "PK")
-        a.shli(R_T1, R_T2, 4)
+        a.shli(R_T1, R_T2, 5)
         a.addl(R_T1, R_T1, H("TOP"))
         if i < 2:
             a.addi(R_T1, R_T1, 4 * i)
             a.ld32_cms(R_M5, R_T1)
+        elif i == 3:
+            a.addi(R_V0, R_T1, 16)              # fewest cycles | % < 32 more | % >= 512 more
+            a.ld32_cms(R_M5, R_V0)
+            a.andl(R_M5, R_M5, 0xFFFF)
+            a.addi(R_V0, R_T1, 20)
+            a.ld32_cms(R_T3, R_V0)              # executions counted for this row
+            for off in (24, 28):
+                a.addi(R_V0, R_T1, off)
+                a.ld32_cms(R_A1, R_V0)
+                a.shli(R_V0, R_A1, 6)           # * 100 (executions of one profile: < 2^25)
+                a.shli(R_V1, R_A1, 5)
+                a.add(R_V0, R_V0, R_V1)
+                a.shladd(R_A1, R_A1, R_V0, 2)
+                a.mov(R_A2, R_T3)
+                e.li(R_A0, 0)
+                e.li(R_V0, 0)
+                lbl = a.uid("hpgd")
+                e.br_if(R_A2, "==", 0, lbl)
+                e.call("udiv64_32")
+                a.label(lbl)
+                a.andl(R_V0, R_V0, 0xFF)
+                a.shli(R_M5, R_M5, 8)
+                a.or_(R_M5, R_M5, R_V0)
         else:
             e.li(R_M5, 0)
             for off, sh in ((8, 0), (12, 4)):
@@ -457,14 +479,15 @@ def _emit_time_pages(a, e, ldh, sth, ldabs, jaddr) -> None:
                 a.shli(R_M5, R_M5, 16)
                 a.or_(R_M5, R_M5, R_V0)
         a.shli(R_T0, R_T2, 8)
-        a.ori(R_T0, R_T0, GLYPH_ID["PXT"[i]])
+        a.ori(R_T0, R_T0, GLYPH_ID["PXTM"[i]])
         e.call("hud_row")
         a.addi(R_M4, R_M4, 1)
     ldh(R_V0, "PK")
     a.addi(R_V0, R_V0, 1)
     sth("PK", R_V0)
-    a.andi(R_V0, R_V0, TOP_PER_PAGE - 1)
-    e.br_if(R_V0, "!=", 0, "hpg_pl")
+    e.br_if(R_V0, "==", TOP_PER_PAGE, "hpg_pe")
+    e.br_if(R_V0, "<", N_TOP, "hpg_pl")
+    a.label("hpg_pe")
     # totals: first page TS cycles >> 8, XS executions, NS instructions; second page RS records
     ldh(R_V0, "PAGE")
     e.br_if(R_V0, "!=", 3, "hpg_p4")

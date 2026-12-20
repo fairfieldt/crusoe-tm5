@@ -1744,6 +1744,13 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     # --- Events: instruction budget, platform poll, interrupt delivery, STOP idle ---
     a.label("ml_event")
     if a.JIT:
+        from m68k040_jit import JIT_TIME, OFF_J
+        from m68k040_jit_bench import BENCH_SET
+
+        if JIT_TIME and BENCH_SET == 3:    # boot-time replay of translated code
+            a.ld_st(R_V0, OFF_J["RP_ON"])
+            a.cmpi(R_V0, 0)
+            a.br_cc(CC_NE, "jrp_back")
         emit_phase(a, PH_POLL)
     a.ld_st(R_TICK, OFF4_POLL_EVERY)
     a.ld_st(R_V0, OFF_MAX_INSNS)
@@ -1752,11 +1759,8 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.cmp(R_RET_LO, R_V0)
     a.br_cc(CC_AE, "done_report")
     a.label("ml_ev_poll")
-    if a.JIT:
-        from m68k040_jit import JIT_TIME
-
-        if JIT_TIME:
-            a.call("jprobe_in")
+    if a.JIT and JIT_TIME:
+        a.call("jprobe_in")
     a.call("platform_poll")
     if a.JIT and JIT_TIME:
         a.call("jprobe_out")

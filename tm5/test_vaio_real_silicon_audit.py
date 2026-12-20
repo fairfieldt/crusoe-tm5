@@ -55,11 +55,8 @@ def audit_tm5_blob(
     allow_vga_sel: tuple[int, ...] = (25,),
     base: int | None = None,
     verify_isa_128: bool = True,
-    allow_config_ld: bool = False,
 ) -> dict[str, int]:
-    """Audit every 64-bit and 128-bit TM5800 molecule against real CMS 4.3.0#7 encodings.
-    `allow_config_ld`: accept configuration-register loads (op=0x40 x=6 k=3; stock CMS has 87 in the
-    64-bit LSU form, e.g. 0x0a17a0, and 47 in the 128-bit form, e.g. 0x0a5f10: register 0x45c)."""
+    """Audit every 64-bit and 128-bit TM5800 molecule against real CMS 4.3.0#7 encodings."""
     assert len(blob) % 8 == 0, f"{name}: length {len(blob)} not 8-byte aligned"
     stats = {
         "molecules": 0,
@@ -133,8 +130,6 @@ def audit_tm5_blob(
                 stats["ld_guest_va"] += 1  # TM5800 HW-TLB guest VA load (CMS 4.3.0#7: x=48 for CMIT=1)
             elif op == 0x040 and x == 17 and k in (1, 2, 3):
                 stats["ld_mmio"] += 1
-            elif op == 0x040 and x == 6 and k == 3 and allow_config_ld:
-                stats["ld_config"] = stats.get("ld_config", 0) + 1
             elif op == 0x040 and x == 18 and k == 1:
                 stats["in8"] += 1
             elif op in (0x050, 0x058) and x == 18 and k in (2, 3):
