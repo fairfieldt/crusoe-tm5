@@ -20,6 +20,20 @@ Translation unit, keying and validity
   * Per host page `J_PAGES` keeps a 32-bit mask of 128-byte chunks holding translated code and a
     generation number; every TB entry records the page generation it was compiled under.
 
+Dispatch and chaining
+=====================
+  * `ml_exec` only looks PC up after control flow (PC - IPC outside 2..22, i.e. not the
+    sequential successor of the instruction just interpreted), after a block exit (exits set
+    IPC = PC) or when FORCE is set (after a side exit, or after an untranslatable control-flow
+    target: the next instruction is a block-head candidate).  Hotness counts are kept in the TB
+    entry; a failed compile is retried up to 15 times before the entry becomes "untranslatable".
+  * Exits to a constant target on the block's own page are chained: the exit stub branches to
+    `jit_chain`, which patches that branch to the target's translation.  Chaining never leaves
+    the page, so the target always has the source's mapping and page generation and chained
+    branches never need to be undone (a page invalidation makes the source unreachable too).
+  * A compile-time guess of every access address (from the current guest registers) that the
+    read soft TLB does not map (MMIO, untouched pages) ends the block before that instruction.
+
 Self-modifying code
 ===================
   Pages holding translated code never get plain W soft-TLB entries: `tlb_fill` tags their W
@@ -30,6 +44,9 @@ Self-modifying code
   inline, so a store to a code page leaves the block (precisely, before the instruction) and
   the interpreter performs it.  When a page first becomes a code page all W tags are flushed.
   Device writes that bypass the CPU must call `jit_inval_host` (R_A0 = host addr, R_A1 = len).
+  W entries are tagged only while the page holds translations; a page invalidated JIT_SMC_LIMIT
+  times (code and hot data sharing a 128-byte chunk) is no longer translated until the next full
+  flush of the code cache.
   CINV/CPUSH need no JIT action: translated code is always coherent with guest stores.
 
 Precise state
@@ -61,7 +78,7 @@ CMS RAM (owned by the 68040 core)
   0x00580000..0x0059FFFF  J_PAGES: 16384 host pages (host < 64 MiB) x {chunk mask, generation}
   0x005A0000..0x0085FFFF  hot code (block bodies), bump allocated
   0x00860000..0x00AEFFFF  cold code (side-exit stubs, write-back tails), bump allocated
-  State block +0x1000..   JIT variables / statistics (OFF_J*)
+  State block +0x8000..   JIT variables / statistics (OFF_J*)
 """
 
 from __future__ import annotations
@@ -164,7 +181,9 @@ _JV_NAMES = (
     "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES", "ST_GBAIL", "ST_CHAIN",
     *(f"ST_BL{i:X}" for i in range(16)),
 )
-OFF_J = {n: 0x1000 + 4 * i for i, n in enumerate(_JV_NAMES)}
+J_VARS_OFF = 0x8000    # state block offset (+0x1000.. is the IDE sector buffer, OFF_IDE_BUF)
+OFF_J = {n: J_VARS_OFF + 4 * i for i, n in enumerate(_JV_NAMES)}
+assert OFF_J[_JV_NAMES[-1]] < 0x10000
 
 # --- Translated-code register map ---
 # guest D0-D5 -> r32-r37, D6/D7 -> r48/r49, A0-A7 -> r50-r57 (gh(n) = 32 + n + (n >= 6) * 10)

@@ -20,6 +20,8 @@ All 68040-specific code is emitted only when `build_m68k_stage2_binary(cpu040=Tr
                           FPU: FP0-7 at +0x800, scratch/tables/FSAVE frame +0x880..+0xBFF
                           (m68k040_fpu.py)
   0x00520000..0x00537FFF  software TLB: 6 x 4096 x u32 arrays (I/R/W tags + host addends)
+  0x00540000..0x00AEFFFF  JIT (jit=True builds only): TB, page table, code cache; JIT variables
+                          at state block +0x8000 (m68k040_jit.py)
   0x00B00000..0x00BFFFFF  reserved for the platform (Quadra state/tables)
 
 Platform interface (labels the platform defines via `platform_emit`; flat-mode stubs here)
