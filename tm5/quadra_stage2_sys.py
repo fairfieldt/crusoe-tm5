@@ -115,6 +115,7 @@ from quadra_stage2_common import (
     GLUE_IN_SONIC,
     GLUE_IN_VIA1,
     GLUE_IN_VIA2,
+    pram_addr32,
     QCFG_ADDR,
     QCFG_F_COM1_TRACE,
     QCFG_F_PS2,
@@ -3111,7 +3112,7 @@ def _emit_poll(a) -> None:
     a.pop_lr_ret()
 
 
-def _emit_init(a) -> None:
+def _emit_init(a, *, addr32: bool = False) -> None:
     a.label("platform_init")
     a.push_lr(R_LR)
     a.movl(QR_RAM, Q_GUEST_RAM_PA)
@@ -3129,6 +3130,10 @@ def _emit_init(a) -> None:
         a.addi(R_V1, R_V1, -1)
         a.cmpi(R_V1, 0)
         a.br_cc(CC_NE, lp)
+    if addr32:                         # PRAM preset (else zeros: the ROM writes its defaults)
+        for i, b in enumerate(pram_addr32()):
+            if b:
+                stvi(a, "PRAM", b, i)
     # QCFG
     a.movl(R_M0, QCFG_ADDR)
     a.ld32_phys(R_V0, R_M0)
@@ -3322,8 +3327,8 @@ def _emit_init(a) -> None:
     a.pop_lr_ret()
 
 
-def emit_quadra_sys(a) -> None:
-    """Emit all SYS labels (see module docstring)."""
+def emit_quadra_sys(a, *, addr32: bool = False) -> None:
+    """Emit all SYS labels (see module docstring).  `addr32`: preset PRAM to 32-bit addressing."""
     _emit_math(a)
     _emit_clock(a)
     _emit_timer_table(a)
@@ -3335,7 +3340,7 @@ def emit_quadra_sys(a) -> None:
     _emit_bus(a)
     _emit_ps2(a)
     _emit_poll(a)
-    _emit_init(a)
+    _emit_init(a, addr32=addr32)
 
 
 # Labels SYS needs from the IO half (the platform module stubs any that are missing)

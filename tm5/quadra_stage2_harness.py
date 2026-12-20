@@ -42,6 +42,7 @@ from quadra_stage2_common import (
     QDISK_IDE_SLAVE,
     QDISK_NONE,
     build_quadra_config,
+    pram_addr32,
 )
 from quadra_stage2_sys import QSYS_DEFAULT_RTC, build_quadra_sys_config
 from test_m68k_stage2_cms import (
@@ -64,12 +65,12 @@ VBE_W, VBE_H = 800, 600
 _BIN: dict[str, tuple[bytes, dict[str, int]]] = {}
 
 
-def quadra_binary(*, with_io: bool = True) -> tuple[bytes, dict[str, int]]:
-    key = "io" if with_io else "sys"
+def quadra_binary(*, with_io: bool = True, addr32: bool = False) -> tuple[bytes, dict[str, int]]:
+    key = ("io" if with_io else "sys") + ("32" if addr32 else "")
     if key not in _BIN:
         from quadra_stage2_platform import build_quadra_stage2_binary
 
-        raw, syms = build_quadra_stage2_binary(with_io=with_io)
+        raw, syms = build_quadra_stage2_binary(with_io=with_io, addr32=addr32)
         if len(raw) & 7:
             raw += bytes(8 - (len(raw) & 7))
         _BIN[key] = (raw, syms)
@@ -193,12 +194,14 @@ def run_quadra_native(
     qmp_on_marker: bytes = b"M68K:GO",
     keep_ppm: Path | None = None,
     mac_screen: tuple[int, int] = (640, 480),
+    addr32: bool = False,
 ) -> dict[str, object]:
     """`mac_screen` is QCFG mac_width x mac_height; a native panel size (quadra_panel) needs the
-    patched ROM (quadra.patch_quadra_rom) and gets a VBE framebuffer of the same size (full-bleed)."""
+    patched ROM (quadra.patch_quadra_rom) and gets a VBE framebuffer of the same size (full-bleed).
+    `addr32`: PRAM preset to 32-bit addressing, as vaio_quadra_boot builds it."""
     import quadra_panel
 
-    code, _ = quadra_binary(with_io=with_io)
+    code, _ = quadra_binary(with_io=with_io, addr32=addr32)
     disk_mode = QDISK_IDE_SLAVE if hda else QDISK_NONE
     blocks = hda.stat().st_size // 512 if hda else 0
     vbe = mac_screen if quadra_panel.is_panel_size(*mac_screen) else (VBE_W, VBE_H)
@@ -291,11 +294,12 @@ def run_quadra_python(
     rtc_unix: int = QSYS_DEFAULT_RTC,
     ram_mb: int = Q_GUEST_RAM_MAX >> 20,
     screen: tuple[int, int] = (640, 480),
+    addr32: bool = False,
 ) -> dict[str, object]:
     import quadra
 
     bus = quadra.QuadraBus(rom, ram_mb=ram_mb, ns_per_insn=NS_PER_INSN, rtc_time=rtc_unix,
-                           width=screen[0], height=screen[1])
+                           width=screen[0], height=screen[1], pram=pram_addr32() if addr32 else None)
     if ram_init:
         # keep the reset-vector words QuadraBus wrote at 0..7
         bus.ram[8:len(ram_init)] = ram_init[8:]
@@ -323,12 +327,15 @@ def run_quadra_python(
 
 def differential(ram_init: bytes, *, entry: int, sp: int, max_insns: int, dump: tuple[int, int],
                  poll_every: int = 1000, rtc_unix: int = QSYS_DEFAULT_RTC, with_io: bool = False,
-                 timeout_s: float = 120.0) -> tuple[dict[str, object], dict[str, object], list[str]]:
+                 timeout_s: float = 120.0,
+                 addr32: bool = False) -> tuple[dict[str, object], dict[str, object], list[str]]:
     """Run the same program natively and on quadra.py; return (native, python, diffs)."""
     rom = make_test_rom(entry, sp)
-    py = run_quadra_python(ram_init=ram_init, rom=rom, max_insns=max_insns, dump=dump, rtc_unix=rtc_unix)
+    py = run_quadra_python(ram_init=ram_init, rom=rom, max_insns=max_insns, dump=dump, rtc_unix=rtc_unix,
+                           addr32=addr32)
     nat = run_quadra_native(ram_init=ram_init, rom=rom, max_insns=max_insns, poll_every=poll_every,
-                            dump=dump, rtc_unix=rtc_unix, with_io=with_io, timeout_s=timeout_s)
+                            dump=dump, rtc_unix=rtc_unix, with_io=with_io, timeout_s=timeout_s,
+                            addr32=addr32)
     rep = nat["report"]
     diffs: list[str] = []
     if rep is None:
@@ -362,6 +369,7 @@ def _main() -> int:
     ap.add_argument("--python", action="store_true", help="also run quadra.py and compare checkpoints")
     ap.add_argument("--sys-only", action="store_true")
     ap.add_argument("--timeout", type=float, default=600.0)
+    ap.add_argument("--addr32", action="store_true", help="PRAM preset to 32-bit addressing (vaio_quadra_boot's default)")
     ap.add_argument("--screen", default="640x480",
                     help="Mac screen WxH; a native panel size (1280x600) patches the ROM like vaio_quadra_boot")
     args = ap.parse_args()
@@ -373,7 +381,7 @@ def _main() -> int:
                             trace_every=args.trace_every, hda=Path(args.hda) if args.hda else None,
                             screendump_png=Path(args.screendump) if args.screendump else None,
                             with_io=not args.sys_only, timeout_s=args.timeout, stream=True,
-                            mac_screen=screen)
+                            mac_screen=screen, addr32=args.addr32)
     print(f"\nnative: stopped={nat['stopped']} elapsed={nat['elapsed_s']:.1f}s report={nat['report'] and hex(nat['report']['pc'])}")
     loads, bad = nat.get("jit_audit", (0, []))  # type: ignore[misc]
     if loads:
@@ -382,7 +390,8 @@ def _main() -> int:
         # qemu exited on its own: show why (TM5 `finish()` reasons etc. go to stderr)
         print(f"qemu returncode={nat.get('returncode')} stderr:\n{str(nat.get('stderr', ''))[-4000:]}")
     if args.python and args.trace_every:
-        py = run_quadra_python(rom=rom, max_insns=args.insns, trace_every=args.trace_every, screen=screen)
+        py = run_quadra_python(rom=rom, max_insns=args.insns, trace_every=args.trace_every, screen=screen,
+                               addr32=args.addr32)
         good, bad = compare_checkpoints(nat["checkpoints"], py["checkpoints"], args.insns)
         print(f"python: reason={py['reason']} pc={py['pc']:#x}; {good} checkpoints match; first mismatch: {bad}")
     return 1 if bad else 0

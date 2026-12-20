@@ -27,6 +27,10 @@ The platform draws diagnostic counters (QCFG_F_HUD, see `quadra_stage2_hud.py` f
 meanings) in the black border left of a centered Mac screen; `--no-hud` turns them off.  A
 full-bleed screen leaves no border, so the HUD only shows with a smaller `--screen`.
 
+Parameter RAM starts preset to 32-bit addressing (what the Memory control panel would set);
+`--addr24` leaves it empty, and the ROM then defaults to 24-bit addressing with 8 MiB in use.
+PRAM lives in memory only: changes made in control panels are lost when the machine restarts.
+
 The ROM is copyrighted: it is read from disk at build time and only ever embedded in the
 locally built ELF, never committed.
 """
@@ -188,13 +192,14 @@ def build_vaio_quadra_elf(
     mac_height: int = DEFAULT_SCREEN[1],
     hud: bool = True,
     boot_rec: bool = False,
+    addr32: bool = True,
 ) -> dict[str, object]:
     from quadra_stage2_platform import build_quadra_stage2_binary
 
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=4)
     stage1_install_p1, stage1_install_hi, stage1_install_s4 = build_stage1_install_payload()
 
-    stage2_bin, syms = build_quadra_stage2_binary()
+    stage2_bin, syms = build_quadra_stage2_binary(addr32=addr32)
     if len(stage2_bin) & 7:
         stage2_bin += bytes(8 - (len(stage2_bin) & 7))
     audit_stats = _audit_stage2_blob("quadra-040", stage2_bin)
@@ -299,6 +304,7 @@ def build_vaio_quadra_elf(
         "wdt_regcc": hex(wdt_regcc),
         "hud": hud,
         "boot_rec": boot_rec,
+        "addr32": addr32,
     }
 
 
@@ -322,6 +328,9 @@ def main() -> int:
                     help="show the boot recorder (first SCSI commands, full redraws, palette writes: "
                          "quadra_stage2_bootrec.py) right of the Mac screen, or over it at 1280x600; "
                          "recording itself is always on in 040 JIT builds (M68K040_JIT=1)")
+    ap.add_argument("--addr24", action="store_true",
+                    help="start with empty PRAM: the Mac defaults to 24-bit addressing and uses only 8 MiB "
+                         "(default: 32-bit addressing, all of RAM; quadra_stage2_common.PRAM_ADDR32)")
     args = ap.parse_args()
     width, height = args.screen
     width = args.width or width
@@ -329,7 +338,7 @@ def main() -> int:
     info = build_vaio_quadra_elf(
         out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
         wdt_sec=args.wdt_sec, mac_width=width, mac_height=height, hud=not args.no_hud,
-        boot_rec=args.boot_rec,
+        boot_rec=args.boot_rec, addr32=not args.addr24,
     )
     print(f"[vaio_quadra_boot] built {info}")
     return 0

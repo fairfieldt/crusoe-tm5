@@ -158,6 +158,30 @@ QCFG_F_HUD = 1 << 6              # on-screen diagnostic HUD in the host framebuf
                                  # (quadra_stage2_hud.py; needs QCFG_F_FB)
 QCFG_F_BOOTREC = 1 << 7          # show the boot recorder (quadra_stage2_bootrec.py, JIT builds; needs QCFG_F_FB)
 
+# Parameter RAM preset for `build_quadra_stage2_binary(addr32=True)` (vaio_quadra_boot's default):
+# valid, with the settings the ROM writes when it finds PRAM empty, plus 32-bit addressing (byte
+# 0x8A, the Memory control panel's choice).  The ROM default is 24-bit addressing: the Mac then uses
+# 8 MiB of its RAM however much is fitted, which leaves the Finder about 180 KiB on a full system;
+# an extension on sys753-working.hda ignores the resulting memFullErr and copies through a NULL
+# handle over low memory (same crash in qemu-system-m68k -M q800).
+PRAM_32BIT_ADDR = 0x8A
+PRAM_32BIT = 0x05
+PRAM_ADDR32 = {
+    0x08: bytes.fromhex("138800CC") + b"NuMc",                   # "NuMc": extended PRAM is valid
+    0x10: bytes.fromhex("A8000000CC0ACC0A0000000000026300"),     # 0xA8: the classic 20 bytes are valid
+    0x76: bytes.fromhex("0001FFFFFFDF"),                         # default OS, startup device (SCSI ID 0)
+    PRAM_32BIT_ADDR: bytes([PRAM_32BIT]),
+}
+
+
+def pram_addr32() -> bytes:
+    """The 256-byte image of `PRAM_ADDR32`."""
+    pram = bytearray(256)
+    for off, data in PRAM_ADDR32.items():
+        pram[off:off + len(data)] = data
+    return bytes(pram)
+
+
 # disk_mode values
 QDISK_NONE = 0
 QDISK_IDE_SLAVE = 2              # emulator: whole raw .hda on IDE primary slave (drive 0xF0)

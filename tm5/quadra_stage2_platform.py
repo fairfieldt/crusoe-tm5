@@ -49,18 +49,19 @@ def emit_io_stubs(a) -> list[str]:
     return stubbed
 
 
-def emit_quadra_platform(a, *, with_io: bool = True) -> list[str]:
-    emit_quadra_sys(a)
+def emit_quadra_platform(a, *, with_io: bool = True, addr32: bool = False) -> list[str]:
+    emit_quadra_sys(a, addr32=addr32)
     if with_io:
         _emit_io(a)
     return emit_io_stubs(a)
 
 
-def build_quadra_stage2_binary(*, with_io: bool = True) -> tuple[bytes, dict[str, int]]:
+def build_quadra_stage2_binary(*, with_io: bool = True, addr32: bool = False) -> tuple[bytes, dict[str, int]]:
+    """`addr32`: boot with PRAM preset to 32-bit addressing (quadra_stage2_common.PRAM_ADDR32)."""
     info: dict[str, list[str]] = {}
 
     def plat(a) -> None:
-        info["stubs"] = emit_quadra_platform(a, with_io=with_io)
+        info["stubs"] = emit_quadra_platform(a, with_io=with_io, addr32=addr32)
 
     raw, syms = build_m68k040_binary(platform_emit=plat)
     syms["__io_stubs"] = len(info.get("stubs", ()))

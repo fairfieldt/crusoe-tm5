@@ -588,6 +588,26 @@ main:
     bra.w   done
 """
 
+PROG_PRAM = PROG_RTC[:PROG_RTC.index("main:")] + r"""
+main:                               | all 256 PRAM bytes through the extended read command
+    moveq   #0,%d4
+4:  bsr     rtc_begin
+    move.l  %d4,%d1
+    lsr.l   #5,%d1
+    addi.b  #0xB8,%d1
+    bsr     rtc_send
+    move.l  %d4,%d1
+    andi.b  #0x1F,%d1
+    lsl.b   #2,%d1
+    bsr     rtc_send
+    bsr     rtc_recv
+    bsr     rtc_end
+    addq.l  #1,%d4
+    cmpi.l  #256,%d4
+    bne.s   4b
+    bra.w   done
+"""
+
 PROG_ADB = r"""
 | VIA1 port B bits 4/5 = ADB state, bit 3 = vADBInt (active low)
 .macro ST s
@@ -793,12 +813,13 @@ def _have_tools() -> bool:
 class TestQuadraStage2Sys(unittest.TestCase):
     with_io = bool(os.environ.get("QUADRA_TEST_WITH_IO"))
 
-    def diff(self, main: str, max_insns: int, *, dump: tuple[int, int] = DUMP) -> dict[str, object]:
+    def diff(self, main: str, max_insns: int, *, dump: tuple[int, int] = DUMP,
+             addr32: bool = False) -> dict[str, object]:
         from quadra_stage2_harness import differential
 
         img = build_program(main)
         nat, py, diffs = differential(img, entry=ORG, sp=STACK, max_insns=max_insns, dump=dump,
-                                      with_io=self.with_io, timeout_s=300.0)
+                                      with_io=self.with_io, timeout_s=300.0, addr32=addr32)
         if diffs:
             self.fail(f"{len(diffs)} differences (python reason {py['reason']}):\n" + "\n".join(diffs[:40]))
         return {"native": nat, "python": py}
@@ -818,6 +839,14 @@ class TestQuadraStage2Sys(unittest.TestCase):
 
     def test_rtc_pram(self) -> None:
         self.diff(PROG_RTC, 40_000_000)
+
+    def test_pram_preset_32bit_addressing(self) -> None:
+        from quadra_stage2_common import pram_addr32
+
+        for addr32, want in ((False, bytes(256)), (True, pram_addr32())):
+            with self.subTest(addr32=addr32):
+                r = self.diff(PROG_PRAM, 400_000, dump=(RESULTS, 0x400), addr32=addr32)
+                self.assertEqual(r["native"]["report"]["mem"][3::4], want)
 
     def test_adb_talk_listen_autopoll(self) -> None:
         self.diff(PROG_ADB, 3_000_000, dump=(RESULTS, 0x800))
@@ -875,6 +904,30 @@ class TestQuadraStage2Rom(unittest.TestCase):
         py = run_quadra_python(rom=rom, max_insns=insns, trace_every=every)
         good, bad = compare_checkpoints(nat["checkpoints"], py["checkpoints"], insns)
         self.assertIsNone(bad, f"{good} checkpoints match, then python != native: {bad}")
+
+    def test_pram_after_rom_init(self) -> None:
+        """The preset is what the ROM writes into empty PRAM except the addressing mode, the ROM
+        accepts it as valid (leaves it alone), and the native machine then comes up in 32-bit mode."""
+        from quadra_stage2_common import PRAM_32BIT_ADDR, pram_addr32
+        from quadra_stage2_harness import DEFAULT_ROM, run_quadra_native, run_quadra_python
+
+        if not DEFAULT_ROM.exists():
+            self.skipTest(f"{DEFAULT_ROM} missing")
+        rom = DEFAULT_ROM.read_bytes()
+        preset = pram_addr32()
+        defaults = bytearray(preset)
+        defaults[PRAM_32BIT_ADDR] = 0
+        # 88.7 M: the ROM has just checked PRAM; neither it nor the System has written settings of its own
+        for addr32, want in ((False, bytes(defaults)), (True, preset)):
+            with self.subTest(addr32=addr32):
+                py = run_quadra_python(rom=rom, max_insns=88_710_000, addr32=addr32)
+                # 0xF0..0xFF: the ROM's boot log, wiped only together with invalid PRAM
+                self.assertEqual(bytes(py["bus"].pram)[:0xF0].hex(), want[:0xF0].hex())
+        for addr32 in (False, True):                             # MMU32Bit
+            with self.subTest(addr32=addr32, native=True):
+                nat = run_quadra_native(rom=rom, max_insns=100_000_000, addr32=addr32, dump=(0xCB0, 4),
+                                        timeout_s=1800.0)
+                self.assertEqual(nat["report"]["mem"][2], int(addr32))
 
 
 if __name__ == "__main__":
