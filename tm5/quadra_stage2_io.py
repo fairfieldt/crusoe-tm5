@@ -151,7 +151,15 @@ from quadra_stage2_common import (
     VIA2_IN_SCSI,
     VIA2_IN_SCSI_DATA,
 )
-from m68k040_jit import AB_NOBLIT, JIT_TIME, OFF_J, PH_BLIT, emit_phase
+from m68k040_jit import (
+    AB_NOBLIT,
+    JIT_TIME,
+    OFF_J,
+    PH_BLIT,
+    VD_TAB_OFF,
+    emit_jit_vram_written,
+    emit_phase,
+)
 from quadra_panel import MACFB_DISPLAY_PANEL, PANEL_SIZES
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE
 
@@ -3751,13 +3759,39 @@ def emit_blit(e: E) -> None:
     a.addi(R_T3, R_T3, -1)
     a.mov(R_V0, R_F2)
     a.label("dbl_wpr")
-    e.br_if(R_V0, "==", 1, "dbl_rows")
+    e.br_if(R_V0, "==", 1, "dbl_start")
     a.shri(R_T3, R_T3, 1)
     a.shri(R_V0, R_V0, 1)
     a.br("dbl_wpr")
 
+    a.label("dbl_start")
+    if getattr(a, "JIT", False):
+        # 040 JIT builds know which VRAM pages may have been written (W soft-TLB fills)
+        a.ld_st(R_V0, OFF_J["VD_ANY"])
+        a.or_(R_V0, R_V0, R_T5)
+        e.br_if(R_V0, "==", 0, "dbl_ret")
+        e.call("jit_vd_protect")
     a.label("dbl_rows")
-    e.br_if(R_T4, "==", 0, "dbl_ret")
+    if getattr(a, "JIT", False):
+        e.br_if(R_T4, "==", 0, "dbl_done")
+        e.br_if(R_T5, "!=", 0, "dbl_row_scan")
+        a.addl(R_V0, R_T0, -Q_GUEST_VRAM_PA & 0xFFFFFFFF)
+        a.shladd(R_V1, R_T3, R_V0, 2)
+        a.addi(R_V1, R_V1, -1)
+        for r in (R_V0, R_V1):              # VD_TAB entries of the row's first and last page
+            a.shri(r, r, 12)
+            a.shli(r, r, 2)
+            a.add(r, r, R_STATE)
+            a.addl(r, r, VD_TAB_OFF)
+        a.label("dbl_row_pg")
+        a.ld32_cms(R_V2, R_V0)
+        a.addi(R_V0, R_V0, 4)
+        e.br_if(R_V2, "!=", 0, "dbl_row_scan")
+        e.br_if(R_V0, "<=u", Reg(R_V1), "dbl_row_pg")
+        a.br("dbl_row_next")
+        a.label("dbl_row_scan")
+    else:
+        e.br_if(R_T4, "==", 0, "dbl_ret")
     e.li(R_M4, 0)
     a.mov(R_M5, R_T3)
     a.mov(R_V4, R_T0)
@@ -3813,6 +3847,9 @@ def emit_blit(e: E) -> None:
     a.add(R_T2, R_T2, R_M3)
     a.addi(R_T4, R_T4, -1)
     a.br("dbl_rows")
+    if getattr(a, "JIT", False):
+        a.label("dbl_done")
+        e.call("jit_vd_clear")
     a.label("dbl_ret")
     emit_phase(a, PH_BLIT, pop=True)
     e.leave(R_T0, R_T1, R_T2, R_T3, R_T4, R_T5, R_M0, R_M1, R_M2, R_M3, R_M4, R_M5,
@@ -6004,6 +6041,8 @@ def emit_io_core(e: E) -> None:
     a.ret()
 
     a.label("vram_written")
+    if getattr(a, "JIT", False):
+        emit_jit_vram_written(a)
     a.ret()
 
 

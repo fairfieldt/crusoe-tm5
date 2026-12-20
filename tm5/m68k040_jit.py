@@ -220,6 +220,8 @@ _JV_NAMES = (
     # whoever ran the instruction; soft-TLB fills are OFF4_TLB_MISSES)
     "ST_XU", "ST_XN", "ST_DV", "ST_MA",
     *(f"ST_BL{i:X}" for i in range(16)),
+    # screen blit: nonzero = some VD_TAB word is set / a page was entered at two soft-TLB indices
+    "VD_ANY", "VD_MULTI",
     # TSC at the last phase switch, address of the current phase's accumulator, accumulators,
     # phase to return to (nested phases), calibration result
     *(("PT_LAST", "PT_CUR", *(f"PT_{i}" for i in range(N_PHASES)),
@@ -227,9 +229,11 @@ _JV_NAMES = (
        "AB", "THRESH0", "PR_SLOT", "PR_RET", "L2CFG", "PB_IN", "PB_OUT", "PB_N", *(f"BN_{i}" for i in range(N_WORDS)))
       if JIT_TIME else ()),
 )
+VD_TAB_OFF = 0xC000    # state block: one word per 4 KiB page of VRAM (1024): 0, or 1 + the W soft-TLB
+                       # offset through which the page may have been written since the last blit
 J_VARS_OFF = 0x8000    # state block offset (+0x1000.. is the IDE sector buffer, OFF_IDE_BUF)
 OFF_J = {n: J_VARS_OFF + 4 * i for i, n in enumerate(_JV_NAMES)}
-assert OFF_J[_JV_NAMES[-1]] < 0x10000
+assert OFF_J[_JV_NAMES[-1]] < VD_TAB_OFF
 
 # --- Translated-code register map ---
 # guest D0-D5 -> r32-r37, D6/D7 -> r48/r49, A0-A7 -> r50-r57 (gh(n) = 32 + n + (n >= 6) * 10)
@@ -1246,6 +1250,7 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.movl(R_V2, 0xFFFFFFFF)
     a.label("jin_on")
     cst(a, "THRESH", R_V2)
+    a.call("jit_vd_clear")
     if JIT_TIME:
         cst(a, "THRESH0", R_V2)
         a.movl(R_V0, int(os.environ.get("M68K040_JIT_AB", "0"), 0))   # (tests: start in a variant)
@@ -2181,8 +2186,29 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
 
 
 def emit_jit_tlbfill_hook(a: M68k040Asm) -> None:
-    """In tlb_fill before the W entry store (V0 = host page base, V4 = tag): tag code pages."""
+    """In tlb_fill before the W entry store (V0 = host page base, V4 = tag, V5 = index * 4): tag code
+    pages; note VRAM pages for the screen blit, which drops the entry again (clobbers V2)."""
+    from quadra_stage2_common import Q_GUEST_VRAM_PA, Q_GUEST_VRAM_SIZE
+
     skip = a.uid("jtf")
+    novram, new = a.uid("jtv"), a.uid("jtn")
+    a.addl(R_TMP, R_V0, -Q_GUEST_VRAM_PA & 0xFFFFFFFF)
+    a.cmpl(R_TMP, Q_GUEST_VRAM_SIZE)
+    a.br_cc(CC_AE, novram)
+    a.shri(R_TMP, R_TMP, 10)
+    a.add(R_TMP, R_TMP, R_STATE)
+    a.addl(R_TMP, R_TMP, VD_TAB_OFF)
+    a.ori(R_TMP2, R_V5, 1)
+    a.ld32_cms(R_V2, R_TMP)
+    a.st32_cms(R_TMP, R_TMP2)
+    cst(a, "VD_ANY", R_TMP2)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_E, new)
+    a.cmp(R_V2, R_TMP2)
+    a.br_cc(CC_E, new)
+    cst(a, "VD_MULTI", R_TMP2)
+    a.label(new)
+    a.label(novram)
     a.shri(R_TMP, R_V0, 12)
     a.cmpl(R_TMP, J_PAGES_N)
     a.br_cc(CC_AE, skip)
@@ -2193,6 +2219,62 @@ def emit_jit_tlbfill_hook(a: M68k040Asm) -> None:
     a.br_cc(CC_E, skip)
     a.ori(R_V4, R_V4, JIT_WTAG_CODE)
     a.label(skip)
+
+
+def emit_jit_vram_written(a: M68k040Asm) -> None:
+    """vram_written (slow-path VRAM store; A0 = VRAM offset): note the page for the blit."""
+    a.shri(R_V0, R_A0, 10)
+    a.andl(R_V0, R_V0, 0xFFC)
+    a.add(R_V0, R_V0, R_STATE)
+    a.addl(R_V0, R_V0, VD_TAB_OFF)
+    a.ld32_cms(R_V1, R_V0)
+    a.addi(R_V2, 63, 1)
+    cst(a, "VD_ANY", R_V2)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jvw_ret")
+    a.st32_cms(R_V0, R_V2)                 # (the blit drops W entry 0: harmless)
+    a.label("jvw_ret")
+
+
+def emit_jit_vram_protect(a: M68k040Asm) -> None:
+    """`jit_vd_protect`: before the blit reads VRAM: drop the W soft-TLB entries of every noted page, so
+    that the next store to it is noted again.  `jit_vd_clear`: forget the noted pages (after it)."""
+    a.label("jit_vd_protect")
+    a.push_lr(R_LR)
+    a.addi(R_V0, 63, 0)
+    cst(a, "VD_ANY", R_V0)
+    cld(a, R_V1, "VD_MULTI")
+    cst(a, "VD_MULTI", R_V0)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "jvp_one")
+    a.call("tlb_flush_all")                # a page with several entries: start a new generation
+    a.pop_lr_ret()
+    a.label("jvp_one")
+    a.addl(R_V0, R_STATE, VD_TAB_OFF)
+    a.addl(R_V1, R_V0, 4096)
+    a.movl(R_V2, TLB_INVALID)
+    a.label("jvp_lp")
+    a.ld32_cms(R_V3, R_V0)
+    a.addi(R_V0, R_V0, 4)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_E, "jvp_nx")
+    a.addi(R_V3, R_V3, -1)
+    a.add(R_V3, R_V3, R4_WTAG)
+    a.st32_cms(R_V3, R_V2)
+    a.label("jvp_nx")
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_B, "jvp_lp")
+    a.pop_lr_ret()
+    a.label("jit_vd_clear")
+    a.addl(R_V0, R_STATE, VD_TAB_OFF)
+    a.addl(R_V1, R_V0, 4096)
+    a.addi(R_V2, 63, 0)
+    a.label("jvc_lp")
+    a.st32_cms(R_V0, R_V2)
+    a.addi(R_V0, R_V0, 4)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_B, "jvc_lp")
+    a.ret()
 
 
 def emit_jit_wmiss_hook(a: M68k040Asm, name: str, size: int, store) -> None:
@@ -4640,6 +4722,7 @@ def emit_jit(a: M68k040Asm) -> None:
     emit_templates(a)
     emit_jit_runtime(a)
     emit_jit_chain(a)
+    emit_jit_vram_protect(a)
     emit_jit_calib(a)
     if JIT_TIME:
         emit_jit_stamps(a)
