@@ -233,6 +233,7 @@ _JV_NAMES = (
     "FX", "FX_X", "FX_OD",
     "OP", "SZ", "SRC", "DST", "IMMV", "SK", "SV", "DK", "DV", "DN", "AN", "TGT", "CC",
     "SAVE0", "SAVE1", "SAVE2", "SAVE3", "PROA",
+    "CK_R", "CK_V",       # last MOVEQ: data register (-1: none) known to hold the constant CK_V
     "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES", "ST_GBAIL", "ST_CHAIN",
     # run-time counters: JENT = R_RET_LO when translated code was last entered / left; JRET =
     # instructions retired in translated code; XC = exits with an unpatched chain slot, XM = target not
@@ -280,6 +281,9 @@ def gh(n: int) -> int:
 K_NONE, K_LOGIC, K_ADD, K_SUB, K_CMP = 0, 1, 2, 3, 4
 K_DYN = 6          # whatever the register KIND says (at the start of a block)
 K_BIT = 5          # pseudo kind for jc_alu: materialise flags into R_SR, then the op edits Z
+# Shifts and rotates by a constant: N Z from CCR.  SHF: C = X (the shift sets XFA, XFB itself), V = 0;
+# ASL: the same, V = (CCD != CCS); ROT: C = bit 31 of CCS, V = 0, X unchanged.
+K_SHF, K_ASL, K_ROT = 7, 8, 9
 
 # --- Compiler registers (live only while `jit_compile` runs) ---
 C_JH = R_M0      # hot cursor (also the emitters' output cursor)
@@ -388,7 +392,7 @@ class Template:
 
 
 TEMPLATES: dict[str, Template] = {}
-_PARAM_ALT = {"r": PH_ALT, "i": 0x55, "l": 0x5A5A5A5A}
+_PARAM_ALT = {"r": PH_ALT, "i": 0x55, "s": 0x15, "l": 0x5A5A5A5A}
 
 
 def _instance(t: Template, alt: str | None) -> TemplateAsm:
@@ -432,8 +436,8 @@ def _build_template(t: Template) -> TemplateAsm:
                         t.patches.append(("r", w, sh, pi))
                         x &= ~(63 << sh)
                 assert x == 0, f"template {t.name}: odd register diff {wa ^ words[w]:#x} for {n}"
-            elif k == "i":
-                assert x == 0x55, f"template {t.name}: odd imm diff {x:#x} for {n}"
+            elif k in ("i", "s"):
+                assert x == _PARAM_ALT[k], f"template {t.name}: odd imm diff {x:#x} for {n}"
                 t.patches.append(("i", w, 0, pi))
             else:
                 assert x == 0x5A5A5A5A and (w & 1) == 0, f"template {t.name}: odd literal diff for {n}"
@@ -451,11 +455,11 @@ def _build_template(t: Template) -> TemplateAsm:
 
 def template(name: str, params: str = ""):
     """Decorator: register a template. `params` = "r:d r:s i:n l:v b:t w:br" (kinds: register,
-    imm8, 32-bit literal, branch target (prefix from the template), full branch word)."""
+    imm8, shift count 0..31, 32-bit literal, branch target (prefix from the template), full branch word)."""
     plist = []
     for p in params.split():
         k, n = p.split(":")
-        assert k in ("r", "i", "l", "b", "w")
+        assert k in ("r", "i", "s", "l", "b", "w")
         plist.append((n, k))
     assert len(plist) <= len(QREGS)
 
@@ -575,7 +579,7 @@ def _define_templates() -> None:
     def _(a, p):
         a.br(p.t)
 
-    for kname in ("logic", "add", "sub", "cmp"):
+    for kname in ("logic", "add", "sub", "cmp", "shf", "asl", "rot"):
         @template(f"m{kname}")
         def _(a, p, kname=kname):
             a.call(f"jm_{kname}")
@@ -815,7 +819,73 @@ def _define_templates() -> None:
                 elif bop == "bset":
                     a.or_(p.d, p.d, R_V4)
 
-    # ---- register shifts / rotates (flags straight into R_SR; js_shift) ----
+    # ---- shifts / rotates by a constant 1 <= n <= width (kinds K_SHF, K_ASL, K_ROT).  XFB = the operand
+    # shifted by n - 1 (left shifts: in the top bits), XFA = twice the result (right) / the result (left),
+    # so that XFA < XFB says whether the last bit shifted out was set.
+    for z in (1, 2, 4):
+        sh = _SH[z]
+        for nm in ("lsl", "asl"):
+            @template(f"{nm}{z}", "r:d s:m" + (" s:n" if nm == "asl" else ""))     # m = 32 - width + n - 1
+            def _(a, p, z=z, sh=sh, nm=nm):
+                a.shli(XFB, p.d, p.m)
+                if nm == "asl":
+                    if z == 4:
+                        a.mov(CCD, p.d)
+                    else:
+                        a.shli(CCD, p.d, sh)
+                a.add(CCR, XFB, XFB)
+                if nm == "asl":                # V: shifting back does not give the operand
+                    a.srai(CCS, CCR, p.n)
+                a.mov(XFA, CCR)
+                if z == 4:
+                    a.mov(p.d, CCR)
+                else:
+                    a.shri(R_V5, CCR, sh)
+                    _merge(a, p.d, R_V5, z)
+
+        for nm in ("lsr", "asr"):
+            @template(f"{nm}{z}", "r:d s:m")   # m = n - 1 (ASR: + 32 - width)
+            def _(a, p, z=z, sh=sh, nm=nm):
+                r = p.d if z == 4 else R_V5
+                if nm == "lsr":
+                    if z != 4:
+                        a.andl(R_V5, p.d, _MSK[z])
+                    a.shri(XFB, r, p.m)
+                    a.shri(r, XFB, 1)
+                else:
+                    if z != 4:
+                        a.shli(R_V5, p.d, sh)
+                    a.srai(XFB, r, p.m)
+                    a.srai(r, XFB, 1)
+                a.add(XFA, r, r)
+                if z == 4:
+                    a.mov(CCR, r)
+                else:
+                    a.shli(CCR, r, sh)
+                    a.shri(R_V5, CCR, sh)
+                    _merge(a, p.d, R_V5, z)
+
+        # n = count to the left (mod width), m = width - n; l: C = the lowest bit of the result
+        for nm in ("rol", "ror"):
+            @template(f"{nm}{z}", "r:d s:n" + ("" if z == 4 else " s:m"))
+            def _(a, p, z=z, sh=sh, nm=nm):
+                if z == 4:
+                    a.roli(p.d, p.d, p.n)
+                    a.mov(CCR, p.d)
+                else:
+                    a.andl(R_V5, p.d, _MSK[z])
+                    a.shli(R_V4, R_V5, p.n)
+                    a.shri(R_V5, R_V5, p.m)
+                    a.or_(R_V5, R_V5, R_V4)
+                    a.shli(CCR, R_V5, sh)
+                    a.shri(R_V4, CCR, sh)
+                    _merge(a, p.d, R_V4, z)
+                if nm == "ror":
+                    a.mov(CCS, CCR)
+                else:
+                    a.shli(CCS, p.d, 31)
+
+    # ---- other register shifts / rotates (flags straight into R_SR; js_shift) ----
     for z in (1, 2, 4):
         @template(f"sh{z}", "r:d r:c i:op")
         def _(a, p, z=z):
@@ -936,6 +1006,11 @@ def _define_templates() -> None:
     @template("tsub", "w:br")
     def _(a, p):
         a.cmp(CCD, CCS)
+        a.br_cc(CC_E, p.br)
+
+    @template("tx", "w:br")                # carry of a K_SHF / K_ASL shift
+    def _(a, p):
+        a.cmp(XFA, XFB)
         a.br_cc(CC_E, p.br)
 
     @template("tsr", "i:cc b:t")
@@ -1303,9 +1378,33 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
         a.or_(R_SR, R_SR, R_V0)
         a.ret()
 
+    for name in ("asl", "shf", "rot"):
+        a.label(f"jm_{name}")
+        nz(R_V0, R_V1)
+        a.or_(R_V0, R_V0, R_V1)
+        if name == "rot":
+            a.shri(R_V2, CCS, 31)
+            a.or_(R_V0, R_V0, R_V2)
+        else:
+            if name == "asl":
+                a.ori(R_V1, R_V0, 2)
+                a.cmp(CCD, CCS)
+                a.br_cc(CC_E, "jms_v")
+                a.mov(R_V0, R_V1)
+                a.label("jms_v")
+            a.ori(R_V1, R_V0, 1)
+            a.cmp(XFA, XFB)
+            a.br_cc(CC_AE, f"jm_{name}_c")
+            a.mov(R_V0, R_V1)
+            a.label(f"jm_{name}_c")
+        a.andl(R_SR, R_SR, 0xFFFFFFF0)
+        a.or_(R_SR, R_SR, R_V0)
+        a.ret()
+
     # --- jm_dyn: NZVC into R_SR from what KIND says ---
     a.label("jm_dyn")
-    _chain(a, KIND, [(K_LOGIC, "jm_logic"), (K_CMP, "jm_sub"), (K_SUB, "jm_sub"), (K_ADD, "jm_add")], "jc_ret")
+    _chain(a, KIND, [(K_LOGIC, "jm_logic"), (K_CMP, "jm_sub"), (K_SUB, "jm_sub"), (K_ADD, "jm_add"),
+                     (K_SHF, "jm_shf"), (K_ROT, "jm_rot"), (K_ASL, "jm_asl")], "jc_ret")
 
     # --- jcc_sr(V0 = 68k condition 0..15) -> V0 = 1 if true (from R_SR; clobbers V0..V5) ---
     # --- js_shift: register shifts.  V0 = operand (zero-extended), V1 = count 0..63,
@@ -2965,6 +3064,12 @@ def _bcc_action(kind: int, cc: int):
                 6: ("tsub", CC_NE), 7: ("tsub", CC_E), 8: "mat", 9: "mat", 10: ("tr", CC_NS),
                 11: ("tr", CC_S), 12: ("tsub", CC_GE), 13: ("tsub", CC_L), 14: ("tsub", CC_G),
                 15: ("tsub", CC_LE)}[cc]
+    if kind in (K_SHF, K_ASL, K_ROT):
+        c = {} if kind == K_ROT else {4: ("tx", CC_AE), 5: ("tx", CC_B)}
+        if kind != K_ASL:                  # V = 0
+            c.update({8: "always", 9: "never", 12: ("tr", CC_GE), 13: ("tr", CC_L), 14: ("tr", CC_G),
+                      15: ("tr", CC_LE)})
+        return {6: ("tr", CC_NE), 7: ("tr", CC_E), 10: ("tr", CC_NS), 11: ("tr", CC_S), **c}.get(cc, "mat")
     if kind == K_ADD:
         return {6: ("tr", CC_NE), 7: ("tr", CC_E), 10: ("tr", CC_NS), 11: ("tr", CC_S)}.get(cc, "mat")
     return "sr"
@@ -3050,7 +3155,8 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.pop_lr_ret()
     a.label("jc_mat")
     _chain(a, C_KIND, [(K_LOGIC, "em_mlogic"), (K_ADD, "em_madd"), (K_SUB, "em_msub"),
-                       (K_CMP, "em_mcmp"), (K_DYN, "em_mdyn")], "jc_ret")
+                       (K_CMP, "em_mcmp"), (K_DYN, "em_mdyn"), (K_SHF, "em_mshf"), (K_ROT, "em_mrot"),
+                       (K_ASL, "em_masl")], "jc_ret")
     a.label("jc_ret")
     a.ret()
 
@@ -3060,13 +3166,17 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.br_cc(CC_E, "jc_ret")
     _chain(a, C_KIND, [(K_ADD, "em_kadd"), (K_SUB, "em_ksub")], "jc_ret")
 
-    # jc_setkind(A0 = new kind): an ADD / SUB replaces the X of a pending one, other kinds keep it
+    # jc_setkind(A0 = new kind): an ADD, SUB or shift replaces the X of a pending one, other kinds keep it
     a.label("jc_setkind")
     a.push_lr(R_LR)
     a.push(R_A0)
     a.cmpi(R_A0, K_ADD)
     a.br_cc(CC_E, "jsk_set")
     a.cmpi(R_A0, K_SUB)
+    a.br_cc(CC_E, "jsk_set")
+    a.cmpi(R_A0, K_SHF)
+    a.br_cc(CC_E, "jsk_set")
+    a.cmpi(R_A0, K_ASL)
     a.br_cc(CC_E, "jsk_set")
     a.call("jc_savex")
     a.label("jsk_set")
@@ -3797,6 +3907,8 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     # cold region: the block's `slow` exit, then side exits and unpatched chain exits
     cst(a, "CSTART", C_JC)
     _ab_prof(a, "profe")
+    a.addi(R_V0, 63, -1)
+    cst(a, "CK_R", R_V0)
     cst(a, "PROA", C_JH)                  # (the countdown check: its n is filled in at the end)
     a.push(C_JC)
     a.call("jc_swap")
@@ -3837,7 +3949,29 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     cst(a, "EA_CHK", R_V0)
     a.call("jc_fetch16")
     a.mov(C_OP, R_V0)
+    # forget the MOVEQ constant if this instruction may write its register: line 4 always, the moves if
+    # the register field at bit 9 names it, shifts see to it themselves, the others if either field does
     a.shri(R_V0, C_OP, 12)
+    cld(a, R_V1, "CK_R")
+    a.cmpi(R_V0, 14)
+    a.br_cc(CC_E, "jc_ck_ok")
+    a.cmpi(R_V0, 6)
+    a.br_cc(CC_E, "jc_ck_ok")
+    a.cmpi(R_V0, 4)
+    a.br_cc(CC_E, "jc_ck_kill")
+    _field(a, R_V2, C_OP, 9, 7)
+    a.cmp(R_V2, R_V1)
+    a.br_cc(CC_E, "jc_ck_kill")
+    a.addi(R_V3, R_V0, -1)
+    a.cmpi(R_V3, 2)
+    a.br_cc(CC_BE, "jc_ck_ok")
+    a.andi(R_V2, C_OP, 7)
+    a.cmp(R_V2, R_V1)
+    a.br_cc(CC_NE, "jc_ck_ok")
+    a.label("jc_ck_kill")
+    a.addi(R_V1, 63, -1)
+    cst(a, "CK_R", R_V1)
+    a.label("jc_ck_ok")
     _chain(a, R_V0, [(0, "jh_0"), (1, "jh_move"), (2, "jh_move"), (3, "jh_move"), (4, "jh_4"),
                      (5, "jh_5"), (6, "jh_6"), (7, "jh_7"), (8, "jh_8"), (9, "jh_9"), (11, "jh_b"),
                      (12, "jh_c"), (13, "jh_d"), (14, "jh_e")], "jc_bail")
@@ -4262,25 +4396,98 @@ def _emit_handlers(a: M68k040Asm) -> None:
     _field(a, R_V2, C_OP, 8, 1)
     a.or_(R_V1, R_V1, R_V2)
     cst(a, "OP", R_V1)
-    a.addi(R_A0, 63, K_NONE)
-    a.call("jc_setkind")                   # (captures X from a pending ADD/SUB)
     a.andi(R_A0, C_OP, 7)
     a.call("jc_use")
     a.mov(C_X, R_V0)                       # destination register
-    _field(a, R_A0, C_OP, 9, 7)
+    cld(a, R_V1, "CK_R")
+    _field(a, C_Y, C_OP, 9, 7)
     a.testl(C_OP, 0x20)
     a.br_cc(CC_NE, "je_reg")
-    a.cmpi(R_A0, 0)
-    a.br_cc(CC_NE, "je_imm")
-    a.addi(R_A0, 63, 8)
-    a.label("je_imm")
-    T(a, "addi", XV, 63, Rg(R_A0))
-    a.addi(C_Y, 63, XV)
-    a.br("je_emit")
+    a.cmpi(C_Y, 0)
+    a.br_cc(CC_NE, "je_kill")
+    a.addi(C_Y, 63, 8)
+    a.br("je_kill")
     a.label("je_reg")
+    a.cmp(C_Y, R_V1)
+    a.br_cc(CC_NE, "je_var")
+    cld(a, C_Y, "CK_V")
+    a.andi(C_Y, C_Y, 63)
+    a.label("je_kill")                     # C_Y = constant count
+    a.call("je_forget")
+    cld(a, R_V0, "SZ")
+    a.cmpi(C_Y, 0)
+    a.br_cc(CC_NE, "je_n")
+    a.addi(R_A0, 63, K_LOGIC)              # 0: N Z from the operand, V = C = 0, X unchanged
+    a.call("jc_setkind")
+    a.mov(R_A0, C_X)
+    cld(a, R_A2, "SZ")
+    a.addi(R_A2, R_A2, OP_TST * 8)
+    a.call("jc_opsel")
+    a.br("jc_next")
+    a.label("je_n")
+    a.shli(R_V2, R_V0, 3)                  # width
+    cld(a, R_V1, "OP")
+    a.addi(R_A0, 63, K_ROT)
+    a.cmpi(R_V1, 6)
+    a.br_cc(CC_AE, "je_kind")
+    a.cmp(C_Y, R_V2)
+    a.br_cc(CC_A, "je_var")                # (only possible with the count in a register)
+    a.addi(R_A0, 63, K_SHF)
+    a.cmpi(R_V1, 1)
+    a.br_cc(CC_NE, "je_kind")
+    a.addi(R_A0, 63, K_ASL)
+    a.label("je_kind")
+    a.call("jc_setkind")
+    cld(a, R_V0, "SZ")
+    a.shli(R_V2, R_V0, 3)
+    cld(a, R_V1, "OP")
+    a.mov(QREGS[0], C_X)
+    a.cmpi(R_V1, 6)
+    a.br_cc(CC_AE, "je_rot")
+    a.addi(QREGS[1], C_Y, -1)
+    a.andi(QREGS[2], C_Y, 31)
+    a.cmpi(R_V1, 2)                        # all but LSR start from the operand in the top bits
+    a.br_cc(CC_E, "je_emc")
+    a.sub(QREGS[1], QREGS[1], R_V2)
+    a.addi(QREGS[1], QREGS[1], 32)
+    a.br("je_emc")
+    a.label("je_rot")
+    a.addi(R_V3, R_V2, -1)
+    a.and_(QREGS[1], C_Y, R_V3)            # ROL: left by n mod width
+    a.sub(QREGS[2], R_V2, QREGS[1])
+    a.cmpi(R_V1, 7)
+    a.br_cc(CC_E, "je_emc")
+    a.mov(R_V3, QREGS[1])                  # ROR: left by width - n
+    a.mov(QREGS[1], QREGS[2])
+    a.mov(QREGS[2], R_V3)
+    a.cmpi(R_V0, 4)
+    a.br_cc(CC_NE, "je_emc")
+    a.andi(QREGS[1], QREGS[1], 31)
+    a.label("je_emc")
+    a.shli(R_V1, R_V1, 3)
+    a.or_(R_V1, R_V1, R_V0)
+    a.call("je_sel")
+    a.br("jc_next")
+    a.label("je_sel")
+    _chain(a, R_V1, [(op * 8 + z, f"em_{nm}{z}") for op, nm in
+                     ((0, "asr"), (1, "asl"), (2, "lsr"), (3, "lsl"), (6, "ror"), (7, "rol"))
+                     for z in (4, 2, 1)], "jc_panic")
+    a.label("je_forget")                   # the MOVEQ constant, if its register is shifted
+    cld(a, R_V1, "CK_R")
+    a.andi(R_V2, C_OP, 7)
+    a.cmp(R_V1, R_V2)
+    a.br_cc(CC_NE, "jc_ret")
+    a.addi(R_V1, 63, -1)
+    cst(a, "CK_R", R_V1)
+    a.ret()
+
+    a.label("je_var")                      # count in a register
+    a.call("je_forget")
+    a.addi(R_A0, 63, K_NONE)
+    a.call("jc_setkind")                   # (captures X from a pending ADD/SUB)
+    _field(a, R_A0, C_OP, 9, 7)
     a.call("jc_use")
-    a.mov(C_Y, R_V0)                       # count register
-    a.label("je_emit")
+    a.mov(C_Y, R_V0)
     cld(a, R_V0, "OP")
     a.mov(QREGS[0], C_X)
     a.mov(QREGS[1], C_Y)
@@ -4445,6 +4652,9 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.andl(R_V1, C_OP, 0xFF)
     a.shli(R_V1, R_V1, 24)
     a.srai(R_V1, R_V1, 24)
+    cst(a, "CK_V", R_V1)
+    _field(a, R_V0, C_OP, 9, 7)
+    cst(a, "CK_R", R_V0)
     T(a, "li", Rg(C_X), Rg(R_V1))
     T(a, "tst4", Rg(C_X))
     a.br("jc_next")
@@ -4584,7 +4794,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
 
     a.label("jb_cond")
     a.addi(C_Y, 63, 0)                     # chosen strategy
-    for kind in (K_LOGIC, K_ADD, K_SUB, K_CMP):
+    for kind in (K_LOGIC, K_ADD, K_SUB, K_CMP, K_SHF, K_ASL, K_ROT):
         nk = a.uid("jbk")
         a.cmpi(C_KIND, kind)
         a.br_cc(CC_NE, nk)
@@ -4601,7 +4811,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
                 a.br("jb_mat")
             else:
                 tname, hcc = act
-                a.movl(C_Y, ((5 << 29) | (hcc << 25)) | (1 if tname == "tsub" else 0))
+                a.movl(C_Y, ((5 << 29) | (hcc << 25)) | {"tr": 0, "tsub": 1, "tx": 2}[tname])
                 a.br("jb_emit")
             a.label(nx)
         a.br("jc_bail")
@@ -4615,8 +4825,8 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.call("jc_taken")
     T(a, "tsr", Rg(C_X), Rg(R_V0))
     a.br("jb_cont")
-    a.label("jb_emit")                     # C_Y = branch prefix | 1 if tsub
-    assert _br_word("tr") == _br_word("tsub")
+    a.label("jb_emit")                     # C_Y = branch prefix | 1 if tsub, 2 if tx
+    assert _br_word("tr") == _br_word("tsub") == _br_word("tx")
     a.addi(R_A1, 63, 4 * _br_word("tr"))
     a.call("jc_taken")
     a.shri(R_V0, R_V0, 3)
@@ -4625,7 +4835,12 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.or_(R_V0, R_V0, R_V1)
     a.testi(C_Y, 1)
     a.br_cc(CC_NE, "jb_tsub")
+    a.testi(C_Y, 2)
+    a.br_cc(CC_NE, "jb_tx")
     T(a, "tr", Rg(R_V0))
+    a.br("jb_cont")
+    a.label("jb_tx")
+    T(a, "tx", Rg(R_V0))
     a.br("jb_cont")
     a.label("jb_tsub")
     T(a, "tsub", Rg(R_V0))

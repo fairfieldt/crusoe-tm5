@@ -827,6 +827,59 @@ def prog_random(seed: int, n: int = 150) -> str:
     return "\n".join(lines) + "\n"
 
 
+SHIFT_VALS = (0, 1, 0x80, 0x8000, 0x80000000, 0xFFFFFFFF, 0x4A7FC0E1, 0xA5408101, 0x00FF0100, 0x7FFF7F7F)
+
+
+def prog_shifts(part: int) -> str:
+    """Shifts and rotates whose count the translator knows.  Part 0: each operation, size and count, as an
+    immediate or from a MOVEQ; result and SR.  Part 1: each operation, size and condition, the branch right
+    after the shift, then SR."""
+    r = random.Random(part)
+    forms = []
+    cnts = [f"#{n}" for n in range(1, 9)] + [0, 1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 63, -1]
+    for op in ("asr", "asl", "lsr", "lsl", "ror", "rol"):
+        for z in "bwl":
+            if part == 0:
+                forms += [(op, z, c, "") for c in cnts]
+            else:
+                forms += [(op, z, r.choice(cnts), cc) for cc in
+                          ("hi", "ls", "cc", "cs", "ne", "eq", "vc", "vs", "pl", "mi", "ge", "lt", "gt", "le")]
+    out = []
+    for i, (op, z, c, cc) in enumerate(forms):
+        pre, cnt = ("nop", c) if isinstance(c, str) else (f"moveq #{c},%d2", "%d2")
+        # (the MOVEQ constant must be forgotten when something else writes its register)
+        more = ("move.l %d1,%d2", "add.l %d1,%d2", "addq.l #3,%d2", "lsr.l #1,%d2", "not.l %d2", "exg %d1,%d2",
+                "lsl.l %d1,%d2", "ror.w %d2,%d2")[i % 8]
+        out.append(f"""    lea vals,%a1
+    moveq #{2 * len(SHIFT_VALS) - 1},%d6
+9{i}: move.l (%a1)+,%d0
+    move.l %d6,%d1
+    not.l %d1
+    and.l #31,%d1
+    move.w %d1,%ccr
+    {pre}
+    {op}.{z} {cnt},%d0
+""" + (f"""    b{cc} 8{i}f
+    lea 3(%a3),%a3
+8{i}: """ if cc else "    ") + f"""move.w %sr,%d7
+    add.l %d7,%d3
+    rol.l #5,%d3
+    eor.l %d0,%d3
+    add.l %a3,%d3
+    {pre}
+    {more}
+    {op}.{z} %d2,%d0
+    eor.l %d0,%d3
+    dbra %d6,9{i}b
+    move.l %d3,(%a0)+
+""")
+    return ("    .text\n    .globl _start\n_start:\n    lea 0x8000,%sp\n    lea 0x20000,%a0\n    moveq #0,%d3\n"
+            "    suba.l %a3,%a3\n    moveq #0,%d7\n    bra.w 1f\nvals: .long "
+            + ",".join(map(hex, SHIFT_VALS * 2)) + "\n1:\n"
+            + "".join(x if i % 100 else "    lea vals,%a1\n" + x for i, x in enumerate(out)).replace("lea vals(%pc),%a1", "lea vals,%a1")
+            + "    stop #0x2700\n")
+
+
 # Faults in the middle of hot blocks, for every way translated code touches memory: aligned, 2 mod 4, odd and
 # page-crossing addresses, unmapped and write-protected pages, data next to translated code.  Runs in user
 # mode (the stack under test is the user's); the handlers sum up all registers, the fault frame and the
@@ -1170,6 +1223,10 @@ class TestM68k040Jit(unittest.TestCase):
         """Randomised ALU / shift / bit / Scc / MUL / MOVEM sequences with random CCR inputs."""
         for seed in range(3):
             self.check(f"random{seed}", make_image(assemble(prog_random(seed))), dump=(0x20000, 0x4000))
+
+    def test_constant_shifts(self) -> None:
+        for part in range(2):
+            self.check(f"shifts{part}", make_image(assemble(prog_shifts(part))), dump=(0x20000, 0x800))
 
     def test_core_programs(self) -> None:
         """The interpreter test programs (EA modes, MOVEM, MUL/DIV, misc, exceptions, MMU, IRQ)
