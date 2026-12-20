@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import os
 import struct
+import sys
 
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE, MASK32
 from m68k_stage2_bus import (
@@ -1645,6 +1646,10 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.call("platform_init")
     if a.JIT:
         a.call("jit_init")
+        from m68k040_hwtlb import HWTLB
+
+        if HWTLB:
+            a.call("hwt_init")
     a.pop(R_T4)
     a.pop(R_T3)
 
@@ -3239,6 +3244,10 @@ def build_m68k040_binary(
         from m68k040_jit import emit_jit
 
         emit_jit(a)
+        from m68k040_hwtlb import HWTLB, emit_hwtlb
+
+        if HWTLB:
+            emit_hwtlb(a, sys.modules[__name__])
     core_end = len(a.code)
     if platform_emit is not None:
         platform_emit(a)

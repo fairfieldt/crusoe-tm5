@@ -43,6 +43,8 @@ typedef struct {                        /* results for the emulator test (memory
     uint32_t magic, done, pages, secs_ms;
     struct { uint32_t rate100, ms, chk, reps; } r[2][7];
     uint32_t fpu_ok, fpu_cases, fpu_traps;
+    uint32_t hwt[14][16];               /* HWTLB builds: the self-test's result words */
+    uint32_t hwt_judge[14];             /* and the verdicts: 0 OK, 1 BAD, 2 INFO, 3 not run */
 } BenchLog;
 #define LOG ((volatile BenchLog *)0x00000800UL)
 
@@ -340,6 +342,87 @@ static void fpu_page(void) {
         for (int x = 0; x < 160; x++) SCREEN[y * (PITCH / 4) + x] = 0;
 }
 
+#ifdef HWTLB
+/* --- Hardware TLB self-test (step 3a, m68k040_hwtlb.py): the core runs test n when n is written to 50F1C000
+ * and returns 16 result words there: 0 status, 1..3 values, 4..11 handler counts (miss, refill rw, refill ro,
+ * micro-TLB, write protect, no soft entry, divert, fast vector), 12 TSC cycles, 13 diverts seen by the test,
+ * 14 last VA, 15 last cause. --- */
+#define HWT_REG ((volatile uint32_t *)0x50F1C000UL)
+#define HWT_N 14
+static const char *const HWT_NAMES[HWT_N] = {
+    "INIT", "LOAD MISS", "LOAD HIT", "BYTE/WORD", "NO ENTRY", "FLUSH", "STORE MISS", "STORE HIT",
+    "WRITE PROT", "HIGH VAS", "CAPACITY", "MISS COST", "UNALIGNED", "PAGE CROSS"};
+
+static int hwt_judge(int n, const uint32_t *r) {         /* 0 OK, 1 BAD, 2 INFO (no fixed answer) */
+    uint32_t miss = r[4], rw = r[5], ro = r[6], utlb = r[7], prot = r[8], soft = r[9], dv = r[10];
+    uint32_t seen = r[13];
+    if (r[0] || r[11]) return 1;
+    switch (n) {
+    case 0: return (r[3] & 9) == 9 && !(r[3] & 4) ? 0 : 1;
+    case 1: return r[1] == r[2] && miss == 1 && rw == 1 && !seen ? 0 : 1;
+    case 2: return r[1] == r[2] && miss == 0 && !seen ? 0 : 1;
+    case 3: return r[1] == r[2] && (r[3] >> 16) == (r[3] & 0xFFFF) && miss == 1 && !seen ? 0 : 1;
+    case 4: return seen == 1 && r[1] == 0x5555AAAA && r[2] == 0 && r[3] == 0 && soft == 1 && dv == 1 ? 0 : 1;
+    case 5: return miss == 2 && !seen ? 0 : 1;
+    case 6: return r[1] == r[2] && !seen ? 0 : 1;   /* counts: see the note at the bottom of the page */
+    case 7: return r[1] == r[2] && miss == 0 && utlb == 0 && !seen ? 0 : 1;
+    case 8: return seen == 1 && r[1] == r[2] && ro == 1 && prot + soft == 1 && dv == 1 ? 0 : 1;
+    case 9: return r[1] == 0xF && !seen ? 0 : 1;
+    case 10: return seen ? 1 : r[1] == 0 && r[2] == 5 ? 0 : 2;     /* r[3]: replacement in a full set */
+    case 11: return seen ? 1 : 2;
+    case 12: return r[1] == r[2] && (r[3] >> 16) == (r[3] & 0xFFFF) && !seen ? 0 : 1;
+    case 13: return r[1] == r[2] && !seen ? 0 : 1;
+    }
+    return 1;
+}
+
+static void hwt_page(void) {
+    char buf[20];
+    int bad = 0;
+    put_at(17, 1, "HW TLB SELF-TEST", 2);
+    put_at(17, 19, BENCH_TAG, 2);
+    put_at(37, 1, "TEST", 2);
+    put_at(37, 13, "RES", 2);
+    put_at(37, 18, "VALUE 1", 2);
+    put_at(37, 27, "VALUE 2", 2);
+    put_at(37, 36, "MRWUPSD", 2);
+    put_at(37, 44, "CYCLES", 2);
+    for (int n = 0; n < HWT_N; n++) LOG->hwt_judge[n] = 3;
+    for (int n = 0; n < HWT_N; n++) {
+        uint32_t r[16], y = 57 + 20 * n;
+        put_at(y, 1, HWT_NAMES[n], 1);
+        put_at(y, 13, "RUN", 2);         /* (stays if the test never returns) */
+        HWT_REG[0] = n;
+        for (int i = 0; i < 16; i++) r[i] = LOG->hwt[n][i] = HWT_REG[i];
+        int j = hwt_judge(n, r);
+        LOG->hwt_judge[n] = j;
+        bad |= j == 1;
+        put_at(y, 13, j == 0 ? "OK  " : j == 1 ? "BAD " : "INFO", j == 1 ? 3 : j == 2 ? 2 : 1);
+        hex8(buf, r[n == 0 ? 2 : 1]);
+        put_at(y, 18, buf, 1);
+        hex8(buf, r[n == 10 ? 3 : n == 0 ? 3 : 2]);
+        put_at(y, 27, buf, 1);
+        for (int i = 0; i < 7; i++) buf[i] = "0123456789ABCDEF"[r[4 + i] > 15 ? 15 : r[4 + i]];
+        buf[7] = 0;
+        put_at(y, 36, buf, 1);
+        put_dec(buf, n == 11 ? r[1] : r[12], 1);
+        put_at(y, 44, buf, 1);
+    }
+    /* what only the hardware can answer */
+    put_at(345, 1, "ONLY THE VAIO CAN SHOW - THE TRAP CAUSES 3 5 6 4", 2);
+    put_at(361, 1, "REFILL AND RETURN - W0 FAULTS - UNALIGNED AND PAGE", 2);
+    put_at(377, 1, "CROSSING LOADS - FLUSH - CAPACITY - CYCLES", 2);
+    put_at(393, 1, "M MISS R RW W RO U UTLB P PROT S SOFT D DIVERT", 2);
+    put_at(409, 1, "A HANDLER WHOSE RETRY TRAPS AGAIN LOSES ITS COUNTS", 2);
+    if (!BENCH_POWEROFF) {
+        uint64_t t = now_ticks() + (bad ? 15 : 8) * VIA_HZ;
+        while (now_ticks() < t) { }
+    }
+    for (uint32_t y = 0; y < 480; y++)
+        for (int x = 0; x < 160; x++) SCREEN[y * (PITCH / 4) + x] = 0;
+}
+#endif
+
 /* --- Main --- */
 
 /* pixel lines; a character is 14 high */
@@ -373,6 +456,9 @@ int bench_main(void) {
     LOG->done = 0;
     timer_start();
     screen_init();
+#ifdef HWTLB
+    hwt_page();
+#endif
     fpu_page();
     put_at(Y_TITLE, 1, "TM5800 68040 JIT BENCHMARK", 2);
     put_at(Y_TITLE, 29, BENCH_QUICK ? "QUICK" : BENCH_TAG, 2);
