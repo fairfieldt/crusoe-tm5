@@ -32,11 +32,24 @@ from m68k_stage2_bus import (R_A0, R_A1, R_A2, R_LR, R_STATE, R_T0, R_T1, R_T2, 
                              R_V3, R_V4, R_V5)
 
 HWTLB = os.environ.get("M68K040_HWTLB", "0") not in ("", "0")
+# $M68K040_HWTLB_BISECT=A..F (hardware bisection builds): how far hwt_init goes, with progress markers drawn
+# straight into the host framebuffer's left border (hwt_diag_draw).  A: nothing (hwt_init returns at once);
+# B: up to WRCSR 460:59 = 0; C: + the IRAM vectors; D: + local6[0x02]; E: + the test pages and the flush
+# (full init); F: full init and the self-test.  A to E skip the self-test (result word 0 = "SKIP").
+BISECT = os.environ.get("M68K040_HWTLB_BISECT", "").strip().upper()
+assert BISECT in ("", "A", "B", "C", "D", "E", "F"), BISECT
+SKIP_WORD = 0x534B4950                  # "SKIP"
 
 HWT_MAP = 0x00AF0000                    # fault map: (molecule address, stub address) pairs, open addressing
 HWT_MAP_N = 4096
 HWT_VARS = 0x00AF8000                   # counters, last fault, self-test results
 HWT_END = 0x00AF9000
+DIAG = 0x00AFF000                       # bisection builds: +0 passed steps, +4 local6[0x59], +8 / +12 local6[0x02]
+                                        # before / after, +16 blits, +20 saved V5
+# bisection markers (bit = step passed)
+(MK_ENTRY, MK_MAP, MK_READ, MK_CSR59, MK_FAST, MK_DMA, MK_VEC1, MK_L602, MK_S49, MK_FILL, MK_FLUSH, MK_DONE,
+ MK_TEST_IN, MK_TEST_OUT) = range(14)
+N_MK = 14
 # counters (HWT_VARS + ...)
 V_MISS, V_REFILL, V_REFILL_RO, V_UTLB, V_PROT, V_SOFT, V_DIVERT, V_LOST, V_FWD, V_FLUSH, V_FAST = range(0, 44, 4)
 V_LAST_VA, V_LAST_CAUSE, V_LAST_PC, V_L6_02, V_L6_59 = range(0x40, 0x54, 4)
@@ -382,9 +395,33 @@ def emit_hwtlb(a, J) -> None:
     a.ret()
     assert a.here() - a._labels["hwt_patch_slot"] == 64, "hwt_patch_slot must fill exactly one 64-byte line"
 
+    if BISECT:
+        _emit_diag(a)
+
+    def mark(k: int) -> None:
+        if BISECT:
+            _mark(a, k)
+
+    def stop(step: str) -> bool:
+        """bisection builds: end hwt_init before `step` (B..F)"""
+        if BISECT and BISECT < step:
+            mark(MK_DONE)
+            a.pop_lr_ret()
+            return True
+        return False
+
     # hwt_init (from jit_init): fault map, IRAM vectors, local6[0x02], flush
     a.label("hwt_init")
     a.push_lr(R_LR)
+    if BISECT:
+        a.movl(R_V0, DIAG)
+        for i in range(6):
+            a.st32_cms(R_V0, 63)
+            a.addi(R_V0, R_V0, 4)
+    mark(MK_ENTRY)
+    if stop("B"):
+        a.commit_default = prev
+        return
     a.movl(R_V0, HWT_MAP)
     a.movl(R_V1, HWT_END)
     a.label("hwti_clr")
@@ -396,12 +433,23 @@ def emit_hwtlb(a, J) -> None:
         a.movl(R_V0, abs_of(site) - 8)
         a.movl(R_V1, abs_of(stub))
         a.call("hwt_map_add")
+    mark(MK_MAP)
     a.ld_local6(R_V5, 0x59)
     a.ld_local6(R_V4, 0x02)
     var_st(V_L6_59, R_V5)
     var_st(V_L6_02, R_V4)
+    if BISECT:
+        a.movl(R_TMP, DIAG + 4)
+        a.st32_cms(R_TMP, R_V5)
+        a.movl(R_TMP, DIAG + 8)
+        a.st32_cms(R_TMP, R_V4)
+    mark(MK_READ)
     a.alu1(0x46803BFF)                      # WRCSR 460:59, r63 (stock 0x0b5b20)
     a.andl(R_TMP, R_V5, 0xFFFFFFBF)
+    mark(MK_CSR59)                          # (keeps R_TMP and R_V5)
+    if stop("C"):
+        a.commit_default = prev
+        return
 
     def patch(slot: int, w0: int, w1: int | None = None, *, br: str | None = None) -> None:
         if br is not None:
@@ -418,12 +466,18 @@ def emit_hwtlb(a, J) -> None:
                         (SLOT_UTLB, "hwt_v0b0")):
         patch(slot + 1, 0, br=entry)
         patch(slot, IRAM_NOP_W0, st_l5_c1)
+    mark(MK_FAST)
     for slot in (SLOT_DMA0, SLOT_DMA1):
         patch(slot, *STOCK_BR_11B0A0)
     for slot in (SLOT_DMA0, SLOT_DMA1):
         patch(slot + 1, IRAM_NOP_W0, 0x54800003)
+    mark(MK_DMA)
     patch(SLOT_VEC1 + 1, 0, br="hwt_vec1")
     patch(SLOT_VEC1, IRAM_NOP_W0, st_l5_c1)
+    mark(MK_VEC1)
+    if stop("D"):
+        a.commit_default = prev
+        return
     a.ld_local6(R_V0, 0x02)
     a.ori(R_V0, R_V0, 0x09)
     a.andl(R_V0, R_V0, 0xFFFFFFFB)
@@ -431,12 +485,156 @@ def emit_hwtlb(a, J) -> None:
     a.nop()
     a.nop()
     a.nop()
+    if BISECT:
+        a.ld_local6(R_V0, 0x02)
+        a.movl(R_V1, DIAG + 12)
+        a.st32_cms(R_V1, R_V0)
+    mark(MK_L602)
     a.wrs49(0)
     a.fence()
+    mark(MK_S49)
+    if stop("E"):
+        a.commit_default = prev
+        return
     a.call("hwt_fill")
+    mark(MK_FILL)
     a.call("hwt_flush")
+    mark(MK_FLUSH)
+    mark(MK_DONE)
     a.pop_lr_ret()
     a.commit_default = prev
+
+
+# --- bisection builds: progress markers in the host framebuffer's left border -------------------------
+DIAG_X, DIAG_Y, DIAG_BITS_Y = 8, 300, 322
+C_GRAY, C_DARK, C_GREEN, C_WHITE, C_YELLOW, C_BLUE = 0x404040, 0x202020, 0x00D000, 0xFFFFFF, 0xFFFF00, 0x0040FF
+
+
+def _mark(a, k: int) -> None:
+    """step k passed: set its bit and redraw the markers (keeps R_TMP, R_V5 and the T registers)"""
+    a.movl(R_V0, DIAG)
+    a.ld32_cms(R_V1, R_V0)
+    a.orl(R_V1, R_V1, 1 << k)
+    a.st32_cms(R_V0, R_V1)
+    a.call("hwt_diag_draw")
+
+
+def _emit_diag(a) -> None:
+    """hwt_rect, hwt_diag_draw (all markers), hwt_diag_hb (heartbeat), hwt_diag_blit (from the screen blit).
+    CMIT=1 code; sr8-paced uncached stores like the platform's fb_store; nothing is drawn in emulator runs
+    (QCFG_F_QEMU_EXIT: no linear framebuffer there)."""
+    from quadra_stage2_common import QCFG_ADDR, QCFG_F_QEMU_EXIT, QCFG_OFF
+
+    # hwt_rect(A0 = x, A1 = y, A2 = XRGB, V3 = width, V4 = height): clobbers V0..V4, A0, A1, R_TMP2
+    a.label("hwt_rect")
+    a.movl(R_V1, QCFG_ADDR + QCFG_OFF["flags"])
+    a.ld32_phys(R_V0, R_V1)
+    a.testi(R_V0, QCFG_F_QEMU_EXIT)
+    a.br_cc(CC_NE, "hwtr_ret")
+    a.movl(R_V1, QCFG_ADDR + QCFG_OFF["fb_phys"])
+    a.ld32_phys(R_V0, R_V1)
+    a.movl(R_V1, QCFG_ADDR + QCFG_OFF["fb_stride"])
+    a.ld32_phys(R_V1, R_V1)
+    a.shli(R_A0, R_A0, 2)
+    a.add(R_V0, R_V0, R_A0)
+    a.label("hwtr_y")
+    a.cmpi(R_A1, 0)
+    a.br_cc(CC_E, "hwtr_y0")
+    a.add(R_V0, R_V0, R_V1)
+    a.addi(R_A1, R_A1, -1)
+    a.br("hwtr_y")
+    a.label("hwtr_y0")
+    a.mov(R_A0, R_V3)
+    a.label("hwtr_row")
+    a.mov(R_V2, R_V0)
+    a.mov(R_V3, R_A0)
+    a.label("hwtr_px")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "hwtr_px")
+    a.st32_vga(R_V2, R_A2, vga_sel=25)
+    a.addi(R_V2, R_V2, 4)
+    a.addi(R_V3, R_V3, -1)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "hwtr_px")
+    a.add(R_V0, R_V0, R_V1)
+    a.addi(R_V4, R_V4, -1)
+    a.cmpi(R_V4, 0)
+    a.br_cc(CC_NE, "hwtr_row")
+    a.label("hwtr_ret")
+    a.ret()
+
+    def rect(x: int, y: int, w: int, h: int) -> None:
+        a.movl(R_A0, x)
+        a.movl(R_A1, y)
+        a.movl(R_V3, w)
+        a.movl(R_V4, h)
+        a.call("hwt_rect")
+
+    def color(reg: int, bit: int, on: int, off: int) -> None:
+        skip = a.uid("hwtdc")
+        a.movl(R_A2, off)
+        a.testl(reg, 1 << bit)
+        a.br_cc(CC_E, skip)
+        a.movl(R_A2, on)
+        a.label(skip)
+
+    # hwt_diag_draw: step squares (green = passed), heartbeat, local6 bit rows.  Keeps R_TMP, R_V5, T regs.
+    a.label("hwt_diag_draw")
+    a.push_lr(R_LR)
+    a.push(R_TMP)
+    a.movl(R_V0, DIAG + 20)
+    a.st32_cms(R_V0, R_V5)
+    a.movl(R_V0, DIAG)
+    a.ld32_cms(R_V5, R_V0)
+    for k in range(N_MK):
+        color(R_V5, k, C_GREEN, C_GRAY)
+        rect(DIAG_X + 16 * k, DIAG_Y, 12, 12)
+    for row, (off, mk) in enumerate(((4, MK_READ), (8, MK_READ), (12, MK_L602))):
+        skip = a.uid("hwtdr")
+        a.testl(R_V5, 1 << mk)
+        a.br_cc(CC_E, skip)
+        a.movl(R_V0, DIAG + off)
+        a.ld32_cms(R_TMP, R_V0)
+        for i in range(32):
+            color(R_TMP, 31 - i, C_WHITE, C_DARK)
+            rect(DIAG_X + 8 * i + 2 * (i // 8), DIAG_BITS_Y + 16 * row, 6, 12)
+        a.label(skip)
+    a.call("hwt_diag_hb")
+    a.movl(R_V0, DIAG + 20)
+    a.ld32_cms(R_V5, R_V0)
+    a.pop(R_TMP)
+    a.pop_lr_ret()
+
+    # hwt_diag_hb: heartbeat square right of the steps, yellow / blue on alternate blits (none before the first)
+    a.label("hwt_diag_hb")
+    a.push_lr(R_LR)
+    a.movl(R_V0, DIAG + 16)
+    a.ld32_cms(R_V1, R_V0)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "hwtdh_ret")
+    color(R_V1, 0, C_YELLOW, C_BLUE)
+    rect(DIAG_X + 16 * N_MK + 8, DIAG_Y, 12, 12)
+    a.label("hwtdh_ret")
+    a.pop_lr_ret()
+
+    # hwt_diag_blit (after each screen blit; clobbers V0..V4, A0..A2, R_TMP2): count, heartbeat, and a
+    # full redraw on the first blit (which clears the host framebuffer) and every 64th
+    a.label("hwt_diag_blit")
+    a.push_lr(R_LR)
+    a.movl(R_V0, DIAG + 16)
+    a.ld32_cms(R_V1, R_V0)
+    a.addi(R_V1, R_V1, 1)
+    a.st32_cms(R_V0, R_V1)
+    a.andi(R_V1, R_V1, 63)
+    a.cmpi(R_V1, 1)
+    a.br_cc(CC_NE, "hwtdb_hb")
+    a.call("hwt_diag_draw")
+    a.br("hwtdb_ret")
+    a.label("hwtdb_hb")
+    a.call("hwt_diag_hb")
+    a.label("hwtdb_ret")
+    a.pop_lr_ret()
 
 
 def _host(page: int, off: int = 0) -> int:
@@ -565,9 +763,16 @@ def _emit_selftest(a, J, count, var_st, var_ld) -> list[tuple[str, str]]:
     for r in (R_T0, R_T1, R_T2, R_T3, R_T4, R_T5):
         a.push(r)
     a.mov(R_T0, R_A1)
+    if BISECT:
+        _mark(a, MK_TEST_IN)
     a.addi(R_V0, 63, 0)
     for i in range(N_RES):
         res(i, R_V0)
+    if BISECT and BISECT < "F":             # (bisection builds A..E: the TLB is not set up for the tests)
+        a.movl(R_V0, SKIP_WORD)
+        res(0, R_V0)
+        _mark(a, MK_TEST_OUT)
+        a.br("hwtt_out")
     a.call("hwt_soft_set")
     snap()
     a.addi(R_V5, 63, 0)
@@ -814,10 +1019,13 @@ def _emit_selftest(a, J, count, var_st, var_ld) -> list[tuple[str, str]]:
     res(15, R_V0)
     a.call("hwt_soft_clr")
     a.call("hwt_flush")
+    if BISECT:
+        _mark(a, MK_TEST_OUT)
+    a.label("hwtt_out")
     for r in (R_T5, R_T4, R_T3, R_T2, R_T1, R_T0):
         a.pop(r)
     a.pop_lr_ret()
     return sites
 
 
-__all__ = ["HWTLB", "emit_hwtlb", "HWT_VARS", "V_RES", "N_RES", "IO_HWT", "TESTS"]
+__all__ = ["HWTLB", "BISECT", "emit_hwtlb", "HWT_VARS", "V_RES", "N_RES", "IO_HWT", "TESTS", "SKIP_WORD"]

@@ -44,7 +44,7 @@ typedef struct {                        /* results for the emulator test (memory
     struct { uint32_t rate100, ms, chk, reps; } r[2][7];
     uint32_t fpu_ok, fpu_cases, fpu_traps;
     uint32_t hwt[14][16];               /* HWTLB builds: the self-test's result words */
-    uint32_t hwt_judge[14];             /* and the verdicts: 0 OK, 1 BAD, 2 INFO, 3 not run */
+    uint32_t hwt_judge[14];             /* and the verdicts: 0 OK, 1 BAD, 2 INFO, 3 SKIP, 4 not run */
 } BenchLog;
 #define LOG ((volatile BenchLog *)0x00000800UL)
 
@@ -353,9 +353,10 @@ static const char *const HWT_NAMES[HWT_N] = {
     "INIT", "LOAD MISS", "LOAD HIT", "BYTE/WORD", "NO ENTRY", "FLUSH", "STORE MISS", "STORE HIT",
     "WRITE PROT", "HIGH VAS", "CAPACITY", "MISS COST", "UNALIGNED", "PAGE CROSS"};
 
-static int hwt_judge(int n, const uint32_t *r) {         /* 0 OK, 1 BAD, 2 INFO (no fixed answer) */
+static int hwt_judge(int n, const uint32_t *r) {   /* 0 OK, 1 BAD, 2 INFO (no fixed answer), 3 SKIP */
     uint32_t miss = r[4], rw = r[5], ro = r[6], utlb = r[7], prot = r[8], soft = r[9], dv = r[10];
     uint32_t seen = r[13];
+    if (r[0] == 0x534B4950) return 3;                    /* hardware bisection builds without the tests */
     if (r[0] || r[11]) return 1;
     switch (n) {
     case 0: return (r[3] & 9) == 9 && !(r[3] & 4) ? 0 : 1;
@@ -387,7 +388,7 @@ static void hwt_page(void) {
     put_at(37, 27, "VALUE 2", 2);
     put_at(37, 36, "MRWUPSD", 2);
     put_at(37, 44, "CYCLES", 2);
-    for (int n = 0; n < HWT_N; n++) LOG->hwt_judge[n] = 3;
+    for (int n = 0; n < HWT_N; n++) LOG->hwt_judge[n] = 4;
     for (int n = 0; n < HWT_N; n++) {
         uint32_t r[16], y = 57 + 20 * n;
         put_at(y, 1, HWT_NAMES[n], 1);
@@ -397,7 +398,7 @@ static void hwt_page(void) {
         int j = hwt_judge(n, r);
         LOG->hwt_judge[n] = j;
         bad |= j == 1;
-        put_at(y, 13, j == 0 ? "OK  " : j == 1 ? "BAD " : "INFO", j == 1 ? 3 : j == 2 ? 2 : 1);
+        put_at(y, 13, j == 0 ? "OK  " : j == 1 ? "BAD " : j == 2 ? "INFO" : "SKIP", j == 1 ? 3 : j == 0 ? 1 : 2);
         hex8(buf, r[n == 0 ? 2 : 1]);
         put_at(y, 18, buf, 1);
         hex8(buf, r[n == 10 ? 3 : n == 0 ? 3 : 2]);

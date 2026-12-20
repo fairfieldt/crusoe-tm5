@@ -137,7 +137,7 @@ def main() -> int:
         if HWTLB:
             from m68k040_hwtlb import TESTS as HWT_TESTS
             for name, r, j in zip(HWT_TESTS, bench["hwt"], bench["hwt_judge"]):
-                print(f"HWTLB {name:12}{('OK', 'BAD', 'INFO', '-')[min(j, 3)]:5}" + " ".join(f"{w:08x}" for w in r))
+                print(f"HWTLB {name:12}{('OK', 'BAD', 'INFO', 'SKIP', '-')[min(j, 4)]:5}" + " ".join(f"{w:08x}" for w in r))
         print(f"mapped pages {bench['pages']}, {bench['ms'] / 1000:.2f} s")
     return 0
 
