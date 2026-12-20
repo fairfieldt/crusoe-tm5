@@ -908,6 +908,98 @@ FAULT_FORMS = (
 FAULT_ADDRS = ("0x24100", "0x24102", "0x24101", "0x24FFE", "0x24FFD", "0x24FF6", "0x25000", "hole+128", "hole+130", "hole+129")
 
 
+# Every kind of flag write that the block optimiser may hold back or drop, because the next one follows before the
+# block needs it.
+FLAG_WRITES = (
+    "add.l %d1,%d0", "add.l %d0,%d0", "add.w %d1,%d0", "add.b %d1,%d0", "addq.l #5,%d0", "addi.l #0x80000000,%d0",
+    "sub.l %d1,%d0", "sub.l %d0,%d0", "sub.w %d1,%d0", "sub.b %d1,%d0", "subq.l #1,%d0", "subi.l #0x7FFFFFFF,%d0",
+    "cmp.l %d1,%d0", "cmp.w %d1,%d0", "cmp.b %d0,%d1", "cmpi.l #0x80010203,%d0", "cmpa.l %d0,%a2", "cmpa.w %d0,%a2",
+    "neg.l %d0", "neg.w %d0", "neg.b %d0", "not.l %d0", "not.w %d0", "not.b %d0", "clr.l %d0", "clr.w %d0",
+    "and.l %d1,%d0", "and.w %d1,%d0", "or.l %d1,%d0", "or.b %d1,%d0", "eor.l %d1,%d0", "eor.w %d1,%d0",
+    "move.l %d1,%d0", "move.w %d1,%d0", "move.b %d1,%d0", "moveq #-7,%d0", "tst.l %d0", "tst.w %d1", "tst.b %d0",
+    "ext.w %d0", "ext.l %d1", "extb.l %d1", "swap %d0", "mulu.w %d1,%d0", "muls.w %d1,%d0",
+    "btst #4,%d1", "bset #4,%d0", "bclr %d1,%d0", "bchg #31,%d0",
+    "lsl.l #3,%d0", "lsl.w #3,%d0", "lsl.b #8,%d0", "lsr.l #1,%d0", "lsr.w #2,%d0", "lsr.b #3,%d0",
+    "asl.l #2,%d0", "asl.w #1,%d0", "asl.b #4,%d0", "asr.l #2,%d0", "asr.w #8,%d0", "asr.b #1,%d0",
+    "rol.l #5,%d0", "rol.w #8,%d0", "rol.b #3,%d0", "ror.l #2,%d0", "ror.w #8,%d0", "ror.b #7,%d0",
+    "lsl.l %d4,%d0", "asr.l %d1,%d0", "move.l %d1,%d2; lsr.l #7,%d2", "moveq #17,%d2; ror.l %d2,%d0")
+
+
+def dropped_flag_faults() -> tuple[str, ...]:
+    """Forms for prog_faults: an access that may fault after each flag write, then one that makes it dead."""
+    out = []
+    for i, f in enumerate(FLAG_WRITES):
+        out += [f"{f}; move.l (%a0)+,%d4; moveq #9,%d2",                # (only the access sees the flags)
+                f"{f}; exg %d0,%d1; movea.l %d1,%a4; move.b %d4,(%a0)+; sub.l %d1,%d2",     # operands overwritten
+                (f"{f}; bne.s 7f; addq.l #1,%d3; 7: move.w (%a0)+,%d4; add.l %d1,%d4",      # a second way there
+                 f"move.l %d0,%d2; {f}; move.l %d2,%d1; tst.b (%a0)+; move.l %d1,-(%a0); lsr.l #1,%d1",
+                 f"add.l %d3,%d3; {f}; move.l %d3,(%a0)+; asr.l #1,%d3")[i % 3]]
+    return tuple(out)
+
+
+def prog_flag_irq() -> str:
+    """Loops that end with a flag write which the next pass overwrites at once.  An interrupt between two passes
+    (or anywhere else) has to find its flags: the handler sums up SR, PC and registers."""
+    body = []
+    for i, f in enumerate(FLAG_WRITES):
+        body.append(f"""    move.l #{0x9E3779B9 * (i + 1) & 0xFFFFFFFF:#x},%d0
+    move.l #{0x7F4A7C15 * (i + 3) & 0xFFFFFFFF:#x},%d1
+    lea 0x26200,%a2
+    moveq #3,%d4
+    moveq #11,%d6
+9{i}: {"moveq #1,%d3" if i & 1 else "add.l %d1,%d3"}
+    addx.l %d3,%d5
+    {f}
+    dbra %d6,9{i}b
+    add.l %d0,%d5
+    moveq #5,%d6
+8{i}: eor.l %d6,%d1
+    {f}
+    subq.w #1,%d6
+    bpl.s 8{i}b
+""")
+    return f"""    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea vectors,%a0
+    movec %a0,%vbr
+    lea sum,%a6
+    moveq #0,%d3
+    moveq #0,%d5
+    moveq #0,%d7
+    andi.w #0xf8ff,%sr
+{"".join(body)}
+    ori.w #0x700,%sr
+    move.l (%a6),0x20000
+    move.l 4(%a6),0x20004
+    move.l %d5,0x20008
+    stop #0x2700
+h_irq3:
+    move.b #0,0xFFF00010
+    movem.l %d0-%d1,-(%sp)
+    move.l (%a6),%d1
+    move.w 8(%sp),%d0
+    add.l %d0,%d1
+    rol.l #5,%d1
+    eor.l %d3,%d1
+    add.l 10(%sp),%d1
+    rol.l #7,%d1
+    add.l (%sp),%d1
+    move.l %d1,(%a6)
+    addq.l #1,4(%a6)
+    movem.l (%sp)+,%d0-%d1
+    rte
+    .align 4
+sum: .long 0,0
+vectors:
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,h_irq3,0,0,0,0
+"""
+
+
 def prog_faults(forms: tuple[str, ...] = FAULT_FORMS) -> str:
     body = []
     for i, f in enumerate(forms):
@@ -1208,6 +1300,22 @@ class TestM68k040Jit(unittest.TestCase):
         st = self.check("faults", make_image(assemble(prog_faults())), dump=(0x20000, n), ref=False)
         if JIT_STATS:
             self.assertGreater(st["XI"], 1000, "the faults were not taken in translated code")
+
+    def test_dropped_flags_at_faults(self) -> None:
+        """A fault right after a flag write that the translation drops: the exception frame has its flags."""
+        forms = dropped_flag_faults()
+        for i in range(0, len(forms), 80):
+            part = forms[i:i + 80]
+            st = self.check(f"dropped{i // 80}", make_image(assemble(prog_faults(part))),
+                            dump=(0x20000, 4 * len(part) * len(FAULT_ADDRS)), ref=False)
+            if JIT_STATS:
+                self.assertGreater(st["XI"], 1000, "the faults were not taken in translated code")
+
+    def test_dropped_flags_at_interrupts(self) -> None:
+        img = make_image(assemble(prog_flag_irq()))
+        # (The timer counts polls, and the handler causes two of them: periods below 3 never leave it.)
+        for poll, timer in ((1, (3, 31)), (1, (3, 38)), (2, (3, 17)), (3, (3, 13)), (5, (3, 7)), (7, (3, 5)), (31, (3, 3))):
+            self.check(f"flagirq{poll}/{timer[1]}", img, poll_every=poll, timer=timer, dump=(0x20000, 12), ref=False)
 
     def test_interrupts_in_translated_loops(self) -> None:
         """Timer interrupts must hit exactly the same instruction as in the interpreter."""
