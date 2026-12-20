@@ -41,7 +41,8 @@ Rows (all values hex; "a|b" = a in the upper 16 bits, b in the lower 16 bits):
       the dispatcher since refresh
   JX  exits to the dispatcher (dynamic targets, other pages) | lookups that hit an
       untranslatable instruction, since refresh
-  JI  side exits: translated memory accesses handed to the interpreter since refresh (32 bits).
+  JI  side exits since refresh (32 bits): translated memory accesses handed to the interpreter, and
+      blocks that end at an A-line, F-line or RTE instruction.
       Causes: a soft-TLB miss (JM high), a device access (JM low), an odd address (JF low), a
       store over translated code (JC low)
   JM  soft-TLB fills | device (MMIO) accesses since refresh (interpreted ones included)

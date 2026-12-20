@@ -1011,6 +1011,38 @@ def _define_templates() -> None:
         a.cmpi(R_V0, 0)
         a.br_cc(CC_NE, p.t)
 
+    # ---- status register ----
+    @template("sup", "b:x")
+    def _(a, p):                           # user mode: side exit (privilege violation)
+        a.testl(R_SR, 0x2000)
+        a.br_cc(CC_E, p.x)
+
+    # SR = s (supervisor mode, checked by `sup`).  A change of S or M (stack switch) or a trace bit is
+    # left to the interpreter; a new interrupt mask ends the countdown with this instruction (k = its
+    # number in the block), so that pending interrupts are looked at right after it (set_sr).
+    @template("wsr", "r:s i:k b:x")
+    def _(a, p):
+        a.andl(R_V5, p.s, 0xF71F)
+        a.xor(R_V4, R_V5, R_SR)
+        a.testl(R_V4, 0x3000)
+        a.br_cc(CC_NE, p.x)
+        a.testl(R_V5, 0xC000)
+        a.br_cc(CC_NE, p.x)
+        a.andl(R_V4, R_V4, 0x0700)
+        a.sub(R_V4, 63, R_V4)
+        a.srai(R_V4, R_V4, 31)             # -1 if the mask changes, else 0
+        a.addi(R_V3, 63, p.k)
+        a.xor(R_V3, R_V3, R_TICK)
+        a.and_(R_V3, R_V3, R_V4)
+        a.xor(R_TICK, R_TICK, R_V3)
+        a.mov(R_SR, R_V5)
+
+    for nm in ("and", "or", "eor"):
+        @template(f"sr_{nm}", "r:d l:v")
+        def _(a, p, nm=nm):
+            a.movl(R_V5, p.v)
+            {"and": a.and_, "or": a.or_, "eor": a.xor}[nm](p.d, R_SR, R_V5)
+
     @template("odd", "r:s b:t")
     def _(a, p):
         a.testi(p.s, 1)
@@ -1671,9 +1703,13 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
 JD_FORCED = R_EA_KIND  # dispatcher: this lookup was forced (free between instructions)
 
 
-def _tb_probe(a: M68k040Asm, far: str, miss: str) -> None:
+def _tb_probe(a: M68k040Asm, far: str, miss: str, *, claim: bool = False) -> None:
     """TB lookup for R_PC (R4_FKEY maps it): V2 = host address, V3 = entry, V5 = page generation,
-    A0 = code / count field; branches to `far` (host above J_HOST_MAX) or `miss` (no entry)."""
+    A0 = code / count field; branches to `far` (host above J_HOST_MAX) or `miss` (no entry).
+    An address can be in two places: the entry its hash selects and that one's neighbour (^ 16).
+    `claim`: at `miss`, V3 = the entry to use for it: the first that holds no live translation, else
+    the neighbour."""
+    alt, hit, none = a.uid("jtb_alt"), a.uid("jtb_hit"), a.uid("jtb_none")
     a.add(R_V2, R_PC, R4_FADD)             # host address of the instruction
     a.cmpl(R_V2, J_HOST_MAX)
     a.br_cc(CC_AE, far)
@@ -1695,11 +1731,47 @@ def _tb_probe(a: M68k040Asm, far: str, miss: str) -> None:
     a.ld32_cms(R_V4, R_A2)                 # entry generation
     a.ld32_cms(R_A0, R_A1)                 # code / count
     a.cmp(R_V0, R_V2)
-    a.br_cc(CC_NE, miss)
+    a.br_cc(CC_NE, alt)
     a.cmp(R_V1, R_PC)
-    a.br_cc(CC_NE, miss)
+    a.br_cc(CC_NE, alt)
     a.cmp(R_V4, R_V5)
-    a.br_cc(CC_NE, miss)
+    a.br_cc(CC_E, hit)
+    a.label(alt)
+    a.xori(R_V3, R_V3, 16)
+    a.addi(R_A0, R_V3, 4)
+    a.addi(R_A1, R_V3, 8)
+    a.addi(R_A2, R_V3, 12)
+    a.ld32_cms(R_V0, R_V3)
+    a.ld32_cms(R_V1, R_A0)
+    a.ld32_cms(R_V4, R_A2)
+    a.ld32_cms(R_A0, R_A1)
+    a.cmp(R_V0, R_V2)
+    a.br_cc(CC_NE, none)
+    a.cmp(R_V1, R_PC)
+    a.br_cc(CC_NE, none)
+    a.cmp(R_V4, R_V5)
+    a.br_cc(CC_E, hit)
+    a.label(none)
+    if claim:
+        a.xori(R_V3, R_V3, 16)
+        a.addi(R_A1, R_V3, 8)
+        a.addi(R_A2, R_V3, 12)
+        a.ld32_cms(R_V0, R_V3)
+        a.ld32_cms(R_V1, R_A1)
+        a.ld32_cms(R_V4, R_A2)
+        a.cmpl(R_V1, 0x1000)               # only a count
+        a.br_cc(CC_B, miss)
+        a.cmpl(R_V0, J_HOST_MAX)           # (TLB_INVALID: cleared)
+        a.br_cc(CC_AE, miss)
+        a.shri(R_V0, R_V0, 12)
+        a.shli(R_V0, R_V0, 3)
+        a.addl(R_V0, R_V0, J_PAGES + 4)
+        a.ld32_cms(R_V0, R_V0)
+        a.cmp(R_V0, R_V4)                  # its page was changed since
+        a.br_cc(CC_NE, miss)
+        a.xori(R_V3, R_V3, 16)
+    a.br(miss)
+    a.label(hit)
 
 
 def emit_phase(a, n: int, *, push: bool = False, pop: bool = False,
@@ -2092,7 +2164,7 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.cmp(R_V1, R4_FKEY)
     a.br_cc(CC_NE, "jd_fkey")
     a.label("jd_go")
-    _tb_probe(a, "ml_exec_i", "jd_new")
+    _tb_probe(a, "ml_exec_i", "jd_new", claim=True)
     a.cmpl(R_A0, 0x1000)
     a.br_cc(CC_B, "jd_count")
     a.label("jd_enter")                    # A0 = block entry
@@ -3368,6 +3440,23 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     cld(a, C_DEF, "S_DEF")
     cld(a, C_HOST, "S_HOST")
     cld(a, C_NPC, "S_NPC")
+    a.cmpi(C_N, 0)
+    a.br_cc(CC_E, "jc_fail")
+    # A-line, F-line, RTE are never translated: leave straight to the interpreter, cheaper than a
+    # chain exit and a failing lookup (counted as one more instruction, so that the countdown cannot
+    # end just before it).  Others may well start a block of their own.
+    a.shri(R_V0, C_OP, 12)
+    a.cmpi(R_V0, 10)
+    a.br_cc(CC_E, "jc_bail_i")
+    a.cmpi(R_V0, 15)
+    a.br_cc(CC_E, "jc_bail_i")
+    a.cmpl(C_OP, 0x4E73)
+    a.br_cc(CC_NE, "jc_end_here")
+    a.label("jc_bail_i")
+    a.addi(C_STUB, 63, 0)
+    a.call("jc_stub")
+    T(a, "jmp", Rg(R_V0))
+    a.br("jc_term")
     a.label("jc_end_here")                 # exit at C_NPC after C_N instructions
     a.cmpi(C_N, 0)
     a.br_cc(CC_E, "jc_fail")
@@ -3814,6 +3903,18 @@ def _emit_handlers(a: M68k040Asm) -> None:
         a.br("jc_next")
 
     a.label("jh_0")
+    _chain(a, C_OP, [(0x007C, "j0_orsr"), (0x027C, "j0_andsr"), (0x0A7C, "j0_eorsr")], "j0_nosr")
+    for nm in ("or", "and", "eor"):        # ORI / ANDI / EORI #imm,SR
+        a.label(f"j0_{nm}sr")
+        a.call("jc_fetch16")
+        a.mov(C_X, R_V0)
+        if nm == "and":
+            a.orl(C_X, C_X, 0xFFFF0000)
+        a.call("j4_sup")
+        a.call("jc_mat_hot")
+        T(a, f"sr_{nm}", XV, Rg(C_X))
+        a.br("j4_wsr")
+    a.label("j0_nosr")
     a.testl(C_OP, 0x100)
     a.br_cc(CC_NE, "j0_bitd")              # dynamic bit ops / MOVEP
     _field(a, R_V0, C_OP, 9, 7)
@@ -4174,7 +4275,8 @@ def _emit_handlers(a: M68k040Asm) -> None:
     _chain(a, C_OP, [(0x4E71, "jc_next"), (0x4E75, "j4_rts")], "j4_a")
     a.label("j4_a")
     a.andl(R_V0, C_OP, 0xFFC0)
-    _chain(a, R_V0, [(0x4E80, "j4_jsr"), (0x4EC0, "j4_jmp"), (0x4840, "j4_pea")], "j4_b")
+    _chain(a, R_V0, [(0x4E80, "j4_jsr"), (0x4EC0, "j4_jmp"), (0x4840, "j4_pea"),
+                     (0x40C0, "j4_fsr"), (0x46C0, "j4_tsr")], "j4_b")
     a.label("j4_b")
     a.andl(R_V0, C_OP, 0xFFF8)
     _chain(a, R_V0, [(0x4E50, "j4_link"), (0x4E58, "j4_unlk"), (0x4880, "j4_extw"), (0x48C0, "j4_extl"),
@@ -4244,6 +4346,88 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.label("j4_ext2")
     a.call("em_extbl")
     a.br("jc_next")
+
+    # MOVE SR,Dn / MOVE SR,-(SP)
+    a.label("j4_fsr")
+    a.andl(R_V0, C_OP, 0x38)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "j4_fsrd")
+    a.cmpl(C_OP, 0x40E7)
+    a.br_cc(CC_NE, "jc_bail")
+    a.call("j4_sup")
+    a.call("jc_mat_hot")
+    a.addi(R_A0, 63, 15)
+    a.call("jc_use")
+    a.call("jc_defn")
+    a.mov(C_X, R_V0)
+    T(a, "addi", XB, Rg(R_V0), -2)
+    a.addi(R_A0, 63, XB)
+    a.addi(R_A1, 63, XI)
+    a.addi(R_A2, 63, 0x12)
+    a.call("jc_probe")
+    T(a, "st2", XI, R_SR)
+    T(a, "addi", Rg(C_X), Rg(C_X), -2)
+    a.br("jc_next")
+    a.label("j4_fsrd")
+    a.call("j4_sup")
+    a.call("jc_mat_hot")
+    a.andi(R_A0, C_OP, 7)
+    a.call("jc_use")
+    a.call("jc_defn")
+    a.mov(R_A0, R_V0)
+    a.addi(R_A1, 63, R_SR)
+    a.addi(R_A2, 63, 2)
+    a.call("jc_wreg")
+    a.br("jc_next")
+    # MOVE Dn,SR / MOVE (SP)+,SR / MOVE #imm,SR: ends the block
+    a.label("j4_tsr")
+    a.cmpl(C_OP, 0x46FC)
+    a.br_cc(CC_E, "j4_tsri")
+    a.cmpl(C_OP, 0x46DF)
+    a.br_cc(CC_E, "j4_tsrp")
+    a.andl(R_V0, C_OP, 0x38)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "jc_bail")
+    a.call("j4_sup")
+    a.andi(R_A0, C_OP, 7)
+    a.call("jc_use")
+    T(a, "mov", XV, Rg(R_V0))
+    a.br("j4_wsr")
+    a.label("j4_tsri")
+    a.call("jc_fetch16")
+    a.mov(C_X, R_V0)
+    a.call("j4_sup")
+    T(a, "li", XV, Rg(C_X))
+    a.br("j4_wsr")
+    a.label("j4_tsrp")
+    a.call("j4_sup")
+    a.addi(R_A0, 63, 15)
+    a.call("jc_use")
+    a.call("jc_defn")
+    a.mov(C_X, R_V0)
+    a.mov(R_A0, R_V0)
+    a.addi(R_A1, 63, XH)
+    a.addi(R_A2, 63, 2)
+    a.call("jc_probe")
+    T(a, "ld2", XV, XH)
+    a.call("j4_wsr1")
+    T(a, "addi", Rg(C_X), Rg(C_X), 2)
+    a.br("jc_end_after")
+    a.label("j4_wsr")
+    a.call("j4_wsr1")
+    a.br("jc_end_after")
+    a.label("j4_wsr1")                     # emit SR = XV; the flags now live in SR
+    a.push_lr(R_LR)
+    a.call("jc_stub")
+    a.addi(R_V1, C_N, 1)
+    T(a, "wsr", XV, Rg(R_V1), Rg(R_V0))
+    a.addi(C_KIND, 63, K_NONE)
+    a.pop_lr_ret()
+    a.label("j4_sup")
+    a.push_lr(R_LR)
+    a.call("jc_stub")
+    T(a, "sup", Rg(R_V0))
+    a.pop_lr_ret()
 
     a.label("j4_pea")
     a.andl(C_X, C_OP, 0x3F)

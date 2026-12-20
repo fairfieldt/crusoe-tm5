@@ -596,6 +596,136 @@ vectors:
 # Block chaining: early exits from in-block loops after registers were written later in the
 # loop body, a nested loop whose blocks chain into each other, calls between routines on the
 # same page and on another page.
+# Status register accesses in a hot loop with timer interrupts: every translated form, changes of the
+# interrupt mask (a pending interrupt is taken right after the instruction), of M (stack switch) and
+# of the trace bit, then the same accesses in user mode (privilege violations).
+PROG_JIT_SR = r"""    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea vectors,%a0
+    movec %a0,%vbr
+    move.l #0x7000,%a0
+    movec %a0,%msp
+    move.l #0x6000,%a0
+    move.l %a0,%usp
+    lea 0x20000,%a6
+    moveq #0,%d6
+    moveq #0,%d7
+    move.w #600,%d5
+loop:
+    move.w %sr,-(%sp)
+    ori.w #0x0700,%sr
+    addq.l #1,%d6
+    move.w %sr,%d0
+    add.w %d0,%d7
+    move.w (%sp)+,%sr
+    rol.l #1,%d7
+    move.w #0x2000,%sr
+    nop
+    add.l %d6,%d7
+    move.w %sr,%d1
+    eor.w %d1,%d7
+    move.w %d5,%d2
+    andi.w #0x0300,%d2
+    ori.w #0x2015,%d2
+    move.w %d2,%sr
+    addx.l %d1,%d7
+    move.w %sr,%d2
+    add.l %d2,%d7
+    andi.w #0xf8ff,%sr
+    cmp.l %d1,%d7
+    eori.w #0x0203,%sr
+    scs %d3
+    eori.w #0x0204,%sr
+    seq %d4
+    add.b %d3,%d7
+    sub.b %d4,%d7
+    move.w %d5,%d0
+    andi.w #31,%d0
+    bne.s 1f
+    ori.w #0x1000,%sr
+    move.w %sr,-(%sp)
+    add.w (%sp)+,%d7
+    andi.w #0xefff,%sr
+1:  cmpi.w #7,%d0
+    bne.s 2f
+    ori.w #0x8000,%sr
+    addq.l #3,%d7
+    nop
+2:  subq.w #1,%d5
+    bne loop
+    move.l %d7,(%a6)+
+    move.l %d6,(%a6)+
+    movec %msp,%d0
+    move.l %d0,(%a6)+
+    move.l %sp,(%a6)+
+    clr.w -(%sp)
+    pea user
+    clr.w -(%sp)
+    rte
+user:
+    move.w #40,%d5
+3:  move.w %sr,%d0
+    ori.w #0x0700,%sr
+    move.w %d0,%sr
+    move.w (%sp)+,%sr
+    move.w %sr,-(%sp)
+    addq.l #1,%d7
+    subq.w #1,%d5
+    bne.s 3b
+    move.l %sp,(%a6)+
+    trap #0
+h_trap:
+    move.w #0x2700,%sr
+    move.l %d7,(%a6)+
+    move.l %sp,(%a6)+
+    move.l privs,(%a6)+
+    move.l traces,(%a6)+
+    move.l irqs,(%a6)+
+    move.l irqsum,(%a6)+
+    stop #0x2700
+
+h_priv:
+    addq.l #1,privs
+    move.l %a0,-(%sp)
+    move.l 6(%sp),%a0
+    cmpi.w #0x007c,(%a0)
+    bne.s 4f
+    addq.l #2,%a0
+4:  addq.l #2,%a0
+    move.l %a0,6(%sp)
+    move.l (%sp)+,%a0
+    rte
+h_trace:
+    addq.l #1,traces
+    andi.w #0x7fff,(%sp)
+    rte
+h_irq3:
+    move.b #0,0xFFF00010
+    move.l %d0,-(%sp)
+    addq.l #1,irqs
+    move.l 6(%sp),%d0
+    add.l %d0,irqsum
+    move.w 4(%sp),%d0
+    ext.l %d0
+    add.l %d0,irqsum
+    move.l (%sp)+,%d0
+    rte
+
+    .equ privs, 0x30000                | (not on a code page)
+    .equ traces, 0x30004
+    .equ irqs, 0x30008
+    .equ irqsum, 0x3000C
+    .align 4
+vectors:
+    .long 0,0,0,0,0,0,0,0
+    .long h_priv,h_trace,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,h_irq3,0,0,0,0
+    .long h_trap,0,0,0,0,0,0,0
+"""
+
 PROG_JIT_CHAIN = r"""    .text
     .globl _start
 _start:
@@ -781,6 +911,12 @@ class TestM68k040Jit(unittest.TestCase):
     def test_interrupts_in_translated_loops(self) -> None:
         """Timer interrupts must hit exactly the same instruction as in the interpreter."""
         self.check("irq_loop", make_image(assemble(PROG_JIT_IRQ)), poll_every=37, timer=(3, 3), ref=False)
+
+    def test_status_register(self) -> None:
+        """SR accesses in translated code: masks, stack switches, trace, user mode."""
+        img = make_image(assemble(PROG_JIT_SR))
+        for poll, timer in ((1000, (0, 0)), (37, (3, 3)), (5, (3, 7)), (1, (3, 40))):
+            self.check(f"sr{poll}", img, poll_every=poll, timer=timer, ref=False)
 
     def test_random_flag_sequences(self) -> None:
         """Randomised ALU / shift / bit / Scc / MUL / MOVEM sequences with random CCR inputs."""
