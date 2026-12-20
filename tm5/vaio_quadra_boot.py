@@ -11,6 +11,8 @@ Payload placement (see `quadra_stage2_common.py`):
   guest RAM  (zeroed, 32 MiB)  -> Q_GUEST_RAM_PA  0x01000000   ("kernel" slot + bss)
   Quadra ROM (1 MiB, F1ACAD13) -> Q_GUEST_ROM_PA  0x03000000   ("initrd" slot)
   boot config (64 B Mac block + 64 B QCFG) -> 0x00010000       ("fdt" slot)
+  Stage-2 package (descriptor + code) -> 0x00020000, or Q_STAGE2_PKG_HIGH_PA 0x00E00000 when it would
+                                        reach the VGA hole at 0xA0000 (quadra_stage2_pkg_pa)
 
 Stage on the VAIO netboot agent ONLY via:
   curl -fsS -X POST --data-binary @/tmp/vaio-quadra.elf \
@@ -48,7 +50,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from cms_mod_loader import STAGE2_FLAG_TAKEOVER, build_stage2_descriptor  # noqa: E402
+from cms_mod_loader import (  # noqa: E402
+    STAGE2_FLAG_TAKEOVER,
+    STAGE2_PKG_LOW_PA,
+    build_stage2_descriptor,
+    check_stage2_pkg_placement,
+    elf_load_extent,
+)
 from m68k_stage2_bus import (  # noqa: E402
     CFG_FLAG_NO_QEMU_EXIT,
     CFG_FLAG_QUIET_COM1,
@@ -70,6 +78,8 @@ from quadra_stage2_common import (  # noqa: E402
     QDISK_EXTENTS,
     QDISK_NONE,
     build_quadra_config,
+    quadra_payload_regions,
+    quadra_stage2_pkg_pa,
 )
 from vaio_m68k_boot import (  # noqa: E402
     VAIO_ACPI_SAFE_LIMIT,
@@ -226,6 +236,7 @@ def build_vaio_quadra_elf(
     cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
                                         hud=hud, boot_rec=boot_rec)
     ram_bss = Q_GUEST_RAM_MAX - len(ram_blob)
+    pkg_pa = quadra_stage2_pkg_pa(len(stage2_pkg), len(cfg_blob), len(rom_blob))
 
     wdt_regcc = wdt_regcc_for_seconds(wdt_sec)
     safe_rel = d_drive_file.replace("\\", "/").strip("/")
@@ -241,6 +252,7 @@ def build_vaio_quadra_elf(
         f"#define STAGE1_INSTALL_HI_LEN {len(stage1_install_hi)}U",
         f"#define STAGE1_INSTALL_S4_LEN {len(stage1_install_s4)}U",
         f"#define STAGE2_PKG_LEN {len(stage2_pkg)}U",
+        *([f"#define STAGE2_PKG_GUEST_PA 0x{pkg_pa:08X}U"] if pkg_pa != STAGE2_PKG_LOW_PA else []),
         "#define RV32_ENTRY_SHIM_LEN 0U",
         f"#define STAGE2_CMS_LEN {len(stage2_bin)}U",
         f"#define RV32_KERNEL_LEN {len(ram_blob)}U",
@@ -298,6 +310,9 @@ def build_vaio_quadra_elf(
         raise ValueError(f"ELF size {elf_bytes:,} exceeds the netboot agent limit {VAIO_MAX_AGENT_UPLOAD:,}")
     if ELF_LINK_ADDR + elf_bytes >= Q_GUEST_RAM_PA:
         raise ValueError(f"ELF end 0x{ELF_LINK_ADDR + elf_bytes:08X} overlaps guest RAM at 0x{Q_GUEST_RAM_PA:08X}")
+    # the package must survive until Stage-1 copies it: not in the hole, the payload slots or the loader itself
+    check_stage2_pkg_placement(pkg_pa, len(stage2_pkg), {**quadra_payload_regions(len(cfg_blob), len(rom_blob)),
+                                                         "x86 loader ELF": elf_load_extent(out_path)})
     assert Q_GUEST_ROM_PA + Q_GUEST_ROM_SIZE < VAIO_ACPI_SAFE_LIMIT
     return {
         "out": str(out_path),
@@ -314,6 +329,7 @@ def build_vaio_quadra_elf(
         "boot_rec": boot_rec,
         "addr32": addr32,
         "panel8": panel8,
+        "stage2_pkg_pa": hex(pkg_pa),
     }
 
 

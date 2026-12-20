@@ -27,7 +27,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from cms_mod_loader import STAGE2_FLAG_TAKEOVER, build_stage2_descriptor  # noqa: E402
+from cms_mod_loader import (  # noqa: E402
+    LOADER_AUDIO_RING,
+    STAGE2_FLAG_TAKEOVER,
+    STAGE2_PKG_LOW_PA,
+    build_stage2_descriptor,
+    check_stage2_pkg_placement,
+    elf_load_extent,
+    stage2_pkg_guest_pa,
+)
 from m68k_asm import A, D, M68kAsm, abs_l, disp, ind, post, pre  # noqa: E402
 from m68k_jit_vliw import emit_m68k_jit  # noqa: E402
 from m68k_stage2_bus import (  # noqa: E402
@@ -62,6 +70,9 @@ VAIO_RADEON_WIDTH = 1280
 VAIO_RADEON_HEIGHT = 600
 VAIO_RADEON_STRIDE = VAIO_RADEON_WIDTH * 4  # 5120 bytes
 VAIO_MAX_AGENT_UPLOAD = 24 * 1024 * 1024
+# Stage-2 package when it does not fit at 0x20000 below the VGA hole: between the Mac ROM (0x01400000) and
+# the in-DRAM disk (0x02000000); the loader's ELF sits at 1 MiB or 0x05100000
+MAC_STAGE2_PKG_HIGH_PA = 0x01800000
 VAIO_ACPI_SAFE_LIMIT = 0x06E00000
 
 
@@ -373,6 +384,19 @@ def build_vaio_m68k_elf(
 
     wdt_regcc = (0x80 | min(max(wdt_min, 1), 63)) if wdt_min > 0 else 0x7C  # 0x7C = 60s default!
 
+    # where the loader leaves the Stage-2 package for Stage-1 (0x20000 unless it would reach the VGA hole)
+    audio_on = enable_audio and target in ("mac-qmark", "mac-sys6")
+    pkg_regions = {
+        "boot config": (MAC_CONFIG_GUEST_ADDR, MAC_CONFIG_GUEST_ADDR + len(cfg_blob)),
+        "Mac RAM": (MAC_GUEST_RAM_BASE, MAC_GUEST_RAM_BASE + len(ram_blob) + ram_bss),
+        "Mac ROM": (MAC_GUEST_ROM_BASE, MAC_GUEST_ROM_BASE + len(rom_blob)),
+        **({"in-DRAM disk": (MAC_GUEST_DISK_BASE, MAC_GUEST_DISK_BASE + sparse_disk_blocks * 512)}
+           if sparse_disk_blocks else {}),
+        **({"audio ring": LOADER_AUDIO_RING} if audio_on else {}),
+    }
+    pkg_pa = stage2_pkg_guest_pa(len(stage2_pkg), MAC_STAGE2_PKG_HIGH_PA)
+    check_stage2_pkg_placement(pkg_pa, len(stage2_pkg), pkg_regions)
+
     header_lines = [
         "#define DEFAULT_MODE 5",
         f"#define VLIW_HELLO_P1_LEN {len(vliw_hello_p1)}U",
@@ -384,6 +408,7 @@ def build_vaio_m68k_elf(
         f"#define STAGE1_INSTALL_HI_LEN {len(stage1_install_hi)}U",
         f"#define STAGE1_INSTALL_S4_LEN {len(stage1_install_s4)}U",
         f"#define STAGE2_PKG_LEN {len(stage2_pkg)}U",
+        *([f"#define STAGE2_PKG_GUEST_PA 0x{pkg_pa:08X}U"] if pkg_pa != STAGE2_PKG_LOW_PA else []),
         "#define RV32_ENTRY_SHIM_LEN 0U",
         f"#define STAGE2_CMS_LEN {len(stage2_bin)}U",
         f"#define RV32_KERNEL_LEN {len(ram_blob)}U",
@@ -490,6 +515,7 @@ def build_vaio_m68k_elf(
             f"ELF end 0x{elf_link_addr + elf_bytes:08X} exceeds safe limit 0x{VAIO_ACPI_SAFE_LIMIT:08X} "
             "(VAIO ACPI tables at 0x06EF0000)"
         )
+    check_stage2_pkg_placement(pkg_pa, len(stage2_pkg), {**pkg_regions, "x86 loader ELF": elf_load_extent(out_path)})
 
     return {
         "out": str(out_path),

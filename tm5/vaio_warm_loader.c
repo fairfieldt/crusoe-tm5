@@ -21,6 +21,12 @@
 
 #include "vaio_warm_payloads.h"
 
+/* Where the Stage-2 descriptor + payload go before WRMSR 0x8086C0DF.  Builders define it only when the
+ * package does not fit below the legacy VGA hole at 0xA0000 (cms_mod_loader.stage2_pkg_guest_pa). */
+#ifndef STAGE2_PKG_GUEST_PA
+#define STAGE2_PKG_GUEST_PA 0x00020000U
+#endif
+
 /* Multiboot1 header placed in .multiboot at start of image */
 __attribute__((section(".multiboot"), aligned(4), used))
 static const uint32_t mb_header[3] = {
@@ -968,8 +974,8 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             diag[0] = ((uint32_t)hce_before << 16) | (uint32_t)hce_after;
             diag[1] = i8042_x86_diag;
             diag[2] = ((uint32_t)mhz_before << 16) | (uint32_t)mhz_after;
-            /* Copy checksummed Stage-2 descriptor + Stage-2 payload to guest PA 0x00020000 */
-            memcpy_bytes((volatile uint8_t *)(uintptr_t)0x00020000U,
+            /* Copy checksummed Stage-2 descriptor + Stage-2 payload to guest PA STAGE2_PKG_GUEST_PA */
+            memcpy_bytes((volatile uint8_t *)(uintptr_t)STAGE2_PKG_GUEST_PA,
                          stage2_pkg_bin, STAGE2_PKG_LEN);
             /* Arm ALi M7101 safety watchdog (default 60s = 0x7C; minutes mode = 0x80|N) unless --no-wdt */
             if (!RV32_NO_WATCHDOG) {
@@ -994,7 +1000,7 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             __asm__ volatile("cli");
             wbinvd();
             /* Fire WRMSR 0x8086C0DF (CALL or TAKEOVER into Stage-2!) */
-            uint32_t rlo = 0x00020000U, rhi = 0U;
+            uint32_t rlo = STAGE2_PKG_GUEST_PA, rhi = 0U;
             wrmsr_ret(0x8086C0DFU, &rlo, &rhi);
             /* Print returned EAX/EDX on row 2 (leaving row 0 VGA probe markers intact!) */
             vga_pos = 80 * 2;

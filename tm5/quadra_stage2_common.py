@@ -37,6 +37,28 @@ Q_GUEST_ROM_SIZE = 1 << 20
 Q_GUEST_VRAM_PA = 0x03100000     # 4 MiB DAFB VRAM (guest PA 0xF9000000..0xF93FFFFF)
 Q_GUEST_VRAM_SIZE = 4 << 20
 Q_IO_FB_SHADOW_PA = 0x03500000   # 4 MiB IO-owned host DRAM: shadow of the displayed VRAM (blit diffing)
+# Stage-2 package (descriptor + code) as the loader leaves it for Stage-1: 0x00020000 while it fits below the
+# VGA hole at 0xA0000, else here (below guest RAM, above the x86 loader's ELF at 1 MiB).  Used by the VAIO
+# builders and the emulator harness alike (cms_mod_loader.stage2_pkg_guest_pa).
+Q_STAGE2_PKG_HIGH_PA = 0x00E00000
+
+
+def quadra_stage2_pkg_pa(pkg_len: int, cfg_len: int, rom_len: int = Q_GUEST_ROM_SIZE) -> int:
+    """Guest PA for a Stage-2 package of `pkg_len` bytes, checked against the Quadra payload slots."""
+    from cms_mod_loader import check_stage2_pkg_placement, stage2_pkg_guest_pa
+
+    pa = stage2_pkg_guest_pa(pkg_len, Q_STAGE2_PKG_HIGH_PA)
+    check_stage2_pkg_placement(pa, pkg_len, quadra_payload_regions(cfg_len, rom_len))
+    return pa
+
+
+def quadra_payload_regions(cfg_len: int, rom_len: int = Q_GUEST_ROM_SIZE) -> dict[str, tuple[int, int]]:
+    return {
+        "boot config": (0x00010000, 0x00010000 + cfg_len),
+        "guest RAM": (Q_GUEST_RAM_PA, Q_GUEST_RAM_PA + Q_GUEST_RAM_MAX),
+        "Quadra ROM": (Q_GUEST_ROM_PA, Q_GUEST_ROM_PA + rom_len),
+        "VRAM": (Q_GUEST_VRAM_PA, Q_GUEST_VRAM_PA + Q_GUEST_VRAM_SIZE),
+    }
 
 # ---------------------------------------------------------------------------
 # Guest (68040 physical) memory map — must match quadra.py / QEMU q800.

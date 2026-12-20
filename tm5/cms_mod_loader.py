@@ -617,6 +617,65 @@ def payload_checksum(payload: bytes) -> int:
     return total
 
 
+# --- Where the x86 loader (vaio_warm_loader.c) puts the Stage-2 package (descriptor + payload) ---
+# The loader copies the package to guest PA STAGE2_PKG_GUEST_PA and passes that address to Stage-1 in EAX.
+# Stage-1 checks the descriptor (gpa < GUEST_DESC_MAX, gpa + 0x40 + byte_len <= GUEST_PHYS_MAX, checksum)
+# and returns from the WRMSR with an ERR_* code if anything is wrong; the loader then arms a 25 s watchdog
+# and halts (on a panel in graphics mode its message is invisible: blank screen, reset after ~25 s).
+STAGE2_PKG_LOW_PA = 0x00020000          # the long-standing place, kept whenever the package fits below the hole
+LEGACY_HOLE = (0x000A0000, 0x00100000)  # VGA window + option ROMs + BIOS: not RAM
+# what the loader itself writes in every mode (whether or not the builder uses it)
+LOADER_LOW_REGIONS = {
+    "real-mode IVT / BIOS data": (0x00000000, 0x00000500),
+    "D: extent table + loader telemetry (0x1F000, 0x1FF00..)": (0x0001F000, 0x00020000),
+}
+LOADER_PCI_SNAPSHOT = (0x00040000, 0x00060000)   # RV32_PCI_PASSTHRU: PCI config snapshot + BAR masks
+LOADER_AUDIO_RING = (0x00060000, 0x00061000)     # M68K_AUDIO_ENABLE: M5451 DMA ring
+
+
+def stage2_pkg_guest_pa(pkg_len: int, high_pa: int | None) -> int:
+    """STAGE2_PKG_LOW_PA if the package ends below the VGA hole, else the builder's `high_pa` (None: the
+    builder has no other place, so a larger package is an error)."""
+    if STAGE2_PKG_LOW_PA + pkg_len <= LEGACY_HOLE[0]:
+        return STAGE2_PKG_LOW_PA
+    if high_pa is None:
+        raise ValueError(f"Stage-2 package of {pkg_len:,} bytes does not fit at 0x{STAGE2_PKG_LOW_PA:08X} below the "
+                         f"VGA hole, and this builder has no other place for it")
+    return high_pa
+
+
+def check_stage2_pkg_placement(pa: int, pkg_len: int, regions: dict[str, tuple[int, int]]) -> None:
+    """Raise ValueError unless the package [pa, pa + pkg_len) lies in RAM where Stage-1 accepts it and
+    overlaps none of `regions` (name -> [start, end)), the loader's own low regions or the legacy hole."""
+    end = pa + pkg_len
+    if pa & 3 or pa >= GUEST_DESC_MAX or end > GUEST_PHYS_MAX:
+        raise ValueError(f"Stage-2 package at 0x{pa:08X}..0x{end:08X} is outside what Stage-1 accepts")
+    if pkg_len - STAGE2_HEADER_BYTES > STAGE2_MAX_BYTES:
+        raise ValueError(f"Stage-2 image of {pkg_len - STAGE2_HEADER_BYTES:,} bytes exceeds {STAGE2_MAX_BYTES:,}")
+    every = {"legacy VGA / BIOS hole": LEGACY_HOLE, **LOADER_LOW_REGIONS, **regions}
+    for name, (lo, hi) in every.items():
+        if pa < hi and lo < end:
+            raise ValueError(f"Stage-2 package at 0x{pa:08X}..0x{end:08X} overlaps {name} 0x{lo:08X}..0x{hi:08X}")
+
+
+def elf_load_extent(path) -> tuple[int, int]:
+    """[lowest, highest) physical address of an ELF32's PT_LOAD segments, .bss included."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:4] != b"\x7fELF" or data[4] != 1:
+        raise ValueError(f"{path}: not an ELF32 file")
+    phoff, = struct.unpack_from("<I", data, 0x1C)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x2A)
+    lo, hi = 1 << 32, 0
+    for i in range(phnum):
+        p_type, _off, _va, p_pa, _filesz, p_memsz = struct.unpack_from("<6I", data, phoff + i * phentsize)
+        if p_type == 1 and p_memsz:
+            lo, hi = min(lo, p_pa), max(hi, p_pa + p_memsz)
+    if hi == 0:
+        raise ValueError(f"{path}: no PT_LOAD segments")
+    return lo, hi
+
+
 def build_stage2_descriptor(
     payload: bytes,
     *,

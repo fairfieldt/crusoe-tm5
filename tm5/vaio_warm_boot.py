@@ -25,6 +25,7 @@ from cms_mod_loader import (  # noqa: E402
     CC_B,
     CC_E,
     CC_NE,
+    LOADER_PCI_SNAPSHOT,
     MASK32,
     MSR_STAGE1_ID,
     MSR_STAGE1_LOAD,
@@ -35,6 +36,9 @@ from cms_mod_loader import (  # noqa: E402
     WRMSR_HOOK_PC,
     build_stage1_code,
     build_stage2_descriptor,
+    check_stage2_pkg_placement,
+    elf_load_extent,
+    stage2_pkg_guest_pa,
 )
 from rv32_cms import RAM_BASE, build_fdt  # noqa: E402
 from rv32_stage2_cms import (  # noqa: E402
@@ -670,6 +674,18 @@ def build_multiboot_elf(
             raise RuntimeError(f"zig cc failed:\n{res.stderr}\n{res.stdout}")
 
     elf_bytes = out_path.stat().st_size
+    if stage2_pkg:
+        # the loader copies the package to 0x20000 (no other place here): it must end below the VGA hole and
+        # clear everything else the loader writes before Stage-1 takes it
+        pkg_regions = {
+            "RV32 kernel + bss": (k_guest_pa, k_guest_pa + len(k_blob) + k_bss),
+            "RV32 initrd": (initrd_guest_pa, initrd_guest_pa + len(initrd_blob)),
+            "RV32 FDT": (fdt_guest_pa, fdt_guest_pa + len(fdt_blob)),
+            **({"framebuffer shadow": (fb_shad_base, fb_shad_base + fb_shad_size)} if fb_shad_base else {}),
+            **({"PCI snapshot": LOADER_PCI_SNAPSHOT} if enable_pci else {}),
+            "x86 loader ELF": elf_load_extent(out_path),
+        }
+        check_stage2_pkg_placement(stage2_pkg_guest_pa(len(stage2_pkg), None), len(stage2_pkg), pkg_regions)
     if use_low_ram and elf_link_addr + elf_bytes >= 0x06E00000:
         raise ValueError(
             f"ELF end 0x{elf_link_addr + elf_bytes:x} approaches VAIO ACPI tables at 0x06EF0000"
