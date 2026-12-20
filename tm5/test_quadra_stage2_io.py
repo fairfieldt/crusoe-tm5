@@ -24,7 +24,7 @@ import unittest
 from pathlib import Path
 
 import quadra_panel as q_panel
-from quadra_stage2_common import QCFG_F_QEMU_EXIT
+from quadra_stage2_common import QCFG_F_QEMU_EXIT, QCFG_F_TSC_CLOCK, QCFG_MAGIC, QCFG_OFF
 
 M68K_AS = shutil.which("m68k-elf-as")
 M68K_GCC = shutil.which("m68k-elf-gcc")
@@ -138,10 +138,11 @@ def run_python(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
 def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray | None,
                poll_every: int = 1000, screendump_at: int = 0, screendump_ppm: Path | None = None,
                timeout_s: float = 600.0, screen: tuple[int, int] = (640, 480),
-               vbe: tuple[int, int] | None = None) -> dict[str, object]:
+               vbe: tuple[int, int] | None = None, realtime_hz: int = 0) -> dict[str, object]:
     """Full native platform (SYS + IO) on qemu-system-tm5.  With `screendump_at`, a QMP screendump
     of the host framebuffer (`vbe`, default 800x600x32 VBE) is taken when the SYS trace prints its checkpoint at
-    `screendump_at` retired instructions (the program must keep the screen static afterwards)."""
+    `screendump_at` retired instructions (the program must keep the screen static afterwards).
+    `realtime_hz`: platform clock from the TSC, taken to run at this rate, and a framebuffer."""
     from m68k_stage2_cms import build_m68k_stage2_binary
     from quadra_stage2_common import QDISK_IDE_SLAVE, QDISK_NONE
     from quadra_stage2_harness import (VBE_H, VBE_W, build_quadra_boot_config, build_quadra_disk,
@@ -151,7 +152,7 @@ def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
 
     rom = make_test_rom(entry, STACK)
     code, _ = quadra_binary(with_io=True)
-    fb = (vbe or (VBE_W, VBE_H)) if screendump_ppm is not None else None
+    fb = (vbe or (VBE_W, VBE_H)) if screendump_ppm is not None or realtime_hz else None
     with tempfile.TemporaryDirectory(prefix="qio-hda-") as td:
         hda = None
         if disk is not None:
@@ -162,6 +163,14 @@ def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
                                        disk_blocks=len(disk) // 512 if disk is not None else 0, fb=fb,
                                        rtc_unix=RTC, trace_every=screendump_at, dump=(LOG, LOG_LEN),
                                        mac_screen=screen)
+        if realtime_hz:
+            q = bytearray(cfg)
+            at = q.index(struct.pack("<I", QCFG_MAGIC))
+            for field, v in (("flags", QCFG_F_TSC_CLOCK), ("tsc_hz", 0)):
+                off = at + QCFG_OFF[field]
+                v |= struct.unpack_from("<I", q, off)[0] if v else realtime_hz
+                struct.pack_into("<I", q, off, v)
+            cfg = bytes(q)
         img = build_quadra_disk(stage2_code=code, config_bytes=cfg, ram_init=ram_init, rom_bytes=rom, vbe=fb)
         snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
         kw: dict[str, object] = {}
@@ -394,6 +403,30 @@ int main(void) {
     L(0xE0);
     for (n = 0; n < 2000000; n++) __asm__ volatile("");
     return 0xB117;
+}
+"""
+
+# Palette loads the way the Mac OS video driver does them (interrupts off, per entry 3 CLUT writes and
+# a VIA1 read, which asks for a platform poll if a VIA timer expired meanwhile) on the real-time clock, with
+# a screen redraw that takes longer than the blit period.  Counts the VBL status bits seen between entries: a redraw
+# spans at least two VBLs, so this bounds the number of redraws.  Gives up after 60.
+PROG_CLUT_PACING = DAFB_LIB + r"""
+#define VIA1(n) (*(volatile u8 *)(0x50000000UL + ((n) << 9)))
+int main(void) {
+    u32 i, pass, vbls = 0, entries = 0;
+    DAFB(0x104) = 4;                     /* VBL status on */
+    VIA1(11) = 0x40; VIA1(14) = 0xC0; VIA1(4) = 0xFF; VIA1(5) = 0x1F;   /* T1 every 10 ms */
+    for (pass = 0; pass < 8 && vbls < 60; pass++) {
+        DAFB(0x200) = 0;
+        for (i = 0; i < 256 && vbls < 60; i++) {
+            DAFB(0x210) = i; DAFB(0x210) = i ^ pass; DAFB(0x210) = 255 - i;
+            VIA1(0);
+            entries++;
+            if (DAFB(0x108) & 4) { DAFB(0x10C) = 0; vbls++; }
+        }
+    }
+    L32(entries); L32(vbls);
+    return 0xC107;
 }
 """
 
@@ -750,6 +783,19 @@ class QuadraIODifferential(unittest.TestCase):
             bad = next(i for i in range(0, len(rgb), 3) if got[i:i + 3] != rgb[i:i + 3]) // 3
             self.fail(f"pixel ({bad % w},{bad // w}): native={got[3 * bad:3 * bad + 3].hex()} "
                       f"python={rgb[3 * bad:3 * bad + 3].hex()}")
+
+    def test_clut_load_with_slow_redraw(self) -> None:
+        """A full redraw that outlasts the blit period must not starve a guest loading the palette."""
+        code, entry = compile_prog(PROG_CLUT_PACING)
+        nat = run_native(make_ram(code), entry, max_insns=3_000_000, disk=None, realtime_hz=860_050_000,
+                         screen=(1280, 600), vbe=(1280, 600))
+        rep = nat["report"]
+        self.assertIsNotNone(rep, str(nat["serial"])[-3000:])
+        self.assertEqual(rep["d"][7], 0xC107)
+        entries, vbls = struct.unpack(">II", rep["mem"][:8])
+        print(f"[clut pacing: {entries} entries, {vbls} VBLs]", end=" ", flush=True)
+        self.assertGreater(vbls, 2)              # at least one redraw outlasted the period
+        self.assertEqual(entries, 8 * 256)       # (about 180 when every entry costs a redraw)
 
 
 if __name__ == "__main__":

@@ -3608,7 +3608,25 @@ def emit_blit(e: E) -> None:
     e.add64(R_V0, R_V1, R_V0, R_V1, R_V2, R_V3)
     e.st("t_blit_lo", R_V0)
     e.st("t_blit_hi", R_V1)
-    a.br("dafb_blit")
+    # The blit may take longer than the period (full redraw of a large screen).  Were the next one due
+    # at once, every poll would redraw.  The Mac OS driver's CLUT load then got 7 instructions per
+    # redraw: 256 entries, each a reason for a full redraw and each with a VIA1 read, which asks for a
+    # poll if a timer has expired.  So the guest gets at least as much time as the blit took (none on
+    # the instruction clock).
+    e.enter()
+    e.call("dafb_blit")
+    e.call("plat_now")
+    e.ld(R_V2, "poll_lo")
+    a.sub(R_V2, R_V0, R_V2)
+    e.li(R_V3, 0)
+    e.add64(R_V0, R_V1, R_V0, R_V1, R_V2, R_V3)
+    e.ld(R_V2, "t_blit_lo")
+    e.ld(R_V3, "t_blit_hi")
+    e.br64_lt(R_V0, R_V1, R_V2, R_V3, "dbc_paced")
+    e.st("t_blit_lo", R_V0)
+    e.st("t_blit_hi", R_V1)
+    a.label("dbc_paced")
+    e.leave()
     a.label("dbc_ret")
     a.ret()
 
