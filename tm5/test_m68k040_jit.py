@@ -190,6 +190,62 @@ data: .space 64
 # 32-bit accesses at addresses = 2 mod 4 (Mac OS runs half the time with such a stack): pushes,
 # pops, calls, LINK/UNLK, PEA, MOVEM, read-modify-write, inside pages and across a page boundary,
 # and a split store that hits translated code.
+# 600 remaps of one page, each followed by PFLUSHA: stale soft-TLB entries of any earlier
+# generation (the 8-bit tag generation wraps twice) would read the wrong page
+PROG_JIT_TLBGEN = r"""    .text
+    .globl _start
+    .equ RA, 0x30000
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a6
+    lea RA,%a0
+    lea 0x200(%a0),%a1
+    lea 0x400(%a0),%a2
+    move.l %a1,%d0
+    addq.l #2,%d0
+    move.l %d0,(%a0)
+    move.l %a2,%d0
+    addq.l #2,%d0
+    move.l %d0,(%a1)
+    add.l #0x100,%d0
+    move.l %d0,4(%a1)
+    moveq #1,%d0
+    move.w #127,%d1
+1:  move.l %d0,(%a2)+
+    add.l #0x1000,%d0
+    dbra %d1,1b
+    move.l #0x11110000,0x3C000
+    move.l #0x22220000,0x3D000
+    move.l #RA,%d1
+    movec %d1,%srp
+    movec %d1,%urp
+    pflusha
+    move.l #0x8000,%d1
+    movec %d1,%tc
+    moveq #0,%d0
+    move.w #599,%d7
+2:  move.l #0x3C001,%d2
+    btst #0,%d7
+    beq.s 3f
+    move.l #0x3D001,%d2
+3:  move.l %d2,RA+0x400+0x39*4
+    pflusha
+    add.l 0x39000,%d0
+    addq.l #1,0x39000
+    rol.l #1,%d0
+    cmpi.w #300,%d7
+    bne.s 4f
+    move.l %d0,(%a6)+
+4:  dbra %d7,2b
+    move.l %d0,(%a6)+
+    moveq #0,%d1
+    movec %d1,%tc
+    move.l 0x3C000,(%a6)+
+    move.l 0x3D000,(%a6)+
+    stop #0x2700
+"""
+
+
 def prog_fullext() -> str:
     """Every full-format index EA shape (BS/IS, bd size, pre/post-indexed, od size, index size and
     scale) as raw words, An- and PC-based, through MOVE.L / LEA / ADD.W / MOVE to memory / JSR, in
@@ -678,6 +734,10 @@ class TestM68k040Jit(unittest.TestCase):
         st = self.check("misal", make_image(assemble(PROG_JIT_MISAL)), dump=(0x20000, 0x4000))
         self.assertGreater(st.get("SMC", 0), 0, "no SMC invalidation happened")
         self.assertLess(st["XI"], 700, "long accesses at 2 mod 4 leave translated code")
+
+    def test_tlb_generation_wrap(self) -> None:
+        """PFLUSHA drops every soft-TLB entry, also when the tag generation wraps."""
+        self.check("tlbgen", make_image(assemble(PROG_JIT_TLBGEN)))
 
     def test_full_format_index(self) -> None:
         """Full extension words incl. memory indirection run in translated code."""

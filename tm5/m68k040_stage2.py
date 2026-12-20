@@ -176,6 +176,7 @@ OFF4_MISC0 = 0x690
 OFF4_MISC1 = 0x694
 OFF4_MISC2 = 0x698
 OFF4_MISC3 = 0x69C
+OFF4_TLB_GEN = 0x6A0                  # JIT builds: current soft-TLB generation (TLB_GEN_ONE steps)
 OFF4_UNDO = 0x700                     # undo log: 32 x {u32 state_off, u32 old}
 UNDO_MAX = 32
 OFF4_FP0 = 0x800                      # FP0..FP7: 16 B each (x87 layout: u64 mantissa, u16 sign|exp)
@@ -202,6 +203,7 @@ R4_X0 = 15         # core scratch (clobbered by mem slow paths)
 R4_X1 = 16
 
 SKEY_SUPER = 0x800
+TLB_GEN_ONE, TLB_GEN_MASK = 0x008, 0x7F8   # soft-TLB generation in the tags (JIT builds)
 
 # SSW bits (68040)
 SSW_ATC = 0x0400
@@ -292,6 +294,21 @@ def _st_state_reg(a: M68k040Asm, off_reg: int, val: int) -> None:
 
 def _set_tick_1(a: M68k040Asm) -> None:
     a.addi(R_TICK, 63, 1)
+
+
+def _skey_s(a: M68k040Asm) -> None:
+    """Compare: Z (CC_E) = the soft-TLB key is a user key."""
+    if a.JIT:
+        a.testl(R4_SKEY, SKEY_SUPER)
+    else:
+        a.cmpi(R4_SKEY, 0)
+
+
+def _skey_gen(a: M68k040Asm) -> None:
+    """R4_SKEY = S key just computed: add the soft-TLB generation (JIT builds; clobbers R_TMP)."""
+    if a.JIT:
+        a.ld_st(R_TMP, OFF4_TLB_GEN)
+        a.or_(R4_SKEY, R4_SKEY, R_TMP)
 
 
 def _tlb_lookup(a: M68k040Asm, va: int, key_mask: int, tag_reg: int, add_reg: int, miss: str) -> None:
@@ -604,8 +621,22 @@ def emit_040_memory(a: M68k040Asm) -> None:
 
 def emit_040_mmu(a: M68k040Asm) -> None:
     # --- tlb_flush_all() — invalidates all soft-TLB tags + cached fetch page (clobbers V0..V2) ---
+    # JIT builds: tags carry an 8-bit generation (part of R4_SKEY), so a flush just starts a new
+    # one; the tables (48 KiB of stores, most of the L1 data cache) are cleared once per 255 flushes.
     a.label("tlb_flush_all")
     a.movl(R4_FKEY, TLB_INVALID)
+    if a.JIT:
+        a.ld_st(R_V1, OFF4_TLB_FLUSHES)
+        a.addi(R_V1, R_V1, 1)
+        a.st_st(OFF4_TLB_FLUSHES, R_V1)
+        a.ld_st(R_V0, OFF4_TLB_GEN)
+        a.addi(R_V0, R_V0, TLB_GEN_ONE)
+        a.andl(R_V0, R_V0, TLB_GEN_MASK)
+        a.st_st(OFF4_TLB_GEN, R_V0)
+        a.andl(R4_SKEY, R4_SKEY, SKEY_SUPER)
+        a.or_(R4_SKEY, R4_SKEY, R_V0)
+        a.cmpi(R_V0, 0)
+        a.br_cc(CC_NE, "tlbfa_ret")
     a.movl(R_V0, TLB_INVALID)
     for tag_reg in (R4_ITAG, R4_RTAG, R4_WTAG):
         lp = a.uid("tlbf")
@@ -623,9 +654,12 @@ def emit_040_mmu(a: M68k040Asm) -> None:
         a.addi(R_V2, R_V2, -1)
         a.cmpi(R_V2, 0)
         a.br_cc(CC_NE, lp)
-    a.ld_st(R_V1, OFF4_TLB_FLUSHES)
-    a.addi(R_V1, R_V1, 1)
-    a.st_st(OFF4_TLB_FLUSHES, R_V1)
+    if a.JIT:
+        a.label("tlbfa_ret")
+    else:
+        a.ld_st(R_V1, OFF4_TLB_FLUSHES)
+        a.addi(R_V1, R_V1, 1)
+        a.st_st(OFF4_TLB_FLUSHES, R_V1)
     a.ret()
 
     # --- tlb_flush_page(R_A0 = va) — invalidates both S keys of va's page in all 3 tables ---
@@ -662,7 +696,7 @@ def emit_040_mmu(a: M68k040Asm) -> None:
     a.label("tf_code")
     a.ori(R_V0, R_V0, SSW_TM_CODE)
     a.label("tf_tm")
-    a.cmpi(R4_SKEY, 0)
+    _skey_s(a)
     a.br_cc(CC_E, "tf_user")
     a.ori(R_V0, R_V0, SSW_TM_SUPER)
     a.label("tf_user")
@@ -772,13 +806,13 @@ def emit_040_mmu(a: M68k040Asm) -> None:
         a.andl(R_V3, R_V2, 0x6000)
         a.cmpi(R_V3, 0)
         a.br_cc(CC_NE, f"mt_tt{i}_s")
-        a.cmpi(R4_SKEY, 0)               # user-only
+        _skey_s(a)               # user-only
         a.br_cc(CC_NE, nxt)
         a.br(f"mt_tt{i}_addr")
         a.label(f"mt_tt{i}_s")
         a.cmpl(R_V3, 0x2000)
         a.br_cc(CC_NE, f"mt_tt{i}_addr")
-        a.cmpi(R4_SKEY, 0)               # super-only
+        _skey_s(a)               # super-only
         a.br_cc(CC_E, nxt)
         a.label(f"mt_tt{i}_addr")
         a.shli(R_V4, R_V2, 8)
@@ -801,7 +835,7 @@ def emit_040_mmu(a: M68k040Asm) -> None:
         a.label(nxt)
 
     # --- table walk ---
-    a.cmpi(R4_SKEY, 0)
+    _skey_s(a)
     a.br_cc(CC_E, "mt_urp")
     a.ld_st(R_V0, OFF4_SRP)
     a.br("mt_root")
@@ -915,7 +949,7 @@ def emit_040_mmu(a: M68k040Asm) -> None:
     a.label("mt_pnwp")
     a.testl(R_M3, 0x80)
     a.br_cc(CC_E, "mt_pns")
-    a.cmpi(R4_SKEY, 0)
+    _skey_s(a)
     a.br_cc(CC_E, "mt_fault")
     a.label("mt_pns")
     # wflag = !wp && (M set)
@@ -986,12 +1020,14 @@ def emit_040_exceptions(a: M68k040Asm) -> None:
     a.mov(R_SR, R_V0)
     a.shri(R_V2, R_SR, 2)
     a.andl(R4_SKEY, R_V2, SKEY_SUPER)
+    _skey_gen(a)
     a.ret()
 
     # --- skey_sync() — recompute R4_SKEY from SR (after MOVES or a fault) ---
     a.label("skey_sync")
     a.shri(R_V2, R_SR, 2)
     a.andl(R4_SKEY, R_V2, SKEY_SUPER)
+    _skey_gen(a)
     a.ret()
 
     # --- push16/push32(R_A0 = val), pop16/pop32() -> R_V0: restartable (memory first, then A7) ---
@@ -1604,6 +1640,7 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     # 68040 reset: S=1, M=0, T=0, IPL=7; VBR=0; TC=0; ISP = [0], PC = [4]
     a.movl(R_SR, 0x2700)
     a.movl(R4_SKEY, SKEY_SUPER)
+    _skey_gen(a)
     a.movl(R4_FKEY, TLB_INVALID)
     a.cmpi(R_T4, 0)
     a.br_cc(CC_NE, "e4_sp")
@@ -2621,6 +2658,7 @@ def emit_040_op0(a: M68k040Asm) -> None:
     a.ld_st(R_V0, OFF4_DFC)
     a.andi(R_V0, R_V0, 4)
     a.shli(R4_SKEY, R_V0, 9)
+    _skey_gen(a)
     a.mov(R_A0, R_EA_ADDR)
     a.mov(R_A2, R_OP_SZ)
     a.call("mem_write_sz")
@@ -2630,6 +2668,7 @@ def emit_040_op0(a: M68k040Asm) -> None:
     a.ld_st(R_V0, OFF4_SFC)
     a.andi(R_V0, R_V0, 4)
     a.shli(R4_SKEY, R_V0, 9)
+    _skey_gen(a)
     a.mov(R_A0, R_EA_ADDR)
     a.mov(R_A1, R_OP_SZ)
     a.call("mem_read_sz")
@@ -3032,6 +3071,7 @@ def emit_040_op_f_nonfpu(a: M68k040Asm) -> None:
     a.ld_st(R_V1, OFF4_DFC)
     a.andi(R_V2, R_V1, 4)
     a.shli(R4_SKEY, R_V2, 9)
+    _skey_gen(a)
     a.addi(R_A1, 63, ACC_PTEST)
     a.andi(R_V2, R_V1, 3)
     a.cmpi(R_V2, 2)
