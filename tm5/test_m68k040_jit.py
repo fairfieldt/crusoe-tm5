@@ -371,6 +371,56 @@ vectors:
 """
 
 
+# Block chaining: early exits from in-block loops after registers were written later in the
+# loop body, a nested loop whose blocks chain into each other, calls between routines on the
+# same page and on another page.
+PROG_JIT_CHAIN = r"""    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a6
+    moveq #0,%d3
+    move.l #300,%d4
+1:  cmpi.l #5,%d4
+    beq.s 2f
+    addq.l #3,%d3
+    eor.l %d4,%d3
+    subq.l #1,%d4
+    bra.s 1b
+2:  move.l %d3,(%a6)+
+    move.l %d4,(%a6)+
+    moveq #0,%d0
+    moveq #0,%d1
+    moveq #19,%d5
+3:  moveq #29,%d6
+4:  add.l %d6,%d0
+    btst #0,%d6
+    bne.s 5f
+    rol.l #1,%d0
+5:  addq.l #1,%d1
+    dbra %d6,4b
+    eor.l %d1,%d0
+    dbra %d5,3b
+    move.l %d0,(%a6)+
+    move.l %d1,(%a6)+
+    moveq #49,%d5
+6:  bsr.s near
+    jsr far
+    dbra %d5,6b
+    move.l %d0,(%a6)+
+    move.l %d2,(%a6)+
+    stop #0x2700
+near:
+    addq.l #5,%d0
+    lsl.l #1,%d2
+    addq.l #1,%d2
+    rts
+    .org 0x2400
+far:
+    eor.l %d0,%d2
+    rts
+"""
+
 _CCS = ["t", "f", "hi", "ls", "cc", "cs", "ne", "eq", "vc", "vs", "pl", "mi", "ge", "lt", "gt", "le"]
 
 
@@ -458,7 +508,7 @@ class TestM68k040Jit(unittest.TestCase):
                 self.assertGreaterEqual(st.get("BLK", 0), min_blocks, f"{name}/th{th}: too few translations\n{s1[-2000:]}")
             stats = st if th == thresholds[0] else stats
             print(f"  [jit {name:14s} th={th}] identical to the interpreter: RET={got['ret']} "
-                  f"BLK={st.get('BLK')} INS={st.get('INS')} SMC={st.get('SMC')} NOJ={st.get('NOJ')}")
+                  f"BLK={st.get('BLK')} INS={st.get('INS')} SMC={st.get('SMC')} NOJ={st.get('NOJ')} CHN={st.get('CHN')}")
         if ref:
             q = run_ref_040(img, dump=dump)
             if q is not None:
@@ -470,6 +520,11 @@ class TestM68k040Jit(unittest.TestCase):
         """Patched immediates in hot loops, stores into the running block, code copied over code."""
         st = self.check("smc", make_image(assemble(PROG_JIT_SMC)))
         self.assertGreater(st.get("SMC", 0), 0, "no SMC invalidation happened")
+
+    def test_block_chaining(self) -> None:
+        """Early exits from in-block loops, nested loops, same-page and cross-page calls."""
+        st = self.check("chain", make_image(assemble(PROG_JIT_CHAIN)))
+        self.assertGreater(st.get("CHN", 0), 0, "no exit was chained")
 
     def test_mmu_context_switch(self) -> None:
         """Same VA, different PA code/data under alternating URP/SRP (blocks keyed by host page)."""
