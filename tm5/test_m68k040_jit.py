@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""Stage-2 native 68040 VLIW JIT (`build_m68k040_binary(jit=True)`) vs the interpreter build.
+
+Every program runs three times on `qemu-system-tm5 -M vaio-c1msx` in flat mode: interpreter-only
+build, JIT build with hotness threshold 1 (compile on first lookup: maximum translation coverage)
+and JIT build with the default threshold.  The complete architectural report (D0-D7, A0-A7, PC,
+SR, control registers, FP registers, retired-instruction count and a RAM window) must be
+identical; where the Python 68040 reference can run the program it is compared too.  JIT-specific
+programs cover self-modifying code, MMU context switches, faults in the middle of translated
+blocks, interrupts landing in translated loops, and randomised flag-setting op sequences.
+
+Run:
+  QEMU_TM5=/Users/fairfieldt/dev/crusoe-tm5/qemu/build/qemu-system-tm5 \
+    PYTHONPATH=tm5 python3 -m unittest -v test_m68k040_jit
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import struct
+import unittest
+
+from m68k040_jit import CFG_JIT_THRESH_SHIFT
+from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
+from m68k_stage2_cms import build_m68k_stage2_binary, build_mac_config
+from test_m68k040_stage2 import (
+    C_WORKLOAD_1,
+    DUMP,
+    M68K_AS,
+    PROG_EA,
+    PROG_EXC,
+    PROG_IRQ,
+    PROG_MISC,
+    PROG_MMU,
+    PROG_MOVEM_PREDEC_BASE,
+    PROG_MULDIV,
+    assemble,
+    compile_c,
+    make_image,
+    parse_040_report,
+    run_ref_040,
+)
+from test_m68k_stage2_cms import (
+    DEFAULT_QEMU,
+    EVIDENCE_DIR,
+    build_m68k_boot_disk,
+    ensure_vaio_mbr_snapshot,
+    run_m68k_on_tm5,
+)
+from test_vaio_real_silicon_audit import audit_tm5_blob
+
+_BINS: dict[bool, bytes] = {}
+
+
+def stage2_bin(jit: bool) -> bytes:
+    if jit not in _BINS:
+        _BINS[jit] = build_m68k040_binary(jit=jit)[0]
+    return _BINS[jit]
+
+
+def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_000,
+             poll_every: int = 1000, dump: tuple[int, int] = DUMP, timer: tuple[int, int] = (0, 0),
+             timeout_s: float = 120.0) -> tuple[dict[str, object] | None, str]:
+    flags = (thresh & 0xFF) << CFG_JIT_THRESH_SHIFT
+    cfg = build_mac_config(mode=0, flags=flags, max_insns=max_insns, vbl_every=poll_every, init_pc=0, init_sp=0)
+    cfg += struct.pack("<16I", FLAT_CFG_MAGIC, 4 << 20, dump[0], dump[1], timer[0], timer[1], *([0] * 10))
+    disk = build_m68k_boot_disk(stage2_code=stage2_bin(jit), config_bytes=cfg, guest_ram_init=bytes(img))
+    snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
+    res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=snap, timeout_s=timeout_s, stop_marker=b"M68K:END")
+    serial = str(res["serial"])
+    return parse_040_report(serial), serial
+
+
+def jit_stats(serial: str) -> dict[str, int]:
+    m = re.search(r"M68K:JIT((?: [A-Z]+=[0-9A-F]{8})+)", serial)
+    return {k: int(v, 16) for k, v in re.findall(r"([A-Z]+)=([0-9A-F]{8})", m.group(1))} if m else {}
+
+
+# ----------------------------------------------------------------------------- programs
+
+# Self-modifying code: an immediate patched between runs of a hot loop, a store into the running
+# block that rewrites a later instruction of the same block, and routines copied over each other
+# in a RAM buffer on another page.
+PROG_JIT_SMC = r"""    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a6
+    moveq #0,%d0
+    moveq #0,%d2
+outer:
+    move.w #99,%d1
+1:  addq.l #1,%d7
+p1: addi.l #1,%d0
+    dbra %d1,1b
+    move.l %d0,(%a6)+
+    addq.l #3,p1+2
+    addq.w #1,%d2
+    cmpi.w #5,%d2
+    blt.s outer
+    | same-block store: rewrite the immediate of the next instruction every iteration
+    lea p3+2,%a0
+    moveq #0,%d5
+    move.w #20,%d4
+3:  move.w %d4,(%a0)
+p3: addi.w #0,%d5
+    addq.l #1,%d6
+    dbra %d4,3b
+    move.l %d5,(%a6)+
+    | copy routine A to 0x18000, run it hot, overwrite with routine B, run again
+    moveq #0,%d0
+    lea funcA,%a0
+    move.w #(funcA_end-funcA)/2-1,%d1
+    bsr.s copy
+    move.w #49,%d3
+4:  jsr 0x18000
+    dbra %d3,4b
+    move.l %d0,(%a6)+
+    lea funcB,%a0
+    move.w #(funcB_end-funcB)/2-1,%d1
+    bsr.s copy
+    move.w #49,%d3
+5:  jsr 0x18000
+    dbra %d3,5b
+    move.l %d0,(%a6)+
+    | patch one byte inside the running routine copy (byte store into code)
+    move.b #0x52,0x18000
+    move.w #9,%d3
+6:  jsr 0x18000
+    dbra %d3,6b
+    move.l %d0,(%a6)+
+    move.l %d7,(%a6)+
+    move.l %d6,(%a6)+
+    stop #0x2700
+copy:
+    lea 0x18000,%a1
+7:  move.w (%a0)+,(%a1)+
+    dbra %d1,7b
+    rts
+funcA:
+    addq.l #3,%d0
+    rol.l #1,%d0
+    rts
+funcA_end:
+funcB:
+    subq.l #1,%d0
+    eori.l #0x5A5A,%d0
+    lsr.l #1,%d0
+    rts
+funcB_end:
+"""
+
+# MMU context switches: two table sets map VA 0x38000 (code) and 0x39000 (data) to different
+# physical pages; hot calls alternate between the address spaces (URP/SRP + PFLUSHA).
+PROG_JIT_MMU = r"""    .text
+    .globl _start
+    .equ RA, 0x30000
+    .equ RB, 0x31000
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a6
+    lea RA,%a0
+    bsr build
+    lea RB,%a0
+    bsr build
+    move.l #0x3A001,RA+0x400+0x38*4
+    move.l #0x3C001,RA+0x400+0x39*4
+    move.l #0x3B001,RB+0x400+0x38*4
+    move.l #0x3D001,RB+0x400+0x39*4
+    lea funcA,%a0
+    lea 0x3A000,%a1
+    moveq #(funcA_end-funcA)/2-1,%d1
+1:  move.w (%a0)+,(%a1)+
+    dbra %d1,1b
+    lea funcB,%a0
+    lea 0x3B000,%a1
+    moveq #(funcB_end-funcB)/2-1,%d1
+2:  move.w (%a0)+,(%a1)+
+    dbra %d1,2b
+    move.l #0x11111111,0x3C000
+    move.l #0x02020202,0x3D000
+    moveq #0,%d6
+    moveq #0,%d0
+ctx:
+    move.l #RA,%d1
+    btst #0,%d6
+    beq.s 3f
+    move.l #RB,%d1
+3:  movec %d1,%srp
+    movec %d1,%urp
+    pflusha
+    move.l #0x8000,%d1
+    movec %d1,%tc
+    moveq #19,%d3
+4:  jsr 0x38000
+    dbra %d3,4b
+    moveq #0,%d1
+    movec %d1,%tc
+    move.l %d0,(%a6)+
+    addq.w #1,%d6
+    cmpi.w #12,%d6
+    blt.s ctx
+    stop #0x2700
+build:                              | a0 = root: identity map 0..512K
+    lea 0x200(%a0),%a1
+    lea 0x400(%a0),%a2
+    move.l %a1,%d0
+    addq.l #2,%d0
+    move.l %d0,(%a0)
+    move.l %a2,%d0
+    addq.l #2,%d0
+    move.l %d0,(%a1)
+    add.l #0x100,%d0
+    move.l %d0,4(%a1)
+    moveq #1,%d0
+    move.w #127,%d1
+5:  move.l %d0,(%a2)+
+    add.l #0x1000,%d0
+    dbra %d1,5b
+    rts
+funcA:
+    add.l 0x39000,%d0
+    rol.l #3,%d0
+    rts
+funcA_end:
+funcB:
+    sub.l 0x39000,%d0
+    eor.l %d6,%d0
+    rts
+funcB_end:
+"""
+
+# Faults in the middle of translated blocks: a hot loop whose third instruction touches a page
+# that is unmapped again every few iterations (the access-fault handler maps it and the
+# instruction restarts), plus a TRAP and an untranslated DIVU by zero inside hot loops.
+PROG_JIT_EXC = r"""    .text
+    .globl _start
+    .equ ROOT, 0x30000
+    .equ PG0,  0x30400
+_start:
+    lea 0x8000,%sp
+    lea vectors,%a0
+    movec %a0,%vbr
+    lea 0x20000,%a6
+    move.l #0x30202,ROOT
+    move.l #0x30402,0x30200
+    move.l #0x30502,0x30204
+    lea PG0,%a0
+    moveq #1,%d0
+    move.w #127,%d1
+1:  move.l %d0,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,1b
+    clr.l PG0+0x24*4
+    move.l #ROOT,%d0
+    movec %d0,%srp
+    movec %d0,%urp
+    pflusha
+    move.l #0x8000,%d0
+    movec %d0,%tc
+    lea 0x24010,%a1
+    moveq #0,%d0
+    moveq #0,%d3
+    moveq #29,%d4
+2:  addq.l #1,%d0
+    add.l %d0,%d3
+    move.l (%a1),%d2
+    add.l %d2,%d3
+    addq.l #1,(%a1)
+    move.l %d4,%d5
+    andi.l #3,%d5
+    bne.s 3f
+    clr.l PG0+0x24*4
+    pflush (%a1)
+3:  dbra %d4,2b
+    move.l %d0,(%a6)+
+    move.l %d3,(%a6)+
+    move.l count,(%a6)+
+    move.l 0x28010,(%a6)+
+    | TRAP inside a hot loop
+    moveq #39,%d4
+4:  addq.l #2,%d0
+    trap #1
+    eor.l %d0,%d3
+    dbra %d4,4b
+    move.l %d3,(%a6)+
+    move.l tcount,(%a6)+
+    | divide by zero inside a hot loop
+    moveq #19,%d4
+5:  move.l %d4,%d1
+    andi.l #1,%d1
+    addq.l #1,%d0
+    divu.w %d1,%d0
+    add.l %d0,%d3
+    dbra %d4,5b
+    move.l %d3,(%a6)+
+    move.l zcount,(%a6)+
+    moveq #0,%d0
+    movec %d0,%tc
+    stop #0x2700
+h_access:
+    addq.l #1,count
+    move.l #0x28001,PG0+0x24*4
+    move.l 0x14(%sp),%a5
+    pflush (%a5)
+    rte
+h_trap1:
+    addq.l #1,tcount
+    rol.l #1,%d3
+    rte
+h_zero:
+    addq.l #1,zcount
+    rte
+    .align 4
+count: .long 0
+tcount: .long 0
+zcount: .long 0
+vectors:
+    .long 0,0,h_access,0,0,h_zero,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,h_trap1
+"""
+
+# Interrupts landing in translated loops: a level-3 flat timer every 3 polls (poll_every = 37)
+# while hot loops run; the retired-instruction accounting must place every interrupt on exactly
+# the same instruction as the interpreter does.
+PROG_JIT_IRQ = r"""    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea vectors,%a0
+    movec %a0,%vbr
+    lea 0x20000,%a6
+    andi.w #0xf8ff,%sr
+    moveq #0,%d0
+    moveq #0,%d1
+1:  addq.l #1,%d0
+    add.l %d0,%d1
+    rol.l #1,%d1
+    cmpi.l #40,count
+    blt.s 1b
+    ori.w #0x700,%sr
+    move.l %d0,(%a6)+
+    move.l %d1,(%a6)+
+    move.l count,(%a6)+
+    lea hist,%a0
+    moveq #15,%d2
+2:  move.l (%a0)+,(%a6)+
+    dbra %d2,2b
+    stop #0x2700
+h_irq3:
+    move.b #0,0xFFF00010
+    move.l count,%d7
+    andi.l #15,%d7
+    lsl.l #2,%d7
+    lea hist,%a5
+    move.l %d0,(%a5,%d7.l)
+    addq.l #1,count
+    rte
+    .align 4
+count: .long 0
+hist: .fill 16,4,0
+vectors:
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,h_irq3,0,0,0,0
+"""
+
+
+_CCS = ["t", "f", "hi", "ls", "cc", "cs", "ne", "eq", "vc", "vs", "pl", "mi", "ge", "lt", "gt", "le"]
+
+
+def _random_ops(r: random.Random) -> str:
+    """One randomly chosen flag-producing / flag-consuming sequence (operands d0, d1, d2, (a2))."""
+    z = r.choice("bwl")
+    o = r.choice
+    seqs = [
+        lambda: f"{o(['add', 'sub', 'and', 'or', 'eor', 'cmp'])}.{z} %d1,%d0",
+        lambda: f"{o(['add', 'sub', 'and', 'or', 'cmp'])}.{z} (%a2),%d0",
+        lambda: f"{o(['add', 'sub', 'and', 'or', 'eor'])}.{z} %d1,(%a2)",
+        lambda: f"{o(['addi', 'subi', 'andi', 'ori', 'eori', 'cmpi'])}.{z} #{r.getrandbits(8 * {'b': 1, 'w': 2, 'l': 4}[z])},%d0",
+        lambda: f"{o(['addq', 'subq'])}.{z} #{r.randrange(1, 9)},%d0",
+        lambda: f"{o(['neg', 'not', 'clr', 'tst'])}.{z} %d0",
+        lambda: f"{o(['asl', 'asr', 'lsl', 'lsr', 'rol', 'ror'])}.{z} #{r.randrange(1, 9)},%d0",
+        lambda: f"{o(['asl', 'asr', 'lsl', 'lsr', 'rol', 'ror'])}.{z} %d2,%d1",
+        lambda: f"{o(['btst', 'bchg', 'bclr', 'bset'])} %d2,%d0",
+        lambda: f"{o(['btst', 'bchg', 'bclr', 'bset'])} #{r.randrange(32)},(%a2)",
+        lambda: f"s{o(_CCS)} %d0",
+        lambda: f"s{o(_CCS)} 1(%a2)",
+        lambda: f"{o(['mulu', 'muls'])}.w %d1,%d0",
+        lambda: "swap %d0",
+        lambda: f"ext.{o(['w', 'l'])} %d1",
+        lambda: "exg %d0,%d1",
+        lambda: f"addx.{z} %d1,%d0",
+        lambda: f"move.{z} %d1,%d0",
+        lambda: f"move.{z} (%a2),%d1",
+        lambda: f"movem.l %d0-%d1,(%a2)",
+        lambda: f"movem.w (%a2),%d0-%d1",
+    ]
+    return ";".join(r.choice(seqs)() for _ in range(r.randrange(1, 4)))
+
+
+def prog_random(seed: int, n: int = 150) -> str:
+    """Randomised flag/ALU coverage: each case loads operands and CCR, runs 1-3 ops twice (the
+    second pass through translated code) and records SR and the operands."""
+    r = random.Random(seed)
+    lines = ["    .text", "    .globl _start", "_start:", "    lea 0x8000,%sp", "    lea 0x20000,%a0",
+             "    lea 0x30000,%a2"]
+    vals = [0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF]
+    for i in range(n):
+        v0, v1, v2 = (r.choice(vals + [r.getrandbits(32)] * 3) for _ in range(3))
+        cnt = r.choice([0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, r.getrandbits(32)])
+        lines += ["    moveq #1,%d6", f"9{i}:", f"    move.l #{v0:#x},%d0", f"    move.l #{v1:#x},%d1",
+                  f"    move.l #{cnt:#x},%d2", f"    move.l #{v2:#x},(%a2)", f"    move.w #{r.getrandbits(5):#x},%ccr"]
+        lines += ["    " + x for x in _random_ops(r).split(";")]
+        lines += ["    move.w %sr,%d7", "    move.w %d7,(%a0)+", "    move.l %d0,(%a0)+", "    move.l %d1,(%a0)+",
+                  "    move.l (%a2),(%a0)+", f"    dbra %d6,9{i}b"]
+    lines.append("    stop #0x2700")
+    return "\n".join(lines) + "\n"
+
+
+# ----------------------------------------------------------------------------- tests
+
+
+class TestM68k040Jit(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not DEFAULT_QEMU.exists():
+            raise unittest.SkipTest(f"qemu-system-tm5 not found at {DEFAULT_QEMU}")
+        if not EVIDENCE_DIR.exists():
+            raise unittest.SkipTest(f"VAIO flash evidence dir not found at {EVIDENCE_DIR}")
+        if not M68K_AS:
+            raise unittest.SkipTest("m68k-elf-as not found")
+
+    def check(self, name: str, img: bytes, *, ref: bool = True, dump: tuple[int, int] = DUMP,
+              thresholds: tuple[int, ...] = (1, 0), min_blocks: int = 1, **kw: object) -> dict[str, int]:
+        """Interpreter vs JIT (each threshold): identical reports; optionally vs the reference.
+        `min_blocks` translations are required with threshold 1."""
+        base, s0 = run_flat(img, jit=False, dump=dump, **kw)  # type: ignore[arg-type]
+        self.assertIsNotNone(base, f"{name}: interpreter gave no report\n{s0[-3000:]}")
+        assert base is not None
+        self.assertEqual(base["kind"], "STOP", f"{name}: interpreter did not STOP\n{s0[-3000:]}")
+        base.pop("tlbm", None)                 # soft-TLB miss count is not architectural
+        stats: dict[str, int] = {}
+        for th in thresholds:
+            got, s1 = run_flat(img, jit=True, thresh=th, dump=dump, **kw)  # type: ignore[arg-type]
+            self.assertIsNotNone(got, f"{name}/th{th}: JIT gave no report\n{s1[-3000:]}")
+            assert got is not None
+            got.pop("tlbm", None)
+            for k in sorted(set(base) | set(got)):
+                self.assertEqual(got.get(k), base.get(k), f"{name}/th{th}: {k} differs\nJIT:\n{s1[-3000:]}")
+            st = jit_stats(s1)
+            if th == 1:
+                self.assertGreaterEqual(st.get("BLK", 0), min_blocks, f"{name}/th{th}: too few translations\n{s1[-2000:]}")
+            stats = st if th == thresholds[0] else stats
+            print(f"  [jit {name:14s} th={th}] identical to the interpreter: RET={got['ret']} "
+                  f"BLK={st.get('BLK')} INS={st.get('INS')} SMC={st.get('SMC')} NOJ={st.get('NOJ')}")
+        if ref:
+            q = run_ref_040(img, dump=dump)
+            if q is not None:
+                for k in ("d", "a", "pc", "sr", "mem"):
+                    self.assertEqual(base[k], q[k], f"{name}: {k} differs from the reference")
+        return stats
+
+    def test_smc(self) -> None:
+        """Patched immediates in hot loops, stores into the running block, code copied over code."""
+        st = self.check("smc", make_image(assemble(PROG_JIT_SMC)))
+        self.assertGreater(st.get("SMC", 0), 0, "no SMC invalidation happened")
+
+    def test_mmu_context_switch(self) -> None:
+        """Same VA, different PA code/data under alternating URP/SRP (blocks keyed by host page)."""
+        self.check("mmu_ctx", make_image(assemble(PROG_JIT_MMU)))
+
+    def test_exceptions_mid_block(self) -> None:
+        """Access faults on the 3rd instruction of a hot block (restart), TRAP and DIVU-by-zero in
+        hot loops."""
+        self.check("exc_mid", make_image(assemble(PROG_JIT_EXC)))
+
+    def test_interrupts_in_translated_loops(self) -> None:
+        """Timer interrupts must hit exactly the same instruction as in the interpreter."""
+        self.check("irq_loop", make_image(assemble(PROG_JIT_IRQ)), poll_every=37, timer=(3, 3), ref=False)
+
+    def test_random_flag_sequences(self) -> None:
+        """Randomised ALU / shift / bit / Scc / MUL / MOVEM sequences with random CCR inputs."""
+        for seed in range(3):
+            self.check(f"random{seed}", make_image(assemble(prog_random(seed))), dump=(0x20000, 0x4000))
+
+    def test_core_programs(self) -> None:
+        """The interpreter test programs (EA modes, MOVEM, MUL/DIV, misc, exceptions, MMU, IRQ)
+        and the C workload under the JIT."""
+        for name, src, kw in (("ea", PROG_EA, {}), ("movem", PROG_MOVEM_PREDEC_BASE, {}),
+                              ("muldiv", PROG_MULDIV, {}), ("misc", PROG_MISC, {}), ("exc", PROG_EXC, {}),
+                              ("mmu", PROG_MMU, {}), ("irq", PROG_IRQ, {"poll_every": 50, "timer": (3, 4)})):
+            self.check(name, make_image(assemble(src)), ref=False, min_blocks=0, **kw)  # type: ignore[arg-type]
+        code, entry = compile_c(C_WORKLOAD_1)
+        self.check("c_workload", make_image(code, entry=entry), ref=False, min_blocks=20)
+
+    def test_audit_jit_blob(self) -> None:
+        raw, syms = build_m68k040_binary(jit=True)
+        stats = audit_tm5_blob("m68k040_stage2(jit)", raw, base=M040_CODE_BASE)
+        print(f"  [040 jit audit] {len(raw):,} bytes, core {syms['__core_bytes']:,} bytes, "
+              f"{stats['molecules']:,} molecules")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

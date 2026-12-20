@@ -113,6 +113,7 @@ from m68k_stage2_bus import (
 )
 from m68k040_stage2 import (
     M040_CODE_BASE,
+    R4_IPC,
     R4_FADD,
     R4_FKEY,
     R4_IADD,
@@ -144,6 +145,8 @@ J_SPACE_MARGIN = 0x6000                 # flush when less than this is left in e
 JIT_MAX_INSNS = 48
 JIT_DEFAULT_THRESHOLD = 8
 JIT_WTAG_CODE = 4                       # W soft-TLB tag bit: page holds translated code
+JIT_SMC_LIMIT = 32                      # stop translating a page after this many SMC invalidations
+                                        # (until the next full flush)
 
 # Runtime control through the 64-byte boot config flags word (+0x08, OFF_CFG_FLAGS):
 CFG_F_JIT_OFF = 1 << 24                 # never compile (dispatcher still runs)
@@ -155,10 +158,10 @@ _JV_NAMES = (
     "TAIL_I", "TAIL_M",
     "S_JH", "S_JC", "S_KIND", "S_USE", "S_DEF", "S_HOST", "S_NPC",
     "PEND_N", "PEND_R0", "PEND_I0", "PEND_R1", "PEND_I1",
-    "EA_SZ", "EA_OUT", "EA_BASE", "EA_CONST",
+    "EA_SZ", "EA_OUT", "EA_BASE", "EA_CONST", "EA_CHK", "EA_AN", "FORCE",
     "OP", "SZ", "SRC", "DST", "IMMV", "SK", "SV", "DK", "DV", "DN", "AN", "TGT", "CC",
     "SAVE0", "SAVE1", "SAVE2", "SAVE3",
-    "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES",
+    "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES", "ST_GBAIL",
 )
 OFF_J = {n: 0x1000 + 4 * i for i, n in enumerate(_JV_NAMES)}
 
@@ -175,6 +178,7 @@ def gh(n: int) -> int:
 
 # Lazy flag kinds (compile-time)
 K_NONE, K_LOGIC, K_ADD, K_SUB, K_CMP = 0, 1, 2, 3, 4
+K_BIT = 5          # pseudo kind for jc_alu: materialise flags into R_SR, then the op edits Z
 
 # --- Compiler registers (live only while `jit_compile` runs) ---
 C_JH = R_M0      # hot cursor (also the emitters' output cursor)
@@ -404,10 +408,13 @@ def _define_templates() -> None:
 
     @template("tail_i")
     def _(a, p):
+        a.addi(R_V0, 63, 1)
+        a.st_st(OFF_J["FORCE"], R_V0)      # look up the instruction after the exiting one
         a.br("ml_exec_i")
 
     @template("tail_m")
     def _(a, p):
+        a.mov(R4_IPC, R_PC)                # make the dispatcher look PC up (see emit_jit_dispatch)
         a.br("main_loop")
 
     @template("loop", "i:nr i:nt i:nc b:t")
@@ -505,6 +512,14 @@ def _define_templates() -> None:
                 a.cmp(R_V4, R_V1)
                 a.br_cc(CC_NE, p.x)
                 a.add(p.h, p.a, R_V0)
+
+    # MOVEM range check: the n bytes at a must lie in a's page
+    @template("pgchk", "r:a i:n b:x")
+    def _(a, p):
+        a.andl(R_V5, p.a, 0xFFF)
+        a.addi(R_V5, R_V5, p.n)
+        a.cmpl(R_V5, 0x1001)
+        a.br_cc(CC_AE, p.x)
 
     # ---- guest memory loads / stores through a probed host address ----
     @template("ld1", "r:d r:h")
@@ -635,6 +650,92 @@ def _define_templates() -> None:
             else:
                 a.andl(p.d, p.d, (~_MSK[z]) & MASK32)
             a.addi(CCR, 63, 0)
+
+    # ---- bit ops (d = Dn: long, bit mod 32; d = loaded byte: bit mod 8); flags already in R_SR
+    for z in (1, 4):
+        for bop in ("btst", "bchg", "bclr", "bset"):
+            @template(f"{bop}{z}", "r:d r:s")
+            def _(a, p, z=z, bop=bop):
+                a.andi(R_V5, p.s, z * 8 - 1)
+                a.addi(R_V4, 63, 1)
+                a.sll(R_V4, R_V4, R_V5)
+                a.and_(R_V3, p.d, R_V4)
+                a.sub(R_V2, 63, R_V3)
+                a.or_(R_V2, R_V2, R_V3)
+                a.shri(R_V2, R_V2, 31)
+                a.shli(R_V2, R_V2, 2)          # 4 if the bit was set
+                a.ori(R_SR, R_SR, 4)
+                a.xor(R_SR, R_SR, R_V2)        # Z = !bit
+                if bop == "bchg":
+                    a.xor(p.d, p.d, R_V4)
+                elif bop == "bclr":
+                    a.andn(p.d, p.d, R_V4)
+                elif bop == "bset":
+                    a.or_(p.d, p.d, R_V4)
+
+    # ---- register shifts / rotates (flags straight into R_SR; js_shift) ----
+    for z in (1, 2, 4):
+        @template(f"sh{z}", "r:d r:c i:op")
+        def _(a, p, z=z):
+            a.andi(R_V1, p.c, 63)
+            if z == 4:
+                a.mov(R_V0, p.d)
+            else:
+                a.andl(R_V0, p.d, _MSK[z])
+            a.addi(R_V2, 63, p.op)
+            a.addi(R_V3, 63, 8 * z)
+            a.call("js_shift")
+            if z == 4:
+                a.mov(p.d, R_V0)
+            else:
+                _merge(a, p.d, R_V0, z)
+
+    # ---- MULU.W / MULS.W <src>,Dn (hw_mul64 takes A0..A2 = XW/CCD/CCS: dead here, kind LOGIC)
+    for nm, sgn in (("mulu", 0), ("muls", 1)):
+        @template(f"{nm}2", "r:d r:s")
+        def _(a, p, sgn=sgn):
+            if sgn:
+                a.shli(R_A0, p.s, 16)
+                a.srai(R_A0, R_A0, 16)
+                a.shli(R_A1, p.d, 16)
+                a.srai(R_A1, R_A1, 16)
+            else:
+                a.andl(R_A0, p.s, 0xFFFF)
+                a.andl(R_A1, p.d, 0xFFFF)
+            a.addi(R_A2, 63, sgn)
+            a.call("hw_mul64")
+            a.mov(p.d, R_V0)
+            a.mov(CCR, R_V0)
+
+    # ---- Scc (flags already in R_SR): d.b = cc ? 0xFF : 0
+    @template("scc1", "r:d i:cc")
+    def _(a, p):
+        a.addi(R_V0, 63, p.cc)
+        a.call("jcc_sr")
+        a.sub(R_V0, 63, R_V0)
+        a.andl(R_V0, R_V0, 0xFF)
+        _merge(a, p.d, R_V0, 1)
+
+    # ---- DBcc Dn (flags already in R_SR): cc true -> fall through, else DBRA
+    @template("dbcc", "i:cc r:d b:t")
+    def _(a, p):
+        a.addi(R_V0, 63, p.cc)
+        a.call("jcc_sr")
+        a.cmpi(R_V0, 0)
+        a.br_cc(CC_NE, "skip")
+        a.addi(R_V5, p.d, -1)
+        a.andl(R_V5, R_V5, 0xFFFF)
+        a.andl(p.d, p.d, 0xFFFF0000)
+        a.or_(p.d, p.d, R_V5)
+        a.cmpl(R_V5, 0xFFFF)
+        a.br_cc(CC_NE, p.t)
+        a.label("skip")
+
+    @template("exg", "r:a r:b")
+    def _(a, p):
+        a.mov(R_V5, p.a)
+        a.mov(p.a, p.b)
+        a.mov(p.b, R_V5)
 
     @template("adda", "r:d r:s")
     def _(a, p):
@@ -904,6 +1005,7 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.label("jit_flush_all")
     a.push_lr(R_LR)
     a.call("jit_clear_tb")
+    a.call("jit_clear_pages")
     a.movl(R_V0, J_HOT)
     cst(a, "HOT", R_V0)
     a.movl(R_V0, J_COLD)
@@ -936,6 +1038,11 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.label("jin_on")
     cst(a, "THRESH", R_V2)
     a.call("jit_clear_tb")
+    a.call("jit_clear_pages")
+    a.pop_lr_ret()
+
+    # --- jit_clear_pages: every host page: no translations, generation 0 ---
+    a.label("jit_clear_pages")
     a.movl(R_V0, J_PAGES)
     a.movl(R_V1, J_PAGES_N)
     a.addi(R_V2, 63, 0)
@@ -947,7 +1054,7 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.addi(R_V1, R_V1, -1)
     a.cmpi(R_V1, 0)
     a.br_cc(CC_NE, "jin_pg")
-    a.pop_lr_ret()
+    a.ret()
 
     # --- lazy CCR materialisers (called from translated code; clobber V0..V4 only) ---
     def nz(dst_n: int, dst_z: int) -> None:
@@ -999,7 +1106,141 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
         a.or_(R_SR, R_SR, R_V0)
         a.ret()
 
-    # --- jcc_sr(V0 = 68k condition 2..15) -> V0 = 1 if true (from R_SR; clobbers V0..V5) ---
+    # --- jcc_sr(V0 = 68k condition 0..15) -> V0 = 1 if true (from R_SR; clobbers V0..V5) ---
+    # --- js_shift: register shifts.  V0 = operand (zero-extended), V1 = count 0..63,
+    #     V2 = op (type * 2 + dir: 0 ASR 1 ASL 2 LSR 3 LSL 6 ROR 7 ROL), V3 = width 8/16/32
+    #     -> V0 = result (zero-extended); N Z V C (and X except for rotates) in R_SR.
+    #     Clobbers V1..V5, XA, XB, XH, R_TMP*.
+    a.label("js_shift")
+    a.addi(R_V4, 63, -1)
+    a.cmpi(R_V3, 32)
+    a.br_cc(CC_E, "jsh_m")
+    a.addi(R_V4, 63, 1)
+    a.sll(R_V4, R_V4, R_V3)
+    a.addi(R_V4, R_V4, -1)                 # mask
+    a.label("jsh_m")
+    a.addi(XB, 63, 0)                      # V
+    a.addi(R_V5, 63, 0)                    # C
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "jsh_ro_fl")             # count 0: C = V = 0, X unchanged
+    a.cmpi(R_V2, 6)
+    a.br_cc(CC_AE, "jsh_rot")
+    a.cmpi(R_V2, 2)
+    a.br_cc(CC_E, "jsh_lsr")
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_E, "jsh_asr")
+    a.cmpi(R_V2, 1)
+    a.br_cc(CC_NE, "jsh_lsl")
+    a.cmp(R_V1, R_V3)                      # ASL: V = MSB changed during the shift
+    a.br_cc(CC_B, "jsh_aslv")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jsh_lsl")
+    a.addi(XB, 63, 1)
+    a.br("jsh_lsl")
+    a.label("jsh_aslv")
+    a.addi(XA, 63, 32)
+    a.sub(XA, XA, R_V3)
+    a.sll(XH, R_V0, XA)
+    a.sra(XH, XH, XA)                      # sign-extended operand
+    a.addi(XA, R_V3, -1)
+    a.sub(XA, XA, R_V1)
+    a.sra(XH, XH, XA)                      # top count+1 bits
+    a.addi(XH, XH, 1)
+    a.cmpi(XH, 1)
+    a.br_cc(CC_BE, "jsh_lsl")
+    a.addi(XB, 63, 1)
+    a.label("jsh_lsl")
+    a.cmp(R_V1, R_V3)
+    a.br_cc(CC_A, "jsh_zres")
+    a.sub(XA, R_V3, R_V1)
+    a.srl(R_V5, R_V0, XA)
+    a.andi(R_V5, R_V5, 1)
+    a.cmpi(R_V1, 32)
+    a.br_cc(CC_AE, "jsh_zres_c")
+    a.sll(R_V0, R_V0, R_V1)
+    a.and_(R_V0, R_V0, R_V4)
+    a.br("jsh_fl_x")
+    a.label("jsh_zres")
+    a.addi(R_V5, 63, 0)
+    a.label("jsh_zres_c")
+    a.addi(R_V0, 63, 0)
+    a.br("jsh_fl_x")
+    a.label("jsh_lsr")
+    a.cmp(R_V1, R_V3)
+    a.br_cc(CC_A, "jsh_zres")
+    a.addi(XA, R_V1, -1)
+    a.srl(R_V5, R_V0, XA)
+    a.andi(R_V5, R_V5, 1)
+    a.cmpi(R_V1, 32)
+    a.br_cc(CC_AE, "jsh_zres_c")
+    a.srl(R_V0, R_V0, R_V1)
+    a.br("jsh_fl_x")
+    a.label("jsh_asr")
+    a.addi(XA, 63, 32)
+    a.sub(XA, XA, R_V3)
+    a.sll(XH, R_V0, XA)
+    a.sra(XH, XH, XA)                      # sign-extended operand
+    a.cmp(R_V1, R_V3)
+    a.br_cc(CC_B, "jsh_asr2")
+    a.shri(R_V5, XH, 31)
+    a.srai(R_V0, XH, 31)
+    a.and_(R_V0, R_V0, R_V4)
+    a.br("jsh_fl_x")
+    a.label("jsh_asr2")
+    a.addi(XA, R_V1, -1)
+    a.sra(R_V5, XH, XA)
+    a.andi(R_V5, R_V5, 1)
+    a.sra(R_V0, XH, R_V1)
+    a.and_(R_V0, R_V0, R_V4)
+    a.br("jsh_fl_x")
+    a.label("jsh_rot")
+    a.addi(XA, R_V3, -1)
+    a.and_(XA, R_V1, XA)                   # r = count mod width
+    a.cmpi(XA, 0)
+    a.br_cc(CC_E, "jsh_rotc")
+    a.sub(XH, R_V3, XA)
+    a.cmpi(R_V2, 7)
+    a.br_cc(CC_E, "jsh_rol")
+    a.srl(R_V5, R_V0, XA)
+    a.sll(R_V0, R_V0, XH)
+    a.or_(R_V0, R_V0, R_V5)
+    a.and_(R_V0, R_V0, R_V4)
+    a.br("jsh_rotc")
+    a.label("jsh_rol")
+    a.sll(R_V5, R_V0, XA)
+    a.srl(R_V0, R_V0, XH)
+    a.or_(R_V0, R_V0, R_V5)
+    a.and_(R_V0, R_V0, R_V4)
+    a.label("jsh_rotc")
+    a.cmpi(R_V2, 7)
+    a.br_cc(CC_E, "jsh_rolc")
+    a.addi(XA, R_V3, -1)
+    a.srl(R_V5, R_V0, XA)
+    a.andi(R_V5, R_V5, 1)
+    a.br("jsh_ro_fl")
+    a.label("jsh_rolc")
+    a.andi(R_V5, R_V0, 1)
+    a.label("jsh_ro_fl")                   # N Z V C, X unchanged
+    a.andl(R_SR, R_SR, 0xFFFFFFF0)
+    a.br("jsh_nz")
+    a.label("jsh_fl_x")                    # X = C
+    a.andl(R_SR, R_SR, 0xFFFFFFE0)
+    a.shli(XA, R_V5, 4)
+    a.or_(R_SR, R_SR, XA)
+    a.label("jsh_nz")
+    a.or_(R_SR, R_SR, R_V5)
+    a.shli(XA, XB, 1)
+    a.or_(R_SR, R_SR, XA)
+    a.addi(XA, R_V3, -1)
+    a.srl(XH, R_V0, XA)
+    a.shli(XH, XH, 3)
+    a.or_(R_SR, R_SR, XH)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "jsh_ret")
+    a.ori(R_SR, R_SR, 4)
+    a.label("jsh_ret")
+    a.ret()
+
     a.label("jcc_sr")
     a.andi(R_V1, R_SR, 1)                  # C
     a.shri(R_V2, R_SR, 1)
@@ -1010,8 +1251,13 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.andi(R_V4, R_V4, 1)                  # N
     a.xor(R_V5, R_V4, R_V2)                # N ^ V
     a.shri(R_V2, R_V0, 1)                  # pair index (reuse V2: V no longer needed)
-    a.andi(R_V0, R_V0, 1)                  # 1 = odd condition (LS/CS/EQ/VS/MI/LT/LE)
+    a.andi(R_V0, R_V0, 1)                  # 1 = odd condition (F/LS/CS/EQ/VS/MI/LT/LE)
     # odd-condition value -> V4
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "jcc_1")
+    a.addi(R_V4, 63, 0)                    # F
+    a.br("jcc_out")
+    a.label("jcc_1")
     a.cmpi(R_V2, 1)
     a.br_cc(CC_NE, "jcc_2")
     a.or_(R_V4, R_V1, R_V3)                # LS: C | Z
@@ -1141,11 +1387,8 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.addl(R_V0, R_V0, J_PAGES)
     a.push(R_V0)
     a.ld32_cms(R_V1, R_V0)
-    a.addi(R_V2, R_V0, 4)
-    a.ld32_cms(R_V2, R_V2)
-    a.or_(R_V3, R_V1, R_V2)
-    a.cmpi(R_V3, 0)
-    a.br_cc(CC_NE, "jmc_old")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jmc_old")              # already a code page: its W entries are tagged
     a.push(R_A0)
     a.push(R_A1)
     a.call("jit_wflush")
@@ -1176,8 +1419,31 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
 # =============================================================================
 
 
+JD_FORCED = R_EA_KIND  # dispatcher: this lookup was forced (free between instructions)
+
+
 def emit_jit_dispatch(a: M68k040Asm) -> None:
-    """`ml_exec` front end: run a translation for PC if one exists (else count / compile)."""
+    """`ml_exec` front end: run a translation for PC if one exists (else count / compile).
+
+    Only control-flow targets are looked up: when the interpreter just executed the instruction
+    ending at PC (2 <= PC - IPC <= 22, i.e. sequential flow, incl. untaken branches) PC goes
+    straight to the interpreter.  Block exits to `main_loop` set IPC = PC to force a lookup;
+    FORCE = 1 (set after a side exit or an untranslatable control-flow target) looks the next
+    PC up too; a forced lookup that is itself untranslatable does not force again (JD_FORCED)."""
+    a.sub(R_V0, R_PC, R4_IPC)
+    a.addi(R_V0, R_V0, -2)
+    a.cmpi(R_V0, 21)
+    a.br_cc(CC_AE, "jd_look")
+    cld(a, R_V1, "FORCE")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "ml_exec_i")
+    a.addi(R_V1, 63, 0)
+    cst(a, "FORCE", R_V1)
+    a.addi(JD_FORCED, 63, 1)
+    a.br("jd_look2")
+    a.label("jd_look")
+    a.addi(JD_FORCED, 63, 0)
+    a.label("jd_look2")
     a.testl(R_SR, 0xC000)                  # trace: always interpret
     a.br_cc(CC_NE, "ml_exec_i")
     a.andl(R_V1, R_PC, 0xFFFFF001)
@@ -1231,22 +1497,37 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
 
     a.label("jd_count")
     a.cmpi(R_A0, 0)
-    a.br_cc(CC_E, "ml_exec_i")             # not translatable
+    a.br_cc(CC_E, "jd_force")              # not translatable
     a.addi(R_A0, R_A0, 1)
     cld(a, R_V0, "THRESH")
-    a.cmp(R_A0, R_V0)
+    a.andl(R_V1, R_A0, 0xFF)
+    a.cmp(R_V1, R_V0)
     a.br_cc(CC_AE, "jd_compile")
     a.addi(R_A1, R_V3, 8)
     a.st32_cms(R_A1, R_A0)
     a.br("ml_exec_i")
 
-    a.label("jd_compile")                  # V3 = entry, V2 = host, V5 = page generation
+    a.label("jd_compile")                  # V3 = entry, V2 = host, V5 = page generation, A0 = count
     a.push(R_V3)
     a.push(R_V5)
+    a.push(R_A0)
+    a.push(JD_FORCED)
     a.mov(R_A0, R_V2)
     a.call("jit_compile")                  # -> V0 = entry address or 0
+    a.pop(JD_FORCED)
+    a.pop(R_A0)
     a.pop(R_V5)
     a.pop(R_V3)
+    # failed: count again from 1 (bits 8..11 = failures so far); give up after 15 attempts
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "jd_cok")
+    a.shri(R_A0, R_A0, 8)
+    a.cmpi(R_A0, 14)
+    a.br_cc(CC_A, "jd_cok")
+    a.addi(R_A0, R_A0, 1)
+    a.shli(R_A0, R_A0, 8)
+    a.ori(R_V0, R_A0, 1)
+    a.label("jd_cok")
     a.add(R_V2, R_PC, R4_FADD)
     a.st32_cms(R_V3, R_V2)
     a.addi(R_A0, R_V3, 4)
@@ -1255,10 +1536,17 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.st32_cms(R_A2, R_V5)
     a.addi(R_A1, R_V3, 8)
     a.st32_cms(R_A1, R_V0)
-    a.cmpi(R_V0, 0)
-    a.br_cc(CC_E, "ml_exec_i")
+    a.cmpl(R_V0, 0x1000)
+    a.br_cc(CC_B, "jd_force")
     a.mtlr(R_V0)
     a.ret()
+
+    a.label("jd_force")                    # PC is interpreted: look the next instruction up
+    a.cmpi(JD_FORCED, 0)
+    a.br_cc(CC_NE, "ml_exec_i")
+    a.addi(R_V0, 63, 1)
+    cst(a, "FORCE", R_V0)
+    a.br("ml_exec_i")
 
     a.label("jd_fkey")                     # refresh the cached fetch page from the I soft TLB
     a.testi(R_PC, 1)
@@ -1277,10 +1565,7 @@ def emit_jit_tlbfill_hook(a: M68k040Asm) -> None:
     a.br_cc(CC_AE, skip)
     a.shli(R_TMP, R_TMP, 3)
     a.addl(R_TMP, R_TMP, J_PAGES)
-    a.ld32_cms(R_TMP2, R_TMP)
-    a.addi(R_TMP, R_TMP, 4)
-    a.ld32_cms(R_TMP, R_TMP)
-    a.or_(R_TMP, R_TMP, R_TMP2)
+    a.ld32_cms(R_TMP, R_TMP)               # chunk mask: page currently holds translations
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, skip)
     a.ori(R_V4, R_V4, JIT_WTAG_CODE)
@@ -1320,7 +1605,7 @@ def emit_jit_report(a: M68k040Asm) -> None:
     a.emit_com1_lit_str("\r\nM68K:JIT")
     for n, lbl in (("ST_BLOCKS", "BLK"), ("ST_INSNS", "INS"), ("ST_COMPILES", "CMP"),
                    ("ST_NOJIT", "NOJ"), ("ST_FLUSHES", "FLU"), ("ST_SMC", "SMC"),
-                   ("ST_WFLUSH", "WFL"), ("HOT", "HOT"), ("COLD", "COLD")):
+                   ("ST_WFLUSH", "WFL"), ("ST_GBAIL", "GB"), ("HOT", "HOT"), ("COLD", "COLD")):
         a.emit_com1_lit_str(f" {lbl}=")
         cld(a, R_A0, n)
         a.call("com1_hex32")
@@ -1331,11 +1616,19 @@ def emit_jit_report(a: M68k040Asm) -> None:
 # =============================================================================
 
 # ALU op codes for jc_alu (OP var)
-OP_ADD, OP_SUB, OP_CMP, OP_AND, OP_OR, OP_EOR, OP_MOVE, OP_TST, OP_NEG, OP_NOT, OP_CLR = range(11)
-_OP_NAMES = ("add", "sub", "cmp", "and", "or", "eor", None, "tst", "neg", "not", "clr")
-_OP_KIND = (K_ADD, K_SUB, K_CMP, K_LOGIC, K_LOGIC, K_LOGIC, K_LOGIC, K_LOGIC, K_SUB, K_LOGIC, K_LOGIC)
-_OP_READS_DST = {OP_ADD, OP_SUB, OP_CMP, OP_AND, OP_OR, OP_EOR, OP_NEG, OP_NOT}
-_OP_WRITES_DST = {OP_ADD, OP_SUB, OP_AND, OP_OR, OP_EOR, OP_MOVE, OP_NEG, OP_NOT, OP_CLR}
+(OP_ADD, OP_SUB, OP_CMP, OP_AND, OP_OR, OP_EOR, OP_MOVE, OP_TST, OP_NEG, OP_NOT, OP_CLR,
+ OP_BTST, OP_BCHG, OP_BCLR, OP_BSET, OP_MULU, OP_MULS, OP_SCC) = range(18)
+_OP_NAMES = ("add", "sub", "cmp", "and", "or", "eor", None, "tst", "neg", "not", "clr",
+             "btst", "bchg", "bclr", "bset", "mulu", "muls", "scc")
+# (ops >= OP_BTST take (DV, SV) operands; K_BIT: materialise the flags into R_SR first)
+_OP_KIND = (K_ADD, K_SUB, K_CMP, K_LOGIC, K_LOGIC, K_LOGIC, K_LOGIC, K_LOGIC, K_SUB, K_LOGIC, K_LOGIC,
+            K_BIT, K_BIT, K_BIT, K_BIT, K_LOGIC, K_LOGIC, K_BIT)
+_OP_READS_DST = {OP_ADD, OP_SUB, OP_CMP, OP_AND, OP_OR, OP_EOR, OP_NEG, OP_NOT,
+                 OP_BTST, OP_BCHG, OP_BCLR, OP_BSET, OP_MULU, OP_MULS}
+_OP_WRITES_DST = {OP_ADD, OP_SUB, OP_AND, OP_OR, OP_EOR, OP_MOVE, OP_NEG, OP_NOT, OP_CLR,
+                  OP_BCHG, OP_BCLR, OP_BSET, OP_MULU, OP_MULS, OP_SCC}
+_OP_SIZES = {OP_BTST: (1, 4), OP_BCHG: (1, 4), OP_BCLR: (1, 4), OP_BSET: (1, 4),
+             OP_MULU: (2,), OP_MULS: (2,), OP_SCC: (1,)}
 SRC_IMM = 0x100
 EA_NONE = 0x200
 # address-register ops for jc_aop
@@ -1631,7 +1924,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     for op, nm in enumerate(_OP_NAMES):
         if nm is None:
             continue
-        for z in (1, 2, 4):
+        for z in _OP_SIZES.get(op, (1, 2, 4)):
             tbl.append((op * 8 + z, f"em_{nm}{z}"))
     _chain(a, R_A2, tbl, "jc_panic")
 
@@ -1667,6 +1960,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.call("jc_chk_pend")
     a.pop(R_A0)                            # guest An number
     a.pop(R_V4)                            # mode
+    cst(a, "EA_AN", R_A0)
     a.cmpi(R_V4, 2)
     a.br_cc(CC_E, "jce_base")
     a.cmpi(R_V4, 5)
@@ -1692,6 +1986,8 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     cld(a, R_A0, "EA_BASE")
     cld(a, R_A1, "SAVE0")
     a.call("jc_pend_add")
+    cld(a, R_A0, "SAVE0")
+    a.call("jc_gchk_an")
     cld(a, R_V1, "EA_OUT")
     a.addi(R_V0, 63, 1)
     a.pop_lr_ret()
@@ -1700,6 +1996,8 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.mov(R_A1, R_V1)
     a.call("jc_pend_add")
     a.label("jce_base")
+    a.addi(R_A0, 63, 0)
+    a.call("jc_gchk_an")
     cld(a, R_V1, "EA_BASE")
     a.addi(R_V0, 63, 1)
     a.pop_lr_ret()
@@ -1707,6 +2005,8 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.call("jc_fetch16")
     a.shli(R_V0, R_V0, 16)
     a.srai(R_V0, R_V0, 16)
+    a.mov(R_A0, R_V0)
+    a.call("jc_gchk_an")
     cld(a, R_V1, "EA_OUT")
     cld(a, R_V2, "EA_BASE")
     T(a, "addl", Rg(R_V1), Rg(R_V2), Rg(R_V0))
@@ -1759,6 +2059,8 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.srai(R_V0, R_V0, 16)
     a.add(R_V0, R_V0, R_V1)
     a.label("jce_const")
+    a.mov(R_A0, R_V0)
+    a.call("jc_gchk")
     cld(a, R_V1, "EA_OUT")
     T(a, "li", Rg(R_V1), Rg(R_V0))
     a.br("jce_out")
@@ -1819,6 +2121,32 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.cmpi(R_V1, 0)
     a.br_cc(CC_E, "jc_bail")
     a.ret()
+
+    # jc_gchk_an(A0 = displacement): jc_gchk(current value of guest An EA_AN + A0)
+    # jc_gchk(A0 = address): compile-time guess at an access address (EA_CHK != 0 only).  If
+    # the read soft TLB does not map it (MMIO, or a page the interpreter has not touched) the
+    # access would always side-exit: end the block before this instruction instead.
+    # Preserves everything except A0 and R_TMP*.
+    a.label("jc_gchk_an")
+    cld(a, R_TMP2, "EA_AN")
+    a.shli(R_TMP2, R_TMP2, 2)
+    a.add(R_TMP2, R_TMP2, R_STATE)
+    a.ld32_cms(R_TMP2, R_TMP2)             # guest An (OFF_D0 = 0)
+    a.add(R_A0, R_A0, R_TMP2)
+    a.label("jc_gchk")
+    cld(a, R_TMP2, "EA_CHK")
+    a.cmpi(R_TMP2, 0)
+    a.br_cc(CC_E, "jgc_ret")
+    for r in (R_V0, R_V1, R_V2, R_V3, R_V4):
+        a.push(r)
+    _tlb_lookup(a, R_A0, 0xFFFFF000, R4_RTAG, R4_RADD, "jgc_miss")
+    for r in (R_V4, R_V3, R_V2, R_V1, R_V0):
+        a.pop(r)
+    a.label("jgc_ret")
+    a.ret()
+    a.label("jgc_miss")
+    _inc(a, "ST_GBAIL")
+    a.br("jc_bail")
 
     a.label("jc_panic")                    # compiler bug: never translate this instruction
     a.br("jc_bail")
@@ -1896,6 +2224,12 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     cld(a, C_JH, "HOT")
     cld(a, C_JC, "COLD")
     a.label("jc_go")
+    a.shri(R_V0, R_A0, 12)                 # SMC thrash guard: page invalidated too often
+    a.shli(R_V0, R_V0, 3)
+    a.addl(R_V0, R_V0, J_PAGES + 4)
+    a.ld32_cms(R_V0, R_V0)
+    a.cmpl(R_V0, JIT_SMC_LIMIT)
+    a.br_cc(CC_AE, "jc_fail")
     cst(a, "BHOST", R_A0)
     a.andl(R_V0, R_A0, 0xFFFFF000)
     cst(a, "PGHOST", R_V0)
@@ -1938,12 +2272,14 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.addi(C_STUB, 63, 0)
     a.addi(R_V0, 63, 0)
     cst(a, "PEND_N", R_V0)
+    a.addi(R_V0, 63, 1)
+    cst(a, "EA_CHK", R_V0)
     a.call("jc_fetch16")
     a.mov(C_OP, R_V0)
     a.shri(R_V0, C_OP, 12)
     _chain(a, R_V0, [(0, "jh_0"), (1, "jh_move"), (2, "jh_move"), (3, "jh_move"), (4, "jh_4"),
                      (5, "jh_5"), (6, "jh_6"), (7, "jh_7"), (8, "jh_8"), (9, "jh_9"), (11, "jh_b"),
-                     (12, "jh_c"), (13, "jh_d")], "jc_bail")
+                     (12, "jh_c"), (13, "jh_d"), (14, "jh_e")], "jc_bail")
 
     a.label("jc_next")
     a.addi(C_N, C_N, 1)
@@ -2223,14 +2559,23 @@ def _emit_handlers(a: M68k040Asm) -> None:
         a.br_cc(CC_NE, nx)
         a.addi(R_A0, 63, k)
         a.label(nx)
+    a.cmpi(R_A0, K_BIT)
+    a.br_cc(CC_E, "ja_kbit")
     a.call("jc_setkind")
+    a.br("ja_kdone")
+    a.label("ja_kbit")
+    a.call("jc_mat_hot")
+    a.label("ja_kdone")
     cld(a, R_V0, "OP")
     a.cmpi(R_V0, OP_MOVE)
     a.br_cc(CC_E, "ja_move")
     a.cmpi(R_V0, OP_TST)
     a.br_cc(CC_E, "ja_unary_s")
+    a.cmpi(R_V0, OP_BTST)
+    a.br_cc(CC_AE, "ja_binary")
     a.cmpi(R_V0, OP_NEG)
     a.br_cc(CC_AE, "ja_unary_d")
+    a.label("ja_binary")
     cld(a, R_A0, "DV")
     cld(a, R_A1, "SV")
     a.br("ja_op")
@@ -2363,10 +2708,58 @@ def _emit_handlers(a: M68k040Asm) -> None:
                      (AOP_CMPA, "em_cmpa")], "jc_panic")
 
     # ------------------------------------------------------------------ line 0: immediate ALU ops
+    # ------------------------------------------------------------------ line E: register shifts
+    a.label("jh_e")                        # 1110 ccc d ss i tt rrr
+    _field(a, R_V0, C_OP, 6, 3)
+    a.cmpi(R_V0, 3)
+    a.br_cc(CC_E, "jc_bail")               # memory shifts / bit fields: interpreter
+    _field(a, R_V1, C_OP, 3, 3)
+    a.cmpi(R_V1, 2)
+    a.br_cc(CC_E, "jc_bail")               # ROXL / ROXR
+    a.addi(R_V2, 63, 1)
+    a.sll(R_V0, R_V2, R_V0)
+    cst(a, "SZ", R_V0)
+    a.shli(R_V1, R_V1, 1)
+    _field(a, R_V2, C_OP, 8, 1)
+    a.or_(R_V1, R_V1, R_V2)
+    cst(a, "OP", R_V1)
+    a.addi(R_A0, 63, K_NONE)
+    a.call("jc_setkind")                   # (captures X from a pending ADD/SUB)
+    a.andi(R_A0, C_OP, 7)
+    a.call("jc_use")
+    a.call("jc_defn")
+    a.mov(C_X, R_V0)                       # destination register
+    _field(a, R_A0, C_OP, 9, 7)
+    a.testl(C_OP, 0x20)
+    a.br_cc(CC_NE, "je_reg")
+    a.cmpi(R_A0, 0)
+    a.br_cc(CC_NE, "je_imm")
+    a.addi(R_A0, 63, 8)
+    a.label("je_imm")
+    T(a, "addi", XV, 63, Rg(R_A0))
+    a.addi(C_Y, 63, XV)
+    a.br("je_emit")
+    a.label("je_reg")
+    a.call("jc_use")
+    a.mov(C_Y, R_V0)                       # count register
+    a.label("je_emit")
+    cld(a, R_V0, "OP")
+    a.mov(QREGS[0], C_X)
+    a.mov(QREGS[1], C_Y)
+    a.mov(QREGS[2], R_V0)
+    cld(a, R_V1, "SZ")
+    _chain(a, R_V1, [(1, "je_e1"), (2, "je_e2")], "je_e4")
+    for z in (1, 2, 4):
+        a.label(f"je_e{z}")
+        a.call(f"em_sh{z}")
+        a.br("jc_next")
+
     a.label("jh_0")
     a.testl(C_OP, 0x100)
-    a.br_cc(CC_NE, "jc_bail")              # dynamic bit ops / MOVEP
+    a.br_cc(CC_NE, "j0_bitd")              # dynamic bit ops / MOVEP
     _field(a, R_V0, C_OP, 9, 7)
+    a.cmpi(R_V0, 4)
+    a.br_cc(CC_E, "j0_bits")               # static bit ops
     imm_ops = {0: OP_OR, 1: OP_AND, 2: OP_SUB, 3: OP_ADD, 5: OP_EOR, 6: OP_CMP}
     for k, op in imm_ops.items():
         nx = a.uid("j0")
@@ -2405,6 +2798,41 @@ def _emit_handlers(a: M68k040Asm) -> None:
     _set_alu(a, None, None, SRC_IMM, None)
     cst(a, "DST", C_X)
     a.br("jc_alu")
+
+    # bit ops: OP = BTST + type, SZ = 4 for Dn else 1; C_X = destination EA
+    a.label("j0_bits")                     # 0000 1000 tt <ea> + bit number word
+    a.andl(C_X, C_OP, 0x3F)
+    a.call("j0_bit_common")
+    a.call("jc_fetch16")
+    a.andl(R_V0, R_V0, 0xFF)
+    cst(a, "IMMV", R_V0)
+    _set_alu(a, None, None, SRC_IMM, None)
+    a.br("jc_alu")
+    a.label("j0_bitd")                     # 0000 rrr 1 tt <ea>
+    a.andl(C_X, C_OP, 0x3F)
+    a.call("j0_bit_common")
+    _field(a, R_V0, C_OP, 9, 7)
+    cst(a, "SRC", R_V0)                    # Dn (mode 0)
+    a.br("jc_alu")
+    a.label("j0_bit_common")
+    a.push_lr(R_LR)
+    _field(a, R_V0, C_OP, 6, 3)
+    a.addi(R_V0, R_V0, OP_BTST)
+    cst(a, "OP", R_V0)
+    cst(a, "DST", C_X)
+    a.addi(R_V1, 63, 4)
+    a.cmpi(C_X, 8)
+    a.br_cc(CC_B, "j0_bsz")
+    a.addi(R_V1, 63, 1)
+    a.label("j0_bsz")
+    cst(a, "SZ", R_V1)
+    a.cmpi(R_V0, OP_BTST)
+    a.br_cc(CC_E, "j0_btst")
+    _ea_check(a, C_X, EA_DALT)
+    a.pop_lr_ret()
+    a.label("j0_btst")
+    _ea_check(a, C_X, EA_DALT | EAC_PCD | EAC_PCX)
+    a.pop_lr_ret()
 
     # ------------------------------------------------------------------ lines 1-3: MOVE / MOVEA
     a.label("jh_move")
@@ -2514,10 +2942,45 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.label("j5_an_add")
     T(a, "addi", Rg(C_X), Rg(C_X), Rg(R_V1))
     a.br("jc_next")
-    a.label("j5_cc")                       # DBF Dn,<disp> only
-    a.andl(R_V0, C_OP, 0xFFF8)
-    a.cmpl(R_V0, 0x51C8)
+    a.label("j5_cc")                       # DBcc / Scc
+    _field(a, R_V0, C_OP, 3, 7)
+    a.cmpi(R_V0, 1)
+    a.br_cc(CC_NE, "j5_scc")
+    _field(a, R_V1, C_OP, 8, 15)
+    a.cmpi(R_V1, 1)
+    a.br_cc(CC_E, "j5_dbf")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "j5_dbcc")
+    a.call("jc_fetch16")                   # DBT: no operation
+    a.br("jc_next")
+    a.label("j5_dbcc")
+    cst(a, "CC", R_V1)
+    a.call("jc_mat_hot")
+    a.mov(C_Y, C_NPC)
+    a.call("jc_fetch16")
+    a.shli(R_V0, R_V0, 16)
+    a.srai(R_V0, R_V0, 16)
+    a.add(R_V0, R_V0, C_Y)
+    a.testi(R_V0, 1)
     a.br_cc(CC_NE, "jc_bail")
+    cst(a, "TGT", R_V0)
+    a.call("jc_taken_stub")
+    a.mov(C_Y, R_V0)
+    a.andi(R_A0, C_OP, 7)
+    a.call("jc_use")
+    a.call("jc_defn")
+    cld(a, R_V1, "CC")
+    T(a, "dbcc", Rg(R_V1), Rg(R_V0), Rg(C_Y))
+    a.br("jb_cont")
+    a.label("j5_scc")                      # Scc <ea>: jc_alu OP_SCC, SV = condition
+    a.andl(C_X, C_OP, 0x3F)
+    _ea_check(a, C_X, EA_DALT)
+    cst(a, "DST", C_X)
+    _field(a, R_V1, C_OP, 8, 15)
+    cst(a, "SV", R_V1)
+    _set_alu(a, OP_SCC, 1, EA_NONE, None)
+    a.br("jc_alu")
+    a.label("j5_dbf")
     a.mov(C_Y, C_NPC)                      # displacement base
     a.call("jc_fetch16")
     a.shli(R_V0, R_V0, 16)
@@ -2658,6 +3121,9 @@ def _emit_handlers(a: M68k040Asm) -> None:
     _chain(a, R_V0, [(0x4E50, "j4_link"), (0x4E58, "j4_unlk"), (0x4880, "j4_extw"), (0x48C0, "j4_extl"),
                      (0x49C0, "j4_extbl")], "j4_c")
     a.label("j4_c")
+    a.andl(R_V0, C_OP, 0xFB80)
+    a.cmpl(R_V0, 0x4880)
+    a.br_cc(CC_E, "j4_movem")
     a.andl(R_V0, C_OP, 0xF1C0)
     a.cmpl(R_V0, 0x41C0)
     a.br_cc(CC_E, "j4_lea")
@@ -2729,6 +3195,8 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.mov(R_A0, C_X)
     a.addi(R_A1, 63, 4)
     a.addi(R_A2, 63, XA)
+    a.addi(R_V0, 63, 0)
+    cst(a, "EA_CHK", R_V0)              # address only: no access guess
     a.call("jc_ea")
     cst(a, "SAVE3", R_V1)
     a.addi(R_A0, 63, 15)
@@ -2745,6 +3213,192 @@ def _emit_handlers(a: M68k040Asm) -> None:
     cld(a, R_V0, "SAVE2")
     T(a, "addi", Rg(R_V0), Rg(R_V0), -4)
     a.br("jc_next")
+    # MOVEM (An / (An)+ / -(An) never in the list): one probe + page-range check, then the moves
+    # vars: DK = mode, SZ = 2/4, OP = 1 for memory -> registers, IMMV = mask, DN = bytes,
+    #       SV = address register, AN = guest An of (An)+ / -(An), SAVE2/3 = host addr / reg
+    a.label("j4_movem")
+    _field(a, R_V0, C_OP, 3, 7)
+    cst(a, "DK", R_V0)
+    a.addi(R_V1, 63, 2)
+    a.testl(C_OP, 0x40)
+    a.br_cc(CC_E, "j4m_sz")
+    a.addi(R_V1, 63, 4)
+    a.label("j4m_sz")
+    cst(a, "SZ", R_V1)
+    _field(a, R_V2, C_OP, 10, 1)
+    cst(a, "OP", R_V2)
+    a.call("jc_fetch16")
+    cst(a, "IMMV", R_V0)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_bail")
+    a.andl(C_X, C_OP, 0x3F)
+    cld(a, R_V2, "OP")
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "j4m_ldc")
+    _ea_check(a, C_X, EAC_AI | EAC_PD | EAC_D16 | EAC_IDX | EAC_AW | EAC_AL)
+    a.br("j4m_cnt")
+    a.label("j4m_ldc")
+    _ea_check(a, C_X, EAC_AI | EAC_PI | EAC_D16 | EAC_IDX | EAC_AW | EAC_AL | EAC_PCD | EAC_PCX)
+    a.label("j4m_cnt")
+    cld(a, R_V0, "IMMV")
+    a.addi(R_V1, 63, 0)
+    a.label("j4m_pc")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "j4m_pcd")
+    a.andi(R_V2, R_V0, 1)
+    a.add(R_V1, R_V1, R_V2)
+    a.shri(R_V0, R_V0, 1)
+    a.br("j4m_pc")
+    a.label("j4m_pcd")
+    a.shli(R_V1, R_V1, 1)
+    cld(a, R_V2, "SZ")
+    a.cmpi(R_V2, 4)
+    a.br_cc(CC_NE, "j4m_tot")
+    a.shli(R_V1, R_V1, 1)
+    a.label("j4m_tot")
+    cst(a, "DN", R_V1)                     # total bytes (<= 64)
+    a.andi(R_A0, C_OP, 7)
+    a.addi(R_A0, R_A0, 8)
+    cst(a, "AN", R_A0)
+    cst(a, "EA_AN", R_A0)
+    cld(a, R_V0, "DK")
+    a.cmpi(R_V0, 3)
+    a.br_cc(CC_E, "j4m_pi")
+    a.cmpi(R_V0, 4)
+    a.br_cc(CC_E, "j4m_pd")
+    a.mov(R_A0, C_X)
+    cld(a, R_A1, "SZ")
+    a.addi(R_A2, 63, XA)
+    a.call("jc_ea")
+    a.cmpi(R_V0, 1)
+    a.br_cc(CC_NE, "jc_panic")
+    cst(a, "SV", R_V1)
+    a.br("j4m_probe")
+    a.label("j4m_pi")                      # (An)+: bit 8 + n must be clear
+    cld(a, R_V1, "IMMV")
+    a.srl(R_V1, R_V1, R_A0)
+    a.andi(R_V1, R_V1, 1)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jc_bail")
+    a.call("jc_use")
+    cst(a, "SV", R_V0)
+    a.addi(R_A0, R_V0, 0)
+    a.call("jc_chk_pend")
+    a.addi(R_A0, 63, 0)
+    a.call("jc_gchk_an")
+    a.br("j4m_probe")
+    a.label("j4m_pd")                      # -(An): bit 7 - n (= 15 - An) must be clear
+    a.addi(R_V1, 63, 15)
+    a.sub(R_V1, R_V1, R_A0)
+    cld(a, R_V2, "IMMV")
+    a.srl(R_V2, R_V2, R_V1)
+    a.andi(R_V2, R_V2, 1)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "jc_bail")
+    a.call("jc_use")
+    a.push(R_V0)
+    a.mov(R_A0, R_V0)
+    a.call("jc_chk_pend")
+    cld(a, R_V1, "DN")
+    a.sub(R_A0, 63, R_V1)
+    a.call("jc_gchk_an")
+    a.pop(R_V0)
+    cld(a, R_V1, "DN")
+    a.sub(R_V1, 63, R_V1)
+    T(a, "addi", XA, Rg(R_V0), Rg(R_V1))
+    a.addi(R_V0, 63, XA)
+    cst(a, "SV", R_V0)
+    a.label("j4m_probe")
+    cld(a, R_A0, "SV")
+    a.addi(R_A1, 63, XH)
+    cld(a, R_A2, "SZ")
+    cld(a, R_V0, "OP")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "j4m_pr")
+    a.ori(R_A2, R_A2, 0x10)
+    a.label("j4m_pr")
+    a.call("jc_probe")
+    a.call("jc_stub")
+    cld(a, R_V1, "SV")
+    cld(a, R_V2, "DN")
+    T(a, "pgchk", Rg(R_V1), Rg(R_V2), Rg(R_V0))
+    cld(a, C_X, "IMMV")
+    a.addi(C_Y, 63, 0)                     # register 0..15
+    a.addi(C_Z, 63, 0)                     # offset
+    a.label("j4m_lp")
+    a.cmpi(C_Y, 16)
+    a.br_cc(CC_E, "j4m_upd")
+    cld(a, R_V0, "DK")
+    a.mov(R_V1, C_Y)
+    a.cmpi(R_V0, 4)
+    a.br_cc(CC_NE, "j4m_b")
+    a.addi(R_V1, 63, 15)
+    a.sub(R_V1, R_V1, C_Y)
+    a.label("j4m_b")
+    a.srl(R_V2, C_X, R_V1)
+    a.andi(R_V2, R_V2, 1)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_E, "j4m_nx")
+    a.mov(R_A0, C_Y)
+    a.call("jc_use")
+    cld(a, R_V1, "OP")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "j4m_nd")
+    a.call("jc_defn")
+    a.label("j4m_nd")
+    cst(a, "SAVE3", R_V0)
+    a.addi(R_V1, 63, XH)
+    a.cmpi(C_Z, 0)
+    a.br_cc(CC_E, "j4m_ha")
+    T(a, "addi", XI, XH, Rg(C_Z))
+    a.addi(R_V1, 63, XI)
+    a.label("j4m_ha")
+    cst(a, "SAVE2", R_V1)
+    cld(a, R_V0, "OP")
+    cld(a, R_V1, "SZ")
+    a.shli(R_V0, R_V0, 3)
+    a.or_(R_V0, R_V0, R_V1)
+    cld(a, R_V1, "SAVE2")
+    cld(a, R_V2, "SAVE3")
+    _chain(a, R_V0, [(2, "j4m_st2"), (4, "j4m_st4"), (10, "j4m_ld2")], "j4m_ld4")
+    a.label("j4m_st2")
+    T(a, "st2", Rg(R_V1), Rg(R_V2))
+    a.br("j4m_adv")
+    a.label("j4m_st4")
+    T(a, "st4", Rg(R_V1), Rg(R_V2))
+    a.br("j4m_adv")
+    a.label("j4m_ld2")
+    T(a, "ld2", Rg(R_V2), Rg(R_V1))
+    cld(a, R_V2, "SAVE3")
+    T(a, "sxw", Rg(R_V2), Rg(R_V2))
+    a.br("j4m_adv")
+    a.label("j4m_ld4")
+    T(a, "ld4", Rg(R_V2), Rg(R_V1))
+    a.label("j4m_adv")
+    cld(a, R_V1, "SZ")
+    a.add(C_Z, C_Z, R_V1)
+    a.label("j4m_nx")
+    a.addi(C_Y, C_Y, 1)
+    a.br("j4m_lp")
+    a.label("j4m_upd")
+    cld(a, R_V0, "DK")
+    a.cmpi(R_V0, 3)
+    a.br_cc(CC_E, "j4m_upi")
+    a.cmpi(R_V0, 4)
+    a.br_cc(CC_NE, "jc_next")
+    cld(a, R_A0, "AN")
+    a.call("jc_use")
+    a.call("jc_defn")
+    T(a, "mov", Rg(R_V0), XA)
+    a.br("jc_next")
+    a.label("j4m_upi")
+    cld(a, R_A0, "AN")
+    a.call("jc_use")
+    a.call("jc_defn")
+    cld(a, R_V1, "DN")
+    T(a, "addi", Rg(R_V0), Rg(R_V0), Rg(R_V1))
+    a.br("jc_next")
+
     a.label("j4_swap")
     a.andi(R_A0, C_OP, 7)
     a.call("jc_use")
@@ -2766,6 +3420,8 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.mov(R_A0, C_X)
     a.addi(R_A1, 63, 4)
     a.mov(R_A2, R_V0)
+    a.addi(R_V0, 63, 0)
+    cst(a, "EA_CHK", R_V0)              # address only: no access guess
     a.call("jc_ea")
     cld(a, R_V0, "DV")
     a.cmp(R_V1, R_V0)
@@ -2799,6 +3455,8 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.mov(R_A0, C_X)
     a.addi(R_A1, 63, 4)
     a.addi(R_A2, 63, XA)
+    a.addi(R_V0, 63, 0)
+    cst(a, "EA_CHK", R_V0)              # address only: no access guess
     a.call("jc_ea")
     a.mov(C_X, R_V1)
     a.call("jc_stub")
@@ -2815,6 +3473,8 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.mov(R_A0, C_X)
     a.addi(R_A1, 63, 4)
     a.addi(R_A2, 63, XA)
+    a.addi(R_V0, 63, 0)
+    cst(a, "EA_CHK", R_V0)              # address only: no access guess
     a.call("jc_ea")
     a.mov(C_X, R_V1)
     a.call("jc_stub")
@@ -2878,9 +3538,18 @@ def _emit_handlers(a: M68k040Asm) -> None:
     for line, lbl in ((8, "jh_8"), (9, "jh_9"), (11, "jh_b"), (12, "jh_c"), (13, "jh_d")):
         base_op = {8: OP_OR, 9: OP_SUB, 11: OP_CMP, 12: OP_AND, 13: OP_ADD}[line]
         a.label(lbl)
+        if line == 12:
+            a.andl(R_V0, C_OP, 0xF1F8)
+            _chain(a, R_V0, [(0xC140, "jc_exg_dd"), (0xC148, "jc_exg_aa"), (0xC188, "jc_exg_da")], lbl + "_0")
+            a.label(lbl + "_0")
         _field(a, R_V0, C_OP, 6, 7)        # opmode
         a.andl(C_X, C_OP, 0x3F)            # EA
         _field(a, R_V2, C_OP, 9, 7)        # Dn / An
+        if line == 12:
+            a.cmpi(R_V0, 3)
+            a.br_cc(CC_E, "jc_mulu")
+            a.cmpi(R_V0, 7)
+            a.br_cc(CC_E, "jc_muls")
         if line in (9, 11, 13):
             a.cmpi(R_V0, 3)
             a.br_cc(CC_E, lbl + "_aw")
@@ -2936,6 +3605,35 @@ def _emit_handlers(a: M68k040Asm) -> None:
                 a.addi(R_V0, 63, aop)
                 cst(a, "OP", R_V0)
                 a.br("jc_aop")
+
+
+    for lbl, op in (("jc_mulu", OP_MULU), ("jc_muls", OP_MULS)):
+        a.label(lbl)                       # MULx.W <ea>,Dn (V2 = n, C_X = EA)
+        cst(a, "DST", R_V2)
+        cst(a, "SRC", C_X)
+        _ea_check(a, C_X, EA_DATA)
+        _set_alu(a, op, 2, None, None)
+        a.br("jc_alu")
+
+    # EXG: 1100 xxx 1 ooooo yyy (Dx,Dy / Ax,Ay / Dx,Ay)
+    for lbl, ox, oy in (("jc_exg_dd", 0, 0), ("jc_exg_aa", 8, 8), ("jc_exg_da", 0, 8)):
+        a.label(lbl)
+        _field(a, R_A0, C_OP, 9, 7)
+        if ox:
+            a.addi(R_A0, R_A0, ox)
+        a.call("jc_use")
+        a.call("jc_defn")
+        a.mov(C_X, R_V0)
+        a.andi(R_A0, C_OP, 7)
+        if oy:
+            a.addi(R_A0, R_A0, oy)
+        a.call("jc_use")
+        a.call("jc_defn")
+        a.br("jc_exg_emit")
+    a.label("jc_exg_emit")
+    a.mov(C_Y, R_V0)
+    T(a, "exg", Rg(C_X), Rg(C_Y))
+    a.br("jc_next")
 
 
 def emit_jit(a: M68k040Asm) -> None:
