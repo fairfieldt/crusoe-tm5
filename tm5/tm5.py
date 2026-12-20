@@ -806,10 +806,12 @@ class CPU:
                             csr_writes[WIDE, d], exc = tm5_fpu.fsqrt_ext80_ex(vy, fpcr)
                             ops.append("fsqrt")
                         elif base_fp == 0x398:  # FE2S
-                            csr_writes[WIDE, d], exc = tm5_fpu.ext80_to_f32_ex(vy, fpcr)
+                            packed, exc = tm5_fpu.ext80_to_f32_ex(vy, fpcr)
+                            csr_writes[WIDE, d] = tm5_fpu.f32_to_ext80(packed)  # (silicon: FST packs)
                             ops.append("fe2s")
                         elif base_fp == 0x3B8:  # FE2D
-                            csr_writes[WIDE, d], exc = tm5_fpu.ext80_to_f64_ex(vy, fpcr)
+                            packed, exc = tm5_fpu.ext80_to_f64_ex(vy, fpcr)
+                            csr_writes[WIDE, d] = tm5_fpu.f64_to_ext80(packed)  # (silicon: FST packs)
                             ops.append("fe2d")
                         elif base_fp == 0x3A0:  # FI2E (int16 -> ext80)
                             csr_writes[WIDE, d] = tm5_fpu.int_to_ext80(vy, 16)
@@ -3103,6 +3105,10 @@ class CPU:
                 if (WIDE, x) not in self.csrs:
                     raise Stop("wide-input", x)
                 val = self.csrs[WIDE, x]
+                if op == 0x084:
+                    # FST packs the extended value (rounded by FE2S/FE2D); FIST stores the raw mantissa
+                    pack = tm5_fpu.ext80_to_f64_ex if is64 else tm5_fpu.ext80_to_f32_ex
+                    val = pack(val, tm5_fpu.RC_RTZ << 10)[0]
                 if is64:
                     self.mem.locate(RAM, addr, 8)
                     stores[addr] = val & MASK

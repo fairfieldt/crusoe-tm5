@@ -1302,7 +1302,9 @@ def _emit_fmove_out(a: M68k040Asm) -> None:
     a.label("fmo_iw")
     a.br("fmo_write")
 
-    # ---- single / double: FE2S / FE2D (rounding per FPCR) ----
+    # ---- single / double: FE2S / FE2D (rounding per FPCR), then FST. The converted value stays
+    # in extended form in the register; only FST (0x084) packs it (quirks doc 2.6). FIST (0x08C)
+    # would store the raw mantissa: 1.0 -> 8000000000000000. ----
     a.label("fmo_ieee")
     _canon_inf(a, R_V3, R_V4, "fmo")
     a.movl(R_V0, _abs(FT_A))
@@ -1316,7 +1318,7 @@ def _emit_fmove_out(a: M68k040Asm) -> None:
     a.fldcr_cms(R_T4)
     a.fld80_cms(0, R_V0, R_V1)
     a.fe2s(1, 0)
-    a.fist64_cms(R_V2, 1)
+    a.fst32_cms(R_V2, 1)
     a.ld32_cms(R_T2, R_V2)
     a.br("fmo_write")
     a.label("fmo_d")
@@ -1325,7 +1327,7 @@ def _emit_fmove_out(a: M68k040Asm) -> None:
     a.fldcr_cms(R_T4)
     a.fld80_cms(0, R_V0, R_V1)
     a.fe2d(1, 0)
-    a.fist64_cms(R_V2, 1)
+    a.fst64_cms(R_V2, 1)
     a.addi(R_V3, R_V2, 4)
     a.ld32_cms(R_T4, R_V2)             # low word (written second)
     a.ld32_cms(R_T2, R_V3)             # high word (written first)
