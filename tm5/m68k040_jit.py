@@ -665,6 +665,7 @@ def _define_templates() -> None:
         a.addi(R_V3, p.h, 2)
         a.ld16_raw(R_V2, p.h)
         a.ld16_raw(R_V3, R_V3)
+        a.andl(R_V2, R_V2, 0xFFFF)         # silicon (quirk 2.1): bits 31:16 are not written
         a.shli(R_V3, R_V3, 16)
         a.or_(p.d, R_V2, R_V3)
         a.br(p.k)
