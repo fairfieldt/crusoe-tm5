@@ -2,7 +2,7 @@
 """Emulator harness for the native (Stage-2, TM5800) Quadra 800 platform.
 
 * `build_quadra_disk(...)`   bootable IDE master image for `qemu-system-tm5 -M vaio-c1msx`:
-  MBR loader (optionally Bochs VBE 32bpp) + load table: Stage-2 descriptor (0x20000), boot
+  MBR loader (optionally Bochs VBE 32bpp) + load table: Stage-2 descriptor (2 MiB), boot
   config (0x10000: 64-byte Mac block + QCFG + QSYS), guest RAM (Q_GUEST_RAM_PA, zero-filled to
   the configured size), ROM (Q_GUEST_ROM_PA), zeroed VRAM (Q_GUEST_VRAM_PA).
 * `run_quadra_native(...)`   boots it (snapshot-accelerated), optional .hda on IDE slave,
@@ -59,6 +59,7 @@ from tm5_subword_audit import audit_code, audit_widths
 
 DEFAULT_ROM = Path("~/.local/state/crusoe-tm5/roms/Quadra800-F1ACAD13.ROM").expanduser()
 MACROM_ADDR = 0x40800000
+Q_STAGE2_DESC_ADDR = 0x00200000          # where the loader puts the descriptor with the Stage-2 code
 NS_PER_INSN = 32
 VBE_W, VBE_H = 800, 600
 
@@ -137,6 +138,9 @@ def build_quadra_disk(
         mbr = bytes(mbr)
     else:
         mbr = build_m68k_loader_mbr()
+    old = b"\xB8" + struct.pack("<I", STAGE2_DESC_GUEST_ADDR)     # (mov eax: there, 512 KiB fit below the VGA hole)
+    assert bytes(mbr).count(old) == 1
+    mbr = bytes(mbr).replace(old, b"\xB8" + struct.pack("<I", Q_STAGE2_DESC_ADDR))
     table = bytearray(512)
     payload = bytearray()
     entries: list[tuple[int, int, int, int]] = []
@@ -149,7 +153,7 @@ def build_quadra_disk(
         payload.extend(padded)
         lba += len(padded) // 512
 
-    add(desc, STAGE2_DESC_GUEST_ADDR)
+    add(desc, Q_STAGE2_DESC_ADDR)
     add(config_bytes, MAC_CONFIG_GUEST_ADDR)
     ram = bytes(ram_init) or bytes(512)
     ram = ram + bytes(-len(ram) % 512)
