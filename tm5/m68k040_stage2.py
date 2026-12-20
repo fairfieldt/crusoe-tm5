@@ -20,7 +20,7 @@ All 68040-specific code is emitted only when `build_m68k_stage2_binary(cpu040=Tr
                           FPU: FP0-7 at +0x800, scratch/tables/FSAVE frame +0x880..+0xBFF
                           (m68k040_fpu.py)
   0x00520000..0x00537FFF  software TLB: 6 x 4096 x u32 arrays (I/R/W tags + host addends)
-  0x00540000..0x00AEFFFF  JIT (jit=True builds only): TB, page table, code cache; JIT variables
+  0x00540000..0x00AEFFFF  JIT (jit builds, the default): TB, page table, code cache; JIT variables
                           at state block +0x8000 (m68k040_jit.py)
   0x00B00000..0x00BFFFFF  reserved for the platform (Quadra state/tables)
 
@@ -111,7 +111,7 @@ from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE, CC_NS, CC_S
 
 # --- 68040 CMS RAM memory map ---
 M040_CODE_BASE = 0x00400000
-JIT_DEFAULT = False                    # VLIW JIT in default builds (override: jit= / $M68K040_JIT)
+JIT_DEFAULT = True                     # VLIW JIT in default builds (off: jit=False / $M68K040_JIT=0)
 M040_CODE_LIMIT = 0x00500000
 M040_PLATFORM_HEADROOM = 128 << 10
 M040_STACK_TOP = 0x0050FFF0
