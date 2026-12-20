@@ -70,13 +70,9 @@ BENCH1: list[tuple[str, str]] = [
     ("ind1", "MTLR + indirect branch, always the same target"),
     ("ind2", "MTLR + indirect branch, two alternating targets"),
     # pieces of the JIT, per execution
-    ("wbrl", "write back 4 guest registers, then load the same 4"),
-    ("prologue", "block prologue: countdown check, load 4 + 4 guest registers"),
     ("rprobe", "soft-TLB read probe + aligned 32-bit load + byte swap"),
     ("wprobe", "soft-TLB write probe + aligned 32-bit store with byte swap"),
     ("rmis", "read probe + split load at 2 mod 4"),
-    ("dispatch", "TOTAL cycles / 16: block exit (TAIL_M) -> dispatcher -> next block, code in L1I"),
-    ("stamp", "one time stamp of the block-phase mode (A3)"),
 ]
 _SIZES = (("64", 1024), ("128", 2048), ("256", 4096), ("384", 6144), ("512", 8192), ("768", 12288),
           ("1m", 16384), ("2m", 32768))
@@ -128,7 +124,7 @@ _REPLAY = (
     ("pop8", (*[_POP] * 8, _LOOP), 9, 0, "8 x MOVE.L (A7)+,D0"),
     ("sto8", (*[0x2280] * 8, _LOOP), 9, 0, "8 x MOVE.L D0,(A1), one address"),
     ("reg8", (*[0xD081] * 8, _LOOP), 9, 0, "8 x ADD.L D1,D0 (no memory)"),
-    ("none", (_LOOP,), 1, 0, "one branch: block entry, exit and the measurement itself"),
+    ("none", (_LOOP,), 1, 0, "one branch: loading and storing all guest registers and the measurement itself"),
 )
 _STATES = ("warm", "L1 emptied", "L1+L2 emptied")
 BENCH3: list[tuple[str, str]] = [
@@ -145,7 +141,6 @@ def emit_jit_bench(a) -> None:
     from types import SimpleNamespace
 
     from m68k040_jit import (
-        BLOCK_PHASES,
         J_COLD,
         J_HOT,
         J_PAGES,
@@ -579,25 +574,6 @@ def emit_jit_bench(a) -> None:
     # ------------------------------------------------------------------ JIT pieces
     tp = {n: t.body for n, t in TEMPLATES.items()}
     ns = SimpleNamespace
-    # guest registers D0..D3 = T0..T3 hold the loop counters: use A2..A5 (r52..r55) = M4, M5, F0, F1
-    regs4 = {f"r{i}": gh(10 + i) for i in range(4)} | {f"o{i}": OFF_D0 + 4 * (10 + i) for i in range(4)}
-    other = {f"r{i}": (R_M0, R_M1, R_M2, R_M3)[i] for i in range(4)} | {f"o{i}": OFF_D0 + 4 * i for i in range(4)}
-
-    def wbrl(_k: int) -> None:
-        tp["stg4"](a, ns(**regs4))
-        tp["ldg4"](a, ns(**regs4))
-
-    tp["ldg4"](a, ns(**regs4))             # (the guest state must not change)
-    loop("wbrl", 10, 1, wbrl)
-
-    def prologue(_k: int) -> None:
-        a.cmpi(R_TICK, -100)
-        a.br_cc(CC_E, "jb_never")
-        tp["ldg4"](a, ns(**regs4))
-        tp["ldg4"](a, ns(**other))
-
-    loop("prologue", 10, 1, prologue)
-
     # soft-TLB entries for guest page 0x00345000 -> a scratch page
     va, host = 0x00345000, Q_GUEST_VRAM_PA + 0x1000
     idx = (va >> 10) & 0x3FFC
@@ -643,53 +619,6 @@ def emit_jit_bench(a) -> None:
         a.movl(R_V0, TLB_INVALID)
         a.addl(R_V1, base, idx)
         a.st32_cms(R_V1, R_V0)
-
-    # dispatcher round trip: a block-table entry for a fake PC whose code is jb_blk below
-    for r in (R_PC, R_SR, R_TICK, R_RET_LO, R4_IPC, R4_FKEY, R4_FADD):
-        a.push(r)
-    pc, hostpc = 0x00345100, 0x02345100
-    tbe = J_TB + 16 * (((hostpc >> 1) ^ (hostpc >> 11)) & (J_TB_ENTRIES - 1))
-    a.movl(R_PC, pc)
-    a.movl(R_SR, 0x2700)
-    a.movl(R_TICK, 1 << 20)
-    a.movl(R4_FKEY, pc & ~0xFFF)
-    a.movl(R4_FADD, hostpc - pc)
-    a.movl(R_V2, J_PAGES + 4 + 8 * (hostpc >> 12))
-    a.ld32_cms(R_V3, R_V2)
-    blk: list[int] = []
-    for k, v in enumerate((hostpc, pc, None, R_V3)):
-        a.movl(R_V0, tbe + 4 * k)
-        if k == 2:
-            a.movl(R_V1, 0x5A5A5A5A)
-            blk.append(len(a.code) - 8)
-            a.st32_cms(R_V0, R_V1)
-        elif k == 3:
-            a.st32_cms(R_V0, R_V3)
-        else:
-            a.movl(R_V1, v)
-            a.st32_cms(R_V0, R_V1)
-    a.movl(R_T1, 1024)
-    a.movl(R_T0, 3)
-    a.rdcsr1_tsc_lo(R_T2)
-    a.mov(R4_IPC, R_PC)
-    a.br("main_loop")
-    a.label("jb_blk")
-    a.code[blk[0]:blk[0] + 4] = (M040_CODE_BASE + a._labels["jb_blk"]).to_bytes(4, "little")
-    a.addi(R_T1, R_T1, -1)
-    a.cmpi(R_T1, 0)
-    a.br_cc(CC_E, "jb_blke")
-    tp["tail_m"](a, ns())
-    a.label("jb_blke")
-    a.rdcsr1_tsc_lo(R_T3)
-    a.sub(R_V5, R_T3, R_T2)
-    finish("dispatch", 14, 0)              # 2^10 round trips; / 16: raw cycles
-    a.movl(R_V0, tbe)
-    a.movl(R_V1, TLB_INVALID)
-    a.st32_cms(R_V0, R_V1)
-    for r in (R4_FADD, R4_FKEY, R4_IPC, R_RET_LO, R_TICK, R_SR, R_PC):
-        a.pop(r)
-
-    loop("stamp", 10, 8, lambda k: a.call(f"jstamp_{k % len(BLOCK_PHASES)}"), total=True)
 
     # the guest VRAM was scratch: clear it
     a.movl(R_V0, Q_GUEST_VRAM_PA)
@@ -863,11 +792,9 @@ def _emit_replay(a) -> None:
     a.cmpi(R_A0, 0)
     a.br_cc(CC_E, "jrp_first")
     a.fence()
-    a.addl(R_V1, R_STATE, OFF_J["RP_T0"])
-    a.mtlr(R_A0)
     a.rdcsr1_tsc_lo(R_V0)
-    a.st32_cms(R_V1, R_V0)
-    a.ret()
+    cst(a, "RP_T0", R_V0)
+    a.br("jx_enter")
     a.label("jrp_first")                   # through the dispatcher, which compiles it
     a.addi(R_TICK, R_TICK, 1)
     a.br("main_loop")

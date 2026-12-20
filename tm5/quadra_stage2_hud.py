@@ -36,10 +36,11 @@ Rows (all values hex; "a|b" = a in the upper 16 bits, b in the lower 16 bits):
   SC  SCSI commands
   LD  x86 loader i8042 diag (phys 0x1FF04: st0 | cfg0<<8 | aux-ack<<16 | st1<<24)
 68040 JIT (zero in interpreter-only builds; "since refresh" = since the previous HUD refresh,
-16-bit fields saturate at FFFF, 24-bit at FFFFFF):
+16-bit fields saturate at FFFF, 24-bit at FFFFFF).  JP, JX and JI only exist in builds that count every
+exit ($M68K040_JIT_STATS=1, measurement builds) and in interpreter-only ones:
   JP  % of instructions retired in translated code since refresh << 24 | block entries from
       the dispatcher since refresh
-  JX  exits to the dispatcher (dynamic targets, other pages) | lookups that hit an
+  JX  computed or cross-page targets that were not in the jump table | lookups that hit an
       untranslatable instruction, since refresh
   JI  side exits since refresh (32 bits): translated memory accesses handed to the interpreter, and
       blocks that end at an A-line, F-line or RTE instruction.
@@ -65,36 +66,34 @@ TSC time since the last refresh, two DECIMAL digits per phase:
       I-cache; as its second: INVAL empties it) | cycles per 32-byte data line, L1 miss, L2 hit
 Measurement builds leave the first two rows blank and show five pages, 4 s each: the rows above;
 rows 00..: microbenchmarks (decode with m68k040_jit_bench.py);
-rows A0..: run-time variants; two pages with the block profile (variant A8).  From AB_START_S on,
-the variants of m68k040_jit.AB_MODES run for 6 s each in the order AB_ORDER (A0 A8 AA A9 A3 A1 ...),
+rows A0..: run-time variants; two pages with the block profile (variant A6).  From AB_START_S on,
+the variants of m68k040_jit.AB_MODES run for 6 s each in the order AB_ORDER (A0 A6 A8 A7 A1 ...),
 again and again; the first 2 s of each are not counted.
-  A0..AA  16 * cycles per 68k instruction (without the HUD) << 16 | refreshes counted: A0 normal,
-          A1 no screen blit, A2 interpreter only, A3 time stamps in every block, A4 no chaining,
-          A5 code aligned to 64 bytes, A6 threshold 64, A7 8 more NOPs (one line) in each prologue,
-          A8 per-block profile, A9 code cache limited to 128 KB hot + 160 KB cold,
-          AA cache probe (row RE)
-  B0..B6  variant A0, 16 * cycles per instruction spent in: translated | dispatcher, interpreter |
-          poll, compiler | publishing, chaining | page walks, blit | HUD, 0 | 0, 0
-  C0..C6  the same for A3, where C5 = block prologues | block bodies, C6 = block exits (C0 upper half:
-          entry from the dispatcher only; stamp cost: benchmark "stamp")
-Block profile: the last 4 s of each A8 run, the 12 blocks with the most TSC cycles, k = 0..B:
+  A0..A8  16 * cycles per 68k instruction (without the HUD) << 16 | refreshes counted: A0 normal,
+          A1 no screen blit, A2 interpreter only, A3 no chaining, A4 code aligned to 64 bytes,
+          A5 threshold 64, A6 per-block profile, A7 code cache limited to 128 KB hot + 160 KB cold,
+          A8 cache probe (row RE)
+  B0..B4  variant A0, 16 * cycles per instruction spent in: translated | dispatcher, interpreter |
+          poll, compiler | publishing, chaining | page walks, blit | HUD
+Block profile: the last 4 s of each A6 run, the 12 blocks with the most TSC cycles, k = 0..B:
   Pk  guest PC of the block                    Xk  executions (chained entries included)
   Tk  cycles per execution << 16 | 16 * 68k instructions per execution (both hex, FFFF = more)
   Mk  fewest cycles of one execution << 16 | % of executions less than 32 cycles above that << 8 |
       % of executions 512 cycles or more above it (both percentages in hex); only executions that
       retire as many instructions as the first one counted (one way through the block)
   TS  sum over all blocks: cycles >> 8         XS  executions   NS  68k instructions   RS  blocks run
-  RE  cache probe (variant AA): 16 * stall cycles per line when 32 private lines, last touched at the
+  RE  cache probe (variant A8): 16 * stall cycles per line when 32 private lines, last touched at the
       previous poll, are read again just before a poll << 16 | just after it (0 = still in L1D,
       ~0090 = L2, ~0650 = evicted from the L2)
-  Cycles of a block include 100 to 150 cycles of profiling code, chained exits and code-cache stalls, not
-  the page walks, interpreted instructions and dispatcher it leads to.
+  Cycles of a block run to the entry of the next block or to the end of translated code and include
+  about 100 cycles of profiling code.
 """
 
 from __future__ import annotations
 
-from m68k040_jit import AB_MODES, AB_ORDER, AB_PROF, JIT_TIME, N_PHASES, PH_HUD, PROF_LOG2, PROF_TAB, emit_phase
+from m68k040_jit import AB_MODES, AB_ORDER, AB_PROF, JIT_STATS, JIT_TIME, N_PHASES, PH_HUD, PROF_LOG2, PROF_TAB, emit_phase
 from m68k040_jit_bench import N_WORDS as N_BENCH_WORDS
+from m68k040_stage2 import jit_enabled
 from m68k_stage2_bus import (
     OFF_HALTED,
     R_A0,
@@ -211,6 +210,8 @@ ROWS = ("HB", "TS", "IN", "RT", "PC", "SR", "IP", "V1", "V2", "VB", "TK", "MS", 
 if JIT_TIME:      # measurement build ($M68K040_JIT_TIME=1): time rows replace input diagnostics
     ROWS = tuple(r for r in ROWS if r not in ("V1", "V2", "RB", "KQ", "KT", "LD", "PS", "OB")) \
         + ("T1", "T2", "T3", "CI", "C1", "C2")
+if not JIT_STATS and jit_enabled():
+    ROWS = tuple(r for r in ROWS if r not in ("JP", "JX", "JI"))     # not counted
 HUD_TOP = 2 if JIT_TIME else 0   # first rows left blank (the camera crops them)
 N_TOP, TOP_PER_PAGE = 12, 6      # measurement build: blocks listed by the profile pages
 N_PAGES = 3 + N_TOP // TOP_PER_PAGE
@@ -537,19 +538,17 @@ def _emit_time_pages(a, e, ldh, sth, ldabs, jaddr) -> None:
         a.or_(R_M5, R_M5, R_V0)
         e.li(R_A0, 0xA0 + m)
         e.call("hud_hexrow")
-    for m, base in ((0, 0xB0), (3, 0xC0)):      # per phase: baseline, time-stamp variant
-        for i in range(0, N_PHASES, 2):
-            e.li(R_A0, m)
-            ldh(R_A1, "AB", m * N_PHASES + i)
-            e.call("hud_cpi")
-            a.shli(R_M5, R_V0, 16)
-            if i + 1 < N_PHASES:
-                e.li(R_A0, m)
-                ldh(R_A1, "AB", m * N_PHASES + i + 1)
-                e.call("hud_cpi")
-                a.or_(R_M5, R_M5, R_V0)
-            e.li(R_A0, base + i // 2)
-            e.call("hud_hexrow")
+    for i in range(0, N_PHASES, 2):             # per phase, normal variant
+        e.li(R_A0, 0)
+        ldh(R_A1, "AB", i)
+        e.call("hud_cpi")
+        a.shli(R_M5, R_V0, 16)
+        e.li(R_A0, 0)
+        ldh(R_A1, "AB", i + 1)
+        e.call("hud_cpi")
+        a.or_(R_M5, R_M5, R_V0)
+        e.li(R_A0, 0xB0 + i // 2)
+        e.call("hud_hexrow")
     a.label("hpg_blank")
     e.br_if(R_M4, ">=", N_ROWS, "hpg_next")
     for col in range(COLS):
@@ -897,11 +896,6 @@ def emit_quadra_hud(a) -> None:
                 a.add(R_T3, R_T3, R_V0)
             sth("PTSUM", R_T3)
             e.call("hud_ab")
-            for i in range(10, N_PHASES):       # shown as one: translated code
-                ldh(R_V0, "PTD", i)
-                ldh(R_V1, "PTD")
-                a.add(R_V0, R_V0, R_V1)
-                sth("PTD", R_V0)
             pct_bytes(0, 4, 100)
         elif label == "T2":
             pct_bytes(4, 8, 1000)

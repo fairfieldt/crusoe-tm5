@@ -655,6 +655,9 @@ def emit_040_mmu(a: M68k040Asm) -> None:
         a.cmpi(R_V2, 0)
         a.br_cc(CC_NE, lp)
     if a.JIT:
+        from m68k040_jit import emit_jit_mapping_change
+
+        emit_jit_mapping_change(a)
         a.label("tlbfa_ret")
     else:
         a.ld_st(R_V1, OFF4_TLB_FLUSHES)
@@ -671,6 +674,8 @@ def emit_040_mmu(a: M68k040Asm) -> None:
     for tag_reg in (R4_ITAG, R4_RTAG, R4_WTAG):
         a.add(R_V3, R_V2, tag_reg)
         a.st32_cms(R_V3, R_V0)
+    if a.JIT:
+        emit_jit_mapping_change(a)
     a.ret()
 
     # --- tlb_fill(R_A0 = va, R_A1 = ssw size bits | ACC_*) -> R_V0 = pa, R_V1 = host page, R_V2 = direct ---

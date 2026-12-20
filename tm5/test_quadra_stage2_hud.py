@@ -28,6 +28,7 @@ from quadra_stage2_hud import (
     GLYPHS,
     ROW_H,
     HUD_TOP,
+    N_ROWS,
     ROWS,
     font_words,
     glyph_rows,
@@ -142,8 +143,10 @@ class TestHudUnit(unittest.TestCase):
         self.assertTrue(needed <= set(GLYPHS), needed - set(GLYPHS))
         shapes = {tuple(glyph_rows(c)) for c in GLYPHS}
         self.assertEqual(len(shapes), len(GLYPHS))            # all glyphs distinguishable
-        self.assertEqual(hud_geometry(1280, 600, 640), (94, 10, 2))   # VAIO
-        self.assertEqual(hud_geometry(800, 600, 640), (7, 155, 1))    # emulator VBE
+        n = N_ROWS                                                    # centred vertically
+        self.assertEqual(hud_geometry(1280, 600, 640), (94, (600 - 20 * n) // 2, 2))   # VAIO
+        self.assertEqual(hud_geometry(800, 600, 640), (7, (600 - 10 * n) // 2, 1))     # emulator VBE
+        self.assertLessEqual(20 * n, 600 - 8)
         self.assertIsNone(hud_geometry(640, 480, 640))
         self.assertNotEqual(COLOR_LABEL, COLOR_VALUE)
 

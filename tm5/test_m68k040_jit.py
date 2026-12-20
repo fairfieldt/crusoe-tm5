@@ -17,6 +17,7 @@ Run:
 from __future__ import annotations
 
 import copy
+import os
 import random
 import re
 import struct
@@ -24,7 +25,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, J_COLD_END, J_HOT, TEMPLATES
+os.environ.setdefault("M68K040_JIT_STATS", "1")       # (some checks count side exits; 0 = the normal build)
+
+from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, J_COLD_END, J_HOT, JIT_STATS, TEMPLATES
 from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
 from m68k_stage2_cms import build_m68k_stage2_binary, build_mac_config
 from test_m68k040_stage2 import (
@@ -882,7 +885,8 @@ class TestM68k040Jit(unittest.TestCase):
         """Long accesses at 2 mod 4 run in translated code; page-crossing ones are interpreted."""
         st = self.check("misal", make_image(assemble(PROG_JIT_MISAL)), dump=(0x20000, 0x4000))
         self.assertGreater(st.get("SMC", 0), 0, "no SMC invalidation happened")
-        self.assertLess(st["XI"], 700, "long accesses at 2 mod 4 leave translated code")
+        if JIT_STATS:
+            self.assertLess(st["XI"], 700, "long accesses at 2 mod 4 leave translated code")
 
     def test_tlb_generation_wrap(self) -> None:
         """PFLUSHA drops every soft-TLB entry, also when the tag generation wraps."""
@@ -891,7 +895,8 @@ class TestM68k040Jit(unittest.TestCase):
     def test_full_format_index(self) -> None:
         """Full extension words incl. memory indirection run in translated code."""
         st = self.check("fullext", make_image(assemble(prog_fullext())), dump=(0x20000, 0x4000))
-        self.assertLess(st["XI"], 100, "full-format EAs leave translated code")
+        if JIT_STATS:
+            self.assertLess(st["XI"], 100, "full-format EAs leave translated code")
         self.assertLess(st["NOJ"], 12, "full-format EAs are not translated")
 
     def test_block_chaining(self) -> None:
