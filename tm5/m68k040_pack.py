@@ -29,6 +29,7 @@ import struct
 
 from cms_mod_loader import TM5_NOP
 from m68k040_stage2 import M68k040Asm
+from tm5_subword_audit import ALU0_IN_ALU1
 
 _LSU_NOP = 0x03B00600
 _FENCE = 0x02C00003
@@ -140,13 +141,14 @@ class PackAsm(M68k040Asm):
         if op == 0x14B:
             return
         reads, wfl = ((x, y) if (op & 3) == 0 else (x,)), op in _FLAG_OPS
+        flex = op in ALU0_IN_ALU1
         c = self._earliest(reads, (d,), wfl=wfl)
         while True:
             m = self._mol(c)
             if m.alu0 is None:
-                m.alu0, m.flex0 = atom, not wfl
+                m.alu0, m.flex0 = atom, flex
                 break
-            if m.alu1 is None and not wfl:     # (compares stay in ALU0)
+            if m.alu1 is None and flex:        # (compares stay in ALU0)
                 m.alu1 = atom
                 break
             c += 1
