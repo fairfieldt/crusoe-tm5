@@ -48,6 +48,59 @@ def _get_isa_table():
     return _CACHED_ISA_TABLE
 
 
+# What an FPU/MMX register holds after each ALU1 operation (without the |4 update-FPSR bit).  FE2S/FE2D
+# results stay in extended form on silicon: only FST (0x084) packs them, FIST (0x08C) and FIST.local
+# (0x08F) store the raw mantissa (quirks doc 2.6; FMOVE.S/.D wrote 1.0 as 8000000000000000 on the VAIO).
+_FP_RESULT = {
+    **dict.fromkeys((0x320, 0x328, 0x340, 0x348, 0x350, 0x360, 0x3E8, 0x3A0, 0x3A8, 0x3B0), "extended"),
+    0x398: "single",
+    0x3B8: "double",
+    **dict.fromkeys((0x380, 0x388, 0x390, 0x3C0, 0x3C8, 0x3D0), "integer"),
+}
+
+
+class FpFormatAudit:
+    """Follows the register formats along fall-through code; forgets them at calls and behind branches."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.fmt: dict[int, str] = {}
+        self.checked = 0
+
+    def step(self, off: int, alu1: int | None, lsu: int | None, bru: int | None) -> None:
+        loaded: tuple[int, str] | None = None
+        if lsu is not None:                     # (the store reads the register before this molecule's ALU1)
+            atom = lsu & 0x1FFFFFFF
+            op, d, x, k = atom >> 20, (atom >> 14) & 63, (atom >> 8) & 63, atom & 3
+            have = self.fmt.get(x)
+            if op in (0x084, 0x08C, 0x08F) and have is not None:
+                want = {2: "single", 3: "double"}.get(k) if op == 0x084 else "integer"
+                assert have == want, (
+                    f"{self.name}+0x{off:x}: op=0x{op:03x} k={k} stores w{x}, which holds {have} format "
+                    f"(lsu=0x{lsu:08x}); FE2S needs FST k=2 and FE2D FST k=3, FIST stores the raw mantissa"
+                )
+                self.checked += 1
+            elif op == 0x080:
+                loaded = d, "extended"
+            elif op in (0x088, 0x08A):
+                loaded = d, "integer"
+            elif op == 0x090:
+                loaded = d, "extended"
+        if loaded:
+            self.fmt[loaded[0]] = loaded[1]
+        if alu1 is not None:
+            op1, d1 = alu1 >> 20, (alu1 >> 14) & 63
+            if op1 & ~4 in _FP_RESULT:
+                self.fmt[d1] = _FP_RESULT[op1 & ~4]
+            elif op1 in (0x860, 0x868):
+                self.fmt[d1] = "integer"
+            elif op1 >= 0x800:                  # (other MMX operations)
+                self.fmt.pop(d1, None)
+        # RET/CALL_LINK (form 0/1), BR/CALL (form 4): what follows is another path, or runs after a callee
+        if bru is not None and (bru >> 29) & 7 not in (5, 6):
+            self.fmt.clear()
+
+
 def audit_tm5_blob(
     name: str,
     blob: bytes,
@@ -91,6 +144,7 @@ def audit_tm5_blob(
     call_targets: set[int] = set()
     st_cms_dist = 999
     isa_table = _get_isa_table() if verify_isa_128 else None
+    fp = FpFormatAudit(name)
 
     def _audit_lsu(off: int, lsu_word: int) -> None:
         nonlocal flush_pending, st_cms_dist
@@ -316,6 +370,7 @@ def audit_tm5_blob(
             _audit_alu0(off, w1)
             _audit_alu1(off, w2, alu0_word=w1, is_form0=True)
             _audit_lsu(off, w3)
+            fp.step(off, w2, w3, w0 if w1 & 0x80000000 else None)
             # Cross-verify clean decode in BOTH tm5.py and tools/cms_lift/isa.py!
             words4 = (w0, w1, w2, w3)
             dec_tm5 = tm5.decode(words4)
@@ -329,15 +384,19 @@ def audit_tm5_blob(
             if form == 1:  # ALU1 + LSU
                 _audit_alu1(off, w0)
                 _audit_lsu(off, w1)
+                fp.step(off, w0, w1, None)
             elif form == 2:  # ALU1/LIT + ALU0
                 _audit_alu0(off, w1)
                 b2 = tm5.decode((w0, w1))
                 if b2.literal is None:
                     _audit_alu1(off, w0, alu0_word=w1)
+                    fp.step(off, w0, None, None)
             else:  # form == 3: BRU + ALU0
                 _audit_bru(off, w0)
                 _audit_alu0(off, w1)
+                fp.step(off, None, None, w0)
             off += 8
+    stats["fp_stores"] = fp.checked
     assert not flush_pending, f"{name}: emitted FLUSHC without a following FENCE (0x02C00003)"
     if base is not None:
         # Real-silicon Rule 8: never execute MFLR at molecule 0 of a direct CALL target
@@ -361,6 +420,31 @@ def audit_tm5_blob(
 
 
 class VaioRealSiliconAuditTests(unittest.TestCase):
+    def test_fp_store_formats(self) -> None:
+        """An FE2S/FE2D result may only be stored by FST of the same size, an integer result only by FIST."""
+        from cms_mod_loader import TM5Asm
+
+        def code(conv: str, store: str, between: str = "") -> bytes:
+            a = TM5Asm()
+            getattr(a, conv)(1, 0)
+            if between:
+                a.br(between)
+                a.label(between)
+            getattr(a, store)(40, 1)
+            return a.finalize(0x400000)[0]
+
+        good = (("fe2s", "fst32_cms"), ("fe2d", "fst64_cms"), ("fe2x", "fist64_cms"), ("fe2l", "fist32_cms"))
+        for conv, _ in good + (("fsqrt", ""),):
+            for store in ("fst32_cms", "fst64_cms", "fist32_cms", "fist64_cms"):
+                with self.subTest(conv=conv, store=store):
+                    blob = code(conv, store)
+                    if (conv, store) in good or conv in ("fe2x", "fe2l") and store.startswith("fist"):
+                        self.assertEqual(audit_tm5_blob("FP", blob)["fp_stores"], 1)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "stores w1, which holds"):
+                            audit_tm5_blob("FP", blob)
+                        self.assertEqual(audit_tm5_blob("FP", code(conv, store, "l"))["fp_stores"], 0)
+
     def test_v24_stage1_bypass_and_rv32_shim_atom_audit(self) -> None:
         p1, hi, s4 = vaio_warm_boot.build_vliw_hello_payload()
         self.assertEqual(len(p1), 8, "P1 stub @ 0x057070 must be 8 bytes (BR P1_body)")

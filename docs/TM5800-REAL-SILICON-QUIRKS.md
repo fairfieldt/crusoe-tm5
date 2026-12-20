@@ -85,6 +85,13 @@ Every entry below was **forgiven by `qemu-system-tm5` and/or `tm5.py`** but caus
   - 16-bit and 32-bit legacy I/O ports use paired `op=0x50/0x58` (`IN`, `x=18, d=r0`, `port` & `port+4`) and `op=0x54/0x5C` (`OUT`, `d=10, x=r0`, `port` & `port+4`) with `k=2` (16-bit) or `k=3` (32-bit), matching stock `0x097960/0x097ef0` and `0x0990c0/0x099540`.
   - **IDE / ATA PIO serialization (discovered by `#2748` on Toshiba MK8026GAX):** `in8` (`op=0x40, x=18, k=1`) requires 2 committed NOPs (`load_delay=2`) before consuming the result register; ATA-6 requires a 400 ns settle (e.g. 4× alternate-status reads) before polling `BSY`/`DRQ`; and `out16` requires `sr8` pacing + 2 NOPs + `FLUSHB` + `FENCE`.
 
+### 2.6 `FE2S` / `FE2D` Results Stay in Extended Form; Only `FST` (`0x084`) Packs Them
+- **Rule:** Store an `FE2S` (`0x398`) / `FE2D` (`0x3B8`) result with `FST` (`op=0x084`, `d=12`/`28`, `k=2` single / `k=3` double). `FIST` (`0x08C`) and `FIST.local` (`0x08F`) store the raw 64-bit mantissa; they are for `FE2I/L/X`, `FTNC*`, `FILD` and MMX results. `FE2S`/`FE2D` only round: the register still holds an 80-bit extended value.
+- **Real-silicon failure:** The 68040 core stored `FMOVE.S`/`FMOVE.D` results with `FIST`: 1.0 became `8000000000000000` (-0.0). Every benchmark rate read 0.00 and the Mandelbrot checksum was `D8E1E7C0` instead of `D6084E76`. With `FST`, all seven checksums are right on the VAIO (2026-12-20).
+- **Emulators hid it:** `qemu-system-tm5` packed in `FE2S`/`FE2D` and stopped with `unknown-lsu` on `0x084 d=12`; `tm5.py` packed there too. `tm5.py` now keeps the extended value and packs in `FST`. A `qemu-system-tm5` without the same change stops on the first 68040 `FMOVE.S`/`.D` to memory.
+- **Stock CMS 4.3.0#7 evidence:** `FE2S|4` at `0x110708` -> `0x084 k=2`; `FE2X` at `0x11ba70` and `FE2X|4` at `0x9a0b0` -> `0x08C k=3`. The RV32 runtime uses the same pairs.
+- **Check:** `test_vaio_real_silicon_audit.FpFormatAudit` (part of `audit_tm5_blob`, so of every image build) follows the register formats along fall-through code.
+
 ---
 
 ## 3. Hardware TLB, Micro-TLB & IRAM Exception Handling
