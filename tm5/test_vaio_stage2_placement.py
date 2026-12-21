@@ -82,7 +82,8 @@ class QuadraElf(unittest.TestCase):
         def padded(**kw):
             raw, syms = real(**kw)
             raw += bytes(-len(raw) & 7)
-            return raw + struct.pack("<II", TM5_NOP, TM5_NOP) * ((size - len(raw)) // 8), syms
+            nop = struct.pack("<II", TM5_NOP, 0xC0000000 | TM5_NOP)          # (a 64-bit molecule at any 8 bytes)
+            return raw + nop * ((size - len(raw)) // 8), syms
 
         with tempfile.TemporaryDirectory() as td, mock.patch.object(qp, "build_quadra_stage2_binary", padded):
             return build_vaio_quadra_elf(out_path=Path(td) / "q.elf", hda_path=None, wdt_sec=60, mac_width=640,
