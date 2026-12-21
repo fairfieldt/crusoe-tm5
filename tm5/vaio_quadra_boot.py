@@ -199,6 +199,7 @@ def build_vaio_quadra_elf(
     hda_path: Path | None,
     d_drive_file: str = DEFAULT_D_DRIVE_FILE,
     wdt_sec: int = DEFAULT_WDT_SEC,
+    no_wdt: bool = False,
     mac_width: int = DEFAULT_SCREEN[0],
     mac_height: int = DEFAULT_SCREEN[1],
     hud: bool = True,
@@ -238,7 +239,7 @@ def build_vaio_quadra_elf(
     ram_bss = Q_GUEST_RAM_MAX - len(ram_blob)
     pkg_pa = quadra_stage2_pkg_pa(len(stage2_pkg), len(cfg_blob), len(rom_blob))
 
-    wdt_regcc = wdt_regcc_for_seconds(wdt_sec)
+    wdt_regcc = 0 if no_wdt else wdt_regcc_for_seconds(wdt_sec)
     safe_rel = d_drive_file.replace("\\", "/").strip("/")
 
     header_lines = [
@@ -268,7 +269,7 @@ def build_vaio_quadra_elf(
         "#define RV32_VBIOS_IN_VRAM 0U",
         "#define RV32_FB_SHADOW_BASE 0x00000000U",
         "#define RV32_PCI_PASSTHRU 0U",
-        "#define RV32_NO_WATCHDOG 0U",
+        f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",
         f"#define RV32_WDT_REGCC 0x{wdt_regcc:02X}U",
         f'#define M68K_D_DRIVE_FILE "{safe_rel}"',
         "",
@@ -341,6 +342,8 @@ def main() -> int:
     ap.add_argument("--d-drive-file", default=DEFAULT_D_DRIVE_FILE)
     ap.add_argument("--wdt-sec", type=int, default=DEFAULT_WDT_SEC,
                     help="ALi M7101 watchdog: session length in seconds (<=63 exact, else rounded up to minutes)")
+    ap.add_argument("--no-wdt", action="store_true",
+                    help="leave the ALi M7101 watchdog disarmed (for interactive desktop sessions)")
     ap.add_argument("--screen", type=parse_screen, default=DEFAULT_SCREEN,
                     help="Mac screen WxH (default %(default)s: native panel, full-bleed via a "
                          "build-time ROM patch; 640x480 / 800x600 / ...: stock modes, centered)")
@@ -364,7 +367,7 @@ def main() -> int:
     height = args.height or height
     info = build_vaio_quadra_elf(
         out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
-        wdt_sec=args.wdt_sec, mac_width=width, mac_height=height, hud=not args.no_hud,
+        wdt_sec=args.wdt_sec, no_wdt=args.no_wdt, mac_width=width, mac_height=height, hud=not args.no_hud,
         boot_rec=args.boot_rec, addr32=not args.addr24, panel8=args.panel8,
     )
     print(f"[vaio_quadra_boot] built {info}")
