@@ -108,7 +108,7 @@ def main() -> int:
     if args.out:
         from vaio_quadra_boot import build_vaio_quadra_elf
 
-        info = build_vaio_quadra_elf(out_path=args.out, hda_path=None, d_drive_file="dross/quadra.hda",
+        info = build_vaio_quadra_elf(out_path=args.out, hda_path=None, d_drive_file="dross/quadra-retail.hda",
                                      wdt_sec=args.wdt_sec, mac_width=640, mac_height=480, hud=args.hud,
                                      bare_metal=build_bench(quick=args.quick, tag=args.tag))
         print(f"[vaio_quadra_bench] built {info}")
