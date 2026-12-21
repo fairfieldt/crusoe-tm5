@@ -404,7 +404,7 @@ def ensure_vaio_mbr_snapshot(
 
 
 # The 68040 JIT's hardware TLB (m68k040_hwtlb) needs qemu-system-tm5 with the TM5800 HW TLB model (qemu branch
-# tm5-hwtlb-model: 66fdbe0, 6bac0ae, 49e2ec3), enabled by $QHWTLB=1.  A Stage-2 that has it is recognised by the
+# tm5-hwtlb-model: 66fdbe0, 6bac0ae, 49e2ec3, 261175a), enabled by $QHWTLB=1.  A Stage-2 that has it is recognised by the
 # branch to stock 0x11b0a0 that only its handlers contain; a qemu without the model is an error, not a skip.
 HWTLB_IMAGE_MARK = struct.pack("<I", 0x80023614)
 
@@ -415,7 +415,7 @@ def qemu_has_hwtlb_model(qemu: Path) -> bool:
         data = Path(qemu).read_bytes()
     except OSError:
         return False
-    return b"QHWTLB_FORCE" in data and b"hwt-epc-bit31" in data
+    return all(m in data for m in (b"QHWTLB_FORCE", b"hwt-epc-bit31", b"icache-off-stale-code"))
 
 
 @functools.lru_cache(maxsize=None)

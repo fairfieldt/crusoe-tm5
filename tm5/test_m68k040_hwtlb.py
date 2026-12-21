@@ -1,15 +1,28 @@
 #!/usr/bin/env python3
-"""Hardware TLB for the 68040 JIT (m68k040_hwtlb.py): in every JIT build and in no other; the silicon audit; the
-emulator the tests run on has the HW TLB model (an error, not a skip, if it does not).
+"""Hardware TLB for the 68040 JIT (m68k040_hwtlb.py): in every JIT build and in no other; the silicon audit; the L2
+is written back before the first IRAM patch turns the I-cache off (quirk 3.3); the emulator the tests run on has the
+HW TLB model (an error, not a skip, if it does not).
 
 The handlers themselves run in the JIT tests (test_m68k040_jit), whose memory routines go through the TLB."""
 
 import os
+import struct
 import unittest
 from unittest import mock
 
-from m68k040_stage2 import build_m68k040_binary
-from test_m68k_stage2_cms import DEFAULT_QEMU, HWTLB_IMAGE_MARK, qemu_has_hwtlb_model
+import m68k040_hwtlb
+from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
+from m68k_stage2_cms import build_m68k_stage2_binary, build_mac_config
+from test_m68k_stage2_cms import (
+    DEFAULT_QEMU,
+    HWTLB_IMAGE_MARK,
+    build_m68k_boot_disk,
+    ensure_vaio_mbr_snapshot,
+    qemu_has_hwtlb_model,
+    run_m68k_on_tm5,
+)
+
+STOP_PROGRAM = struct.pack(">II", 0x8000, 0x400).ljust(0x400, b"\0") + bytes.fromhex("4e722700")   # stop #$2700
 
 
 class HwTlbBuild(unittest.TestCase):
@@ -30,6 +43,41 @@ class HwTlbBuild(unittest.TestCase):
             raw, syms = build_quadra_stage2_binary()
         self.assertIn("hwt_vec1", syms)
         audit_tm5_blob("quadra-jit-hwtlb", bytes(raw) + bytes(-len(raw) & 7))
+
+    def test_only_the_patch_line_turns_the_icache_off(self) -> None:
+        raw, syms = build_m68k040_binary(jit=True)
+        m68k040_hwtlb.check_icache_off(raw, syms, M040_CODE_BASE)
+        line = syms["hwt_patch_slot"] - M040_CODE_BASE
+        spare = syms["hwt_init"] - M040_CODE_BASE
+        call = struct.pack("<I", 0x82000000 | syms["hwt_patch_slot"] >> 3)
+        for what, off, new in (("unlock elsewhere", spare + 4, raw[line + 4:line + 8]),
+                               ("IRAM write elsewhere", spare, struct.pack("<I", 0x4E803303)),
+                               ("call before the sweep", spare, call),
+                               ("relock removed", line + 44, raw[line + 28:line + 32])):
+            bad = raw[:off] + new + raw[off + 4:]
+            with self.subTest(what), self.assertRaises(ValueError):
+                m68k040_hwtlb.check_icache_off(bad, syms, M040_CODE_BASE)
+
+    def run_flat(self, raw: bytes) -> tuple[str, str]:
+        cfg = build_mac_config(mode=0, flags=0, max_insns=1000, vbl_every=1000, init_pc=0, init_sp=0)
+        cfg += struct.pack("<16I", FLAT_CFG_MAGIC, 4 << 20, *([0] * 14))
+        disk = build_m68k_boot_disk(stage2_code=raw, config_bytes=cfg, guest_ram_init=STOP_PROGRAM)
+        snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
+        res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=snap, timeout_s=60, stop_marker=b"M68K:END")
+        return str(res["serial"]), str(res["stderr"])
+
+    def test_code_is_written_back_before_the_icache_is_off(self) -> None:
+        """The emulator stops at code that runs with the I-cache off while it may be dirty in the L2 (as on the VAIO,
+        where stale DRAM ran): not with the sweep, always without it or with one too short."""
+        serial, err = self.run_flat(build_m68k040_binary(jit=True)[0])
+        self.assertIn("M68K:END", serial)
+        self.assertNotIn("icache-off-stale-code", err)
+        lo, _hi = m68k040_hwtlb.L2_SWEEP
+        for size in (64, 1 << 20):
+            with self.subTest(sweep=size), mock.patch.object(m68k040_hwtlb, "L2_SWEEP", (lo, lo + size)):
+                serial, err = self.run_flat(build_m68k040_binary(jit=True)[0])
+                self.assertNotIn("M68K:END", serial)
+                self.assertIn("icache-off-stale-code", err)
 
     def test_emulator_has_model(self) -> None:
         self.assertTrue(qemu_has_hwtlb_model(DEFAULT_QEMU),

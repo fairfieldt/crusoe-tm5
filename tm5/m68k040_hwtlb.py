@@ -21,7 +21,8 @@ the code emitted before emit_hwtlb registers; hwt_init enters them into the faul
 
 Hardware rules (docs/TM5800-REAL-SILICON-QUIRKS.md): accesses x=48 / d=56 with CMIT=1 (2.3); five IRAM
 vectors, vec1 returns with s49=0 and BRU_IND_00, the others with BRU_IND_04 (3.1); handlers and flush loops
-CMIT=0, no sr8 polling (3.2); IRAM patching in one 64-byte line, slot+1 before slot+0, vec1 last (3.3, 3.8);
+CMIT=0, no sr8 polling (3.2); IRAM patching in one 64-byte line that the L2 has written back to DRAM before,
+slot+1 before slot+0, vec1 last (3.3, 3.8);
 local6[0x02] CPL=3/WP=1 so that W=0 holds (3.4); traps arrive through vec1 with exception PC 0x7F......,
 a divert keeps that top byte (3.5); flush stride 0x4000 with bit 0 set (3.6); PTE attributes 0x5F / 0x1D
 (3.7); cause 14 (bus-master DMA) forwarded to stock CMS (3.8).  The fast vectors were not seen on the VAIO
@@ -44,6 +45,9 @@ HWT_MAP = 0x00AF0000                    # fault map: (molecule address, stub add
 HWT_MAP_N = 4096
 HWT_SAVE = 0x00AF8000                   # handler save area: V0..V4, entry mode
 HWT_END = 0x00AF8040
+# Read once before the first IRAM patch, to push our own code out of the L2 into DRAM (hwt_init): CMS RAM, only read.
+L2_SWEEP = (0x00600000, 0x00E00000)
+L2_LINE = 64
 
 PTE_RW, PTE_RO = 0x5F, 0x1D
 SAVE = (R_V0, R_V1, R_V2, R_V3, R_V4)  # at HWT_SAVE; R_TMP in local5[0xC1] (the IRAM slot), R_TMP2 in local5[0xC2]
@@ -407,7 +411,7 @@ def emit_hwtlb(a, J) -> None:
     a.ret()
     assert a.here() - a._labels["hwt_patch_slot"] == 64, "hwt_patch_slot must fill exactly one 64-byte line"
 
-    # hwt_init (from jit_init): fault map, IRAM vectors, local6[0x02], flush
+    # hwt_init (before jit_init): fault map, L2 write-back, IRAM vectors, local6[0x02], flush
     a.label("hwt_init")
     a.push_lr(R_LR)
     a.movl(R_V0, HWT_MAP)
@@ -422,6 +426,22 @@ def emit_hwtlb(a, J) -> None:
         a.movl(R_V0, abs_of(site))
         a.movl(R_V1, abs_of(stub) | store)
         a.call("hwt_map_add")
+    # hwt_patch_slot clears local6[0x59] bit 6: the I-cache is off and instructions come from DRAM, not from the L2
+    # (quirk 3.3, VAIO probe 3).  Stage-1 has only just copied this code, so DRAM may still hold what was there
+    # before; the machine then hung at the first patch (3 of 10 boots).  Reading 8 MiB of other CMS RAM evicts, and
+    # so writes back, everything in the L2.  Stock CMS (0x128050) gives its shape: 4 ways x 2048 lines of 64 bytes,
+    # 512 KiB.  One pass over 8 MiB brings 64 new lines into every set; with a random victim a line survives that
+    # with probability (3/4)^64 = 1e-8, with (pseudo-)LRU or round robin not at all.  Nothing writes code between
+    # here and the last patch.  CMS RAM is not guest memory: always there, whatever the guest maps.
+    a.fence()
+    a.movl(R_V0, L2_SWEEP[0])
+    a.movl(R_V1, L2_SWEEP[1])
+    a.label("hwti_sweep")
+    a.ld32_cms(R_V2, R_V0)
+    a.addi(R_V0, R_V0, L2_LINE)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_NE, "hwti_sweep")
+    a.label("hwti_swept")
     a.ld_local6(R_V5, 0x59)
     a.alu1(0x46803BFF)                      # WRCSR 460:59, r63 (stock 0x0b5b20)
     a.andl(R_TMP, R_V5, 0xFFFFFFBF)         # (keeps R_TMP and R_V5 for hwt_patch_slot)
@@ -461,7 +481,26 @@ def emit_hwtlb(a, J) -> None:
     a.st_st(J.OFF4_HWT_ON, R_V0)
     a.st_st(J.OFF4_HWKEY, R4_SKEY)
     a.pop_lr_ret()
+    a.label("hwti_end")
     a.commit_default = prev
 
 
-__all__ = ["emit_hwtlb", "HWT_MAP", "HWT_SAVE", "HWT_END"]
+def check_icache_off(raw: bytes, syms: dict[str, int], base: int) -> None:
+    """ValueError unless the only code that turns the I-cache off (ST local6[0x59]) is the one line hwt_patch_slot,
+    and all its callers are in hwt_init behind the L2 sweep.  Looks at every word, whatever it is part of."""
+    line, words = syms["hwt_patch_slot"], struct.unpack(f"<{len(raw) // 4}I", raw[:len(raw) & ~3])
+    st59 = [base + 4 * i for i, w in enumerate(words) if w & 0x1FFFC0FF == 0x47 << 20 | 14 << 14 | 0x59]
+    commits = [base + 4 * i for i, w in enumerate(words) if w & 0xFFFFFF03 == 0x4E803303]
+    if line & 63 or line & 0xFFF < 0x100:
+        raise ValueError(f"hwt_patch_slot at {line:#x}: not one 64-byte line away from the IRAM slots")
+    if len(st59) != 2 or any(p & ~63 != line for p in st59 + commits) or len(commits) != 1:
+        raise ValueError(f"local6[0x59] / IRAM writes outside hwt_patch_slot ({line:#x}): "
+                         f"{[hex(p) for p in st59 + commits]}")
+    calls = [base + 4 * i for i, w in enumerate(words)
+             if w in (0x80000000 | line >> 3, 0x82000000 | line >> 3)]
+    if not calls or not all(syms["hwt_init"] < syms["hwti_sweep"] < syms["hwti_swept"] <= p < syms["hwti_end"]
+                            for p in calls):
+        raise ValueError(f"hwt_patch_slot called before the L2 sweep of hwt_init: {[hex(p) for p in calls]}")
+
+
+__all__ = ["check_icache_off", "emit_hwtlb", "HWT_MAP", "HWT_SAVE", "HWT_END"]

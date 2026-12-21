@@ -122,13 +122,33 @@ The page checks results, not exception flags of the host FPU or timing below the
 - **Polling `sr8` (`CSR 460:8` bit 3) inside `CMIT=0` hangs forever (proven Probe #1):** `sr8` bit 3 never asserts without `CMIT=1`. Never poll `sr8` in `CMIT=0` code.
 - **Physical DRAM reads in `CMIT=0` page-table walks:** Stock CMS `0x117218` and `0x117598` use **`LDR` (`op=0x50, x=16, k=3`)** rather than `LD` (`op=0x40, x=16, k=3`).
 
-### 3.3 IRAM Patching (`local6[0x59]`): 64-Byte Single-Line `CMIT=1` Leaf Routine Mandatory
-- **Rule (proven Probes #4–#5, stock `0x11b720..0x11b758`):**
-  - `local6[0x59]` enters Stage-2 as **`0x000000FC`**. Clearing bit 6 (`0xBC`) switches L1 I-cache RAM into direct IRAM-write mode (`0x11000..0x111FF` = Bank 0 4 KiB; `0x19000..0x191FF` = Bank 1 4 KiB).
-  - The unlock (`ST local6[0x59], 0xBC`) → `WRCSR1 4e0:60` (`w0`) → `WRCSR1 4e0:61` (`w1`) → `NOP` (4-cycle spacing) → `WRCSR1 4e0:51` (`slot`) → relock (`ST local6[0x59], 0xFC`) sequence **MUST run with `CMIT=1` inside ONE 64-byte-aligned L1 I-cache line** (48 bytes between unlock and relock) at an address mod 4 KiB away from the target IRAM slots (`0x000..0x0FF`).
-- **Real-silicon failures:**
-  - Running `ST local6[0x59], 0xBC` with `CMIT=0` fails to commit IRAM writes (Probe #2–#3).
-  - Holding `local6[0x59] = 0xBC` across an unrolled loop that straddles a 4 KiB boundary (`0x0041C000`, mod 4 KiB = `0x000`) immediately clobbers the executing I-cache line and hangs mid-patch (Probe #4).
+### 3.3 IRAM Patching (`local6[0x59]`): one 64-byte `CMIT=1` line, already written back to DRAM
+- **Rule:**
+  - `local6[0x59]` enters Stage-2 as **`0x000000FC`**. **While bit 6 is clear (`0xBC`), instructions are fetched from DRAM, past the L2** (proven, VAIO probe 3, table below). Code that was only just copied can be new in the L2 and old in DRAM, and then the old bytes run.
+  - **Before the first unlock of a boot, the patch line must have been written back from the L2 to DRAM**, after the last write to it. The write-back known to work on the hardware is to read 8 MiB of other RAM once (64-byte steps).
+  - Everything executed with bit 6 clear must be in that written-back code. Keep it to one 64-byte line, with `CMIT=1`, in stock's order (`0x11b720..0x11b758`): `ST local6[0x59], 0xBC` → `WRCSR1 4e0:60` (`w0`) → `WRCSR1 4e0:61` (`w1`) → `NOP` → `WRCSR1 4e0:51` (`slot`) → `ST local6[0x59], 0xFC`. The line stays at an address mod 4 KiB away from the target slots (`0x000..0x0FF`). This form works (probe #5; probe 3 step 8: 0x1000 passes over all 14 slots); that each part of it is needed is not proven.
+  - Targets: `0x11000..0x111FF` = bank 0, `0x19000..0x191FF` = bank 1.
+- **Probe 3 (VAIO 2026-12-20, four boots, the same values each time: with the bit clear and the new copy only in the L2, 196 of 196 calls ran the stale copy; 4 of 4 first slot writes after the 8 MiB read completed).** Two versions of one line at one address: the old one (returns `70`) written back to DRAM, the new one (returns `07`) then stored over it.
+
+  | Step | State of the new copy | Bit 6 | Result |
+  |---|---|---|---|
+  | 1 | none, old copy in DRAM | set | `70` |
+  | 2 | none, old copy in DRAM; first clear of the boot | clear | `70` |
+  | 3 | in the L2 only | set | `07`, right copy |
+  | 4 | in the L2 only | clear | **`70`, the stale copy ran** |
+  | 5 | after the 8 MiB read | clear | `07`, right copy |
+  | 6 | step 4, 48 times | clear | `07`: 0, `70`: 48, mixed: 0 (each boot) |
+  | 7 | first real slot write, after the 8 MiB read | clear | completed |
+  | 8 | all 14 slot writes, 0x1000 passes | clear | completed |
+
+- **What it explains (the mechanism is proven, that it caused these hangs is inferred):** 68040 JIT boots hung at the first slot write in 3 of 10 boots (runs 49, 56, 59; the panel kept the loader's `0x0D1117` fill), and a probe repeating the 14 writes in 3 of 4; the fourth did about a million writes without a fault. Whether the line had left the L2 by then depended on the cache traffic after the copy; once it had, the boot was safe. The line being warm or cold in the I-cache, a `FENCE` before the unlock, and the position of the unlock in the line made no difference.
+- **Fix in the 68040 JIT:** `hwt_init` (`tm5/m68k040_hwtlb.py`) reads 8 MiB of CMS RAM before the first patch. That is 64 new lines for every set of a 512 KiB 4-way L2: a line survives a random victim choice with probability (3/4)^64 = 1e-8, LRU or round robin not at all. `check_icache_off` rejects a build that clears bit 6 anywhere else or patches before the read.
+- **Not proven:**
+  - Bit 6 is an I-cache enable, and `CSR 4e0:51` a raw I-cache array port. Stock's delay loops (`0x0a1d88`, `0x0b3910`, `0x0b9170`) take 200 iterations with the bit set and 3 with it clear, which fits.
+  - Stock's own L2 write-back is `0x128050` (twin `0x11b8c0`), called right after the L1 D flush `0x127f80` (twin `0x11b7f0`) on the `WBINVD` paths `0x08e838`, `0x0a3d00`, `0x115fb0`. It goes over 4 ways × 2048 lines × 64 bytes = 512 KiB with config registers `0x834` (index) and `0x894` (commands 33, 37, 32) if `0x814` bit 0 is set. Read from the code only; never run by us on the hardware.
+- **Older failures:**
+  - `ST local6[0x59], 0xBC` with `CMIT=0` does not commit the IRAM writes (probes #2–#3).
+  - An unrolled patch loop that stayed at `0xBC` while crossing a 4 KiB boundary (`0x0041C000`) hung mid-patch (probe #4). This was put down to the slot write hitting the running I-cache line. Stale code from DRAM explains it as well and needs no such effect: the loop was many lines of freshly copied code, any of which could still be old in DRAM. Not tested separately, so the distance to the slots stays in the rule.
 - **Normal `s49` (`CSR 4e0:49`) state:** Stage-2 takeover enters with `s49 = 0x00280400` (`s49 & 3 == 0`), matching stock boot `0x11ad50` (`WRCSRI_1 4e0:49, 0`). Keep `s49 = 0` during normal execution (async x86 INTR/SMI masked; `s49 = 2` is only used inside `vec1`, and `s49 = 3` is never used in Stage-2).
 
 ### 3.4 `local6[0x02]` Controls Hardware `CPL` & `CR0.WP` (`W=0` Enforcement)

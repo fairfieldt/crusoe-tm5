@@ -3283,6 +3283,10 @@ def build_m68k040_binary(
         f"68040 core too large ({core_end} bytes): < 128 KiB platform headroom left"
     )
     assert M040_CODE_BASE + len(raw) <= M040_CODE_LIMIT, f"68040 binary too large ({len(raw)} bytes)"
+    if a.JIT:
+        from m68k040_hwtlb import check_icache_off
+
+        check_icache_off(raw, syms, M040_CODE_BASE)
     syms["__core_bytes"] = core_end
     return raw, syms
 
