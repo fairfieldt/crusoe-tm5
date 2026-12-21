@@ -413,6 +413,32 @@ int main(void) {
 }
 """
 
+# 8 bpp dirty tracking with translated stores: one VRAM page (held read-write by the hardware TLB) gets a
+# store every 2000 instructions, a different word for each value, over several blits.  Each blit must see
+# the page written again (jit_vd_protect drops the write entry and flushes the TLB).  Rare stores and a
+# long poll period, so that the interpreter (which runs the instructions before each platform poll) seldom
+# does one of them and notes the page anyway.
+PROG_DAFB_ONE_PAGE = DAFB_LIB + r"""
+int main(void) {
+    u32 i, j, k, n;
+    volatile u32 *row = (volatile u32 *)(VRAM + 0x1000 + 41 * 0x400);
+    DAFB(0x200) = 0;
+    for (i = 0; i < 256; i++) { DAFB(0x210) = i; DAFB(0x210) = 255 - i; DAFB(0x210) = (i * 3) & 0xFF; }
+    for (i = 0; i < 480 * 0x400; i += 4) *(volatile u32 *)(VRAM + 0x1000 + i) = 0;
+    for (j = 0; j < 196; j++) {
+        volatile u32 *w = row + (j & 0x7F);
+        __asm__("" : "+a"(w));                /* (a plain move.l d1,(a0)) */
+        for (n = 0; n < 10; n++) {
+            for (k = 0; k < 1000; k++) __asm__ volatile("");
+            *w = 0x10203040 + j;
+        }
+    }
+    L(0xE1);
+    for (n = 0; n < 800000; n++) __asm__ volatile("");
+    return 0x1BA6;
+}
+"""
+
 # Palette loads the way the Mac OS video driver does them (interrupts off, per entry 3 CLUT writes and
 # a VIA1 read, which asks for a platform poll if a VIA timer expired meanwhile) on the real-time clock, with
 # a screen redraw that takes longer than the blit period.  Counts the VBL status bits seen between entries: a redraw
@@ -768,6 +794,26 @@ class QuadraIODifferential(unittest.TestCase):
                       f"python={rgb[3 * bad:3 * bad + 3].hex()}")
         border = img.crop((0, 0, 800, y0)).tobytes()
         self.assertEqual(border, bytes(len(border)))
+
+    @unittest.skipUnless(HAVE_PIL, "PIL missing")
+    def test_dafb_one_page_between_blits(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="qio-png-") as td:
+            ppm = Path(td) / "screen.ppm"
+            nat, py, diffs = differential(PROG_DAFB_ONE_PAGE, max_insns=6_500_000, screendump_at=5_600_000,
+                                          screendump_ppm=ppm, poll_every=50_000)
+            self.assertEqual(py["d"][7], 0x1BA6, py["reason"])
+            self.check(nat, py, diffs)
+            self.assertTrue(ppm.exists(), "no screendump")
+            img = Image.open(ppm).convert("RGB")
+        w, h, rgb = py["bus"].macfb.render_rgb()
+        x0, y0 = (800 - w) // 2, (600 - h) // 2
+        got = img.crop((x0, y0, x0 + w, y0 + h)).tobytes()
+        if got != rgb:
+            bad = next(i for i in range(0, len(rgb), 3) if got[i:i + 3] != rgb[i:i + 3]) // 3
+            self.fail(f"pixel ({bad % w},{bad // w}): native={got[3 * bad:3 * bad + 3].hex()} "
+                      f"python={rgb[3 * bad:3 * bad + 3].hex()}")
 
     @unittest.skipUnless(HAVE_PIL, "PIL missing")
     def test_dafb_panel_full_bleed(self) -> None:

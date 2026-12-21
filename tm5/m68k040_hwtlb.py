@@ -1,18 +1,23 @@
 """TM5800 hardware TLB for the 68040 JIT (every JIT build).
 
 The IRAM vectors, the refill / write-protect / micro-TLB handlers, the flush, hwt_sync and hwt_init (before
-jit_init).  Translated code's loads (m68k040_jit: jm_rd1/2/4, jm_pop4) go through the TLB; its stores still
-use the soft TLB.  hwt_sync flushes the TLB whenever the soft TLB loses entries (tlb_flush_all, tlb_flush_page)
-or the key changes (set_sr, skey_sync: S bit; a new generation), so a hit is always one the soft TLB would give.
+jit_init).  Translated code's loads and stores (m68k040_jit: jm_rd1/2/4, jm_pop4, jm_wr1/2/4, jm_push4) go
+through the TLB.  hwt_sync flushes the TLB whenever the soft TLB loses entries (tlb_flush_all, tlb_flush_page,
+jit_wflush, jit_vd_protect) or the key changes (set_sr, skey_sync: S bit; a new generation), so a hit is
+always one the soft TLB would give.
 
 The TLB caches the soft TLB (m68k040_stage2): a miss looks up the soft-TLB entry of the address and, if the
 entry is valid for the current key (S bit and generation in R4_SKEY), installs host page | attributes:
-read-write (0x5F) if the write tag is valid too, else read-only (0x1D).  Anything else (no soft entry, a
-store to a read-only page, a page-crossing access, a vector we do not expect) diverts: the exception PC
-becomes the stub that the fault map gives for the faulting molecule, with every register as it was before
-that molecule.  A stub learns nothing else: no handler data reach normal code through CMS RAM (quirk 3.5).
-Fault sites: `a.hwt_sites`, (label of the faulting molecule, label of its stub) pairs that the code emitted
-before emit_hwtlb registers; hwt_init enters them into the fault map.
+read-write (0x5F) if the write tag is valid too, else read-only (0x1D) for a load.  A write tag with
+JIT_WTAG_CODE (a page holding translations) never matches, so stores into code pages always reach the slow
+path and its SMC check; so do stores into VRAM pages after a blit dropped their write entries (8 bpp dirty
+tracking).  Anything else (no soft entry, a store without a write entry, a page-crossing access, a vector
+we do not expect) diverts: the exception PC becomes the stub that the fault map gives for the faulting
+molecule, with every register as it was before that molecule.  A stub learns nothing else: no handler data
+reach normal code through CMS RAM (quirk 3.5).  A store that finds the page read-only although the soft TLB
+has a write entry now (a load installed it first) flushes the TLB and diverts, so the next one refills
+read-write.  Fault sites: `a.hwt_sites`, (label of the faulting molecule, label of its stub, store?) that
+the code emitted before emit_hwtlb registers; hwt_init enters them into the fault map (stub | 1: a store).
 
 Hardware rules (docs/TM5800-REAL-SILICON-QUIRKS.md): accesses x=48 / d=56 with CMIT=1 (2.3); five IRAM
 vectors, vec1 returns with s49=0 and BRU_IND_00, the others with BRU_IND_04 (3.1); handlers and flush loops
@@ -54,7 +59,7 @@ def emit_hwtlb(a, J) -> None:
     """Handlers, flush and init (hwt_init).  `J`: the m68k040_stage2 module."""
     base = J.M040_CODE_BASE
     R4_SKEY, R4_RTAG, R4_RADD, R4_WTAG = J.R4_SKEY, J.R4_RTAG, J.R4_RADD, J.R4_WTAG
-    sites: list[tuple[str, str]] = list(getattr(a, "hwt_sites", ()))
+    sites: list[tuple[str, str, bool]] = list(getattr(a, "hwt_sites", ()))
 
     def abs_of(label: str) -> int:
         return base + a._labels[label]
@@ -92,6 +97,36 @@ def emit_hwtlb(a, J) -> None:
     def mode(dst: int) -> None:
         a.movl(dst, HWT_SAVE + S_MODE)
         a.ld32_cms(dst, dst)
+
+    def flush(utlb: bool = True) -> None:
+        """invalidate every TLB entry, with `utlb` every micro-TLB entry too (stock 0x127d00..0x127dc8;
+        clobbers V0..V2)"""
+        way, set_, lp = a.uid("hwtf"), a.uid("hwtf"), a.uid("hwtf")
+        a.addi(R_V0, 63, 3)
+        a.movl(R_V2, 0x80001)
+        a.label(way)
+        a.st_local6(0x20, R_V0)
+        a.addi(R_V1, 63, 1)
+        a.label(set_)
+        a.st_local6(0x10, R_V1)
+        a.st_local6(0x18, 63)
+        a.addl(R_V1, R_V1, 0x4000)
+        a.cmp(R_V1, R_V2)
+        a.br_cc(CC_NE, set_)
+        a.addi(R_V0, R_V0, -1)
+        a.cmpi(R_V0, 0)
+        a.br_cc(CC_GE, way)
+        if not utlb:
+            return
+        a.st_local6(0x50, 63)
+        a.addi(R_V1, 63, 0)
+        a.movl(R_V2, 0x20000)
+        a.label(lp)
+        a.st_local6(0x48, R_V1)
+        a.st_local6(0x40, 63)
+        a.addl(R_V1, R_V1, 0x1000)
+        a.cmp(R_V1, R_V2)
+        a.br_cc(CC_NE, lp)
 
     prev = a.commit_default
     # hwt_lost (normal code): a fault without a stub.  V0 = raw exception PC, V1 = VA, V2 = local6[0x22].
@@ -218,7 +253,13 @@ def emit_hwtlb(a, J) -> None:
     a.br_cc(CC_E, "hwtm_rw")
     a.cmpi(R_V0, 5)                         # a store into a page without a write entry: the slow path decides
     a.br_cc(CC_E, "hwt_divert")
-    a.ori(R_V4, R_V4, PTE_RO)
+    a.mov(R_V1, R_V4)                       # (cause 3 is a load or a store: the fault map tells)
+    lookup("hwtm_site", "hwtm_ro")
+    a.label("hwtm_site")
+    a.testi(R_V4, 1)
+    a.br_cc(CC_NE, "hwtd_go")
+    a.label("hwtm_ro")
+    a.ori(R_V4, R_V1, PTE_RO)
     a.st_local6(0x18, R_V4)
     a.br("hwt_ret")
     a.label("hwtm_rw")
@@ -236,9 +277,20 @@ def emit_hwtlb(a, J) -> None:
     a.st_local6(0x40, 63)
     a.br("hwt_ret")
 
-    # W=0 fault (4)
+    # W=0 fault (4).  With a write entry now (the slow path entered it after a load had the page installed
+    # read-only), flush so that the next store refills read-write; the stub does this store either way.
     a.label("hwt_prot")
     vec1_s49()
+    a.ld_local6(R_V1, 0x08)
+    a.shri(R_V2, R_V1, 10)
+    a.andl(R_V2, R_V2, 0x3FFC)
+    a.andl(R_TMP, R_V1, 0xFFFFF000)
+    a.or_(R_TMP, R_TMP, R4_SKEY)
+    a.add(R_TMP2, R_V2, R4_WTAG)
+    a.ld32_cms(R_V4, R_TMP2)
+    a.cmp(R_V4, R_TMP)
+    a.br_cc(CC_NE, "hwt_divert")
+    flush(utlb=False)                       # (in a handler local6[0x40] installs a micro-TLB entry, stock 0x11ae70)
     a.br("hwt_divert")
 
     # another cause through vec1: a molecule of ours diverts to its stub, anything else goes to stock CMS
@@ -296,29 +348,7 @@ def emit_hwtlb(a, J) -> None:
 
     # hwt_flush (callable; clobbers V0..V2): stock 0x127d00..0x127dc8
     a.label("hwt_flush")
-    a.addi(R_V0, 63, 3)
-    a.movl(R_V2, 0x80001)
-    a.label("hwtf_way")
-    a.st_local6(0x20, R_V0)
-    a.addi(R_V1, 63, 1)
-    a.label("hwtf_set")
-    a.st_local6(0x10, R_V1)
-    a.st_local6(0x18, 63)
-    a.addl(R_V1, R_V1, 0x4000)
-    a.cmp(R_V1, R_V2)
-    a.br_cc(CC_NE, "hwtf_set")
-    a.addi(R_V0, R_V0, -1)
-    a.cmpi(R_V0, 0)
-    a.br_cc(CC_GE, "hwtf_way")
-    a.st_local6(0x50, 63)
-    a.addi(R_V1, 63, 0)
-    a.movl(R_V2, 0x20000)
-    a.label("hwtf_utlb")
-    a.st_local6(0x48, R_V1)
-    a.st_local6(0x40, 63)
-    a.addl(R_V1, R_V1, 0x1000)
-    a.cmp(R_V1, R_V2)
-    a.br_cc(CC_NE, "hwtf_utlb")
+    flush()
     a.commit_default = True
     a.nop()
     a.ret()
@@ -387,9 +417,10 @@ def emit_hwtlb(a, J) -> None:
     a.addi(R_V0, R_V0, 4)
     a.cmp(R_V0, R_V1)
     a.br_cc(CC_NE, "hwti_clr")
-    for site, stub in sites:
+    for site, stub, store in sites:         # stub | 1: the site is a store
+        assert abs_of(stub) & 7 == 0, stub
         a.movl(R_V0, abs_of(site))
-        a.movl(R_V1, abs_of(stub))
+        a.movl(R_V1, abs_of(stub) | store)
         a.call("hwt_map_add")
     a.ld_local6(R_V5, 0x59)
     a.alu1(0x46803BFF)                      # WRCSR 460:59, r63 (stock 0x0b5b20)

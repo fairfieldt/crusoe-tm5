@@ -202,7 +202,7 @@ class PackAsm(M68k040Asm):
             reads, writes = (y,), (d,)
             c = max(self._earliest(reads, (), lsu=True), self._earliest((), writes), s.st + 3)
         else:
-            assert op == 0x044 and d in (12, 16, 24, 28), f"unsupported LSU atom {atom:#x}"
+            assert op == 0x044 and d in (12, 16, 24, 28, 56), f"unsupported LSU atom {atom:#x}"
             reads, writes = (x, y), ()
             c = self._earliest(reads, (), lsu=True)
         c = max(c, self._last_lsu + 1)
@@ -214,14 +214,14 @@ class PackAsm(M68k040Asm):
         if op not in _LOADS:
             s.st = c
 
-    def site(self, stub: str) -> None:
+    def site(self, stub: str, *, store: bool = False) -> None:
         """The access just placed goes through the hardware TLB: its molecule gets a label, entered with
-        `stub` in the fault map (m68k040_hwtlb: base.hwt_sites).  Nothing placed after this goes before
-        that molecule, so a divert sees no later operation done."""
+        `stub` in the fault map (m68k040_hwtlb: base.hwt_sites; `store`: the access is a store).  Nothing
+        placed after this goes before that molecule, so a divert sees no later operation done."""
         c = self._last_lsu
         name = self.uid("hws")
         self._sites.append((c, name))
-        self._base.hwt_sites.append((name, stub))
+        self._base.hwt_sites.append((name, stub, store))
         self._floor = max(self._floor, c)
 
     def ld8_raw(self, d: int, addr_reg: int) -> None:

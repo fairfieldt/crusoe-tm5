@@ -211,6 +211,52 @@ p2: addi.w #1,%d3
 data: .space 64
 """
 
+# Hot stores of every kind into a page that holds translations: the hardware TLB diverts them until their
+# calls are redirected to the soft-TLB routine.  2 mod 4 and other pages through the same calls.
+PROG_JIT_MIXED_HOT = r"""    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea stktop,%a5
+    lea 0x20000,%a6
+    moveq #0,%d0
+    moveq #0,%d2
+    move.w #1999,%d1
+    lea data,%a0
+1:  addq.l #1,%d0
+    move.l %d0,(%a0)
+    move.w %d0,4(%a0)
+    move.b %d0,7(%a0)
+    exg %a5,%sp
+    move.l %d0,-(%sp)
+    add.l (%sp)+,%d2
+    exg %a5,%sp
+    add.l (%a0),%d2
+    add.l 4(%a0),%d2
+    dbra %d1,1b
+    move.l %d2,(%a6)+
+    lea ptrs,%a1
+    move.w #299,%d1
+2:  move.w %d1,%d3
+    and.w #3,%d3
+    move.l (%a1,%d3.w*4),%a2
+    add.l %d1,%d0
+    move.l %d0,(%a2)
+    move.w %d0,8(%a2)
+    move.b %d0,13(%a2)
+    add.l (%a2),%d2
+    add.l 8(%a2),%d2
+    dbra %d1,2b
+    move.l %d2,(%a6)+
+    stop #0x2700
+    .balign 4
+ptrs: .long data+16, data+34, 0x20100, 0x20202
+    .balign 256
+data: .space 64
+    .space 64
+stktop: .space 4
+"""
+
 # 32-bit accesses at addresses = 2 mod 4 (Mac OS runs half the time with such a stack): pushes,
 # pops, calls, LINK/UNLK, PEA, MOVEM, read-modify-write, inside pages and across a page boundary,
 # and a split store that hits translated code.
@@ -1408,6 +1454,12 @@ class TestM68k040Jit(unittest.TestCase):
         """Stores to data next to translated code in the same page; a store into the code."""
         st = self.check("mixed", make_image(assemble(PROG_JIT_MIXED)))
         self.assertGreater(st.get("SMC", 0), 0, "no SMC invalidation happened")
+
+    def test_hot_stores_into_code_page(self) -> None:
+        """The calls of stores into a page with translations are redirected: few of them trap."""
+        st = self.check("mixhot", make_image(assemble(PROG_JIT_MIXED_HOT)), dump=(0x20000, 0x300))
+        self.assertGreater(st["DIV"], 0, "no store was diverted")
+        self.assertLess(st["DIV"], 400, "stores into a page with translations go on trapping")
 
     def test_misaligned_long_accesses(self) -> None:
         """Long accesses at 2 mod 4 run in translated code; page-crossing ones are interpreted."""
