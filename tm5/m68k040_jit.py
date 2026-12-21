@@ -146,8 +146,10 @@ from m68k040_stage2 import (
     OFF_D0,
     OFF4_TLB_FLUSHES,
     OFF4_TLB_MISSES,
+    OFF4_HWT_N,
     M040_CODE_BASE,
     R4_IPC,
+    R4_UNDO,
     R4_FA,
     R4_FADD,
     R4_FKEY,
@@ -226,6 +228,7 @@ PROF_PROBES = 32
 PROBE_RING = PROF_TAB + (32 << PROF_LOG2)
 PROBE_LINES = 32
 
+from m68k040_hwtlb import HWT_MAP_MAX  # noqa: E402
 from m68k040_jit_bench import N_WORDS, emit_jit_bench  # noqa: E402
 from m68k040_jit_opt import J_IR, J_IR_LIMIT, SIDE_EXIT, emit_jit_opt  # noqa: E402
 
@@ -253,6 +256,7 @@ _JV_NAMES = (
     *(f"ST_BL{i:X}" for i in range(16)),
     # screen blit: nonzero = some VD_TAB word is set / a page was entered at two soft-TLB indices
     "VD_ANY", "VD_MULTI",
+    "ST_JOFAIL",          # blocks given up because a table of the optimiser was full
     "ST_HWDIV",           # stores into pages with translations that the hardware TLB diverted
     # TSC at the last phase switch, address of the current phase's accumulator, accumulators,
     # phase to return to (nested phases), calibration result
@@ -278,6 +282,10 @@ CCD, CCS, CCR = 39, 40, 61                         # lazy CCR: dst, src, result 
 # (unsigned; R_SR's X is stale); JKEY = R4_SKEY >> 1, for the jump table.  R_RET_LO holds retired
 # instructions + R_TICK (constant), so only R_TICK changes.  R_PC is stale.
 KIND, XFA, XFB, JKEY = R4_SR0, R4_X0, R4_X1, R4_FA
+BSWAP = R4_UNDO                                    # 0x00FF00FF while translated code runs, 0 outside
+# arguments of the store routines jm_ss*: value (as it goes to memory), address, molecule to redirect
+SS_VAL, SS_ADDR, SS_MOL = 0, R4_IPC, R_PC
+SS_STUB_CALL = 16         # in a store stub: from its second molecule to the one after the call
 _PLACEHOLDER_VALUES = {26, 27, 28, 29, 30, 38, 63, *range(32, 38), *range(48, 58)}
 
 
@@ -387,10 +395,11 @@ class TemplateAsm(M68k040Asm):
 
 
 class Template:
-    def __init__(self, name: str, params: list[tuple[str, str]], body) -> None:
+    def __init__(self, name: str, params: list[tuple[str, str]], body, raw: bool = False) -> None:
         self.name = name
         self.params = params
         self.body = body
+        self.raw = raw                   # only for the optimiser, which schedules it: no delays
         self.code = b""
         self.nmol = 0
         self.addr = 0
@@ -405,6 +414,8 @@ _PARAM_ALT = {"r": PH_ALT, "i": 0x55, "s": 0x15, "l": 0x5A5A5A5A}
 
 def _instance(t: Template, alt: str | None) -> TemplateAsm:
     ta = TemplateAsm()
+    if t.raw:
+        ta.lsu_delay = ta.load_delay = ta.st_cms_delay = 0
     vals = {}
     for n, k in t.params:
         if k in ("b", "w"):
@@ -414,7 +425,8 @@ def _instance(t: Template, alt: str | None) -> TemplateAsm:
         else:
             vals[n] = _PARAM_ALT[k] if n == alt else 0
     t.body(ta, SimpleNamespace(**vals))
-    ta.drain()
+    if not t.raw:
+        ta.drain()
     return ta
 
 
@@ -461,7 +473,7 @@ def _build_template(t: Template) -> TemplateAsm:
     return base
 
 
-def template(name: str, params: str = ""):
+def template(name: str, params: str = "", *, raw: bool = False):
     """Decorator: register a template. `params` = "r:d r:s i:n l:v b:t w:br" (kinds: register,
     imm8, shift count 0..31, 32-bit literal, branch target (prefix from the template), full branch word)."""
     plist = []
@@ -473,7 +485,7 @@ def template(name: str, params: str = ""):
 
     def deco(fn):
         assert TEMPLATES.get(name) is None or TEMPLATES[name].body.__code__ is fn.__code__, f"template {name} twice"
-        TEMPLATES[name] = Template(name, plist, fn)
+        TEMPLATES[name] = Template(name, plist, fn, raw)
         return fn
 
     return deco
@@ -640,25 +652,57 @@ def _define_templates() -> None:
         a.shli(p.d, p.s, 16)
         a.srai(p.d, p.d, 16)
 
-    # ---- guest memory: calls of the shared routines of emit_jit_mem ----
-    # address a + n; a miss comes back with "not equal" and goes to the side exit x
+    # ---- guest memory: hardware-TLB accesses.  The branch right after one is not executed: it names the side
+    # exit for an access that the TLB refuses (m68k040_jit_opt makes a stub of it).  Everything a template
+    # writes before it is scratch.
     def _mem(a, rtn, atom, x):
         a.call_alu0(rtn, atom)
         a.br_cc(CC_NE, x)
 
+    def _bswap(a, d, x, z):                             # (clobbers V3, V4)
+        if z == 4:
+            a.roli(R_V3, x, 8)
+            a.and_(R_V4, x, BSWAP)
+            a.and_(R_V3, R_V3, BSWAP)
+            a.roli(R_V4, R_V4, 24)
+        else:                                           # d: only bits 15..0
+            a.shri(R_V3, x, 8)
+            a.and_(R_V4, x, BSWAP)
+            a.and_(R_V3, R_V3, BSWAP)
+            a.shli(R_V4, R_V4, 8)
+        a.or_(d, R_V3, R_V4)
+
     for z in (1, 2, 4):
-        @template(f"rd{z}", "r:a i:n b:x")              # XV = [a + n]
+        @template(f"rd{z}", "r:a i:n b:x", raw=True)    # XV = [a + n]
         def _(a, p, z=z):
-            _mem(a, f"jm_rd{z}", _addi(XA, p.a, p.n), p.x)
+            a.addi(XA, p.a, p.n)
+            {1: a.ld8_guest_va, 2: a.ld16_guest_va, 4: a.ld32_guest_va}[z](XV, XA)
+            a.br_cc(CC_NE, p.x)
+            if z == 4:
+                _bswap(a, XV, XV, 4)
+            elif z == 2:                                # (silicon: the load leaves bits 31..16 as they were)
+                a.shri(R_V3, XV, 8)
+                a.andl(R_V4, XV, 0xFF)
+                a.andl(R_V3, R_V3, 0xFF)
+                a.shli(R_V4, R_V4, 8)
+                a.or_(XV, R_V3, R_V4)
+            else:
+                a.andl(XV, XV, 0xFF)
 
-        @template(f"wr{z}", "r:a i:n b:x")              # [a + n] = XV
-        def _(a, p, z=z):
-            _mem(a, f"jm_wr{z}", _addi(XA, p.a, p.n), p.x)
+        def _wr(a, addr, n, v, x, z):
+            if z > 1:
+                _bswap(a, R_V5, v, z)
+            a.addi(XA, addr, n)
+            {1: a.st8_guest_va, 2: a.st16_guest_va, 4: a.st32_guest_va}[z](XA, R_V5 if z > 1 else v)
+            a.br_cc(CC_NE, x)
 
-        @template(f"wr{z}v", "r:a i:n b:x r:s")         # [a + n] = s
-        def _(a, p, z=z):
-            a.mov(XV, p.s)
-            _mem(a, f"jm_wr{z}", _addi(XA, p.a, p.n), p.x)
+        @template(f"wr{z}", "r:a i:n b:x", raw=True)    # [a + n] = XV
+        def _(a, p, z=z, _wr=_wr):
+            _wr(a, p.a, p.n, XV, p.x, z)
+
+        @template(f"wr{z}v", "r:a i:n b:x r:s", raw=True)   # [a + n] = s
+        def _(a, p, z=z, _wr=_wr):
+            _wr(a, p.a, p.n, p.s, p.x, z)
 
         @template(f"lh{z}")                             # XV = [XI]
         def _(a, p, z=z):
@@ -668,20 +712,28 @@ def _define_templates() -> None:
         def _(a, p, z=z):
             a.call(f"jm_shp{z}")
 
-    @template("pop4", "b:x")                            # XV = (A7)+
+    @template("pop4", "b:x", raw=True)                  # XV = (A7)+
     def _(a, p):
-        a.call("jm_pop4")
+        a.ld32_guest_va(XV, gh(15))
         a.br_cc(CC_NE, p.x)
+        a.addi(gh(15), gh(15), 4)
+        _bswap(a, XV, XV, 4)
 
-    @template("push4", "r:s b:x")                       # -(A7) = s
+    @template("push4", "r:s b:x", raw=True)             # -(A7) = s
     def _(a, p):
-        _mem(a, "jm_push4", _addi(XV, p.s, 0), p.x)
-
-    @template("push4i", "l:v b:x")
-    def _(a, p):
-        a.movl(XV, p.v)
-        a.call("jm_push4")
+        _bswap(a, R_V5, p.s, 4)
+        a.addi(XA, gh(15), -4)
+        a.st32_guest_va(XA, R_V5)
         a.br_cc(CC_NE, p.x)
+        a.mov(gh(15), XA)
+
+    @template("push4i", "l:v b:x", raw=True)            # -(A7) = v (given byte-swapped)
+    def _(a, p):
+        a.movl(R_V5, p.v)
+        a.addi(XA, gh(15), -4)
+        a.st32_guest_va(XA, R_V5)
+        a.br_cc(CC_NE, p.x)
+        a.mov(gh(15), XA)
 
     # XI = host address of a + n, for b + 2 bytes (b even, one page); b unused for one byte
     for k in ("prn", "pwn", "pw1"):
@@ -1278,9 +1330,10 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.br_cc(CC_NE, "jctb_lp")
     a.ret()
 
-    # --- jit_flush_all: drop every translation (TB + both code regions) ---
+    # --- jit_flush_all: drop every translation (TB + both code regions) and its fault map entries ---
     a.label("jit_flush_all")
     a.push_lr(R_LR)
+    a.call("hwt_map_reset")
     a.call("jit_clear_tb")
     a.call("jit_clear_pages")
     _jt_clear(a, R_V0, R_V1, R_V2)
@@ -2278,6 +2331,7 @@ def emit_jit_shared(a: M68k040Asm) -> None:
     a.andi(XFB, XFB, 1)
     a.addi(XFA, 63, 0)
     a.addi(KIND, 63, K_NONE)
+    a.movl(BSWAP, 0x00FF00FF)
     _guest_regs(a, load=True)
     a.mtlr(R_A0)
     a.ret()
@@ -2307,6 +2361,7 @@ def emit_jit_shared(a: M68k040Asm) -> None:
     a.label("jx_slow")
     a.addi(R_V4, 63, 1)
     a.label("jx_out")
+    a.addi(BSWAP, 63, 0)
     _guest_regs(a, load=False)
     a.sub(R_RET_LO, R_RET_LO, R_TICK)
     _x_to_sr(a)
@@ -2353,20 +2408,18 @@ def emit_jit_shared(a: M68k040Asm) -> None:
 
 
 def emit_jit_mem(a: M68k040Asm) -> None:
-    """Guest memory accesses of translated code, shared by all blocks (a call costs little more than the
-    two molecules; the inline sequence took three to six 64-byte code lines per access).
+    """Guest memory accesses of translated code that are not simple loads and stores (those are inline), shared by
+    all blocks.
 
-      jm_rd1/2/4  XV = [XA], zero-extended          jm_wr1/2/4  [XA] = XV
-      jm_pop4     XV = [A7], A7 += 4                jm_push4    A7 -= 4, [A7] = XV
       jm_prn, jm_pwn   XI = host address of XA for XB + 2 bytes; jm_pw1 for one byte
-      jm_lh1/2/4  XV = [XI]                         jm_lhp2/4, jm_shp1/2/4   the same / store, XI += size
+      jm_lh1/2/4       XV = [XI]                    jm_lhp2/4, jm_shp1/2/4   the same / store, XI += size
+      jm_ss1/2/4       [SS_ADDR] = SS_VAL (in memory byte order): a store that the hardware TLB refused
 
-    The first two groups come back "equal" if they did it, "not equal" (nothing changed) if the TLB has
-    no entry, the address is odd or the access crosses a page.  Loads go through the hardware TLB
-    (m68k040_hwtlb; a fault diverts to the access's stub), and so do stores.  Stores into a page that
-    holds translations (tag | JIT_WTAG_CODE) are diverted and go through `jm_wcode`.  A 4-byte store or host-address
-    access at 2 mod 4 (the 68k stack is only word aligned) is split: the CPU wants naturally aligned ones.
-    Clobbered: XA (= address), XH, V0-V5, TMP*, LR, stores: XI too; the rest stays."""
+    jm_p* and jm_ss* come back "equal" if they did it, "not equal" (nothing changed) if the soft TLB has
+    no entry or the access crosses a page.  Stores into a page that holds translations (tag | JIT_WTAG_CODE)
+    go ahead unless they hit a chunk with translated code (`jm_wcode`).  A 4-byte host-address access at 2 mod 4
+    (the 68k stack is only word aligned) is split: the CPU wants naturally aligned ones.
+    Clobbered: XA (= address), XH, V0-V5, TMP*, LR; the rest stays.  jm_ss* keep everything."""
     from m68k040_pack import PackAsm
 
     p = PackAsm(a)
@@ -2434,146 +2487,21 @@ def emit_jit_mem(a: M68k040Asm) -> None:
         p.movl(K, 0x00FF00FF)
         swap32(XV, XV, R_V4, R_V5)
 
-    # ---- loads: through the hardware TLB (m68k040_hwtlb) ----
-    # An odd address or a 4-byte access that crosses a page takes the slow path before the load: the TLB
-    # cannot do the crossing one (quirk 3.5: it traps before any translation).  A 4-byte access at 2 mod 4
-    # is one load (silicon, 3a-G: unaligned accesses inside a page work).  The load's stub answers "not
-    # equal" with every register as it was: no soft-TLB entry, or one that the TLB may not hold.
-    def hw_load(z: int, stub: str) -> None:
-        {1: p.ld8_guest_va, 2: p.ld16_guest_va, 4: p.ld32_guest_va}[z](XV, XA)
-        p.site(stub)
-        p.cmp(63, 63)                      # done: "equal"
-
-    def stub(name: str) -> None:
-        p.entry(name, align=8)
-        p.cmpi(63, 1)
-        p.ret()
-
-    for name in ("rd4", "pop4"):
-        p.entry(f"jm_{name}")
-        if name == "pop4":
-            p.mov(XA, gh(15))
-        p.andl(R_V1, XA, 0xFFF)
-        p.addi(R_V1, R_V1, 2)
-        p.testl(R_V1, 0x1001)              # odd, or 0xFFE: crosses
-        p.br_cc(CC_NE, "jm_miss")
-        hw_load(4, f"jm_{name}_hs")
-        if name == "pop4":
-            p.addi(gh(15), XA, 4)
-        p.movl(K, 0x00FF00FF)
-        swap32(XV, XV, R_V4, R_V5)
-        p.ret()
-        if name == "rd4":                  # (every probe's miss: "not equal" goes back)
-            p.label("jm_miss", loop=True)
-            p.ret()
-        stub(f"jm_{name}_hs")
-    p.entry("jm_rd2")
-    p.testi(XA, 1)
-    p.br_cc(CC_NE, "jm_miss")
-    hw_load(2, "jm_rd2_hs")
-    p.shri(R_V4, XV, 8)                    # (sub-word load: bits 31:16 are not written, quirk 2.1)
-    p.andl(R_V5, XV, 0xFF)
-    p.andl(R_V4, R_V4, 0xFF)
-    p.shli(R_V5, R_V5, 8)
-    p.or_(XV, R_V4, R_V5)
-    p.ret()
-    stub("jm_rd2_hs")
-    p.entry("jm_rd1")
-    hw_load(1, "jm_rd1_hs")
-    p.andl(XV, XV, 0xFF)
-    p.ret()
-    stub("jm_rd1_hs")
-
-    # ---- stores: through the hardware TLB ----
-    # A 4-byte store that is not 4-byte aligned and an odd 2-byte one take the soft-TLB routine straight
-    # away (it splits 2 mod 4 and refuses the rest).  A store the TLB refuses (no entry, a read-only entry: write
-    # protected, M bit clear, a page with translations, a VRAM page to note) diverts to jm_*_d, which goes
-    # on to the soft-TLB routine: that has jm_wcode for pages with translations and answers "not equal"
-    # for everything else.  XH = kind for jm_wcode: bytes - 1, | 0x40 address only (jm_pw*), | 0x80 jm_push4.
-    def soft_store(name: str) -> None:
-        p.entry(f"jm_{name}_s", align=8)
-        if name in ("wr4", "push4"):
-            if name == "push4":
-                p.addi(XA, gh(15), -4)
-            index(4, 2, "w", f"jm_{name}_2")
-            for split in (False, True):
-                if split:
-                    p.label(f"jm_{name}_2")
-                p.movl(K, 0x00FF00FF)
-                p.addi(XH, 63, 3 - 0x80 if name == "push4" else 3)
-                swap32(R_V5, XV, XI, R_V5)
-                if split:
-                    p.shri(XI, R_V5, 16)
-                probe("jm_wcode", split)
-                if split:
-                    p.st16_guest(H, R_V5)
-                    p.st16_guest(R_V3, XI)
-                else:
-                    p.st32_guest(H, R_V5)
-                if name == "push4":
-                    p.mov(gh(15), XA)
-                p.ret()
-        elif name == "wr2":
-            index(2, 0, "w")
-            p.movl(K, 0xFF)
-            p.addi(XH, 63, 1)
-            swap16(R_V5, XV, XI, R_V5)
-            probe("jm_wcode")
-            p.st16_guest(H, R_V5)
-            p.ret()
-        else:
-            index(1, 0, "w")
-            p.addi(XH, 63, 0)
-            probe("jm_wcode")
-            p.st8_guest(H, XV)
-            p.ret()
-
-    for name in ("wr4", "push4"):
-        p.entry(f"jm_{name}")
-        if name == "push4":
-            p.addi(XA, gh(15), -4)
-        p.testi(XA, 3)                     # (unaligned stores through the TLB: not tried on the VAIO yet)
-        p.br_cc(CC_NE, f"jm_{name}_s", ext=True)
-        p.movl(K, 0x00FF00FF)
-        swap32(R_V5, XV, XI, R_V5)
-        p.st32_guest_va(XA, R_V5)
-        p.site(f"jm_{name}_d", store=True)
-        if name == "push4":
-            p.mov(gh(15), XA)
-        p.cmp(63, 63)
-        p.ret()
-        soft_store(name)
-    p.entry("jm_wr2")
-    p.testi(XA, 1)
-    p.br_cc(CC_NE, "jm_wr2_s", ext=True)
-    p.movl(K, 0xFF)
-    swap16(R_V5, XV, XI, R_V5)
-    p.st16_guest_va(XA, R_V5)
-    p.site("jm_wr2_d", store=True)
-    p.cmp(63, 63)
-    p.ret()
-    soft_store("wr2")
-    p.entry("jm_wr1")
-    p.st8_guest_va(XA, XV)
-    p.site("jm_wr1_d", store=True)
-    p.cmp(63, 63)
-    p.ret()
-    soft_store("wr1")
-
     # ---- host addresses ----
     p.entry("jm_prn")
     index(2, None, "r")
     probe("jm_miss")
     p.mov(XI, H)
     p.ret()
+    p.label("jm_miss", loop=True)          # (every probe's miss: "not equal" goes back)
+    p.ret()
     for name, z in (("pwn", 2), ("pw1", 1)):
         p.entry(f"jm_{name}")
         index(z, None if z == 2 else 0, "w")
         if z == 2:
             p.addi(XH, XB, 1)
-            p.ori(XH, XH, 0x40)
         else:
-            p.addi(XH, 63, 0x40)
+            p.addi(XH, 63, 0)
         probe("jm_wcode")
         p.mov(XI, H)
         p.ret()
@@ -2627,65 +2555,106 @@ def emit_jit_mem(a: M68k040Asm) -> None:
     p.st16_guest(H, R_V5)
     p.st16_guest(R_V3, R_V4)
     p.ret()
+
+    # ---- stores that the hardware TLB refused, called from the store stubs of translated code ----
+    # No write entry in the soft TLB ("not equal": the interpreter does the instruction), a page that a load had
+    # installed read-only, or a page with translations.  Every store into one of those traps (about 250 cycles),
+    # and Mac OS keeps code and data in the same heap pages: 1.8 million traps in 450 M instructions of the boot,
+    # 94% of them from 1000 places.  So one in 16 redirects its place, the molecule SS_MOL, straight to the stub,
+    # for as long as the translation lives.  The stub is then entered with SS_MOL = 0.
+    SAVED = (R_V0, R_V1, R_V2, R_V3, R_TMP)
+
+    def ss_out(ok: bool) -> None:
+        for i in range(len(SAVED) - 1, 0, -1):
+            p.addi(SAVED[i], R_SP, 4 * i)
+            p.ld32_cms(SAVED[i], SAVED[i])
+        p.ld32_cms(R_V0, R_SP)
+        p.cmpi(63, 0 if ok else 1)
+        p.addi(R_SP, R_SP, 4 * len(SAVED))
+        p.ret(drain=True)
+
+    for z in (4, 2, 1):
+        store = {1: p.st8_guest, 2: p.st16_guest, 4: p.st32_guest}[z]
+        p.entry(f"jm_ss{z}")
+        p.addi(R_SP, R_SP, -4 * len(SAVED))
+        p.st32_cms(R_SP, R_V0)
+        for i in range(1, len(SAVED)):
+            p.addi(SAVED[i - 1], R_SP, 4 * i)
+            p.st32_cms(SAVED[i - 1], SAVED[i])
+        p.shri(R_V2, SS_ADDR, 10)
+        p.addi(R_V1, SS_ADDR, z - 1)           # (the page of the last byte: no match if it is another one)
+        p.andl(R_V2, R_V2, 0x3FFC)
+        p.andl(R_V1, R_V1, 0xFFFFF000)
+        p.add(R_V3, R_V2, R4_WADD)
+        p.or_(R_V1, R_V1, R4_SKEY)
+        p.add(R_V2, R_V2, R4_WTAG)
+        p.ld32_cms(R_V3, R_V3)
+        p.ld32_cms(R_V2, R_V2)
+        p.add(R_V3, R_V3, SS_ADDR)             # host address
+        p.cmp(R_V2, R_V1)
+        p.br_cc(CC_NE, f"jm_ss{z}_c")
+        store(R_V3, SS_VAL)
+        p.label(f"jm_ss{z}_ok", loop=True)
+        ss_out(True)
+        p.label(f"jm_ss{z}_c")
+        p.ori(R_V1, R_V1, JIT_WTAG_CODE)
+        p.cmp(R_V2, R_V1)
+        p.shri(R_V0, R_V3, 12)
+        p.br_cc(CC_NE, "jm_ss_no", ext=True)
+        p.shli(R_V0, R_V0, 3)
+        p.addl(R_V0, R_V0, J_PAGES)
+        p.ld32_cms(R_V0, R_V0)                 # chunk mask (the page is below J_HOST_MAX: it is tagged)
+        p.addi(R_V2, R_V3, z - 1)
+        p.shri(R_V1, R_V3, 7)
+        p.shri(R_V2, R_V2, 7)
+        p.andi(R_V1, R_V1, 31)
+        p.andi(R_V2, R_V2, 31)
+        p.srl(R_V1, R_V0, R_V1)
+        p.srl(R_V2, R_V0, R_V2)
+        p.or_(R_V1, R_V1, R_V2)
+        p.testi(R_V1, 1)
+        p.br_cc(CC_NE, "jm_ss_no", ext=True)
+        store(R_V3, SS_VAL)
+        p.cmpi(SS_MOL, 0)
+        p.br_cc(CC_E, f"jm_ss{z}_ok")
+        p.addl(R_V1, R_STATE, OFF_J["ST_HWDIV"])
+        p.ld32_cms(R_V0, R_V1)
+        p.addi(R_V0, R_V0, 1)
+        p.st32_cms(R_V1, R_V0)
+        p.testi(R_V0, 15)
+        p.br_cc(CC_NE, f"jm_ss{z}_ok")
+        p.br("jm_ss_redir", ext=True)
+    for ok in (True, False):
+        p.entry("jm_ss_ok" if ok else "jm_ss_no")
+        ss_out(ok)
     p.finish()
 
-    # ---- diverted stores (stubs of the fault map; every register as before the store) ----
-    # Every store into a page with translations traps (about 250 cycles), and Mac OS keeps code and
-    # data in the same heap pages: 1.8 million traps in 450 M instructions of the boot, 94% of them from
-    # 1000 calls.  So one in 16 redirects the call it came from (translated code: {call jm_* | ...}, one
-    # molecule before the return address) to the soft-TLB routine, for as long as the translation lives.
-    def call_word(label: str) -> int:
-        return 0x82000000 | (((M040_CODE_BASE + a._labels[label]) >> 3) & 0x7FFFFF)
-
-    for name in ("wr4", "push4", "wr2", "wr1"):
-        a.label(f"jm_{name}_d")
-        a.push_lr(R_LR)
-        a.movl(R_V3, call_word(f"jm_{name}"))
-        a.movl(R_V5, call_word(f"jm_{name}_s"))
-        a.call("jm_redirect")
-        a.pop(R_LR)
-        a.mtlr(R_LR)
-        a.br(f"jm_{name}_s")
-    # jm_redirect(V3 = call word expected, V5 = new one, stack: return address of the store routine);
-    # keeps everything but V0-V4, TMP*, LR
-    a.label("jm_redirect")
-    a.push_lr(R_LR)
-    a.shri(R_V2, XA, 10)
-    a.andl(R_V2, R_V2, 0x3FFC)
-    a.add(R_V2, R_V2, R4_WTAG)
-    a.ld32_cms(R_V4, R_V2)
-    a.andl(R_V1, XA, 0xFFFFF000)
-    a.or_(R_V1, R_V1, R4_SKEY)
-    a.ori(R_V1, R_V1, JIT_WTAG_CODE)
-    a.cmp(R_V4, R_V1)
-    a.br_cc(CC_NE, "jmr_ret")
-    cld(a, R_V0, "ST_HWDIV")
-    a.addi(R_V0, R_V0, 1)
-    cst(a, "ST_HWDIV", R_V0)
-    a.andi(R_V0, R_V0, 15)
-    a.cmpi(R_V0, 0)
-    a.br_cc(CC_NE, "jmr_ret")
-    a.addi(R_V0, R_SP, 4)
-    a.ld32_cms(R_V0, R_V0)
-    a.addi(R_V0, R_V0, -8)
-    a.addl(R_V1, R_V0, -J_HOT & MASK32)
-    a.cmpl(R_V1, J_COLD_END - J_HOT)
-    a.br_cc(CC_AE, "jmr_ret")
-    a.ld32_cms(R_V1, R_V0)
-    a.cmp(R_V1, R_V3)
-    a.br_cc(CC_NE, "jmr_ret")
-    a.st32_cms(R_V0, R_V5)
-    a.push(R_A0)                           # (XW and CCD of the translated code)
-    a.push(R_A1)
-    a.mov(R_A0, R_V0)
-    a.addi(R_A1, R_V0, 4)
+    # one molecule of translated code (SS_MOL) := {branch behind the first molecule of the store's stub, our
+    # caller | SS_MOL = 0}; m68k040_jit_opt lays the stub out
+    a.label("jm_ss_redir")
+    a.mflr(R_V0)
+    for r in (R_LR, R_TMP, R_TMP2, R_A0, R_A1, R_V0):   # (A0, A1: XW and CCD of the translated code)
+        a.push(r)
+    a.addi(R_V0, R_V0, -SS_STUB_CALL)
+    a.shri(R_V0, R_V0, 3)
+    a.andl(R_V0, R_V0, 0x7FFFFF)
+    a.orl(R_V0, R_V0, 0x80000000)
+    a.movl(R_V1, 0xE0000000 | _addi(SS_MOL, 63, 0))
+    a.addi(R_V2, SS_MOL, 4)
+    a.st32_cms(SS_MOL, R_V0)
+    a.st32_cms(R_V2, R_V1)
+    a.mov(R_A0, SS_MOL)
+    a.addi(R_A1, SS_MOL, 8)
     a.call("jit_publish")
-    a.pop(R_A1)
-    a.pop(R_A0)
-    a.label("jmr_ret")
-    a.pop_lr_ret()
+    for r in (R_V0, R_A1, R_A0, R_TMP2, R_TMP, R_LR):
+        a.pop(r)
+    a.mtlr(R_V0)
+    for _ in range(3):
+        a.nop()
+    a.fence()
+    a.br("jm_ss_ok")
 
-    # ---- store probe failed (V0 = addend, V1 = tag wanted, V4 = tag, XA, XH = kind) ----
+    # ---- write probe failed (V0 = addend, V1 = tag wanted, V4 = tag, XA, XH = bytes - 1) ----
     # a page that holds translations is still writable from here if the bytes miss every translated
     # 128-byte chunk
     a.label("jm_wcode")
@@ -2693,7 +2662,7 @@ def emit_jit_mem(a: M68k040Asm) -> None:
     a.cmp(R_V4, R_V1)
     a.br_cc(CC_NE, "jm_miss")
     a.add(R_V3, XA, R_V0)
-    a.andi(R_V4, XH, 0x3F)
+    a.mov(R_V4, XH)
     a.mflr(R_LR)
     a.call("jit_wchk")
     a.mtlr(R_LR)
@@ -2702,31 +2671,7 @@ def emit_jit_mem(a: M68k040Asm) -> None:
     a.fence()
     a.cmpi(R_V5, 0)
     a.br_cc(CC_NE, "jm_miss")
-    a.testi(XH, 0x40)
-    a.br_cc(CC_E, "jmw_st")
     a.mov(XI, R_V3)
-    a.br("jmw_ok")
-    a.label("jmw_st")
-    a.andi(R_V4, XH, 0x3F)
-    a.cmpi(R_V4, 1)
-    a.br_cc(CC_E, "jmw_2")
-    a.br_cc(CC_A, "jmw_4")
-    a.st8_guest(R_V3, XV)
-    a.br("jmw_ok")
-    a.label("jmw_2")
-    a.bswap16_lo(R_V5, XV)
-    a.st16_guest(R_V3, R_V5)
-    a.br("jmw_ok")
-    a.label("jmw_4")
-    a.bswap32(R_V5, XV)
-    a.st16_guest(R_V3, R_V5)
-    a.shri(R_V5, R_V5, 16)
-    a.addi(R_V3, R_V3, 2)
-    a.st16_guest(R_V3, R_V5)
-    a.testl(XH, 0x80)
-    a.br_cc(CC_E, "jmw_ok")
-    a.mov(gh(15), XA)
-    a.label("jmw_ok")
     a.cmp(63, 63)
     a.ret()
 
@@ -3066,7 +3011,7 @@ def emit_jit_smc_direct(a: M68k040Asm, size: int) -> None:
 # histogram of interpreted instructions by PC in a 32K-entry table {pc, count, opcode, 0} at
 # J_PROF (outside the normal JIT map: emulator only), printed as "Q:PF pc count opcode" lines
 # (count >= J_PROF_MIN) by the final report.
-J_PROF = 0x00C00000
+J_PROF = 0x00D00000
 J_PROF_N = 32768
 J_PROF_MIN = 64
 
@@ -3170,7 +3115,7 @@ def emit_jit_report(a: M68k040Asm) -> None:
     for n, lbl in (("ST_BLOCKS", "BLK"), ("ST_INSNS", "INS"), ("ST_COMPILES", "CMP"),
                    ("ST_NOJIT", "NOJ"), ("ST_FLUSHES", "FLU"), ("ST_SMC", "SMC"),
                    ("ST_WFLUSH", "WFL"), ("ST_GBAIL", "GB"), ("ST_CHAIN", "CHN"), ("ST_JRET", "JR"),
-                   ("ST_XI", "XI"), ("ST_HWDIV", "DIV"), ("HOT", "HOT"), ("COLD", "COLD")):
+                   ("ST_XI", "XI"), ("ST_HWDIV", "DIV"), ("ST_JOFAIL", "JOF"), ("HOT", "HOT"), ("COLD", "COLD")):
         a.emit_com1_lit_str(f" {lbl}=")
         cld(a, R_A0, n)
         a.call("com1_hex32")
@@ -4019,6 +3964,9 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.br_cc(CC_AE, "jc_flush")
     a.movl(R_V0, J_COLD_END - J_SPACE_MARGIN)
     a.cmp(C_JC, R_V0)
+    a.br_cc(CC_AE, "jc_flush")
+    a.ld_st(R_V0, OFF4_HWT_N)
+    a.cmpl(R_V0, HWT_MAP_MAX)
     a.br_cc(CC_B, "jc_go")
     a.label("jc_flush")
     a.push(R_A0)
@@ -4048,9 +3996,24 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
         a.testi(R_V0, AB_ALIGN)
         a.br_cc(CC_E, "jc_noalign")
         for r in (C_JH, C_JC):
-            a.addi(r, r, 63)
-            a.andl(r, r, 0xFFFFFFC0)
+            lp = a.uid("jca")
+            a.label(lp)
+            a.testi(r, 63)
+            a.br_cc(CC_E, lp + "_d")
+            a.addi(R_V0, r, 4)
+            a.st32_cms(r, 63)
+            a.st32_cms(R_V0, 63)
+            a.addi(r, r, 8)
+            a.br(lp)
+            a.label(lp + "_d")
         a.label("jc_noalign")
+    a.testi(C_JH, 8)                       # (128-bit molecules; zero any 8-byte gap so no stale half survives a flush)
+    a.br_cc(CC_E, "jc_al16")
+    a.addi(R_V0, C_JH, 4)
+    a.st32_cms(C_JH, 63)
+    a.st32_cms(R_V0, 63)
+    a.addi(C_JH, C_JH, 8)
+    a.label("jc_al16")
     cst(a, "BSTART", C_JH)                 # (where the optimiser will put the block)
     a.movl(C_JH, J_IR)
     # cold region: the block's `slow` exit, then side exits and unpatched chain exits
@@ -5010,8 +4973,10 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.push_lr(R_LR)
     a.push(R_A0)
     a.call("jc_stub")
-    a.pop(R_V1)
-    T(a, "push4i", Rg(R_V1), Rg(R_V0))
+    a.mov(R_V3, R_V0)
+    a.pop(R_V0)
+    a.bswap32(R_V1, R_V0)
+    T(a, "push4i", Rg(R_V1), Rg(R_V3))
     a.pop_lr_ret()
 
     # ------------------------------------------------------------------ line 4

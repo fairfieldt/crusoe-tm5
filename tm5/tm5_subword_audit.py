@@ -228,9 +228,11 @@ def _flow(pc: int, branch: int | None, nxt: int) -> tuple[list[int], bool]:
 
 
 def follow(read: Callable[[int], tuple[int, ...] | None], pc0: int, *, limit: int = 200_000,
-           exits: Callable[[int], bool] | None = None) -> list[str]:
+           exits: Callable[[int], bool] | None = None,
+           edge: Callable[[int, int, int, int | None], bool | None] | None = None) -> list[str]:
     """Violations of every sub-word load in the molecule at `pc0`.  `exits(pc)`: pc is outside the
-    code under test and nothing stale may reach it (template ends)."""
+    code under test and nothing stale may reach it (template ends).  `edge(pc, successor, register,
+    called routine or None)`: False: the stale register does not matter there, None: it may not get there, True: follow it."""
     m = read(pc0)
     assert m is not None
     atoms, br = decode(*m)
@@ -273,7 +275,13 @@ def follow(read: Callable[[int], tuple[int, ...] | None], pc0: int, *, limit: in
         if is_ret:
             bad += [f"load at {pc0:#x}: function result r{q} has only {v} valid bits at {pc:#x}"
                     for q, v in facts if q == R_RET]
-        work += [(s, q, v) for s in succ for q, v in facts]
+        call = (br & 0x7FFFFF) << 3 if br is not None and br >> 25 == 0x41 else None
+        for s, (q, v) in ((s, f) for s in succ for f in facts):
+            go = edge is None or edge(pc, s, q, call)
+            if go:
+                work.append((s, q, v))
+            elif go is None:
+                bad.append(f"load at {pc0:#x}: r{q} ({v} valid bits) goes from {pc:#x} to {s:#x}")
     return sorted(set(bad))
 
 
@@ -299,14 +307,16 @@ def subword_sites(code: bytes, base: int) -> list[int]:
 
 
 def audit_code(code: bytes, base: int, *, skip: Iterable[tuple[int, int]] = (),
-               only: Iterable[tuple[int, int]] = ()) -> tuple[int, list[str]]:
+               only: Iterable[tuple[int, int]] = (),
+               edge: Callable[[int, int, int, int | None], bool | None] | None = None) -> tuple[int, list[str]]:
     """(sub-word loads checked, violations).  `skip`: address ranges that are not code as it runs
     (stored templates, whose branches are placeholders: audit_templates covers them).  `only`:
-    check loads in these ranges, e.g. the JIT's code cache in a memory dump; paths may leave them."""
+    check loads in these ranges, e.g. the JIT's code cache in a memory dump; paths may leave them.
+    `edge`: see `follow`."""
     read, no, yes = reader(code, base), list(skip), list(only)
     sites = [pc for pc in subword_sites(code, base) if not any(lo <= pc < hi for lo, hi in no)
              and (not yes or any(lo <= pc < hi for lo, hi in yes))]
-    return len(sites), [v for pc in sites for v in follow(read, pc)]
+    return len(sites), [v for pc in sites for v in follow(read, pc, edge=edge)]
 
 
 def audit_templates(templates: dict) -> tuple[int, list[str]]:
@@ -315,9 +325,16 @@ def audit_templates(templates: dict) -> tuple[int, list[str]]:
     for t in templates.values():
         read = reader(t.code, 0)
         ext = {4 * w for _k, w, _e, _p in t.patches if _k in ("b", "w")} | {4 * w for w, _ in t.ext.values()}
+        # In raw HW-TLB templates, the branch right after a VA load is a trap-divert annotation consumed by
+        # m68k040_jit_opt; on a trap the load does not write its destination (quirk 3.5), and on a hit execution
+        # always falls through to the mask/swap.
+        traps = {pc + 4 * len(m) for pc in subword_sites(t.code, 0)
+                 if getattr(t, "raw", False) and (m := read(pc)) is not None}
 
-        def rd(pc: int, read=read, ext=ext) -> tuple[int, ...] | None:
+        def rd(pc: int, read=read, ext=ext, traps=traps) -> tuple[int, ...] | None:
             m = read(pc)
+            if m is not None and pc in traps and pc in ext:
+                return (NOP << 20, 0xC0000000 | (NOP << 20))
             if m is not None and pc in ext:          # leaves the template: send it past the end
                 return (m[0] & 0xFF800000) | 0x7FFFFF, *m[1:]
             return m

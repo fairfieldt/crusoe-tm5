@@ -180,6 +180,7 @@ OFF4_MISC3 = 0x69C
 OFF4_TLB_GEN = 0x6A0                  # JIT builds: current soft-TLB generation (TLB_GEN_ONE steps)
 OFF4_HWKEY = 0x6A4                    # JIT builds: the R4_SKEY that the hardware TLB's entries belong to
 OFF4_HWT_ON = 0x6A8                   # JIT builds: 1 once hwt_init has set up the hardware TLB
+OFF4_HWT_N = 0x6AC                    # JIT builds: entries in the fault map
 OFF4_UNDO = 0x700                     # undo log: 32 x {u32 state_off, u32 old}
 UNDO_MAX = 32
 OFF4_FP0 = 0x800                      # FP0..FP7: 16 B each (x87 layout: u64 mantissa, u16 sign|exp)

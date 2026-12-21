@@ -41,8 +41,9 @@ from cms_mod_loader import CC_E, CC_NE
 from rv32_stage2_cms import CC_GE
 from m68k_stage2_bus import R_A0, R_LR, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
 
-HWT_MAP = 0x00AF0000                    # fault map: (molecule address, stub address) pairs, open addressing
-HWT_MAP_N = 4096
+HWT_MAP = 0x00C00000                    # fault map: (molecule address, stub address) pairs, open addressing
+HWT_MAP_N = 65536
+HWT_MAP_MAX = 48000                     # entries (OFF4_HWT_N) at which jit_compile flushes the code cache
 HWT_SAVE = 0x00AF8000                   # handler save area: V0..V4, entry mode
 HWT_END = 0x00AF8040
 # Read once before the first IRAM patch, to push our own code out of the L2 into DRAM (hwt_init): CMS RAM, only read.
@@ -205,7 +206,7 @@ def emit_hwtlb(a, J) -> None:
 
     def lookup(found: str, missing: str) -> None:
         """the fault map entry of the faulting molecule: V4 = stub -> `found`, else `missing`.
-        Clobbers V0, V2, V4, R_TMP, R_TMP2"""
+        Clobbers V2, V4, R_TMP, R_TMP2"""
         lp = a.uid("hwtd")
         hit = a.uid("hwtd")
         a.rdcsr_epc(R_V2)
@@ -215,7 +216,6 @@ def emit_hwtlb(a, J) -> None:
         a.shri(R_TMP2, R_V2, 15)
         a.xor(R_V4, R_V4, R_TMP2)
         a.andl(R_V4, R_V4, HWT_MAP_N - 1)
-        a.movl(R_V0, HWT_MAP_N)
         a.label(lp)
         a.shli(R_TMP2, R_V4, 3)
         a.addl(R_TMP2, R_TMP2, HWT_MAP)
@@ -223,10 +223,7 @@ def emit_hwtlb(a, J) -> None:
         a.cmp(R_TMP, R_V2)
         a.br_cc(CC_E, hit)
         a.cmpi(R_TMP, 0)
-        a.br_cc(CC_E, missing)
-        a.addi(R_V0, R_V0, -1)
-        a.cmpi(R_V0, 0)
-        a.br_cc(CC_E, missing)
+        a.br_cc(CC_E, missing)              # (there are always empty entries: HWT_MAP_MAX)
         a.addi(R_V4, R_V4, 1)
         a.andl(R_V4, R_V4, HWT_MAP_N - 1)
         a.br(lp)
@@ -395,7 +392,30 @@ def emit_hwtlb(a, J) -> None:
     a.st32_cms(R_V3, R_V0)
     a.addi(R_V3, R_V3, 4)
     a.st32_cms(R_V3, R_V1)
+    a.ld_st(R_V2, J.OFF4_HWT_N)
+    a.addi(R_V2, R_V2, 1)
+    a.st_st(J.OFF4_HWT_N, R_V2)
     a.ret()
+
+    # hwt_map_reset: only the sites of the Stage-2 image itself (clobbers V0..V4, TMP*)
+    a.label("hwt_map_reset")
+    a.push_lr(R_LR)
+    a.movl(R_V0, HWT_MAP)
+    a.movl(R_V1, HWT_MAP + 8 * HWT_MAP_N)
+    a.label("hwtmr_lp")
+    for i in range(4):                      # (the keys; without one the stub does not matter)
+        a.addi(R_V2, R_V0, 8 * i)
+        a.st32_cms(R_V2, 63)
+    a.addi(R_V0, R_V0, 32)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_NE, "hwtmr_lp")
+    a.st_st(J.OFF4_HWT_N, 63)
+    for site, stub, store in sites:         # stub | 1: the site is a store
+        assert abs_of(stub) & 7 == 0, stub
+        a.movl(R_V0, abs_of(site))
+        a.movl(R_V1, abs_of(stub) | store)
+        a.call("hwt_map_add")
+    a.pop_lr_ret()
 
     # hwt_patch_slot(V0 = w0, V1 = w1, V3 = slot, R_TMP = local6[0x59] unlocked, V5 = locked): one 64-byte line
     while (a.here() & 63) or (a.here() & 0xFFF) < 0x100:
@@ -414,18 +434,7 @@ def emit_hwtlb(a, J) -> None:
     # hwt_init (before jit_init): fault map, L2 write-back, IRAM vectors, local6[0x02], flush
     a.label("hwt_init")
     a.push_lr(R_LR)
-    a.movl(R_V0, HWT_MAP)
-    a.movl(R_V1, HWT_END)
-    a.label("hwti_clr")
-    a.st32_cms(R_V0, 63)
-    a.addi(R_V0, R_V0, 4)
-    a.cmp(R_V0, R_V1)
-    a.br_cc(CC_NE, "hwti_clr")
-    for site, stub, store in sites:         # stub | 1: the site is a store
-        assert abs_of(stub) & 7 == 0, stub
-        a.movl(R_V0, abs_of(site))
-        a.movl(R_V1, abs_of(stub) | store)
-        a.call("hwt_map_add")
+    a.call("hwt_map_reset")
     # hwt_patch_slot clears local6[0x59] bit 6: the I-cache is off and instructions come from DRAM, not from the L2
     # (quirk 3.3, VAIO probe 3).  Stage-1 has only just copied this code, so DRAM may still hold what was there
     # before; the machine then hung at the first patch (3 of 10 boots).  Reading 8 MiB of other CMS RAM evicts, and

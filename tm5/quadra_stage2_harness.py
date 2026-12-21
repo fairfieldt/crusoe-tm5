@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 
 from cms_mod_loader import STAGE2_FLAG_TAKEOVER, build_stage2_descriptor
-from m68k040_jit import J_COLD_END, J_HOT
+from m68k040_jit_audit import audit_cache
 from m68k040_stage2 import M040_CODE_BASE
 from m68k_stage2_bus import CFG_FLAG_NO_QEMU_EXIT, MAC_CONFIG_GUEST_ADDR
 from m68k_stage2_cms import build_mac_config
@@ -58,7 +58,6 @@ from test_m68k_stage2_cms import (
 )
 from test_m68k040_stage2 import parse_040_report
 from test_rv32_stage2_cms import LOAD_TABLE_GUEST_ADDR, STAGE2_DESC_GUEST_ADDR  # noqa: F401
-from tm5_subword_audit import audit_code, audit_widths
 
 DEFAULT_ROM = Path("~/.local/state/crusoe-tm5/roms/Quadra800-F1ACAD13.ROM").expanduser()
 MACROM_ADDR = 0x40800000
@@ -211,7 +210,7 @@ def run_quadra_native(
     `addr32`: PRAM preset to 32-bit addressing, as vaio_quadra_boot builds it.  `panel8`: quadra_stage2_panel8."""
     import quadra_panel
 
-    code, _ = quadra_binary(with_io=with_io, addr32=addr32, panel8=panel8)
+    code, syms = quadra_binary(with_io=with_io, addr32=addr32, panel8=panel8)
     disk_mode = QDISK_IDE_SLAVE if hda else QDISK_NONE
     blocks = hda.stat().st_size // 512 if hda else 0
     vbe = mac_screen if quadra_panel.is_panel_size(*mac_screen) else (VBE_W, VBE_H)
@@ -236,10 +235,9 @@ def run_quadra_native(
             ppm_to_png(ppm, screendump_png)
             if keep_ppm is not None:
                 Path(keep_ppm).write_bytes(ppm.read_bytes())
-        if mem is not None and mem.exists():       # code the JIT emitted: silicon quirk 2.1
-            cache = [(J_HOT, J_COLD_END)]
-            loads, bad = audit_code(mem.read_bytes(), M040_CODE_BASE, only=cache)
-            res["jit_audit"] = loads, bad + audit_widths(mem.read_bytes(), M040_CODE_BASE, only=cache)
+        if mem is not None and mem.exists() and "jm_ss4" in syms:       # what the JIT emitted
+            _n, loads, bad = audit_cache(mem.read_bytes(), syms)
+            res["jit_audit"] = loads, bad
     serial = str(res["serial"])
     res["report"] = parse_040_report(serial)
     res["checkpoints"] = parse_checkpoints(serial)

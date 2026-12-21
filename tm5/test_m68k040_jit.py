@@ -26,7 +26,8 @@ from pathlib import Path
 
 os.environ.setdefault("M68K040_JIT_STATS", "1")       # (some checks count side exits; 0 = the normal build)
 
-from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, J_COLD_END, J_HOT, JIT_STATS, TEMPLATES
+from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, JIT_STATS, TEMPLATES
+from m68k040_jit_audit import audit_cache
 from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
 from m68k_stage2_cms import build_m68k_stage2_binary, build_mac_config
 from test_m68k040_stage2 import (
@@ -57,17 +58,17 @@ from test_m68k_stage2_cms import (
 from test_vaio_real_silicon_audit import audit_tm5_blob
 from tm5_subword_audit import audit_code, audit_templates, audit_widths
 
-_BINS: dict[bool, bytes] = {}
+_BINS: dict[bool, tuple[bytes, dict[str, int]]] = {}
 # $QHWTLB_FORCE (qemu's HW TLB model): every translated access misses first (1) or takes the slow path (2).
 # Exhaustive fault runs: everything must still be identical, only the "stays in translated code" counts differ.
 HW_FORCED = os.environ.get("QHWTLB_FORCE", "0") not in ("", "0")
-AUDITED = {"loads": 0}
+AUDITED = {"molecules": 0, "loads": 0}
 
 
 def stage2_bin(jit: bool) -> bytes:
     if jit not in _BINS:
-        _BINS[jit] = build_m68k040_binary(jit=jit)[0]
-    return _BINS[jit]
+        _BINS[jit] = build_m68k040_binary(jit=jit)
+    return _BINS[jit][0]
 
 
 def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_000,
@@ -88,12 +89,12 @@ def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_0
     return parse_040_report(serial), serial
 
 
-def audit_translated(mem: bytes, base: int = M040_CODE_BASE) -> None:
-    """No translated block may use the upper bits of a sub-word load (silicon quirk 2.1)."""
-    n, bad = audit_code(mem, base, only=[(J_HOT, J_COLD_END)])
-    bad += audit_widths(mem, base, only=[(J_HOT, J_COLD_END)])
-    AUDITED["loads"] += n
-    assert not bad, "\n".join(["sub-word loads in translated code:", *bad[:20]])
+def audit_translated(mem: bytes) -> None:
+    """What qemu does not model: latencies, sub-word loads, operation widths (m68k040_jit_audit)."""
+    n, loads, bad = audit_cache(mem, _BINS[True][1])
+    AUDITED["molecules"] += n
+    AUDITED["loads"] += loads
+    assert not bad, "\n".join(["translated code breaks a silicon rule:", *bad[:20]])
 
 
 def jit_stats(serial: str) -> dict[str, int]:
@@ -1193,6 +1194,269 @@ vectors:
 """
 
 
+def prog_sched_faults(seed: int, n_blocks: int = 24) -> str:
+    """Randomised multi-instruction blocks with mixed ALU, flags, shifts, branches and 5-6 memory accesses
+    (loads/stores of .b/.w/.l at aligned, 2 mod 4 and odd offsets across distinct pages).  Each block is
+    run once with all pages mapped (so it compiles at threshold 1), then once with each memory access's
+    page unmapped (and, for stores, write-protected).  The access-fault handler hashes SR, PC, SSW, fault
+    address, all registers and all test-page bytes before mapping the page RW and restarting via RTE."""
+    r = random.Random(seed)
+    pte = lambda pg: 0x30400 + 4 * (0x40 + pg)                      # noqa: E731
+    dregs = [f"%d{i}" for i in range(8)]
+    blocks = []
+    calls = []
+    for b in range(n_blocks):
+        insns: list[str] = []
+        pages: list[tuple[int, bool]] = []      # (page_idx, is_store)
+        pg_order = list(range(5))
+        r.shuffle(pg_order)
+        n_mem = 5
+        # Interleave ALU ops with memory ops targeting distinct pages %a0..%a4 (and optional stack on page 5)
+        for step in range(n_mem):
+            for _ in range(r.randint(1, 3)):
+                d1, d2 = r.sample(dregs, 2)
+                insns.append(r.choice([
+                    f"add.l {d1},{d2}", f"sub.w {d1},{d2}", f"eor.b {d1},{d2}",
+                    f"and.l {d1},{d2}", f"or.w {d1},{d2}", f"addq.l #{r.randint(1, 8)},{d1}",
+                    f"subq.w #{r.randint(1, 8)},{d1}", f"neg.l {d1}", f"not.w {d1}",
+                    f"rol.l #{r.randint(1, 7)},{d1}", f"lsl.w #{r.randint(1, 7)},{d1}",
+                    f"lsr.l #{r.randint(1, 7)},{d1}", f"asr.b #{r.randint(1, 4)},{d1}",
+                    f"exg {d1},{d2}", f"moveq #{r.randint(-64, 63)},{d1}",
+                    f"swap {d1}", f"ext.w {d1}", f"tst.l {d1}", f"cmp.w {d1},{d2}",
+                ]))
+            pg = pg_order[step]
+            areg = f"%a{pg}"
+            dreg = r.choice(dregs)
+            sz = r.choice(["b", "w", "l"])
+            is_st = r.random() < 0.5
+            mode = r.choice(["disp", "post", "pre"])
+            off = r.choice([0, 2, 4, 1, 3, 6, 8, 10]) if sz == "b" else r.choice([0, 2, 4, 6, 1, 3, 8])
+            if mode == "disp":
+                ea = f"{off}({areg})"
+            elif mode == "post":
+                ea = f"({areg})+"
+            else:
+                ea = f"-({areg})"
+            if is_st:
+                insns.append(r.choice([
+                    f"move.{sz} {dreg},{ea}",
+                    f"clr.{sz} {ea}",
+                ]))
+            else:
+                insns.append(r.choice([
+                    f"move.{sz} {ea},{dreg}",
+                    f"add.{sz} {ea},{dreg}",
+                    f"cmp.{sz} {ea},{dreg}",
+                    f"tst.{sz} {ea}",
+                ]))
+            pages.append((pg, is_st))
+            if step == 2 and r.random() < 0.6:
+                lbl = f"L{b}_{step}"
+                insns.append(f"{r.choice(['bne.s', 'bpl.s', 'bcc.s'])} {lbl}")
+                insns.append(f"addq.l #3,{r.choice(dregs)}")
+                insns.append(f"{lbl}:")
+        # Optional stack push/pop on page 5
+        if r.random() < 0.5:
+            d1, d2 = r.sample(dregs, 2)
+            insns.append(f"move.l {d1},-(%sp)")
+            insns.append(f"eor.l {d2},{d1}")
+            insns.append(f"add.l (%sp)+,{d2}")
+            pages.append((5, True))
+        # Trailing ALU ops so the scheduler has work to overlap with the last access
+        for _ in range(2):
+            d1, d2 = r.sample(dregs, 2)
+            insns.append(r.choice([f"add.l {d1},{d2}", f"eor.w {d1},{d2}", f"rol.l #3,{d1}"]))
+        insns.append("rts")
+        blocks.append(f"blk_{b}:\n" + "\n".join("    " + x for x in insns))
+        # Test sequence: warmup (all RW), then fault each page (unmap, and wp for stores)
+        tests = [(-1, 0)]
+        for pg, is_st in pages:
+            tests.append((pg, 1))              # unmapped
+            if is_st:
+                tests.append((pg, 2))          # write-protected
+        for pg, kind in tests:
+            calls.append(f"    moveq #{pg},%d0\n    moveq #{kind},%d1\n    lea blk_{b},%a5\n    bsr run_one")
+    return f"""    .text
+    .globl _start
+    .equ ROOT, 0x30000
+    .equ PG0,  0x30400
+_start:
+    lea 0x8000,%sp
+    lea vectors,%a0
+    movec %a0,%vbr
+    move.l #0x30202,ROOT
+    move.l #0x30402,0x30200
+    move.l #0x30502,0x30204
+    lea PG0,%a0
+    moveq #1,%d0
+    move.w #127,%d1
+1:  move.l %d0,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,1b
+    lea {pte(0):#x},%a0
+    move.l #0x50001,%d0
+    moveq #5,%d1
+2:  move.l %d0,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,2b
+    move.l #ROOT,%d0
+    movec %d0,%srp
+    movec %d0,%urp
+    pflusha
+    move.l #0x8000,%d0
+    movec %d0,%tc
+    clr.l CHK
+    clr.l FCNT
+    lea 0x20000,%a6
+    move.l %a6,LOGP
+{chr(10).join(calls)}
+    moveq #0,%d0
+    movec %d0,%tc
+    move.l CHK,%d0
+    move.l FCNT,%d1
+    stop #0x2700
+
+run_one:                                | d0 = page (-1: none), d1 = kind (1=unmap, 2=wp), a5 = block
+    movem.l %d0-%d1/%a5,-(%sp)
+    bsr map_all_rw
+    lea 0x40000,%a0                     | init 64 bytes at start+0x100 of each of the 6 pages
+    move.l #0x13579BDF,%d2
+    moveq #5,%d3
+1:  lea 0x100(%a0),%a1
+    moveq #15,%d4
+2:  move.l %d2,(%a1)+
+    add.l #0x01020305,%d2
+    rol.l #3,%d2
+    dbra %d4,2b
+    adda.l #0x1000,%a0
+    dbra %d3,1b
+    movem.l (%sp),%d0-%d1/%a5
+    tst.l %d0
+    bmi.s 4f
+    lea {pte(0):#x},%a0
+    cmpi.l #1,%d1
+    bne.s 3f
+    clr.l (%a0,%d0.l*4)
+    bra.s 35f
+3:  ori.l #4,(%a0,%d0.l*4)
+35: pflusha
+4:  move.l %a5,TARGET
+    | run block in user mode so WP faults trigger; return via rts to user_ret -> trap #5
+    lea user_ret,%a0
+    move.l %a0,0x5511C                  | write through physical alias (page 5 may be unmapped/WP)
+    lea 0x4511C,%a0
+    move.l %a0,%usp
+    move.w #0,-(%sp)                    | format 0 frame -> rte into user mode at TARGET
+    move.l TARGET,-(%sp)
+    move.w #0x0015,-(%sp)               | user SR with X=1, Z=1, C=1
+    move.l #0x80010203,%d0
+    move.l #0x7FFE8001,%d1
+    move.l #0x12345678,%d2
+    move.l #0x9ABCDEF0,%d3
+    move.l #0x00FF00FF,%d4
+    move.l #0x55AA55AA,%d5
+    move.l #0xDEADBEEF,%d6
+    move.l #0x01234567,%d7
+    lea 0x40110,%a0
+    lea 0x41110,%a1
+    lea 0x42110,%a2
+    lea 0x43110,%a3
+    lea 0x44110,%a4
+    lea 0x45110,%a5
+    lea 0x20000,%a6
+    rte
+user_ret:
+    trap #5
+ret_back:
+    movem.l (%sp)+,%d0-%d1/%a5
+    rts
+
+h_done_user:                            | trap #5: hash final user state and return to ret_back
+    movem.l %d0-%d7/%a0-%a6,-(%sp)
+    move.w 60(%sp),%d0
+    bsr mix
+    bsr mix_all
+    bsr map_all_rw
+    move.l LOGP,%a0
+    move.l CHK,(%a0)+
+    move.l %a0,LOGP
+    movem.l (%sp)+,%d0-%d7/%a0-%a6
+    addq.l #8,%sp                       | drop trap #5 frame
+    bra ret_back
+
+map_all_rw:
+    lea {pte(0):#x},%a0
+    move.l #0x50001,%d2
+    moveq #5,%d3
+1:  move.l %d2,(%a0)+
+    add.l #0x1000,%d2
+    dbra %d3,1b
+    pflusha
+    rts
+
+h_access:
+    addq.l #1,FCNT
+    movem.l %d0-%d7/%a0-%a6,-(%sp)
+    move.w 60(%sp),%d0                  | SR
+    bsr mix
+    move.l 62(%sp),%d0                  | PC
+    bsr mix
+    move.w 72(%sp),%d0                  | SSW
+    bsr mix
+    move.l 80(%sp),%d0                  | fault address
+    bsr mix
+    bsr map_all_rw                      | map before reading pages for hash
+    bsr mix_all
+    movem.l (%sp)+,%d0-%d7/%a0-%a6
+    rte
+
+mix:
+    add.l %d0,CHK
+    move.l CHK,%d0
+    rol.l #5,%d0
+    eori.l #0x5A17,%d0
+    move.l %d0,CHK
+    rts
+
+mix_all:
+    lea 4(%sp),%a0
+    moveq #14,%d2
+    bsr mix_mem
+    move.l %usp,%a0
+    move.l %a0,%d0
+    bsr mix
+    lea 0x50000,%a0                     | physical frames 0..5 (always mapped at 0x50000..0x55000)
+    moveq #5,%d3
+1:  lea 0x100(%a0),%a1
+    moveq #15,%d2
+    exg %a0,%a1
+    bsr mix_mem
+    exg %a0,%a1
+    adda.l #0x1000,%a0
+    dbra %d3,1b
+    rts
+
+mix_mem:                                | d2+1 longs at a0
+    move.l CHK,%d0
+1:  add.l (%a0)+,%d0
+    rol.l #5,%d0
+    dbra %d2,1b
+    move.l %d0,CHK
+    rts
+
+    .align 4
+CHK:    .long 0
+FCNT:   .long 0
+LOGP:   .long 0x20000
+TARGET: .long 0
+vectors:
+    .long 0,0,h_access
+    .space 29*4
+    .long 0,0,0,0,0,h_done_user
+{chr(10).join(blocks)}
+"""
+
+
 def prog_faults(forms: tuple[str, ...] = FAULT_FORMS) -> str:
     body = []
     for i, f in enumerate(forms):
@@ -1499,6 +1763,14 @@ class TestM68k040Jit(unittest.TestCase):
         st = self.check("faults", make_image(assemble(prog_faults())), dump=(0x20000, n), ref=False)
         if JIT_STATS:
             self.assertGreater(st["XI"], 1000, "the faults were not taken in translated code")
+
+    def test_random_scheduled_faults(self) -> None:
+        """Randomised scheduled blocks: force a page fault (unmapped / write-protected) at every memory
+        access and compare the full fault frame, registers and memory against the interpreter."""
+        for seed in range(2):
+            st = self.check(f"schedflt{seed}", make_image(assemble(prog_sched_faults(seed))),
+                            dump=(0x20000, 0x1000), ref=False)
+            self.assertGreater(st.get("BLK", 0), 20)
 
     def test_random_mmu_changes(self) -> None:
         """Random remaps, unmaps, write protection, supervisor-only pages, PFLUSH / PFLUSHA, rewritten code and

@@ -582,16 +582,27 @@ def emit_jit_bench(a) -> None:
         a.st32_cms(R_V1, R_V0)
     a.movl(R_T4, 0x11223344)
 
-    def rprobe(_k: int) -> None:               # as the `rd4` / `wr4v` templates
-        a.mov(XA, R_T5)
-        a.call("jm_rd4")
-        a.br_cc(CC_NE, "jb_never")
+    def access(store: bool) -> None:           # as the `rd4` / `wr4v` templates
+        a.addi(XA, R_T5, 0)
+        if store:
+            a.bswap32(R_V5, R_T4)
+            a.nop()
+        a.nop()
+        a.nop()
+        site = a.uid("jb_site")
+        a.label(site)
+        if store:
+            a.st32_guest_va(XA, R_V5)
+        else:
+            a.ld32_guest_va(XV, XA)
+            a.bswap32(XV, XV)
+        a.hwt_sites.append((site, "jb_never", store))
+
+    def rprobe(_k: int) -> None:
+        access(False)
 
     def wprobe(_k: int) -> None:
-        a.mov(XV, R_T4)
-        a.mov(XA, R_T5)
-        a.call("jm_wr4")
-        a.br_cc(CC_NE, "jb_never")
+        access(True)
 
     a.movl(R_T5, va + 0x40)
     loop("rprobe", 10, 1, rprobe)
