@@ -34,7 +34,11 @@ class _Mol:
         self.alu_rd: set[int] = set()
         self.wr: list[int] = []
         self.ld: set[int] = set()
+        self.st_local: set[int] = set()
+        self.fild_local: set[int] = set()
         self.store = self.load = self.va = self.other = False
+        self.imul = self.fist_local = False
+        self.wide = len(w) == 4
         self.branch = br
         self.succ, _ = _flow(pc, br, pc + 4 * len(w))
         for a in atoms:
@@ -52,13 +56,25 @@ class _Mol:
                 self.lsu_rd |= {a.x, a.y}
                 self.store = True
                 self.va = a.op == _STORE and a.d in (40, 56)
+            elif a.op == 0x47:
+                self.lsu_rd.add(a.x)
+                self.st_local.add(a.imm)
+            elif a.op == 0x53:
+                self.wr.append(a.d)
+            elif a.op == 0x8A:
+                self.fild_local.add(a.imm)
+            elif a.op == 0x8F:
+                self.fist_local = True
             elif a.op != _LSU_NOP_OP:
                 self.other = True
             return
         if a.op == NOP:
             return
         if a.unit == "sys":
-            self.other = True
+            if a.op in (0x860, 0x868):
+                self.imul = True
+            else:
+                self.other = True
             return
         self.alu_rd.add(a.x)
         if a.op & 3 == 0:
@@ -98,18 +114,28 @@ def audit_latencies(mem: bytes, base: int = M040_CODE_BASE,
                 bad.append(f"{pc:#x}: hardware TLB access next to a branch")
             if m.va and not w[-1] >> 31:
                 bad.append(f"{pc:#x}: hardware TLB access without CMIT")
+            if m.imul and m.wide:
+                bad.append(f"{pc:#x}: IMULS/IMULUS in 128-bit form=0 molecule")
             front = {pc}
-            for dist in range(1, _DELAY):
+            max_d = 5 if m.imul else _DELAY
+            for dist in range(1, max_d):
                 front = {s for p in front if (q := mol(p)) is not None for s in q.succ}
                 for p in front:
                     if (q := mol(p)) is None:
                         continue
-                    for r in set(real) & q.lsu_rd:
-                        bad.append(f"{pc:#x} -> {p:#x}: r{r} is an address or value {dist} after it was written")
-                    for r in m.ld & (q.alu_rd | set(q.wr)) - {SINK, 63}:
-                        bad.append(f"{pc:#x} -> {p:#x}: r{r} used or overwritten {dist} after its load")
-                    if m.store and q.load:
-                        bad.append(f"{pc:#x} -> {p:#x}: load {dist} after a store")
+                    if dist < _DELAY:
+                        for r in set(real) & q.lsu_rd:
+                            bad.append(f"{pc:#x} -> {p:#x}: r{r} is an address or value {dist} after it was written")
+                        for r in m.ld & (q.alu_rd | set(q.wr)) - {SINK, 63}:
+                            bad.append(f"{pc:#x} -> {p:#x}: r{r} used or overwritten {dist} after its load")
+                        if m.store and q.load:
+                            bad.append(f"{pc:#x} -> {p:#x}: load {dist} after a store")
+                    if dist < 2 and (m.st_local & q.fild_local):
+                        bad.append(f"{pc:#x} -> {p:#x}: FILD.local {dist} after ST.local")
+                    if dist < 2 and m.fild_local and q.imul:
+                        bad.append(f"{pc:#x} -> {p:#x}: IMUL {dist} after FILD.local")
+                    if m.imul and q.fist_local:
+                        bad.append(f"{pc:#x} -> {p:#x}: FIST.local {dist} after IMUL (need >= 5)")
             pc += 4 * len(w)
     return n, bad
 

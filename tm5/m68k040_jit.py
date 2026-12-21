@@ -973,22 +973,26 @@ def _define_templates() -> None:
             else:
                 _merge(a, p.d, R_V0, z)
 
-    # ---- MULU.W / MULS.W <src>,Dn (hw_mul64 takes A0..A2 = XW/CCD/CCS: dead here, kind LOGIC)
+    # ---- MULU.W / MULS.W <src>,Dn (inline TM5800 MMX IMULUS/IMULS via local5[8..9] + w30/w31)
     for nm, sgn in (("mulu", 0), ("muls", 1)):
-        @template(f"{nm}2", "r:d r:s")
+        @template(f"{nm}2", "r:d r:s", raw=True)
         def _(a, p, sgn=sgn):
             if sgn:
-                a.shli(R_A0, p.s, 16)
-                a.srai(R_A0, R_A0, 16)
-                a.shli(R_A1, p.d, 16)
-                a.srai(R_A1, R_A1, 16)
+                a.shli(R_V4, p.s, 16)
+                a.srai(R_V4, R_V4, 16)
+                a.shli(R_V5, p.d, 16)
+                a.srai(R_V5, R_V5, 16)
             else:
-                a.andl(R_A0, p.s, 0xFFFF)
-                a.andl(R_A1, p.d, 0xFFFF)
-            a.addi(R_A2, 63, sgn)
-            a.call("hw_mul64")
-            a.mov(p.d, R_V0)
-            a.mov(CCR, R_V0)
+                a.andl(R_V4, p.s, 0xFFFF)
+                a.andl(R_V5, p.d, 0xFFFF)
+            a.st32_local5(8, R_V4)
+            a.st32_local5(9, R_V5)
+            a.fild_local5(30, 8)
+            a.fild_local5(31, 9)
+            (a.imuls if sgn else a.imulus)(30, 30, 31)
+            a.fist_local5(8, 30)
+            a.ld32_local5(p.d, 8)
+            a.mov(CCR, p.d)
 
     # ---- Scc (flags already in R_SR): d.b = cc ? 0xFF : 0
     @template("scc1", "r:d i:cc")
