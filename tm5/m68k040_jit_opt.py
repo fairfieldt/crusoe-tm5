@@ -36,7 +36,7 @@ after pass 2.  Slots: one per molecule (SLOTSZ bytes); times are slot addresses.
 from __future__ import annotations
 
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE, TM5_NOP
-from m68k_stage2_bus import R_A0, R_A1, R_A2, R_LR, R_SP, R_TICK, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
+from m68k_stage2_bus import CC_GE, R_A0, R_A1, R_A2, R_LR, R_SP, R_TICK, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
 from tm5_subword_audit import ALU0_IN_ALU1
 
 J_IR = 0x00830000                       # the buffer: J_IR_LIMIT bytes + one more instruction
@@ -58,6 +58,8 @@ J_POOL = 0x0085F100                     # TEMPS
 J_PREC = 0x0085F180                     # per LAZY register: record of the operation being held back
 J_READS = 0x0085F200                    # per 32 bytes of the routines of emit_jit_mem: scratch registers they read
                                         # (bits: numbers in TEMPS), << 16: those they set
+J_LOOP_PRO = 0x0085FFF0                 # self-loop: pro's br_cc record (0 if not a self-loop)
+J_LOOP_HEAD = 0x0085FFF4                # self-loop: LOOP_HEAD slot address
 J_KZ0 = 0x0085FFF8                      # Pass 1 scratch: known-zero masks of current op's X and Y
 J_KZ1 = 0x0085FFFC
 J_OPT_END = 0x00860000
@@ -77,6 +79,7 @@ TY_ALU0, TY_ALU1, TY_LIT, TY_BCC, TY_JMP, TY_CALL, TY_BAR, TY_LD, TY_ST = range(
 # Branch targets with this address bit set are side exits: their stubs may be entered with operations held back,
 # but do not contain a branch that jit_chain will patch.
 SIDE_EXIT = 0x02000000
+BACK_EDGE = 0x04000000                  # loop-closing br_cc back to LOOP_HEAD (skipping pro)
 
 _ALU_NOP_MOL = 0xC0000000 | TM5_NOP
 _LSU_NOP = 0x03B00600
@@ -161,7 +164,7 @@ def emit_jit_opt(a, J) -> None:
     # ------------------------------------------------------------------ tables (jit_init)
     lo, hi = a._labels["jm_mem_lo"], a._labels["jm_mem_hi"]
     n_rd = (hi - lo + 31) // 32
-    assert J_READS + 4 * n_rd <= J_KZ0
+    assert J_READS + 4 * n_rd <= J_LOOP_PRO
     a.label("jo_init")
     a.movl(R_V0, J_REGT)
     a.addi(R_V1, 63, -1)
@@ -517,7 +520,7 @@ def emit_jit_opt(a, J) -> None:
     # ---- 1. forward
     a.label("jof_lp")
     a.cmp(INP, J.C_JH)
-    a.br_cc(CC_AE, "job_start")
+    a.br_cc(CC_AE, "jol_start")
     a.addi(R_V0, INP, 4)
     a.ld32_cms(LIT, INP)
     a.ld32_cms(WORD, R_V0)
@@ -1138,6 +1141,151 @@ def emit_jit_opt(a, J) -> None:
     a.st32_cms(OUT, R_V2)
     a.call("jb_free")
     a.pop_lr_ret()
+
+    # ---- 1b. self-loop back edge: invert closing br_cc to exit directly, test R_TICK, branch straight to LOOP_HEAD
+    a.label("jol_start")
+    a.movl(R_V0, J_LOOP_PRO)
+    a.st32_cms(R_V0, 63)
+    a.movl(R_V0, J_ORD + 16)
+    a.cmp(ORD, R_V0)
+    a.br_cc(CC_B, "job_start")
+    a.movl(R_V0, J_REC_END - 2 * RECSZ)
+    a.cmp(REC, R_V0)
+    a.br_cc(CC_A, "job_start")
+    # check pro at J_ORD[0..1]: cmpi R_TICK, N ; br_cc CC_L, CSTART
+    a.movl(R_V0, J_ORD)
+    a.ld32_cms(R_V1, R_V0)                  # R0
+    ld(R_V2, R_V1, R_TYPE)
+    a.cmpi(R_V2, TY_ALU0)
+    a.br_cc(CC_NE, "job_start")
+    ld(R_V2, R_V1, R_ATOM)
+    a.andl(R_V3, R_V2, 0x1FFFFF00)
+    a.cmpl(R_V3, 0x17300000 | 62 << 14 | R_TICK << 8)
+    a.br_cc(CC_NE, "job_start")
+    a.andl(R_A0, R_V2, 0xFF)                # LOOP_N
+    a.cmpi(R_A0, 1)
+    a.br_cc(CC_B, "job_start")
+    a.cmpl(R_A0, 128)
+    a.br_cc(CC_AE, "job_start")
+    a.addi(R_V0, R_V0, 4)
+    a.ld32_cms(R_A1, R_V0)                  # R1 = pro's br_cc
+    ld(R_V2, R_A1, R_TYPE)
+    a.cmpi(R_V2, TY_BCC)
+    a.br_cc(CC_NE, "job_start")
+    ld(R_V2, R_A1, R_PMASK)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "job_start")
+    ld(R_V2, R_A1, R_LIT)
+    J.cld(a, R_V3, "CSTART")
+    a.cmp(R_V2, R_V3)
+    a.br_cc(CC_NE, "job_start")
+    # check tail: RB (br_cc CC, BSTART), 0..7 LAZY writes from jo_mat_all, RJ (br exit_target)
+    a.addi(R_V0, ORD, -4)
+    a.ld32_cms(R_A2, R_V0)                  # RJ
+    ld(R_V2, R_A2, R_TYPE)
+    a.cmpi(R_V2, TY_JMP)
+    a.br_cc(CC_NE, "job_start")
+    ld(R_V2, R_A2, R_PMASK)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "job_start")
+    ld(R_V2, R_A2, R_LIT)
+    a.testl(R_V2, SIDE_EXIT)
+    a.br_cc(CC_NE, "job_start")
+    a.addi(INP, ORD, -8)                    # scan backwards past materialized LAZY writes to RB
+    a.movl(R_V5, J_ORD + 4)
+    a.label("jol_scan")
+    a.cmp(INP, R_V5)
+    a.br_cc(CC_BE, "job_start")
+    a.ld32_cms(R_V1, INP)
+    ld(R_V2, R_V1, R_TYPE)
+    a.cmpi(R_V2, TY_BCC)
+    a.br_cc(CC_AE, "jol_gotb")
+    ld(R_V2, R_V1, R_D)
+    a.cmpi(R_V2, 62)
+    a.br_cc(CC_AE, "job_start")
+    regt(R_V3, R_V2)
+    ld(R_V3, R_V3, RT_CLASS)
+    a.cmpi(R_V3, len(LAZY))
+    a.br_cc(CC_AE, "job_start")
+    a.addi(INP, INP, -4)
+    a.br("jol_scan")
+    a.label("jol_gotb")
+    a.cmpi(R_V2, TY_BCC)
+    a.br_cc(CC_NE, "job_start")
+    ld(R_V2, R_V1, R_LIT)
+    J.cld(a, R_V3, "BSTART")
+    a.cmp(R_V2, R_V3)
+    a.br_cc(CC_NE, "job_start")
+    ld(R_V2, R_V1, R_ATOM)
+    a.shri(R_V3, R_V2, 29)
+    a.cmpi(R_V3, 5)
+    a.br_cc(CC_NE, "job_start")
+    # Move materialized LAZY writes [INP+4, ORD-4) before RB', then emit RB', RCMP, RBCK, RSLW
+    a.mov(R_V4, INP)
+    a.addi(R_V5, ORD, -4)
+    a.label("jol_mv")
+    a.addi(R_V3, R_V4, 4)
+    a.cmp(R_V3, R_V5)
+    a.br_cc(CC_AE, "jol_mvd")
+    a.ld32_cms(R_V2, R_V3)
+    a.st32_cms(R_V4, R_V2)
+    a.addi(R_V4, R_V4, 4)
+    a.br("jol_mv")
+    a.label("jol_mvd")
+    ld(R_V2, R_V1, R_ATOM)
+    a.movl(R_V3, 1 << 25)
+    a.xor(R_V2, R_V2, R_V3)                 # invert condition code
+    st(R_V1, R_ATOM, R_V2)
+    ld(R_V2, R_A2, R_LIT)
+    st(R_V1, R_LIT, R_V2)
+    ld(R_V2, R_A2, R_IRA)
+    st(R_V1, R_IRA, R_V2)
+    st(R_V1, R_PMASK, 63)
+    a.st32_cms(R_V4, R_V1)
+    a.addi(R_V4, R_V4, 4)
+    # RCMP: cmpi R_TICK, LOOP_N
+    a.mov(R_V1, REC)
+    a.addi(REC, REC, RECSZ)
+    a.orl(R_V2, R_A0, 0x17300000 | 62 << 14 | R_TICK << 8)
+    st(R_V1, R_ATOM, R_V2)
+    a.movl(R_V2, TM5_NOP)
+    st(R_V1, R_LIT, R_V2)
+    a.addi(R_V2, 63, TY_ALU0)
+    st(R_V1, R_TYPE, R_V2)
+    a.addi(R_V2, 63, R_TICK)
+    st(R_V1, R_X, R_V2)
+    a.addi(R_V2, 63, 63)
+    st(R_V1, R_Y, R_V2)
+    a.addi(R_V2, 63, 62)
+    st(R_V1, R_D, R_V2)
+    for off in (R_PMASK, R_NEW, R_KZ0, R_KZ1):
+        st(R_V1, off, 63)
+    a.st32_cms(R_V4, R_V1)
+    a.addi(R_V4, R_V4, 4)
+    # RBCK: br_cc CC_GE, LOOP_HEAD
+    a.mov(R_V1, REC)
+    a.addi(REC, REC, RECSZ)
+    a.movl(R_V2, (5 << 29) | (CC_GE << 25))
+    st(R_V1, R_ATOM, R_V2)
+    a.movl(R_V2, BACK_EDGE)
+    st(R_V1, R_LIT, R_V2)
+    a.addi(R_V2, 63, TY_BCC)
+    st(R_V1, R_TYPE, R_V2)
+    a.addi(R_V2, 63, 63)
+    for off in (R_X, R_Y, R_D):
+        st(R_V1, off, R_V2)
+    st(R_V1, R_PMASK, 63)
+    st(R_V1, R_NEW, 63)
+    a.st32_cms(R_V4, R_V1)
+    a.addi(R_V4, R_V4, 4)
+    # RSLW (reusing RJ): br CSTART | SIDE_EXIT
+    J.cld(a, R_V2, "CSTART")
+    a.orl(R_V2, R_V2, SIDE_EXIT)
+    st(R_A2, R_LIT, R_V2)
+    a.st32_cms(R_V4, R_A2)
+    a.addi(ORD, R_V4, 4)
+    a.movl(R_V0, J_LOOP_PRO)
+    a.st32_cms(R_V0, R_A1)
 
     a.label("job_start")
     J.cst(a, "JO_NOW", NOW)
@@ -1791,6 +1939,47 @@ def emit_jit_opt(a, J) -> None:
     a.label("josb_all")                     # everything before it first, loads landed
     mx(E, MAXC)
     mxl(E, LLD, 2)
+    ld(R_V0, REC, R_LIT)
+    a.testl(R_V0, BACK_EDGE)
+    a.br_cc(CC_E, "josb_put")
+    # Back-edge jumps to LOOP_HEAD (skipping pro): satisfy ALU/load/call -> LSU & store -> load across the edge
+    a.movl(R_V4, J_LOOP_HEAD)
+    a.ld32_cms(R_V4, R_V4)
+    for d in (0, 1):
+        u = a.uid("jbke")
+        if d:
+            a.addi(R_V4, R_V4, M1)
+        a.cmp(R_V4, SEND)
+        a.br_cc(CC_AE, u)
+        ld(R_V5, R_V4, S_MASK)
+        a.testi(R_V5, SM_LSU)
+        a.br_cc(CC_E, u)
+        a.addi(R_V0, LFLOOR, -(1 + d) * M1)
+        mx(E, R_V0)
+        ld(R_V5, R_V4, S_LSU)
+        a.shri(R_V1, R_V5, 2)
+        a.andi(R_V1, R_V1, 63)
+        a.cmpi(R_V1, 62)
+        a.br_cc(CC_AE, u)
+        regt(R_V2, R_V1)
+        ld(R_V0, R_V2, RT_RL)
+        a.addi(R_V0, R_V0, -(1 + d) * M1)
+        mx(E, R_V0)
+        v = a.uid("jbks")
+        a.testl(R_V5, 0x00400000)           # store (0x44) vs load (0x40)
+        a.br_cc(CC_E, v)
+        a.shri(R_V1, R_V5, 8)
+        a.andi(R_V1, R_V1, 63)
+        a.cmpi(R_V1, 62)
+        a.br_cc(CC_AE, u)
+        regt(R_V2, R_V1)
+        ld(R_V0, R_V2, RT_RL)
+        a.addi(R_V0, R_V0, -(1 + d) * M1)
+        mx(E, R_V0)
+        a.br(u)
+        a.label(v)
+        mxl(E, LST, 2 - d)
+        a.label(u)
     a.br("josb_put")
     a.label("josb_bar")                     # (these routines do not expect results or stores in flight)
     mxl(E, MAXC, 3)
@@ -1810,6 +1999,14 @@ def emit_jit_opt(a, J) -> None:
     a.st32_cms(R_V2, R_V0)
     st(E, S_W0, W)
     a.addi(LBR, E, M1)
+    a.movl(R_V0, J_LOOP_PRO)
+    a.ld32_cms(R_V1, R_V0)
+    a.cmp(REC, R_V1)
+    a.br_cc(CC_NE, "josb_npro")
+    a.mov(FLOOR, LBR)
+    a.movl(R_V0, J_LOOP_HEAD)
+    a.st32_cms(R_V0, LBR)
+    a.label("josb_npro")
     a.cmpi(TYPE, TY_CALL)
     a.br_cc(CC_E, "josb_call")
     a.cmpi(TYPE, TY_BAR)
@@ -1951,7 +2148,7 @@ def emit_jit_opt(a, J) -> None:
     ld(HA, ES, S_ADDR)
     ld(PM, REC, R_PMASK)
     ld(TGT, REC, R_LIT)
-    a.andl(TGT, TGT, ~SIDE_EXIT & 0xFFFFFFFF)
+    a.andl(TGT, TGT, ~(SIDE_EXIT | BACK_EDGE) & 0xFFFFFFFF)
     a.mov(STUB, J.C_JH)
     a.addi(D, 63, 0)
     a.mov(LIM, ES)                          # operations behind this molecule have not been done
@@ -2001,6 +2198,13 @@ def emit_jit_opt(a, J) -> None:
     a.label("joxb_dir")
     a.mov(STUB, TGT)
     ld(LIT, REC, R_LIT)
+    a.testl(LIT, BACK_EDGE)
+    a.br_cc(CC_E, "joxb_dir2")
+    a.movl(R_V0, J_LOOP_HEAD)
+    a.ld32_cms(R_V0, R_V0)
+    ld(STUB, R_V0, S_ADDR)
+    a.br("joxb_br")
+    a.label("joxb_dir2")
     a.mov(R_A1, HA)
     a.call("jo_slot")
     a.label("joxb_br")
