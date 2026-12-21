@@ -2357,10 +2357,11 @@ def emit_jit_mem(a: M68k040Asm) -> None:
       jm_prn, jm_pwn   XI = host address of XA for XB + 2 bytes; jm_pw1 for one byte
       jm_lh1/2/4  XV = [XI]                         jm_lhp2/4, jm_shp1/2/4   the same / store, XI += size
 
-    The first two groups come back "equal" if they did it, "not equal" (nothing changed) if the soft TLB
-    has no entry, the address is odd or the access crosses a page.  Stores into a page that holds
-    translations (tag | JIT_WTAG_CODE) go through `jm_wcode`.  A 4-byte access at 2 mod 4 (the 68k stack
-    is only word aligned) is split: the CPU wants naturally aligned ones.
+    The first two groups come back "equal" if they did it, "not equal" (nothing changed) if the TLB has
+    no entry, the address is odd or the access crosses a page.  Loads go through the hardware TLB
+    (m68k040_hwtlb; a fault diverts to the load's stub), stores through the soft TLB.  Stores into a page
+    that holds translations (tag | JIT_WTAG_CODE) go through `jm_wcode`.  A 4-byte store or host-address
+    access at 2 mod 4 (the 68k stack is only word aligned) is split: the CPU wants naturally aligned ones.
     Clobbered: XA (= address), XH, V0-V5, TMP*, LR, stores: XI too; the rest stays."""
     from m68k040_pack import PackAsm
 
@@ -2429,34 +2430,55 @@ def emit_jit_mem(a: M68k040Asm) -> None:
         p.movl(K, 0x00FF00FF)
         swap32(XV, XV, R_V4, R_V5)
 
-    # ---- loads ----
+    # ---- loads: through the hardware TLB (m68k040_hwtlb) ----
+    # An odd address or a 4-byte access that crosses a page takes the slow path before the load: the TLB
+    # cannot do the crossing one (quirk 3.5: it traps before any translation).  A 4-byte access at 2 mod 4
+    # is one load (silicon, 3a-G: unaligned accesses inside a page work).  The load's stub answers "not
+    # equal" with every register as it was: no soft-TLB entry, or one that the TLB may not hold.
+    def hw_load(z: int, stub: str) -> None:
+        {1: p.ld8_guest_va, 2: p.ld16_guest_va, 4: p.ld32_guest_va}[z](XV, XA)
+        p.site(stub)
+        p.cmp(63, 63)                      # done: "equal"
+
+    def stub(name: str) -> None:
+        p.entry(name, align=8)
+        p.cmpi(63, 1)
+        p.ret()
+
     for name in ("rd4", "pop4"):
         p.entry(f"jm_{name}")
         if name == "pop4":
             p.mov(XA, gh(15))
-        index(4, 2, "r", f"jm_{name}_2")
-        for split in (False, True):
-            if split:
-                p.label(f"jm_{name}_2")
-            probe("jm_miss", split)
-            if name == "pop4":
-                p.addi(gh(15), XA, 4)
-            load4(H, R_V3, split)
-            p.ret()
+        p.andl(R_V1, XA, 0xFFF)
+        p.addi(R_V1, R_V1, 2)
+        p.testl(R_V1, 0x1001)              # odd, or 0xFFE: crosses
+        p.br_cc(CC_NE, "jm_miss")
+        hw_load(4, f"jm_{name}_hs")
+        if name == "pop4":
+            p.addi(gh(15), XA, 4)
+        p.movl(K, 0x00FF00FF)
+        swap32(XV, XV, R_V4, R_V5)
+        p.ret()
         if name == "rd4":                  # (every probe's miss: "not equal" goes back)
             p.label("jm_miss", loop=True)
             p.ret()
+        stub(f"jm_{name}_hs")
     p.entry("jm_rd2")
-    index(2, 0, "r")
-    probe("jm_miss")
-    load2(H)
+    p.testi(XA, 1)
+    p.br_cc(CC_NE, "jm_miss")
+    hw_load(2, "jm_rd2_hs")
+    p.shri(R_V4, XV, 8)                    # (sub-word load: bits 31:16 are not written, quirk 2.1)
+    p.andl(R_V5, XV, 0xFF)
+    p.andl(R_V4, R_V4, 0xFF)
+    p.shli(R_V5, R_V5, 8)
+    p.or_(XV, R_V4, R_V5)
     p.ret()
+    stub("jm_rd2_hs")
     p.entry("jm_rd1")
-    index(1, 0, "r")
-    probe("jm_miss")
-    p.ld8_raw(XV, H)
+    hw_load(1, "jm_rd1_hs")
     p.andl(XV, XV, 0xFF)
     p.ret()
+    stub("jm_rd1_hs")
 
     # ---- stores ----
     # XH = kind for jm_wcode: bytes - 1, | 0x40 address only (jm_pw*), | 0x80 jm_push4

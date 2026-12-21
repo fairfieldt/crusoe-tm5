@@ -58,6 +58,9 @@ from test_vaio_real_silicon_audit import audit_tm5_blob
 from tm5_subword_audit import audit_code, audit_templates, audit_widths
 
 _BINS: dict[bool, bytes] = {}
+# $QHWTLB_FORCE (qemu's HW TLB model): every translated access misses first (1) or takes the slow path (2).
+# Exhaustive fault runs: everything must still be identical, only the "stays in translated code" counts differ.
+HW_FORCED = os.environ.get("QHWTLB_FORCE", "0") not in ("", "0")
 AUDITED = {"loads": 0}
 
 
@@ -1000,6 +1003,150 @@ vectors:
 """
 
 
+def prog_mmu_random(seed: int, rounds: int = 64, n_acc: int = 28) -> str:
+    """Randomised MMU changes between calls of one hot routine (translated after the first call): 8 pages at
+    0x40000 are remapped to other frames, unmapped, write-protected or made supervisor-only (then PFLUSH or
+    PFLUSHA), the routine's immediate is rewritten, and every other 8 rounds it runs in user mode.  Its
+    accesses: every size at aligned, 2 mod 4, odd and page-crossing addresses, loads, stores and
+    read-modify-writes.  The access-fault handler maps the page (frame kept, else frame 15) and the
+    instruction restarts.  Per round: the routine's sum; at the end the fault sum and a sum over all frames."""
+    r = random.Random(seed)
+    pte = lambda page: 0x30400 + 4 * (0x40 + page)                      # noqa: E731
+    va = lambda page, off: 0x40000 + 0x1000 * page + off                 # noqa: E731
+    offs = lambda: r.choice([r.randrange(0, 0x1000, 4), r.randrange(2, 0x1000, 4), r.randrange(1, 0x1000, 2),
+                             0xFFE, 0xFFD, 0xFFF, 0xFFC, 0x000])         # noqa: E731
+    acc, read = [], []
+    for _ in range(n_acc):
+        a, b = va(r.randrange(8), offs()), va(r.randrange(8), offs())
+        read.append((a >> 12) & 7)
+        acc += r.choice([
+            [f"move.l {a:#x}:l,%d0", "add.l %d0,%d7"], [f"move.w {a:#x}:l,%d0", "add.l %d0,%d7"],
+            [f"move.b {a:#x}:l,%d0", "add.l %d0,%d7"], [f"add.l {a:#x}:l,%d7"], [f"cmp.w {a:#x}:l,%d7", "scs %d0", "add.l %d0,%d7"],
+            [f"lea {a:#x}:l,%a0", "move.l (%a0)+,%d0", "add.l %d0,%d7", "add.l %a0,%d7"],
+            [f"lea {a + 4:#x}:l,%a0", "move.w -(%a0),%d0", "add.l %d0,%d7"],
+            [f"move.l %d7,{a:#x}:l"], [f"move.w %d7,{a:#x}:l"], [f"move.b %d7,{a:#x}:l"],
+            [f"addq.l #1,{a:#x}:l"], [f"not.w {a:#x}:l"], [f"move.l {a:#x}:l,{b:#x}:l"],
+            [f"lea {a:#x}:l,%a0", "movem.l (%a0),%d0-%d2", "add.l %d0,%d7", "add.l %d2,%d7"]])
+        acc.append(f"rol.l #{r.randrange(1, 8)},%d7")
+    rounds_src = []
+    for i in range(rounds):
+        user = (i >> 3) & 1                   # (8 rounds in each mode: most changes find the key as it was)
+        rounds_src += (["move.w #0x0700,%sr"] if user else []) + ["bsr acc"] + (["trap #5"] if user else [])
+        rounds_src += ["move.l %d7,(%a6)+"]
+        if i % 16 == 6:                    # a supervisor-only page that the routine reads before user mode
+            pg = r.choice(read)
+            rounds_src += [f"ori.l #0x80,{pte(pg):#x}", f"lea {va(pg, 0):#x}:l,%a1", "pflush (%a1)"]
+        for _ in range(0 if i % 16 == 7 else r.choice([1, 1, 2, 3])):    # (then straight into user mode)
+            pg = r.randrange(8)
+            kind = r.choice(["remap", "remap", "unmap", "wp", "wp", "super", "clear", "smc"])
+            if kind == "smc":
+                rounds_src += [f"addi.l #{r.getrandbits(16):#x},patch+2"]
+                continue
+            rounds_src += {"remap": [f"move.l #{(0x50 + r.randrange(16)) << 12 | 1:#x},{pte(pg):#x}"],
+                           "unmap": [f"clr.l {pte(pg):#x}"], "wp": [f"ori.l #4,{pte(pg):#x}"],
+                           "super": [f"ori.l #0x80,{pte(pg):#x}"], "clear": [f"andi.l #0xFFFFFF7B,{pte(pg):#x}"]}[kind]
+            rounds_src += ["pflusha"] if r.random() < 0.2 else [f"lea {va(pg, 0):#x}:l,%a1", "pflush (%a1)"]
+    body = "\n".join("    " + x for x in rounds_src)
+    accs = "\n".join("    " + x for x in acc)
+    return f"""    .text
+    .globl _start
+    .equ ROOT, 0x30000
+    .equ PG0,  0x30400
+_start:
+    lea 0x8000,%sp
+    lea 0x7000,%a0
+    move.l %a0,%usp
+    lea vectors,%a0
+    movec %a0,%vbr
+    lea 0x20000,%a6
+    move.l #0x30202,ROOT
+    move.l #0x30402,0x30200
+    move.l #0x30502,0x30204
+    lea PG0,%a0
+    moveq #1,%d0
+    move.w #127,%d1
+1:  move.l %d0,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,1b
+    lea {pte(0):#x},%a0
+    move.l #0x50001,%d0
+    moveq #7,%d1
+2:  move.l %d0,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,2b
+    lea 0x50000,%a0                     | frames: a pattern
+    move.l #{r.getrandbits(32):#x},%d0
+    move.w #0x3FFF,%d1
+3:  move.l %d0,(%a0)+
+    rol.l #7,%d0
+    addi.l #0x9E3779B9,%d0
+    dbra %d1,3b
+    move.l #ROOT,%d0
+    movec %d0,%srp
+    movec %d0,%urp
+    pflusha
+    move.l #0x8000,%d0
+    movec %d0,%tc
+    moveq #0,%d6
+    moveq #0,%d7
+{body}
+    moveq #0,%d0
+    movec %d0,%tc
+    move.l %d6,(%a6)+
+    lea 0x50000,%a0
+    moveq #0,%d5
+    move.w #0x3FFF,%d1
+4:  add.l (%a0)+,%d5
+    rol.l #1,%d5
+    dbra %d1,4b
+    move.l %d5,(%a6)+
+    stop #0x2700
+acc:
+{accs}
+patch:
+    addi.l #0x1234,%d7
+    rts
+h_access:
+    movem.l %d0-%d1/%a0,-(%sp)
+    move.l 12+0x14(%sp),%d0             | fault address
+    add.l %d0,%d6
+    rol.l #5,%d6
+    move.l %d0,%d1
+    subi.l #0x40000,%d1
+    cmpi.l #0x8000,%d1
+    bcc.s 9f
+    lsr.l #8,%d1
+    lsr.l #2,%d1
+    andi.w #0xFFFC,%d1
+    lea {pte(0):#x},%a0
+    move.l (%a0,%d1.l),%d0
+    andi.l #0xFFFFF000,%d0
+    bne.s 5f
+    move.l #0x5F000,%d0
+5:  ori.l #1,%d0
+    move.l %d0,(%a0,%d1.l)
+    move.l 12+0x14(%sp),%a0
+    pflush (%a0)
+    movem.l (%sp)+,%d0-%d1/%a0
+    rte
+9:  move.l #0xBAD0BAD0,%d6              | a fault outside the pages under test
+    moveq #0,%d0
+    movec %d0,%tc
+    move.l %d6,0x20000
+    stop #0x2700
+h_super:
+    ori.w #0x2000,(%sp)
+    rte
+    .align 4
+vectors:
+    .long 0,0,h_access,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,h_super
+"""
+
+
 def prog_faults(forms: tuple[str, ...] = FAULT_FORMS) -> str:
     body = []
     for i, f in enumerate(forms):
@@ -1266,7 +1413,7 @@ class TestM68k040Jit(unittest.TestCase):
         """Long accesses at 2 mod 4 run in translated code; page-crossing ones are interpreted."""
         st = self.check("misal", make_image(assemble(PROG_JIT_MISAL)), dump=(0x20000, 0x4000))
         self.assertGreater(st.get("SMC", 0), 0, "no SMC invalidation happened")
-        if JIT_STATS:
+        if JIT_STATS and not HW_FORCED:
             self.assertLess(st["XI"], 700, "long accesses at 2 mod 4 leave translated code")
 
     def test_tlb_generation_wrap(self) -> None:
@@ -1276,7 +1423,7 @@ class TestM68k040Jit(unittest.TestCase):
     def test_full_format_index(self) -> None:
         """Full extension words incl. memory indirection run in translated code."""
         st = self.check("fullext", make_image(assemble(prog_fullext())), dump=(0x20000, 0x4000))
-        if JIT_STATS:
+        if JIT_STATS and not HW_FORCED:
             self.assertLess(st["XI"], 100, "full-format EAs leave translated code")
         self.assertLess(st["NOJ"], 12, "full-format EAs are not translated")
 
@@ -1300,6 +1447,14 @@ class TestM68k040Jit(unittest.TestCase):
         st = self.check("faults", make_image(assemble(prog_faults())), dump=(0x20000, n), ref=False)
         if JIT_STATS:
             self.assertGreater(st["XI"], 1000, "the faults were not taken in translated code")
+
+    def test_random_mmu_changes(self) -> None:
+        """Random remaps, unmaps, write protection, supervisor-only pages, PFLUSH / PFLUSHA, rewritten code and
+        user / supervisor switches around a hot routine: the TLB (soft and hardware) never answers stale."""
+        for seed in range(4):
+            st = self.check(f"mmurand{seed}", make_image(assemble(prog_mmu_random(seed))), dump=(0x20000, 4 * 66),
+                            ref=False)
+            self.assertGreater(st.get("BLK", 0), 0)
 
     def test_dropped_flags_at_faults(self) -> None:
         """A fault right after a flag write that the translation drops: the exception frame has its flags."""
@@ -1397,8 +1552,8 @@ class TestM68k040Jit(unittest.TestCase):
 
         # the bug that hung the real machine (8259ed2): two halves combined without a mask
         syms = build_m68k040_binary(jit=True)[1]
-        o = jit.index(struct.pack("<I", 0xFFFF), syms["jm_rd4_2"] - M040_CODE_BASE)
-        self.assertLess(o, syms["jm_rd4_2"] - M040_CODE_BASE + 256)
+        o = jit.index(struct.pack("<I", 0xFFFF), syms["jm_lh4_2"] - M040_CODE_BASE)
+        self.assertLess(o, syms["jm_lh4_2"] - M040_CODE_BASE + 256)
         broken = jit[:o] + struct.pack("<I", 0xFFFFFFFF) + jit[o + 4:]
         self.assertNotEqual(audit_code(broken, M040_CODE_BASE, skip=stored)[1], [])
 

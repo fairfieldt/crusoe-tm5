@@ -1,6 +1,9 @@
 """TM5800 hardware TLB for the 68040 JIT (every JIT build).
 
-The IRAM vectors, the refill / write-protect / micro-TLB handlers, the flush and hwt_init (from jit_init).
+The IRAM vectors, the refill / write-protect / micro-TLB handlers, the flush, hwt_sync and hwt_init (before
+jit_init).  Translated code's loads (m68k040_jit: jm_rd1/2/4, jm_pop4) go through the TLB; its stores still
+use the soft TLB.  hwt_sync flushes the TLB whenever the soft TLB loses entries (tlb_flush_all, tlb_flush_page)
+or the key changes (set_sr, skey_sync: S bit; a new generation), so a hit is always one the soft TLB would give.
 
 The TLB caches the soft TLB (m68k040_stage2): a miss looks up the soft-TLB entry of the address and, if the
 entry is valid for the current key (S bit and generation in R4_SKEY), installs host page | attributes:
@@ -321,6 +324,22 @@ def emit_hwtlb(a, J) -> None:
     a.ret()
 
     # ================================================================= normal code (CMIT=1)
+    # hwt_sync: the soft TLB changed (flush, new generation or S key): flush the TLB once it is set up and
+    # note the key its entries will belong to.  Keeps every register but R_TMP.
+    a.label("hwt_sync")
+    a.push_lr(R_LR)
+    for r in (R_V0, R_V1, R_V2):
+        a.push(r)
+    a.ld_st(R_V0, J.OFF4_HWT_ON)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "hwts_off")
+    a.call("hwt_flush")
+    a.label("hwts_off")
+    a.st_st(J.OFF4_HWKEY, R4_SKEY)
+    for r in (R_V2, R_V1, R_V0):
+        a.pop(r)
+    a.pop_lr_ret()
+
     # hwt_map_add(V0 = molecule, V1 = stub) (clobbers V2..V4)
     a.label("hwt_map_add")
     a.shri(R_V2, R_V0, 3)
@@ -407,6 +426,9 @@ def emit_hwtlb(a, J) -> None:
     a.wrs49(0)
     a.fence()
     a.call("hwt_flush")
+    a.addi(R_V0, 63, 1)
+    a.st_st(J.OFF4_HWT_ON, R_V0)
+    a.st_st(J.OFF4_HWKEY, R4_SKEY)
     a.pop_lr_ret()
     a.commit_default = prev
 

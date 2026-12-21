@@ -94,6 +94,7 @@ class PackAsm(M68k040Asm):
         self._pending: dict[str, _State] = {}  # forward branches: state at the target
         self._loops: dict[str, _State] = {}
         self.stats = [0, 0, 0]                 # molecules, of these 128-bit, operations
+        self._sites: list[tuple[int, str]] = []  # (molecule, label) of hardware-TLB accesses
 
     def uid(self, prefix: str = "L") -> str:
         return self._base.uid(prefix)
@@ -213,6 +214,16 @@ class PackAsm(M68k040Asm):
         if op not in _LOADS:
             s.st = c
 
+    def site(self, stub: str) -> None:
+        """The access just placed goes through the hardware TLB: its molecule gets a label, entered with
+        `stub` in the fault map (m68k040_hwtlb: base.hwt_sites).  Nothing placed after this goes before
+        that molecule, so a divert sees no later operation done."""
+        c = self._last_lsu
+        name = self.uid("hws")
+        self._sites.append((c, name))
+        self._base.hwt_sites.append((name, stub))
+        self._floor = max(self._floor, c)
+
     def ld8_raw(self, d: int, addr_reg: int) -> None:
         """8-bit load; the upper bits of d are dirty on silicon."""
         self.lsu((0x40 << 20) | ((d & 63) << 14) | (16 << 8) | ((addr_reg & 63) << 2) | 1)
@@ -311,6 +322,9 @@ class PackAsm(M68k040Asm):
                 self.stats[0] += 1
             elif not wide and not off & 15 and i + 1 < n and mols[i + 1].wide():
                 wide = True                    # keeps the next molecule aligned at no cost
+            for c, name in self._sites:
+                if c == i:
+                    self._base._labels[name] = off
             alu0 = TM5_NOP if m.alu0 is None else m.alu0
             alu1 = TM5_NOP if m.alu1 is None else m.alu1
             lsu = _LSU_NOP if m.lsu is None else m.lsu
@@ -332,6 +346,8 @@ class PackAsm(M68k040Asm):
             self._base.code.extend(struct.pack(f"<{len(ws)}I", *ws))
         if self._cur is not None:
             self._cur = self._cur.shifted(n)
+        assert all(c < n for c, _ in self._sites)
+        self._sites = []
         self._mols = []
         self._rd = [_FAR] * _N
         self._frd = _FAR

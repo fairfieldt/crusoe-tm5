@@ -602,6 +602,7 @@ def emit_jit_bench(a) -> None:
         a.movl(R_V0, TLB_INVALID)
         a.addl(R_V1, base, idx)
         a.st32_cms(R_V1, R_V0)
+    a.call("hwt_flush")                        # (the hardware TLB holds the page from rprobe)
 
     # the guest VRAM was scratch: clear it
     a.movl(R_V0, Q_GUEST_VRAM_PA)

@@ -178,6 +178,8 @@ OFF4_MISC1 = 0x694
 OFF4_MISC2 = 0x698
 OFF4_MISC3 = 0x69C
 OFF4_TLB_GEN = 0x6A0                  # JIT builds: current soft-TLB generation (TLB_GEN_ONE steps)
+OFF4_HWKEY = 0x6A4                    # JIT builds: the R4_SKEY that the hardware TLB's entries belong to
+OFF4_HWT_ON = 0x6A8                   # JIT builds: 1 once hwt_init has set up the hardware TLB
 OFF4_UNDO = 0x700                     # undo log: 32 x {u32 state_off, u32 old}
 UNDO_MAX = 32
 OFF4_FP0 = 0x800                      # FP0..FP7: 16 B each (x87 layout: u64 mantissa, u16 sign|exp)
@@ -310,6 +312,15 @@ def _skey_gen(a: M68k040Asm) -> None:
     if a.JIT:
         a.ld_st(R_TMP, OFF4_TLB_GEN)
         a.or_(R4_SKEY, R4_SKEY, R_TMP)
+
+
+def _hwt_key(a: M68k040Asm) -> None:
+    """JIT builds, at the end of a leaf routine that set R4_SKEY for translated code: a new key flushes the
+    hardware TLB (hwt_sync returns to the routine's caller; clobbers R_TMP)."""
+    if a.JIT:
+        a.ld_st(R_TMP, OFF4_HWKEY)
+        a.cmp(R4_SKEY, R_TMP)
+        a.br_cc(CC_NE, "hwt_sync")
 
 
 def _tlb_lookup(a: M68k040Asm, va: int, key_mask: int, tag_reg: int, add_reg: int, miss: str) -> None:
@@ -625,6 +636,8 @@ def emit_040_mmu(a: M68k040Asm) -> None:
     # JIT builds: tags carry an 8-bit generation (part of R4_SKEY), so a flush just starts a new
     # one; the tables (48 KiB of stores, most of the L1 data cache) are cleared once per 255 flushes.
     a.label("tlb_flush_all")
+    if a.JIT:
+        a.push_lr(R_LR)
     a.movl(R4_FKEY, TLB_INVALID)
     if a.JIT:
         a.ld_st(R_V1, OFF4_TLB_FLUSHES)
@@ -660,14 +673,18 @@ def emit_040_mmu(a: M68k040Asm) -> None:
 
         emit_jit_mapping_change(a)
         a.label("tlbfa_ret")
+        a.call("hwt_sync")                 # the hardware TLB caches the soft TLB: flush it too
+        a.pop_lr_ret()
     else:
         a.ld_st(R_V1, OFF4_TLB_FLUSHES)
         a.addi(R_V1, R_V1, 1)
         a.st_st(OFF4_TLB_FLUSHES, R_V1)
-    a.ret()
+        a.ret()
 
     # --- tlb_flush_page(R_A0 = va) — invalidates both S keys of va's page in all 3 tables ---
     a.label("tlb_flush_page")
+    if a.JIT:
+        a.push_lr(R_LR)
     a.movl(R4_FKEY, TLB_INVALID)
     a.shri(R_V2, R_A0, 10)
     a.andl(R_V2, R_V2, 0x3FFC)
@@ -677,7 +694,10 @@ def emit_040_mmu(a: M68k040Asm) -> None:
         a.st32_cms(R_V3, R_V0)
     if a.JIT:
         emit_jit_mapping_change(a)
-    a.ret()
+        a.call("hwt_sync")
+        a.pop_lr_ret()
+    else:
+        a.ret()
 
     # --- tlb_fill(R_A0 = va, R_A1 = ssw size bits | ACC_*) -> R_V0 = pa, R_V1 = host page, R_V2 = direct ---
     a.label("tlb_fill")
@@ -1033,6 +1053,7 @@ def emit_040_exceptions(a: M68k040Asm) -> None:
     a.shri(R_V2, R_SR, 2)
     a.andl(R4_SKEY, R_V2, SKEY_SUPER)
     _skey_gen(a)
+    _hwt_key(a)
     a.ret()
 
     # --- skey_sync() — recompute R4_SKEY from SR (after MOVES or a fault) ---
@@ -1040,6 +1061,7 @@ def emit_040_exceptions(a: M68k040Asm) -> None:
     a.shri(R_V2, R_SR, 2)
     a.andl(R4_SKEY, R_V2, SKEY_SUPER)
     _skey_gen(a)
+    _hwt_key(a)
     a.ret()
 
     # --- push16/push32(R_A0 = val), pop16/pop32() -> R_V0: restartable (memory first, then A7) ---
@@ -1645,8 +1667,8 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.call("tlb_flush_all")
     a.call("platform_init")
     if a.JIT:
+        a.call("hwt_init")                 # (before jit_init: its measurement builds run translated loads)
         a.call("jit_init")
-        a.call("hwt_init")
     a.pop(R_T4)
     a.pop(R_T3)
 
@@ -1654,6 +1676,8 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.movl(R_SR, 0x2700)
     a.movl(R4_SKEY, SKEY_SUPER)
     _skey_gen(a)
+    if a.JIT:
+        a.call("hwt_sync")
     a.movl(R4_FKEY, TLB_INVALID)
     a.cmpi(R_T4, 0)
     a.br_cc(CC_NE, "e4_sp")
@@ -3213,6 +3237,7 @@ def build_m68k040_binary(
     from m68k_stage2_cms import emit_m68k_core_helpers, emit_m68k_opcodes
 
     a = M68k040Asm()
+    a.hwt_sites = []                   # (JIT: m68k040_hwtlb fault sites)
     a.JIT = jit_enabled(jit)
     emit_040_entry_and_loop(a)
     emit_m68k_opcodes(a)
