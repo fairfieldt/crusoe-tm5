@@ -45,8 +45,12 @@ _LIT_OPS = _LIT_AND | _LIT_LOW | _LIT_TEST | {0x1F3}
 # select result also merges into the old register on silicon (CMS 4.3.0#7: docs/P95-TM5-NARROW-WRITES.md
 # on branch p95-emu-narrow); audit_widths rejects those and anything not listed here.
 _FULL_ALU0 = {0x100, 0x103, 0x110, 0x118, 0x11B, 0x120, 0x123, 0x130, 0x133, 0x138, 0x13B, 0x163, 0x170, 0x173}
-_LOADS_STORES = {0x24, 0x2C, 0x40, 0x43, 0x44, 0x47, 0x50, 0x53, 0x54, 0x58, 0x5C,
+_LOADS_STORES = {0x08, 0x24, 0x2C, 0x40, 0x43, 0x44, 0x47, 0x50, 0x53, 0x54, 0x58, 0x5C,
                  0x80, 0x84, 0x88, 0x8A, 0x8C, 0x8F, 0x90, 0x94, 0xB8}      # 0x80..: x87 memory forms
+                                                                             # 0x08: VA->PA probe (stock 0x11ae70)
+# Molecules copied verbatim from stock CMS 4.3.0#7 into the hardware TLB handlers (m68k040_hwtlb, CMIT=0):
+# the vec1 return bundle (BRU_IND_00, stock 0x11b220) and the IRAM slot's branch to stock 0x11b0a0.
+STOCK_MOLECULES = {(0x00800000, 0x94800003, 0x14800003, 0x03B00600), (0x80023614, 0x74800003)}
 # ALU0 operations in the ALU1 slot: only those the RV32 JIT's translations of the benchmark kernels run there,
 # i.e. that the VAIO has executed with correct checksums (results/vaio-rv32-hwtlb-bench-20261218.log; OR
 # immediate, 0x13B, in its soft-TLB probe: results/vaio-rv32-perf-s4-bench-20261218.log).
@@ -131,6 +135,9 @@ def audit_widths(code: bytes, base: int, *, only: Iterable[tuple[int, int]] = ()
             w0, w1 = m[:2]
             if not w1:                       # unused memory or old CMS data in an alignment gap:
                 continue                     # every molecule we emit has form or operation bits in w1
+            if m in STOCK_MOLECULES:
+                nxt = pc + 4 * len(m)
+                continue
             if (w1 >> 29) & 3 == 0 and (len(m) == 2 or not m[3] >> 31 or (m[3] >> 29) & 3):
                 bad.append(f"{pc:#x}: malformed 128-bit molecule {w0:08x} {w1:08x}")
                 continue
