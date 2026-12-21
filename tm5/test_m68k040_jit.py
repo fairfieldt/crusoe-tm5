@@ -84,14 +84,15 @@ def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_0
         res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=snap, timeout_s=timeout_s, stop_marker=b"M68K:END",
                               code_dump=code)
         if code is not None:
-            audit_translated(code.read_bytes())
+            st = jit_stats(str(res["serial"]))
+            audit_translated(code.read_bytes(), hot=st.get("HOT"), cold=st.get("COLD"))
     serial = str(res["serial"])
     return parse_040_report(serial), serial
 
 
-def audit_translated(mem: bytes) -> None:
+def audit_translated(mem: bytes, *, hot: int | None = None, cold: int | None = None) -> None:
     """What qemu does not model: latencies, sub-word loads, operation widths (m68k040_jit_audit)."""
-    n, loads, bad = audit_cache(mem, _BINS[True][1])
+    n, loads, bad = audit_cache(mem, _BINS[True][1], hot=hot, cold=cold)
     AUDITED["molecules"] += n
     AUDITED["loads"] += loads
     assert not bad, "\n".join(["translated code breaks a silicon rule:", *bad[:20]])

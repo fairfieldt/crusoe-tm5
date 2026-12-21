@@ -501,8 +501,8 @@ _MSK = {1: 0xFF, 2: 0xFFFF}
 
 def _merge(a: M68k040Asm, d: int, v: int, z: int) -> None:
     """d.low(z) = v (v already masked to z bytes)."""
-    a.andl(d, d, (~_MSK[z]) & MASK32)
-    a.or_(d, d, v)
+    a.andl(R_V3, d, (~_MSK[z]) & MASK32)
+    a.or_(d, R_V3, v)
 
 
 def _addi(d: int, x: int, n: int) -> int:
@@ -814,7 +814,7 @@ def _define_templates() -> None:
                     emit(a, R_V5, p.d, p.s)
                     a.andl(R_V5, R_V5, _MSK[z])
                     _merge(a, p.d, R_V5, z)
-                    a.shli(CCR, p.d, sh)
+                    a.shli(CCR, R_V5, sh)
 
         @template(f"tst{z}", "r:s")
         def _(a, p, z=z, sh=sh):
@@ -846,7 +846,7 @@ def _define_templates() -> None:
                 a.xor(R_V5, p.d, R_V4)
                 a.andl(R_V5, R_V5, _MSK[z])
                 _merge(a, p.d, R_V5, z)
-                a.shli(CCR, p.d, sh)
+                a.shli(CCR, R_V5, sh)
 
         @template(f"clr{z}", "r:d")
         def _(a, p, z=z):
@@ -912,7 +912,7 @@ def _define_templates() -> None:
                 a.mov(XFA, R_V4)
                 a.shri(R_V5, R_V4, sh)
                 _merge(a, p.d, R_V5, z)
-                a.shli(CCR, p.d, sh)
+                a.mov(CCR, R_V4)
 
         for nm in ("lsr", "asr"):
             @template(f"{nm}{z}", "r:d s:m")   # m = n - 1 (ASR: + 32 - width)
@@ -929,7 +929,7 @@ def _define_templates() -> None:
                     a.add(XFA, R_V5, R_V5)
                     a.andl(R_V5, R_V5, _MSK[z])
                 _merge(a, p.d, R_V5, z)
-                a.shli(CCR, p.d, sh)
+                a.shli(CCR, R_V5, sh)
 
     for z in (1, 2, 4):
         sh = _SH[z]
@@ -947,14 +947,14 @@ def _define_templates() -> None:
                     a.or_(R_V5, R_V5, R_V4)
                     a.andl(R_V5, R_V5, _MSK[z])
                     _merge(a, p.d, R_V5, z)
-                    a.shli(CCR, p.d, sh)
+                    a.shli(CCR, R_V5, sh)
                 if nm == "ror":                # C: the highest bit
                     if z == 4:
                         a.mov(CCS, p.d)
                     else:
-                        a.shli(CCS, p.d, sh)
+                        a.shli(CCS, R_V5, sh)
                 else:
-                    a.shli(CCS, p.d, 31)
+                    a.shli(CCS, p.d if z == 4 else R_V5, 31)
 
     # ---- other register shifts / rotates (flags straight into R_SR; js_shift) ----
     for z in (1, 2, 4):
@@ -1042,7 +1042,7 @@ def _define_templates() -> None:
         a.srai(R_V5, R_V5, 24)
         a.andl(R_V5, R_V5, 0xFFFF)
         _merge(a, p.d, R_V5, 2)
-        a.shli(CCR, p.d, 16)
+        a.shli(CCR, R_V5, 16)
 
     @template("extl", "r:d")
     def _(a, p):
@@ -4007,14 +4007,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
             a.br(lp)
             a.label(lp + "_d")
         a.label("jc_noalign")
-    a.testi(C_JH, 8)                       # (128-bit molecules; zero any 8-byte gap so no stale half survives a flush)
-    a.br_cc(CC_E, "jc_al16")
-    a.addi(R_V0, C_JH, 4)
-    a.st32_cms(C_JH, 63)
-    a.st32_cms(R_V0, 63)
-    a.addi(C_JH, C_JH, 8)
-    a.label("jc_al16")
-    cst(a, "BSTART", C_JH)                 # (where the optimiser will put the block)
+    cst(a, "BSTART", C_JH)                 # (where the optimiser will put the block; always 16-byte aligned)
     a.movl(C_JH, J_IR)
     # cold region: the block's `slow` exit, then side exits and unpatched chain exits
     cst(a, "CSTART", C_JC)
@@ -4149,6 +4142,15 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.or_(R_V1, R_V1, C_N)
     a.st32_cms(R_V0, R_V1)
     a.call("jo_run")
+    # keep HOT and COLD 16-byte aligned and publish any zeroed 8-byte tail pad (no stale 128-bit half after flush)
+    for r, lbl in ((C_JH, "jcd_ah"), (C_JC, "jcd_ac")):
+        a.testi(r, 8)
+        a.br_cc(CC_E, lbl)
+        a.addi(R_V0, r, 4)
+        a.st32_cms(r, 63)
+        a.st32_cms(R_V0, 63)
+        a.addi(r, r, 8)
+        a.label(lbl)
     # SMC tracking, publication, bookkeeping
     cld(a, R_A0, "BHOST")
     a.mov(R_A1, C_HOST)

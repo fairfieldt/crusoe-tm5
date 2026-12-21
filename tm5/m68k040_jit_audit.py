@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import struct
 
-from m68k040_jit import J_COLD, J_COLD_END, J_HOT, J_HOT_END, OFF_J, SS_MOL, XA, XB, XH, XI, XV, XW
-from m68k040_stage2 import M040_CODE_BASE, M040_STATE_BASE
+from m68k040_jit import J_COLD, J_COLD_END, J_HOT, J_HOT_END, SS_MOL, SS_VAL, XA, XB, XH, XI, XV, XW
+from m68k040_stage2 import M040_CODE_BASE
 from m68k_stage2_bus import R_LR, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
 from tm5_subword_audit import LSU_NOP, NOP, SINK, Atom, _flow, audit_code, audit_widths, decode, words
 
-SCRATCH = frozenset((XA, XB, XH, XI, XV, XW, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5, R_TMP, R_TMP2, R_LR))
+SCRATCH = frozenset((SS_VAL, XA, XB, XH, XI, XV, XW, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5, R_TMP, R_TMP2, R_LR))
 _LOAD, _STORE = 0x40, 0x44
 _LSU_NOP_OP = (LSU_NOP >> 20) & 0x1FF
 _DELAY = 3
@@ -114,7 +114,8 @@ def audit_latencies(mem: bytes, base: int = M040_CODE_BASE,
     return n, bad
 
 
-def audit_cache(mem: bytes, syms: dict[str, int], base: int = M040_CODE_BASE) -> tuple[int, int, list[str]]:
+def audit_cache(mem: bytes, syms: dict[str, int], base: int = M040_CODE_BASE, *,
+                hot: int | None = None, cold: int | None = None) -> tuple[int, int, list[str]]:
     """(molecules, sub-word loads, violations) of the code cache in the dump `mem` of the build with `syms`"""
     def at(*names: str) -> list[int]:
         return [syms[f"jm_{n}"] for n in names]
@@ -123,7 +124,7 @@ def audit_cache(mem: bytes, syms: dict[str, int], base: int = M040_CODE_BASE) ->
     mat = at("add", "asl", "cmp", "dyn", "logic", "rot", "shf", "sub", "xout")
     lh, prn = at("lh1", "lh2", "lh4", "lhp2", "lhp4"), at("prn", "pwn", "pw1")
     sets = {**dict.fromkeys(lh, XV), **dict.fromkeys(prn, XI)}
-    args = {**dict.fromkeys(ss, ()), **dict.fromkeys(mat, ()), **dict.fromkeys(lh, (XI,)), **dict.fromkeys(prn, (XA, XB)),
+    args = {**dict.fromkeys(ss, (SS_VAL,)), **dict.fromkeys(mat, ()), **dict.fromkeys(lh, (XI,)), **dict.fromkeys(prn, (XA, XB)),
             **dict.fromkeys(at("shp1", "shp2", "shp4"), (XI, XV)), syms["js_shift"]: (R_V0, R_V1, R_V2, R_V3),
             syms["jcc_sr"]: (R_V0,), syms["hw_mul64"]: (XW,),
             **({syms["jprof_enter"]: (R_V4,)} if "jprof_enter" in syms else {})}
@@ -136,27 +137,24 @@ def audit_cache(mem: bytes, syms: dict[str, int], base: int = M040_CODE_BASE) ->
         if call is not None and to == call:
             return reg not in SCRATCH or reg in args.get(call, SCRATCH)
         if call is not None:
-            return call in ss or reg not in SCRATCH or (reg in (XA, XB, XI, XV, XW) and sets.get(call) != reg)
+            return (call in ss and reg != SS_VAL) or reg not in SCRATCH or (reg in (XA, XB, XI, XV, XW) and sets.get(call) != reg)
         if J_HOT <= to < J_COLD_END:
             return True
         return False if reg in SCRATCH else None
 
     # live code regions only (after a cache flush, bytes past HOT/COLD are stale pre-flush code)
-    hot, cold = struct.unpack_from("<II", mem, M040_STATE_BASE + OFF_J["HOT"] - base)
-    if not (J_HOT <= hot <= J_HOT_END):
-        hot = J_HOT_END
-    if not (J_COLD <= cold <= J_COLD_END):
-        cold = J_COLD_END
+    hot_hi = hot if hot is not None and J_HOT <= hot <= J_HOT_END else J_HOT_END
+    cold_hi = cold if cold is not None and J_COLD <= cold <= J_COLD_END else J_COLD_END
     # stores that jm_ss_redir sent straight to their stub: if the molecule had 128 bits, its second half is dead
     code = bytearray(mem)
-    code[hot - base:J_HOT_END - base] = bytes(J_HOT_END - hot)
-    code[cold - base:J_COLD_END - base] = bytes(J_COLD_END - cold)
-    for off in range(J_HOT - base, hot - base, 16):
+    code[hot_hi - base:J_HOT_END - base] = bytes(J_HOT_END - hot_hi)
+    code[cold_hi - base:J_COLD_END - base] = bytes(J_COLD_END - cold_hi)
+    for off in range(J_HOT - base, hot_hi - base, 16):
         _w0, w1, _w2, w3 = struct.unpack_from("<4I", code, off)
         if w1 == _REDIRECTED and w3 >> 29 == 4:
             code[off + 8:off + 16] = bytes(8)
     mem = bytes(code)
-    only = [(J_HOT, hot), (J_COLD, cold)]
+    only = [(J_HOT, hot_hi), (J_COLD, cold_hi)]
     loads, bad = audit_code(mem, base, only=only, edge=edge)
     n, late = audit_latencies(mem, base, only=only)
     return n, loads, bad + audit_widths(mem, base, only=only) + late

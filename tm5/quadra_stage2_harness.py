@@ -236,7 +236,9 @@ def run_quadra_native(
             if keep_ppm is not None:
                 Path(keep_ppm).write_bytes(ppm.read_bytes())
         if mem is not None and mem.exists() and "jm_ss4" in syms:       # what the JIT emitted
-            _n, loads, bad = audit_cache(mem.read_bytes(), syms)
+            m = re.search(r"HOT=([0-9A-F]{8}) COLD=([0-9A-F]{8})", str(res["serial"]))
+            kw = {"hot": int(m.group(1), 16), "cold": int(m.group(2), 16)} if m else {}
+            _n, loads, bad = audit_cache(mem.read_bytes(), syms, **kw)
             res["jit_audit"] = loads, bad
     serial = str(res["serial"])
     res["report"] = parse_040_report(serial)
