@@ -3645,11 +3645,6 @@ def emit_blit(e: E) -> None:
     # the instruction clock).
     e.enter()
     e.call("dafb_blit")
-    if getattr(a, "JIT", False):
-        from m68k040_hwtlb import BISECT, HWTLB
-
-        if HWTLB and BISECT:             # hardware bisection builds: keep the progress markers on screen
-            e.call("hwt_diag_blit")
     e.call("plat_now")
     e.ld(R_V2, "poll_lo")
     a.sub(R_V2, R_V0, R_V2)

@@ -39,21 +39,12 @@
 
 static uint64_t now_ticks(void);
 
-#define HWT_N 15                        /* HWTLB builds: self-tests, run in two delivery modes */
-#define HWT_W 32                        /* result words per test */
 typedef struct {                        /* results for the emulator test (memory dump) */
     uint32_t magic, done, pages, secs_ms;
     struct { uint32_t rate100, ms, chk, reps; } r[2][7];
     uint32_t fpu_ok, fpu_cases, fpu_traps;
-#ifdef HWTLB
-    uint32_t hwt[2][HWT_N][HWT_W];      /* the self-test's result words: [0] native, [1] translated mode */
-    uint32_t hwt_judge[2][HWT_N];       /* and the verdicts: 0 OK, 1 BAD, 2 INFO, 3 SKIP, 4 not run */
-#endif
 } BenchLog;
-#ifndef LOG_ADDR
-#define LOG_ADDR 0x00000800UL           /* (HWTLB builds: 0x00070000, below the stack) */
-#endif
-#define LOG ((volatile BenchLog *)LOG_ADDR)
+#define LOG ((volatile BenchLog *)0x00000800UL)
 
 extern uint8_t __bss_start[], __bss_end[];
 int bench_main(void);
@@ -349,166 +340,6 @@ static void fpu_page(void) {
         for (int x = 0; x < 160; x++) SCREEN[y * (PITCH / 4) + x] = 0;
 }
 
-#ifdef HWTLB
-/* --- Hardware TLB self-test (step 3a, m68k040_hwtlb.py): the core runs test n in delivery mode m when n | m << 8
- * is written to 50F1C000 and returns 32 result words there: 0 status, 1..3 values, 4..11 handler counts (miss,
- * refill rw, refill ro, micro-TLB, write protect, no soft entry, divert, fast vector), 12 TSC cycles, 13 diverts
- * seen by the test, 14 last VA, 15 last cause, 16..20 entries through vec1 / 080 / 090 / 0A0 / 0B0, 21 mask of the
- * local6[0x22] values (bit 15: 15 or more), 22 / 23 raw exception PC of the first / last entry, 24 VA of the
- * first, 25 last local6[0x22], 26 forwarded to stock CMS, 27 without a stub, 28 other causes, 29 mode, 30 raw
- * exception PC of the trap that set the mode.  Mode 1: native (fast vectors), 2: translated (vec1). --- */
-#define HWT_REG ((volatile uint32_t *)0x50F1C000UL)
-static const char *const HWT_NAMES[HWT_N] = {
-    "INIT", "LOAD MISS", "LOAD HIT", "BYTE/WORD", "NO ENTRY", "FLUSH", "STORE MISS", "STORE HIT",
-    "WRITE PROT", "HIGH VAS", "CAPACITY", "MISS COST", "UNALIGNED", "PAGE CROSS", "SPLIT"};
-static const char *const HWT_MODE_NAMES[2] = {"NATIVE - EPC FF", "TRANSLATED - EPC 7F"};
-
-static int hwt_judge(int n, const uint32_t *r) {   /* 0 OK, 1 BAD, 2 INFO (no fixed answer), 3 SKIP */
-    uint32_t miss = r[4], rw = r[5], ro = r[6], utlb = r[7], prot = r[8], soft = r[9], dv = r[10];
-    uint32_t seen = r[13], f = r[3];
-    if (r[0] == 0x534B4950) return 3;                    /* hardware bisection builds without the tests */
-    if (r[0] || r[27]) return 1;
-    switch (n) {
-    case 0: return (r[3] & 9) == 9 && !(r[3] & 4) ? 0 : 1;
-    case 1: return r[1] == r[2] && miss == 1 && rw == 1 && !seen ? 0 : 1;
-    case 2: return r[1] == r[2] && miss == 0 && !seen ? 0 : 1;
-    case 3: return r[1] == r[2] && (r[3] >> 16) == (r[3] & 0xFFFF) && miss == 1 && !seen ? 0 : 1;
-    case 4: return seen == 1 && r[1] == 0x5555AAAA && r[2] == 0 && r[3] == 0 && soft == 1 && dv == 1 ? 0 : 1;
-    case 5: return miss == 2 && !seen ? 0 : 1;
-    case 6: return r[1] == r[2] && !seen ? 0 : 1;   /* counts: see the note at the bottom of the page */
-    case 7: return r[1] == r[2] && miss == 0 && utlb == 0 && !seen ? 0 : 1;
-    case 8: return seen == 1 && r[1] == r[2] && ro == 1 && prot + soft == 1 && dv == 1 ? 0 : 1;
-    case 9: return r[1] == 0xF && !seen ? 0 : 1;
-    case 10: return seen ? 1 : 2;                   /* geometry and replacement */
-    case 11: return seen ? 1 : 2;
-    case 12: return r[1] == r[2] && (r[3] >> 16) == (r[3] & 0xFFFF) && !seen ? 0 : 1;
-    case 13:                                        /* each access diverted or right; a diverted store left memory */
-        return ((f & 1) || (f & 0x10)) && ((f & 2) || (f & 0x20)) && ((f & 4) ? (f & 0x80) : (f & 0x40)) ? 0 : 1;
-    case 14: return r[2] == 0 ? 0 : 1;
-    }
-    return 1;
-}
-
-static void hexn(char *out, uint32_t v, int n) {
-    for (int i = 0; i < n; i++) out[i] = "0123456789ABCDEF"[(v >> (4 * (n - 1 - i))) & 15];
-    out[n] = 0;
-}
-
-static void counts(char *out, const uint32_t *r, const int *idx, int n) {   /* one hex digit each, F = 15 or more */
-    for (int i = 0; i < n; i++) out[i] = "0123456789ABCDEF"[r[idx[i]] > 15 ? 15 : r[idx[i]]];
-    out[n] = 0;
-}
-
-static void hwt_end_page(void) {
-    if (!BENCH_POWEROFF) {              /* 6 s a page: four pages */
-        uint64_t t = now_ticks() + 6 * VIA_HZ;
-        while (now_ticks() < t) { }
-    }
-    for (uint32_t y = 0; y < 480; y++)
-        for (int x = 0; x < 160; x++) SCREEN[y * (PITCH / 4) + x] = 0;
-}
-
-static void hwt_results(int m) {        /* runs the tests in mode m + 1 */
-    static const int CNT[8] = {4, 5, 6, 7, 8, 28, 9, 10};
-    char buf[20];
-    put_at(17, 1, "HW TLB", 2);
-    put_at(17, 8, HWT_MODE_NAMES[m], 2);
-    put_at(17, 33, BENCH_TAG, 2);
-    put_at(37, 1, "TEST", 2);
-    put_at(37, 13, "RES", 2);
-    put_at(37, 18, "VALUE 1", 2);
-    put_at(37, 27, "VALUE 2", 2);
-    put_at(37, 36, "MRWUPOSD", 2);
-    put_at(37, 45, "CYCLES", 2);
-    for (int n = 0; n < HWT_N; n++) LOG->hwt_judge[m][n] = 4;
-    for (int n = 0; n < HWT_N; n++) {
-        uint32_t r[HWT_W], y = 57 + 20 * n;
-        put_at(y, 1, HWT_NAMES[n], 1);
-        put_at(y, 13, "RUN", 2);         /* (stays if the test never returns) */
-        HWT_REG[0] = n | (m + 1) << 8;
-        for (int i = 0; i < HWT_W; i++) r[i] = LOG->hwt[m][n][i] = HWT_REG[i];
-        int j = hwt_judge(n, r);
-        LOG->hwt_judge[m][n] = j;
-        put_at(y, 13, j == 0 ? "OK  " : j == 1 ? "BAD " : j == 2 ? "INFO" : "SKIP", j == 1 ? 3 : j == 0 ? 1 : 2);
-        hex8(buf, r[n == 0 ? 2 : 1]);
-        put_at(y, 18, buf, 1);
-        hex8(buf, r[n == 0 ? 3 : 2]);
-        put_at(y, 27, buf, 1);
-        counts(buf, r, CNT, 8);
-        put_at(y, 36, buf, 1);
-        if (n == 10 || n == 13) hex8(buf, r[3]);                 /* stride nibbles / crossing flags */
-        else put_dec(buf, n != 11 ? r[12] : r[1] > r[2] ? (r[1] - r[2]) / 64 : 0, 1);   /* per miss, net of the hit sweep */
-        put_at(y, 45, buf, 1);
-    }
-    put_at(361, 1, "M MISS R RW W RO U UTLB P PROT O OTHER S SOFT D DIV", 2);
-    put_at(377, 1, "CAPACITY - 2ND SWEEP OF 80 - PAIR MISSES - MISSES", 2);
-    put_at(393, 1, "OF 5 PAGES AT STRIDE 512K..4K. MISS COST - CYCLES", 2);
-    put_at(409, 1, "A MISS. PAGE CROSS - LOAD - WARM LOAD - FLAGS.", 2);
-    put_at(425, 1, "SPLIT - DIVERTED - WRONG. ONLY THE VAIO CAN SHOW.", 2);
-    hwt_end_page();
-}
-
-static void hwt_traps(int m) {
-    static const int VEC[5] = {16, 17, 18, 19, 20};
-    char buf[20];
-    uint32_t fwd = 0, other = 0, lost = 0;
-    put_at(17, 1, "HW TLB TRAPS", 2);
-    put_at(17, 14, HWT_MODE_NAMES[m], 2);
-    put_at(37, 1, "TEST", 2);
-    put_at(37, 12, "VECS", 2);
-    put_at(37, 18, "MASK", 2);
-    put_at(37, 23, "22", 2);
-    put_at(37, 26, "FIRST PC", 2);
-    put_at(37, 35, "FIRST VA", 2);
-    put_at(37, 44, "LAST VA", 2);
-    for (int n = 0; n < HWT_N; n++) {
-        const volatile uint32_t *v = LOG->hwt[m][n];
-        uint32_t r[HWT_W], y = 57 + 20 * n;
-        for (int i = 0; i < HWT_W; i++) r[i] = v[i];
-        fwd += r[26];
-        lost += r[27];
-        other += r[28];
-        put_at(y, 1, HWT_NAMES[n], 1);
-        counts(buf, r, VEC, 5);
-        put_at(y, 12, buf, 1);
-        hexn(buf, r[21], 4);
-        put_at(y, 18, buf, 1);
-        hexn(buf, r[25], 2);
-        put_at(y, 23, buf, 1);
-        hex8(buf, r[22]);
-        put_at(y, 26, buf, 1);
-        hex8(buf, r[24]);
-        put_at(y, 35, buf, 1);
-        hex8(buf, r[14]);
-        put_at(y, 44, buf, 1);
-    }
-    put_at(361, 1, "VECS - ENTRIES THROUGH 010 080 090 0A0 0B0. MASK", 2);
-    put_at(377, 1, "BIT N - LOCAL6 22 WAS N. 22 - LAST. PC - RAW EPC", 2);
-    put_at(393, 1, "MODE SET BY TRAP AT", 2);
-    hex8(buf, LOG->hwt[m][0][30]);
-    put_at(393, 21, buf, 1);
-    hex8(buf, LOG->hwt[m][1][30]);
-    put_at(393, 30, buf, 1);
-    put_at(409, 1, "TO STOCK", 2);
-    put_dec(buf, fwd, 1);
-    put_at(409, 10, buf, 1);
-    put_at(409, 18, "OTHER", 2);
-    put_dec(buf, other, 1);
-    put_at(409, 24, buf, 1);
-    put_at(409, 32, "NO STUB", 2);
-    put_dec(buf, lost, 1);
-    put_at(409, 40, buf, 1);
-    hwt_end_page();
-}
-
-static void hwt_pages(void) {           /* native mode first: the one the 3a-F page ran in from test 5 on */
-    for (int m = 0; m < 2; m++) {
-        hwt_results(m);
-        hwt_traps(m);
-    }
-}
-#endif
-
 /* --- Main --- */
 
 /* pixel lines; a character is 14 high */
@@ -542,9 +373,6 @@ int bench_main(void) {
     LOG->done = 0;
     timer_start();
     screen_init();
-#ifdef HWTLB
-    hwt_pages();
-#endif
     fpu_page();
     put_at(Y_TITLE, 1, "TM5800 68040 JIT BENCHMARK", 2);
     put_at(Y_TITLE, 29, BENCH_QUICK ? "QUICK" : BENCH_TAG, 2);

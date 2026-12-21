@@ -1646,10 +1646,7 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.call("platform_init")
     if a.JIT:
         a.call("jit_init")
-        from m68k040_hwtlb import HWTLB
-
-        if HWTLB:
-            a.call("hwt_init")
+        a.call("hwt_init")
     a.pop(R_T4)
     a.pop(R_T3)
 
@@ -3244,10 +3241,9 @@ def build_m68k040_binary(
         from m68k040_jit import emit_jit
 
         emit_jit(a)
-        from m68k040_hwtlb import HWTLB, emit_hwtlb
+        from m68k040_hwtlb import emit_hwtlb
 
-        if HWTLB:
-            emit_hwtlb(a, sys.modules[__name__])
+        emit_hwtlb(a, sys.modules[__name__])
     core_end = len(a.code)
     if platform_emit is not None:
         platform_emit(a)

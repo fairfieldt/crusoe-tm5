@@ -403,6 +403,21 @@ def ensure_vaio_mbr_snapshot(
     return snap_path
 
 
+# The 68040 JIT's hardware TLB (m68k040_hwtlb) needs qemu-system-tm5 with the TM5800 HW TLB model (qemu branch
+# tm5-hwtlb-model: 66fdbe0, 6bac0ae, 49e2ec3), enabled by $QHWTLB=1.  A Stage-2 that has it is recognised by the
+# branch to stock 0x11b0a0 that only its handlers contain; a qemu without the model is an error, not a skip.
+HWTLB_IMAGE_MARK = struct.pack("<I", 0x80023614)
+
+
+@functools.lru_cache(maxsize=None)
+def qemu_has_hwtlb_model(qemu: Path) -> bool:
+    try:
+        data = Path(qemu).read_bytes()
+    except OSError:
+        return False
+    return b"QHWTLB_FORCE" in data and b"hwt-epc-bit31" in data
+
+
 @functools.lru_cache(maxsize=None)
 def qemu_machine_options(qemu: Path) -> frozenset[str]:
     """Optional vaio-c1msx properties this qemu-system-tm5 has (silicon branch: subword-merge,
@@ -500,8 +515,14 @@ def run_m68k_on_tm5(
         seen = 0
         dumped = False
         qmp_ran = False
+        env = None
+        if HWTLB_IMAGE_MARK in disk_bytes:
+            if not qemu_has_hwtlb_model(qemu):
+                raise RuntimeError(f"{qemu} has no TM5800 HW TLB model, which this Stage-2 needs: set $QEMU_TM5 to a "
+                                   "qemu-system-tm5 built from the tm5-hwtlb-model branch")
+            env = dict(os.environ, QHWTLB=os.environ.get("QHWTLB") or "1")
         with qerr_path.open("wb") as ferr:
-            proc = subprocess.Popen(cmd, cwd=td, stdout=subprocess.DEVNULL, stderr=ferr)
+            proc = subprocess.Popen(cmd, cwd=td, stdout=subprocess.DEVNULL, stderr=ferr, env=env)
             try:
                 while proc.poll() is None:
                     if serial_path.exists():
