@@ -29,10 +29,20 @@ Every entry below was **forgiven by `qemu-system-tm5` and/or `tm5.py`** but caus
 - **Rule:** Writing `%link` via `MTLR` (`WRCSR 460:58, y`) requires **3 intervening molecules + `FENCE`** before `RET` (`0x00000000`), `CALL_LINK`, or `INVAL` (matching Bank-0 Stage-4 `0x052658..0x052680`).
 - **Stock CMS 4.3.0#7 evidence:** Stock CMS also relaxes short epilogues through shared IRAM `%link` delay slides (`IRAM+0x3e0..0x400` and `IRAM+0x410..0x430`, where `local_dist + iram_nops == 4` in `224/226` sites).
 
-### 1.5 Native `#p95` CMS-RAM Store → Load Turnaround (`dist >= 3`)
-- **Rule:** After a `#p95` CMS-RAM store (`st32_cms`, `FST`/`FIST`/`FSTSR` to CMS RAM), at least **2 intervening molecules** (`dist >= 3`, or a `FENCE`) must execute before any `#p95` CMS-RAM load (`ld32_cms`, `FLD`/`FILD`/`FLDSR`/`FLDCR`).
-- **Real-silicon failure:** A load at distance 1 or 2 returns `0x00000000` or stale data (observed directly on VAIO silicon: TB registration `st32_cms` at N -> `mov` at N+1 -> stack `ld32_cms` at N+2 popped `0x00000000` even though `[0x0043ffec]` still held `0x00408368`).
-- **Stock CMS 4.3.0#7 evidence:** Across **2,068** native `#p95` stores and **7,267** loads, **0** occur at distance 1 or 2; minimum observed distance is 3 molecules (17 examples, several without `FENCE`).
+### 1.5 Store → Load Turnaround (`dist >= 3` after a `d=12` CMS-RAM store)
+- **Rule:** after a `d=12` CMS-RAM store (`st32_cms`, and `FST`/`FIST`/`FSTSR` to CMS RAM), at least **2 intervening molecules** (`dist >= 3`) or a `FENCE` before any CMS-RAM load (`ld32_cms`, `FLD`/`FILD`/`FLDSR`/`FLDCR`).
+- **Real-silicon failure (one, `d=12` store, `op=0x050` `x=20` load of a *different* address, distance 2):** TB registration `st32_cms` at N -> `mov` at N+1 -> stack `ld32_cms` at N+2 popped `0x00000000` even though `[0x0043ffec]` still held `0x00408368`.
+- **Stock CMS 4.3.0#7 evidence (straight-line scan, next load after an `op=0x044` store, no `FENCE` between): the limit belongs to selector 12, not to stores in general.**
+
+  | Store | Load | Distance 1 | 2 | 3 |
+  |---|---|---|---|---|
+  | `d=12` | `0x050` `x=4` / `x=20` | 0 | 0 | 357 |
+  | `d=28` (12 with bit 4 set, 2.3) | `0x050` `x=20` | 1231 | 489 | 259 |
+  | `d=56` | `0x040` `x=48` | 1 | 0 | 0 |
+
+- **VAIO probe 4 (2026-12-20):** a `d=56` store followed by an `x=48` load of the same bytes at distance 1, 2 and 3 (both `CMIT=1`, both TLB hits; sizes 4-4, 1-4, 4-1 and 4-4 unaligned; 500 times each) never gave a wrong value.
+- **Not covered by the probe:** a load of another address, 2-byte accesses, a load that misses the TLB just behind the store, `d=24` / `d=28` stores.
+- **What the code does:** `TM5Asm` and the RV32 JIT keep `dist >= 3` after `d=12`, `16`, `24` and `28` stores. For the last two that is caution, not a known need.
 
 ### 1.6 `IMULS` / `IMULUS` → `FIST.local.64` Latency (`dist >= 5`)
 - **Rule:** At least **5 molecules** must separate an MMX `IMULS`/`IMULUS` write to `wD` (and FPU ALU1 / `FLD` writes) from `FIST.local.64` / `FST` / `FSTSR`.
@@ -141,7 +151,7 @@ The page checks results, not exception flags of the host FPU or timing below the
   | 7 | first real slot write, after the 8 MiB read | clear | completed |
   | 8 | all 14 slot writes, 0x1000 passes | clear | completed |
 
-- **What it explains (the mechanism is proven, that it caused these hangs is inferred):** 68040 JIT boots hung at the first slot write in 3 of 10 boots (runs 49, 56, 59; the panel kept the loader's `0x0D1117` fill), and a probe repeating the 14 writes in 3 of 4; the fourth did about a million writes without a fault. Whether the line had left the L2 by then depended on the cache traffic after the copy; once it had, the boot was safe. The line being warm or cold in the I-cache, a `FENCE` before the unlock, and the position of the unlock in the line made no difference.
+- **What it explains (the mechanism is proven; that it caused these hangs is supported by the boot counts: 3 of 10 boots hung before the write-back was added, 0 of 16 with it, commit 9ff5b8a, 2026-12-20):** 68040 JIT boots hung at the first slot write in 3 of 10 boots (runs 49, 56, 59; the panel kept the loader's `0x0D1117` fill), and a probe repeating the 14 writes in 3 of 4; the fourth did about a million writes without a fault. Whether the line had left the L2 by then depended on the cache traffic after the copy; once it had, the boot was safe. The line being warm or cold in the I-cache, a `FENCE` before the unlock, and the position of the unlock in the line made no difference.
 - **Fix in the 68040 JIT:** `hwt_init` (`tm5/m68k040_hwtlb.py`) reads 8 MiB of CMS RAM before the first patch. That is 64 new lines for every set of a 512 KiB 4-way L2: a line survives a random victim choice with probability (3/4)^64 = 1e-8, LRU or round robin not at all. `check_icache_off` rejects a build that clears bit 6 anywhere else or patches before the read.
 - **Not proven:**
   - Bit 6 is an I-cache enable, and `CSR 4e0:51` a raw I-cache array port. Stock's delay loops (`0x0a1d88`, `0x0b3910`, `0x0b9170`) take 200 iterations with the bit set and 3 with it clear, which fits.
@@ -176,6 +186,11 @@ The page checks results, not exception flags of the host FPU or timing below the
   - *read by normal code 4 molecules after the return:* wrong. The "mode set" words (`LDR.ram` of the last exception PC at the 4th molecule after the stub's first molecule) were `0` on the native page and (as far as the blurred photo shows) the translated page. That trap took the same path as NO ENTRY (cause 3, no soft entry, divert); the only differences are the read distance and, on the native page, a requested top byte `0xFF`. The counters this entry incremented did not show up late either: the next snapshot (about 12 molecules after the return) already had them or never got them (INIT, LOAD HIT, STORE HIT rows: 0 entries).
   - **Not settled:** whether that entry's stores were late (visible after some drain time; consistent with 1.5) or discarded (3.2-style) cannot be told from 3a-G.
   - **Rule:** nothing on a fault path passes data from a handler to normal code through CMS RAM. A divert stub gets everything it needs in registers (the handler restores them from its save area inside the same entry) or from fixed per-site constants; the slow path recomputes the access from the guest state. Handler counters are diagnostics only and may be lost. In the other direction (normal code stores, a handler loads), keep `dist >= 3` before a possibly trapping access or `FENCE`.
+
+- **VAIO probe 4 (one run, all 16 rows as expected; `x=48` / `d=56`, `CMIT=1`):**
+  - unaligned stores inside a page write the right bytes: 4 bytes at every offset `0`-`0xFFC`, 2 bytes at `0`-`0xFFE`. The same for loads, and for 4-byte accesses by physical address (`x=16` / `d=24`);
+  - a 4- or 2-byte store across a page end traps every time and writes nothing; a 4-byte load across it traps and leaves its register unchanged;
+  - **a trapping molecule is all or nothing.** With {compare, ALU1 add, access} in one molecule: after a refill and retry the add and the compare had happened exactly once; after a divert neither had, and the load register and memory were unchanged (500 times each for a load and a store). Other operations may share a molecule with an access that can trap.
 
 ### 3.6 Full Main TLB Flush Uses `local6[0x10]` Bit 0 = 1 & Stride `0x4000`
 - **Rule:** Stock CMS full TLB flush (`0x127d00..0x127d50`) sets `local6[0x10]` starting at **`0x00000001` (bit 0 = 1)** and steps by **`0x4000`** for 32 writes (`0x00001..0x7C001`) across ways `3..0`, and writes `local6[0x50] = 0` before flushing the 32 micro-TLB entries (`local6[0x48/0x40]`).
