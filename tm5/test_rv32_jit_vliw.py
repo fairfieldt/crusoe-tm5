@@ -4051,7 +4051,7 @@ class TestRv32JitVliw(unittest.TestCase):
         # Must reach stock 0x0011b0a0 with ALL r0..r61 and CSR 460:1 flags 100% preserved!
         ram = bytearray(16 * 1024 * 1024)
         cpu = Stage2TestCPU(code, ram, 0x80000000, enforce_silicon=True, unified_vec1=True)
-        for _ in range(400_000):
+        for _ in range(700_000):
             if cpu.pc == labels["jit_dispatch"]:
                 break
             cpu.step()

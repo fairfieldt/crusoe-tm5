@@ -9127,7 +9127,7 @@ def _emit_hw_tlb_runtime(
         # unlock and relock) so NO I-cache miss can ever occur while local6[0x59] bit 6 == 0!
         # Exact stock Sony CMS 4.3.0#7 `0x11b720..0x11b758` order & timing (4 cycles unlock->commit).
         a.commit_default = True
-        while (a.here() & 63) != 0:
+        while (a.here() & 63) != 0 or (a.here() & 0xFFF) < 0x100:
             a.nop()
         a.label("hw_patch_iram_slot")
         a.st_local6(0x59, R_TMP)              # +0:  unlock IRAM write gate (bit 6 = 0, CMIT=1!)
@@ -9144,6 +9144,31 @@ def _emit_hw_tlb_runtime(
         a.mflr(R_M4)                          # bundle 1: save %link in R_M4 (preserved by hw_tlb_flush)
         a.st_state(OFF_JIT_VEC1_FLAG, 63)     # clear vec1 entry flag in CMS RAM (zero collision with stock 0x11b0a0!)
         a.alu1(0x46803BFF, commit=True)       # WRCSR csr(0x460,59), r63 (stock 0x0b5b20: CMS mode for IRAM+0x1C00/1B40!)
+        # Quirk 3.3 (proven VAIO probe 3 & 68040 16/16 boot fix): while local6[0x59] bit 6 == 0,
+        # TM5800 fetches instructions directly from DRAM bypassing the 512 KiB L2. Read 8 MiB of
+        # CMS RAM (0x00600000..0x00E00000, 64B stride, 4x unrolled) to force `hw_patch_iram_slot`
+        # out of the L2 into DRAM before the very first IRAM unlock!
+        a.fence()
+        pa_l2 = _PackedAsm(a)
+        pa_l2.movl(R_M0, 0x00600000)
+        pa_l2.movl(R_M1, 0x00600040)
+        pa_l2.movl(R_M2, 0x00600080)
+        pa_l2.movl(R_M3, 0x006000C0)
+        pa_l2.movl(J_E0, 0x00E00000)
+        pa_l2.movl(J_E1, 256)
+        pa_l2.label("hwti_l2_sweep")
+        pa_l2.ld32_cms(R_T0, R_M0)
+        pa_l2.add(R_M0, R_M0, J_E1)
+        pa_l2.ld32_cms(R_T1, R_M1)
+        pa_l2.add(R_M1, R_M1, J_E1)
+        pa_l2.ld32_cms(R_T2, R_M2)
+        pa_l2.add(R_M2, R_M2, J_E1)
+        pa_l2.ld32_cms(R_TMP, R_M3)
+        pa_l2.add(R_M3, R_M3, J_E1)
+        pa_l2.cmp(R_M0, J_E0)
+        pa_l2.br_cc(CC_B, "hwti_l2_sweep")
+        pa_l2.flush_all()
+        a.fence()
         _hwt_vga_hex32_c1(23, 0, R_M5, R_M0, R_M1, attr=0x1F)
         a.andl(R_TMP, R_M5, 0xFFFFFFBF)       # unlocked local6[0x59] = orig & ~0x40 (exact stock 0x11b788!)
 
