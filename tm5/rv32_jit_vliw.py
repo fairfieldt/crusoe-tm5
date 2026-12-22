@@ -234,8 +234,8 @@ from tm5_jit_common import (
     emit_rule7_publish_loop,
 )
 
-# Compile-time stub descriptor queue inside STAGE2_STATE_BASE (96 x 32 B = 3 KiB @ +0x400..+0xFFF)
-JIT_STUB_QUEUE_BASE = STAGE2_STATE_BASE + 0x400
+# Compile-time stub descriptor queue inside free CMS RAM (+0x3200..+0x3DFF, clear of +0xC00..+0x10FF PS/2 & PCI!)
+JIT_STUB_QUEUE_BASE = STAGE2_STATE_BASE + 0x3200
 JIT_STUB_STRIDE = 32
 JIT_STUB_MAX = 96
 
