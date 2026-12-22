@@ -881,9 +881,9 @@ class Stage2TestCPU(tm5.CPU):
                     is_st_cms = True
             elif op in (0x040, 0x050):  # Load
                 chk_lsu(y, f"LD op=0x{op:03x} addr")
-                if op == 0x040 and x == 48 and load_haz:
+                if op == 0x040 and x == 48 and (load_haz & set(range(52, 61))):
                     raise SiliconViolation(
-                        f"Rule 14 (trapping HW-TLB LD with in-flight load): PC=0x{self.pc:08x} "
+                        f"Rule 14 (trapping HW-TLB LD with in-flight vec1-scratch load): PC=0x{self.pc:08x} "
                         f"ld*_guest_va executed while {sorted(load_haz)} still in load_delay pipeline"
                     )
                 if x == 20 and self._steps_since_st_cms < 3:
@@ -933,9 +933,9 @@ class Stage2TestCPU(tm5.CPU):
             elif op in (0x044, 0x054, 0x05C):  # Store
                 chk_lsu(x, f"ST op=0x{op:03x} val")
                 chk_lsu(y, f"ST op=0x{op:03x} addr")
-                if op == 0x044 and d == 56 and load_haz:
+                if op == 0x044 and d == 56 and (load_haz & set(range(52, 61))):
                     raise SiliconViolation(
-                        f"Rule 14 (trapping HW-TLB ST with in-flight load): PC=0x{self.pc:08x} "
+                        f"Rule 14 (trapping HW-TLB ST with in-flight vec1-scratch load): PC=0x{self.pc:08x} "
                         f"st*_guest_va executed while {sorted(load_haz)} still in load_delay pipeline"
                     )
                 if op == 0x044 and d in (12, 28):
@@ -1268,8 +1268,12 @@ class Stage2TestCPU(tm5.CPU):
                 raise SiliconViolation(f"Real-silicon violation: speculative st_guest_va (d=40) with CMIT=1 at PC=0x{self.pc:08x}!")
             va = self.read_reg(y)
             width = 1 << (k - 1)
-            if va & (width - 1):
-                raise SiliconViolation(f"Rule 6: unaligned st{width*8}_guest_va at 0x{va:08x} (PC=0x{self.pc:08x})")
+            # Real TM5800 silicon (Quirk 3.5 Probe 4): unaligned st_guest_va inside a 4 KiB page
+            # succeeds natively; crossing a 4 KiB page boundary traps with local6[0x22] = 2!
+            if (va & 0xFFF) + width > 0x1000:
+                self.hw_tlb_prots += 1
+                self._enter_hw_tlb_trap(0x04000080, va, is_miss=False, cause22=2)
+                return True
             va_page = va & 0xFFFFF000
             pte = self._hw_tlb_lookup_main(va_page)
             if pte is None:

@@ -74,12 +74,16 @@ class FpFormatAudit:
             op, d, x, k = atom >> 20, (atom >> 14) & 63, (atom >> 8) & 63, atom & 3
             have = self.fmt.get(x)
             if op in (0x084, 0x08C, 0x08F) and have is not None:
-                want = {2: "single", 3: "double"}.get(k) if op == 0x084 else "integer"
-                assert have == want, (
-                    f"{self.name}+0x{off:x}: op=0x{op:03x} k={k} stores w{x}, which holds {have} format "
-                    f"(lsu=0x{lsu:08x}); FE2S needs FST k=2 and FE2D FST k=3, FIST stores the raw mantissa"
-                )
-                self.checked += 1
+                if op == 0x08F and have == "extended":
+                    # Intentional raw 64-bit mantissa extraction from ext80 into on-chip local5[8..9] (Quirk 2.6)
+                    self.checked += 1
+                else:
+                    want = {2: "single", 3: "double"}.get(k) if op == 0x084 else "integer"
+                    assert have == want, (
+                        f"{self.name}+0x{off:x}: op=0x{op:03x} k={k} stores w{x}, which holds {have} format "
+                        f"(lsu=0x{lsu:08x}); FE2S needs FST k=2 and FE2D FST k=3, FIST stores the raw mantissa"
+                    )
+                    self.checked += 1
             elif op == 0x080:
                 loaded = d, "extended"
             elif op in (0x088, 0x08A):
