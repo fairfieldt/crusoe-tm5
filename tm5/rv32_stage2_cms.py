@@ -2332,7 +2332,7 @@ def _emit_traps_irqs_sbi(
     # --- check_irqs: poll timer & PLIC, deliver highest-priority enabled IRQ ---
     a.label("check_irqs")
     if enable_jit:
-        a.movl(R_IRQ_CNT, 512)          # strictly > JIT_MAX_BLOCK_INSNS (96) so superblock prologue never livelocks!
+        a.movl(R_IRQ_CNT, 16384)        # strictly > JIT_MAX_BLOCK_INSNS (120); amortizes STUB_IRQ 32x (~16 us cadence)!
     else:
         a.addi(R_IRQ_CNT, 63, 64)
     if i8042_fifo:
