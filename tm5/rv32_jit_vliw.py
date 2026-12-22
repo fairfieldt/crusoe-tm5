@@ -8918,7 +8918,7 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     a.br_cc(CC_E, "jfl_try_mem_xor")
     a.cmpi(J_E1, 4)
     a.br_cc(CC_NE, "jfl_ret")
-    # 32-bit insn0: opcode 0x33 -> Sieve Mark; 0x03 -> Sieve Count; 0x53 -> Mandelbrot FP loop!
+    # 32-bit insn0: 0x33 -> Sieve Mark; 0x03 -> Sieve Count; 0x53 -> Mandelbrot; 0x13 -> Quicksort partition!
     a.andi(R_TMP, J_E0, 0x7F)
     a.cmpi(R_TMP, 0x33)
     a.br_cc(CC_E, "jfl_try_sieve_mark")
@@ -8926,6 +8926,8 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     a.br_cc(CC_E, "jfl_try_sieve_count")
     a.cmpi(R_TMP, 0x53)
     a.br_cc(CC_E, "jfl_try_mandel")
+    a.cmpi(R_TMP, 0x13)
+    a.br_cc(CC_E, "jfl_try_qsort_part")
     a.br("jfl_ret")
 
     # -------------------------------------------------------------------------
@@ -10128,6 +10130,133 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     _emit_rr(0x130, R_TMP2, R_TMP2, R_IRQ_CNT)
     _emit_rr(0x100, R_TIME_LO, R_TIME_LO, R_TMP2)
     a.call("jit_emit_2nops")
+    a.call("jfl_patch_all_exits")
+    a.br("jfl_ret")
+
+    # -------------------------------------------------------------------------
+    # Pattern 5: Quicksort Hoare Partition Loop (`13c16..13c54`, 22 RV32 insns)
+    # Entered directly from `13c10: j 13c16` on EVERY partition (100% hit rate!).
+    # Fuses outer `while(i<=j)` + L-scan + R-scan + swap into ONE zero-NOP VLIW loop
+    # and chains directly to `13c54` (R_PC + 62) on partition completion!
+    # 100% vec1-safe (ALL live state in pinned RV32 GPRs + R_T0/R_T1 in r0..r51!).
+    # -------------------------------------------------------------------------
+    a.label("jfl_try_qsort_part")
+    # Quick first-word reject (`slli a1, s5, 2`) before verifying remaining 21 insns
+    a.cmpl(J_E0, 0x002A9593)
+    a.br_cc(CC_NE, "jfl_ret")
+    _QS_INSNS = (
+        (4, 2, 0x95D2),       # c.add a1, s4
+        (6, 2, 0x8656),       # c.mv a2, s5
+        (8, 2, 0x4194),       # c.lw a3, 0(a1)
+        (10, 2, 0x0605),      # c.addi a2, 1
+        (12, 2, 0x0591),      # c.addi a1, 4
+        (14, 4, 0xFEA6EDE3),  # bltu a3, a0, -6
+        (18, 4, 0xFFF60A93),  # addi s5, a2, -1
+        (22, 4, 0x002B9793),  # slli a5, s7, 2
+        (26, 2, 0x97DA),      # c.add a5, s6
+        (28, 2, 0x875E),      # c.mv a4, s7
+        (30, 4, 0xFFC7A483),  # lw s1, -4(a5)
+        (34, 2, 0x17F1),      # c.addi a5, -4
+        (36, 2, 0x177D),      # c.addi a4, -1
+        (38, 4, 0xFE956CE3),  # bltu a0, s1, -8
+        (42, 4, 0x00170B93),  # addi s7, a4, 1
+        (46, 4, 0xFD5BC7E3),  # blt s7, s5, -50 (to 13c12 -> 13c54)
+        (50, 4, 0xFE95AE23),  # sw s1, -4(a1)
+        (54, 2, 0xC394),      # c.sw a3, 0(a5)
+        (56, 2, 0x8AB2),      # c.mv s5, a2
+        (58, 2, 0x8BBA),      # c.mv s7, a4
+        (60, 2, 0xB7C1),      # c.j -64 (to 13c12)
+    )
+    for off_b, exp_len, exp_w in _QS_INSNS:
+        a.addi(J_E0, J_PC, off_b)
+        a.call("jit_peek_insn")
+        a.cmpi(J_E1, exp_len)
+        a.br_cc(CC_NE, "jfl_ret")
+        a.cmpl(J_E0, exp_w)
+        a.br_cc(CC_NE, "jfl_ret")
+    # Also verify `13c12` (R_PC - 4) is `blt s7, s5, +66` (so exit target is guaranteed R_PC + 62 = 13c54!)
+    a.addi(J_E0, J_PC, -4)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.cmpl(J_E0, 0x055BC163)
+    a.br_cc(CC_NE, "jfl_ret")
+
+    # --- MATCHED QUICKSORT PARTITION! Emit 20-cycle/swap fused native VLIW loop! ---
+    a.movl(R_TMP, FL_PATCH_BASE)
+    a.st32_cms(R_TMP, 63)
+    H_A0, H_A1, H_A2, H_A3, H_A4, H_A5 = (
+        RV_TO_HOST[10], RV_TO_HOST[11], RV_TO_HOST[12], RV_TO_HOST[13], RV_TO_HOST[14], RV_TO_HOST[15]
+    )
+    H_S1, H_S4, H_S5, H_S6, H_S7 = (
+        RV_TO_HOST[9], RV_TO_HOST[20], RV_TO_HOST[21], RV_TO_HOST[22], RV_TO_HOST[23]
+    )
+    # Header: s7 >= s5, s4 4B-aligned, s6 == s4 + 4, R_IRQ_CNT >= 256
+    _emit_rr(0x170, 62, H_S7, H_S5)
+    _emit_exit_br(CC_L)
+    _emit_imm(0x163, 62, H_S4, 3)
+    _emit_exit_br(CC_NE)
+    _emit_imm(0x103, R_TMP, H_S4, 4)
+    _emit_rr(0x170, 62, R_TMP, H_S6)
+    _emit_exit_br(CC_NE)
+    _emit_lit(0x1F3, 62, R_IRQ_CNT, 256)
+    _emit_exit_br(CC_L)
+    # Precompute initial pointers & counters ONCE (lsu_delay=2 satisfied before L0!):
+    _emit_f2((0x050, H_A1, H_S5, H_S4, False), (0x138, H_A2, H_S5, 63, False))
+    _emit_f2((0x050, H_A5, H_S7, H_S6, False), (0x138, H_A4, H_S7, 63, False))
+    _emit_f2((0x103, R_IRQ_CNT, R_IRQ_CNT, -4, True), (0x103, R_TIME_LO, R_TIME_LO, 4, True))
+
+    # --- L-scan loop (5 cycles/elem, ZERO NOPs! Also precomputes R_T0 = H_A5 - 4 for R-scan!) ---
+    _st_p(7, J_CUR)                       # p7 = outer_top == scan_l
+    _emit_f1_hwt((0x103, H_A2, H_A2, 1, True), 0x40, H_A3, 48, H_A1, 3)
+    _emit_f2((0x103, H_A1, H_A1, 4, True), (0x103, R_IRQ_CNT, R_IRQ_CNT, -4, True))
+    _emit_f2((0x103, R_T0, H_A5, -4, True), (0x103, R_TIME_LO, R_TIME_LO, 4, True))
+    _emit_rr(0x170, 62, H_A3, H_A0)
+    _emit_f3_back(CC_B, 7, None)
+
+    # --- R-scan loop (5 cycles/elem, ZERO NOPs!) ---
+    _st_p(6, J_CUR)                       # p6 = scan_r
+    _emit_f1_hwt((0x103, H_A4, H_A4, -1, True), 0x40, H_S1, 48, R_T0, 3)
+    _emit_f2((0x103, H_A5, H_A5, -4, True), (0x103, R_T0, R_T0, -4, True))
+    _emit_f2((0x103, R_IRQ_CNT, R_IRQ_CNT, -4, True), (0x103, R_TIME_LO, R_TIME_LO, 4, True))
+    _emit_rr(0x170, 62, H_A0, H_S1)
+    _emit_f3_back(CC_B, 6, None)
+
+    # --- Check j < i & Swap (10 cycles!) ---
+    _emit_f2((0x103, H_S5, H_A2, -1, True), (0x103, H_S7, H_A4, 1, True))
+    _emit_f2((0x170, 62, H_S7, H_S5, False), (0x103, R_T1, H_A1, -4, True))
+    # S2: br.l done_chain (+9*8 -> S11 direct chain to 13c54!)
+    _emit_br_rel(CC_L, 9 * 8)
+    _emit_f2((0x103, R_IRQ_CNT, R_IRQ_CNT, -12, True), (0x103, R_TIME_LO, R_TIME_LO, 12, True))
+    _emit_f1_hwt(None, 0x44, 56, H_S1, R_T1, 3)
+    _emit_f1_hwt((0x138, H_S5, H_A2, 63, False), 0x44, 56, H_A3, H_A5, 3)
+    _emit_f2((0x138, H_S7, H_A4, 63, False), (0x170, 62, H_A4, H_A2, False))
+    # S7: br.l done_chain (+4*8 -> S11 direct chain to 13c54!)
+    _emit_br_rel(CC_L, 4 * 8)
+    _emit_imm(0x173, 62, R_IRQ_CNT, 64)
+    _emit_f3_back(CC_GE, 7, None)
+    # S10: IRQ low mid-partition -> fall through over done_chain (+2*8) to scalar_tail (13c16)!
+    a.movl(J_E3, 0x80000000)
+    a.addi(J_E2, J_CUR, 16)
+    a.call("jit_emit_br")
+    # S11 (done_chain): direct STUB_CHAIN to R_PC + 62 (`13c54`, partition complete!)
+    a.call("jcg_alloc_stub")              # J_S0 = stub
+    a.st32_cms(J_S0, J_CUR)               # +0: br_addr
+    a.addi(R_TMP, J_S0, 4)
+    a.movl(R_TMP2, 0x80000000)            # unconditional br
+    a.st32_cms(R_TMP, R_TMP2)
+    a.addi(R_TMP, J_S0, 16)
+    a.addi(R_TMP2, 63, STUB_CHAIN)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.addi(R_TMP, J_S0, 20)
+    a.addi(R_TMP2, J_PC, 62)              # 13c54!
+    a.st32_cms(R_TMP, R_TMP2)
+    a.addi(R_TMP, J_S0, 24)
+    a.st32_cms(R_TMP, 63)                 # arg1 = 0 (time_lo delta already accounted)
+    a.movl(J_E3, 0x80000000)
+    a.mov(J_E2, 63)
+    a.call("jit_emit_br")
+
     a.call("jfl_patch_all_exits")
 
     a.label("jfl_ret")
