@@ -4061,6 +4061,111 @@ class TestRv32JitVliw(unittest.TestCase):
             self.assertEqual(cpu.regs[r], v, f"cause=14 passthrough clobbered r{r}")
         self.assertEqual(cpu._pack_flags(), orig_flags, "cause=14 passthrough clobbered flags")
 
+    def test_22_macro_op_fusion_and_ret_folding(self) -> None:
+        """Verify LUI/AUIPC+ADDI, AUIPC+JALR direct/tail calls, leaf RET folding, SHLADD, ANDN, and ROTR (0x0AB)."""
+        p = RV32Prog()
+        # 1. LUI+ADDI, LUI+C.ADDI, AUIPC+ADDI
+        p.lui(S0, 0x12345000)
+        p.addi(S0, S0, 0x678)            # -> 0x12345678
+        p.lui(S1, 0xABCD0000)
+        p.w16(0x0001 | (S1 << 7) | (7 << 2))  # c.addi s1, 7 -> 0xABCD0007
+        p.w32(0x00001017 | (S2 << 7))    # auipc s2, 0x1000
+        p.addi(S2, S2, -16)
+
+        # 2. SHLADD: slli(1/2/3)+add & c.slli(2)+c.add
+        p.li(A0, 0x01020304)
+        p.li(A1, 0x00000011)
+        p.slli(A2, A1, 1)
+        p.add(A2, A2, A0)                # sh1add
+        p.slli(A3, A1, 2)
+        p.add(A3, A0, A3)                # sh2add (swapped operands)
+        p.slli(A4, A1, 3)
+        p.add(A4, A4, A1)                # sh3add with r_other == rs1 (9*A1)
+        p.addi(A5, A1, 0)
+        p.w16(0x0002 | (A5 << 7) | (2 << 2))  # c.slli a5, 2
+        p.w16(0x9002 | (A5 << 7) | (A0 << 2)) # c.add a5, a0 -> sh2add with rd==rs1
+
+        # 3. ANDN: xori -1 + and / c.and
+        p.xori(T0, A1, -1)
+        p.and_(T0, A0, T0)               # A0 & ~A1
+        p.xori(A6, A1, -1)               # s0/a0..a5 are x8..x15; use S3 (x19)? Use A2..A5 (x12..x15) for C.AND!
+        p.addi(S3, A0, 0)
+        p.xori(T1, A1, -1)
+        p.and_(T1, T1, S3)               # swapped operands
+
+        # 4. ROTR: (a) srli+slli+c.or with dead rTmp (immediately overwritten by srli)
+        p.li(A0, 0xDEADBEEF)
+        p.srli(A2, A0, 7)                # rA = a2 (x12)
+        p.slli(A4, A0, 25)               # rB = a4 (x14)
+        p.w16(0x8C41 | ((A2 - 8) << 7) | ((A4 - 8) << 2))  # c.or a2, a4 -> rori a2, a0, 7 (a4 killed next!)
+        # (b) srli+slli+or with LIVE rTmp (a5 read after!)
+        p.srli(A4, A0, 18)               # kills a4 from above!
+        p.slli(A5, A0, 14)
+        p.or_(A4, A4, A5)                # rori a4, a0, 18 AND preserves a5!
+        p.add(S4, A4, A5)                # reads live rTmp (a5)!
+        # (c) srli + c.slli + c.or with rDst == rs (SHA-256 1361c pattern!)
+        p.addi(A3, A0, 0)
+        p.srli(S1, A3, 11)               # rA = s1 (x9)
+        p.w16(0x0002 | (A3 << 7) | (21 << 2))              # c.slli a3, 21 (rB = a3 == rs!)
+        p.w16(0x8C41 | ((A3 - 8) << 7) | ((S1 - 8) << 2))  # c.or a3, s1 -> rDst=a3==rs, rTmp=s1!
+        p.add(S5, A3, S1)                # reads BOTH rotated a3 AND live rTmp s1!
+
+        # 5. AUIPC+JALR direct call to same-page leaf callee + leaf RET folding!
+        call1_pc = len(p.buf)
+        p.w32(0x00000017 | (RA << 7))    # auipc ra, 0
+        p.w32(0x00000067 | (RA << 15) | (RA << 7))  # placeholder jalr ra, off(ra)
+        call1_patch = len(p.buf) - 4
+        p.addi(S6, A0, 100)              # continuation right after inlined leaf RET!
+        # Tail-call AUIPC+JALR with rd=0 (must preserve t2 = auipc result!)
+        tail_pc = len(p.buf)
+        p.w32(0x00000017 | (T2 << 7))    # auipc t2, 0
+        p.w32(0x00000067 | (T2 << 15) | (ZERO << 7))
+        tail_patch = len(p.buf) - 4
+
+        leaf_pc = len(p.buf)
+        p.addi(A0, A0, 42)
+        p.xor(A0, A0, A2)
+        p.w16(0x8002 | (RA << 7))        # c.jr ra (RET -> folds back to call1_pc + 8!)
+
+        tail_tgt_pc = len(p.buf)
+        p.add(S7, S6, T2)                # reads T2 (proving tail-call preserved AUIPC rd1!)
+        p.sbi_shutdown()
+
+        # Patch AUIPC+JALR offsets
+        off1 = leaf_pc - call1_pc
+        struct.pack_into("<I", p.buf, call1_patch, ((off1 & 0xFFF) << 20) | (RA << 15) | (RA << 7) | 0x67)
+        off2 = tail_tgt_pc - tail_pc
+        struct.pack_into("<I", p.buf, tail_patch, ((off2 & 0xFFF) << 20) | (T2 << 15) | (ZERO << 7) | 0x67)
+
+        c_i, c_j = run_compare(p.finalize(), budget=800_000)
+        self.assertEqual(c_i.read_rv_xregs(), c_j.read_rv_xregs())
+        # Entire program (including AUIPC+JALR call -> leaf -> folded RET -> tail call -> shutdown)
+        # MUST compile into 1 single superblock!
+        blks = int.from_bytes(c_j.mem.read(tm5.RAM, s2.STAGE2_STATE_BASE + jit.OFF_JIT_BLOCKS, 4), "little")
+        self.assertEqual(blks, 1, f"Expected 1 superblock with inlined AUIPC+JALR+RET, got {blks}")
+        # Verify emitted JIT code cache actually used hardware RORI (0x0AB), ANDN (0x110), SHLADD (0x048/0x050/0x058)
+        cur = int.from_bytes(c_j.mem.read(tm5.RAM, s2.STAGE2_STATE_BASE + jit.OFF_JIT_CURSOR, 4), "little")
+        cache = c_j.mem.read(tm5.RAM, jit.JIT_CODE_BASE, cur - jit.JIT_CODE_BASE)
+        audit.audit_tm5_blob("JIT_CACHE_T22_FUSION", cache, base=jit.JIT_CODE_BASE)
+        ops_seen: set[int] = set()
+        off = 0
+        while off < len(cache):
+            w0, w1 = struct.unpack_from("<II", cache, off)
+            form = (w1 >> 29) & 3
+            if form == 0:
+                w2, _ = struct.unpack_from("<II", cache, off + 8)
+                ops_seen.add((w1 >> 20) & 0x1FF)
+                ops_seen.add((w2 >> 20) & 0x1FF)
+                off += 16
+            else:
+                if form in (1, 2):
+                    ops_seen.add((w0 >> 20) & 0x1FF)
+                if form in (2, 3):
+                    ops_seen.add((w1 >> 20) & 0x1FF)
+                off += 8
+        for expected_op, name in ((0x0AB, "RORI"), (0x110, "ANDN"), (0x048, "SH1ADD"), (0x050, "SH2ADD"), (0x058, "SH3ADD")):
+            self.assertIn(expected_op, ops_seen, f"Expected hardware {name} (0x{expected_op:03x}) in JIT cache")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
