@@ -757,10 +757,10 @@ class Stage2TestCPU(tm5.CPU):
                                     f"before ready (cyc={cyc} < ready={self._w_fpu_ready[wreg]})"
                                 )
                             got_fmt = self._w_fmt[wreg]
-                            # Quirk 2.6: FE2S/FE2D round in place while keeping 80-bit extended representation
+                            # Real-silicon VAIO finding (2026-12-22): FE2S/FE2D set an internal f32/f64 tag
+                            # that corrupts ext80 FPU ALU consumers (only FST 0x084 may consume FE2S/FE2D!).
                             if got_fmt != expect_fmt and not (
-                                (expect_fmt == "raw" and got_fmt in ("raw", "i32", "i64"))
-                                or (expect_fmt == "ext80" and got_fmt in ("f64", "f32"))
+                                expect_fmt == "raw" and got_fmt in ("raw", "i32", "i64")
                             ):
                                 raise SiliconViolation(
                                     f"FPU format mismatch: PC=0x{self.pc:08x} op=0x{op:03x} reads w{wreg} "
@@ -4109,6 +4109,13 @@ class TestRv32JitVliw(unittest.TestCase):
         p.w16(0x0002 | (A3 << 7) | (21 << 2))              # c.slli a3, 21 (rB = a3 == rs!)
         p.w16(0x8C41 | ((A3 - 8) << 7) | ((S1 - 8) << 2))  # c.or a3, s1 -> rDst=a3==rs, rTmp=s1!
         p.add(S5, A3, S1)                # reads BOTH rotated a3 AND live rTmp s1!
+        # (d) srli + c.slli + c.or with rTmp == rs (Linux kernel jhash/siphash pattern!)
+        p.addi(A3, A0, 0)
+        p.srli(A2, A3, 9)                # rA = a2
+        p.w16(0x0002 | (A3 << 7) | (23 << 2))              # c.slli a3, 23 (rB = a3 == rs!)
+        p.w16(0x8C41 | ((A2 - 8) << 7) | ((A3 - 8) << 2))  # c.or a2, a3 -> rDst=a2, rTmp=a3==rs!
+        p.xor(S5, S5, A2)
+        p.add(S5, S5, A3)                # reads BOTH rotated a2 AND live rTmp a3 (== old rs << 23)!
 
         # 5. AUIPC+JALR direct call to same-page leaf callee + leaf RET folding!
         call1_pc = len(p.buf)
