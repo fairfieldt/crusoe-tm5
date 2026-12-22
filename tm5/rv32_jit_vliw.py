@@ -8918,12 +8918,14 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     a.br_cc(CC_E, "jfl_try_mem_xor")
     a.cmpi(J_E1, 4)
     a.br_cc(CC_NE, "jfl_ret")
-    # 32-bit insn0: opcode 0x33 -> try Sieve Mark; opcode 0x03 -> try Sieve Count!
+    # 32-bit insn0: opcode 0x33 -> Sieve Mark; 0x03 -> Sieve Count; 0x53 -> Mandelbrot FP loop!
     a.andi(R_TMP, J_E0, 0x7F)
     a.cmpi(R_TMP, 0x33)
     a.br_cc(CC_E, "jfl_try_sieve_mark")
     a.cmpi(R_TMP, 0x03)
     a.br_cc(CC_E, "jfl_try_sieve_count")
+    a.cmpi(R_TMP, 0x53)
+    a.br_cc(CC_E, "jfl_try_mandel")
     a.br("jfl_ret")
 
     # -------------------------------------------------------------------------
@@ -9572,6 +9574,560 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     _emit_rr(0x100, ("p", 1), ("p", 1), R_T0)
     _emit_rr(0x130, R_TMP2, R_TMP2, R_IRQ_CNT)
     _emit_rr(0x100, R_TIME_LO, R_TIME_LO, R_TMP2)
+    a.call("jfl_patch_all_exits")
+    a.br("jfl_ret")
+
+    # -------------------------------------------------------------------------
+    # Pattern 4: FP Mandelbrot (`fmul zr2; fmul zi2; fadd mag2; flt 4,mag2; c.bnez;
+    #            fadd 2*zr; fmadd.d zi,2*zr,zi,ci; fsub zr2-zi2; c.addi iter,1;
+    #            li tmp,lim; fadd cr+diff; bne iter,tmp,-40`)
+    # 49-cycle/iter software-pipelined Dekker FMA + FBRCC loop (ZERO FLDCR, 100% IEEE-754 exact!)
+    # -------------------------------------------------------------------------
+    def _build_fpu_word(dst_w: int, op: int, d, x, y) -> None:
+        """Assemble a 32-bit TM5800 FPU atom word (low 2 bits == 0) into `dst_w`."""
+        base = op << 20
+        if not isinstance(d, tuple):
+            base |= (d & 31) << 14
+        if not isinstance(x, tuple):
+            base |= (x & 31) << 8
+        if not isinstance(y, tuple):
+            base |= (y & 31) << 2
+        a.movl(dst_w, base)
+        if isinstance(d, tuple):
+            _ld_p(R_TMP2, d[1])
+            a.shli(R_TMP2, R_TMP2, 14)
+            a.or_(dst_w, dst_w, R_TMP2)
+        if isinstance(x, tuple):
+            _ld_p(R_TMP2, x[1])
+            a.shli(R_TMP2, R_TMP2, 8)
+            a.or_(dst_w, dst_w, R_TMP2)
+        if isinstance(y, tuple):
+            _ld_p(R_TMP2, y[1])
+            a.shli(R_TMP2, R_TMP2, 2)
+            a.or_(dst_w, dst_w, R_TMP2)
+
+    def _emit_fpu_f2(fpu_spec, alu0_spec) -> None:
+        if fpu_spec is None:
+            a.movl(J_W0, TM5_NOP)
+        else:
+            op, d, x, y = fpu_spec
+            _build_fpu_word(J_W0, op, d, x, y)
+        if alu0_spec is None:
+            a.movl(J_W1, W1_ALU0_NOP)
+        else:
+            op, d, x, y, is_imm = alu0_spec
+            _build_alu_word(J_W1, op, d, x, y, is_imm=is_imm, base_bits=W1_ALU0_COMMIT)
+        a.call("jit_emit_pair")
+
+    def _emit_fpu_f1(fpu_spec, lsu_w1: int) -> None:
+        if fpu_spec is None:
+            a.movl(J_W0, TM5_NOP)
+        else:
+            op, d, x, y = fpu_spec
+            _build_fpu_word(J_W0, op, d, x, y)
+        a.movl(J_W1, lsu_w1)
+        a.call("jit_emit_pair")
+
+    def _emit_br_rel(cc: int, rel_bytes: int, alu0_spec=None) -> None:
+        if -128 <= rel_bytes <= 127:
+            a.addi(J_W0, J_CUR, rel_bytes)
+        else:
+            a.addl(J_W0, J_CUR, rel_bytes)
+        a.shri(J_W0, J_W0, 3)
+        a.andl(J_W0, J_W0, 0x7FFFFF)
+        a.orl(J_W0, J_W0, (5 << 29) | (cc << 25))
+        if alu0_spec is None:
+            a.movl(J_W1, W1_BRU_NOP)
+        else:
+            op, d, x, y, is_imm = alu0_spec
+            _build_alu_word(J_W1, op, d, x, y, is_imm=is_imm, base_bits=0xE0000000)
+        a.call("jit_emit_pair")
+
+    a.label("jfl_try_mandel")
+    # Compile-time guards: sstatus.FS == Dirty (0x6000) AND frm == RNE (0)
+    a.andl(R_TMP, R_SSTATUS, SSTATUS_FS)
+    a.cmpl(R_TMP, SSTATUS_FS)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.ld_state(R_TMP, s2.OFF_FCSR)
+    a.testl(R_TMP, 0xE0)
+    a.br_cc(CC_NE, "jfl_ret")
+    # i0 (+0, J_E0): fmul.d f_zr2, f_zr, f_zr (f7=0x09, op=0x53, rm in {0,7}, rs1==rs2, <25)
+    a.shri(R_TMP, J_E0, 25)
+    a.cmpi(R_TMP, 0x09)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 12)
+    a.andi(R_TMP, R_TMP, 7)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jfl_m_i0rm")
+    a.cmpi(R_TMP, 7)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.label("jfl_m_i0rm")
+    a.shri(J_E4, J_E0, 15)
+    a.andi(J_E4, J_E4, 31)                # f_zr
+    a.shri(R_TMP, J_E0, 20)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(J_E4, R_TMP)                    # rs1 == rs2?
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(J_E5, J_E0, 7)
+    a.andi(J_E5, J_E5, 31)                # f_zr2
+    a.cmpi(J_E4, 25)
+    a.br_cc(CC_AE, "jfl_ret")
+    a.cmpi(J_E5, 25)
+    a.br_cc(CC_AE, "jfl_ret")
+    a.cmp(J_E4, J_E5)
+    a.br_cc(CC_E, "jfl_ret")
+    _st_p(0, J_E4)                        # p0 = f_zr
+    _st_p(2, J_E5)                        # p2 = f_zr2
+    # i1 (+4): fmul.d f_zi2, f_zi, f_zi
+    a.addi(J_E0, J_PC, 4)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(R_TMP, J_E0, 0xFE00007F)
+    a.cmpl(R_TMP, 0x12000053)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 12)
+    a.andi(R_TMP, R_TMP, 7)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jfl_m_i1rm")
+    a.cmpi(R_TMP, 7)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.label("jfl_m_i1rm")
+    a.shri(J_S0, J_E0, 15)
+    a.andi(J_S0, J_S0, 31)                # f_zi
+    a.shri(R_TMP, J_E0, 20)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(J_S0, R_TMP)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(J_S1, J_E0, 7)
+    a.andi(J_S1, J_S1, 31)                # f_zi2
+    a.cmpi(J_S0, 25)
+    a.br_cc(CC_AE, "jfl_ret")
+    a.cmpi(J_S1, 25)
+    a.br_cc(CC_AE, "jfl_ret")
+    a.cmp(J_S0, J_S1)
+    a.br_cc(CC_E, "jfl_ret")
+    a.cmp(J_S0, J_E4)
+    a.br_cc(CC_E, "jfl_ret")
+    a.cmp(J_S0, J_E5)
+    a.br_cc(CC_E, "jfl_ret")
+    a.cmp(J_S1, J_E4)
+    a.br_cc(CC_E, "jfl_ret")
+    a.cmp(J_S1, J_E5)
+    a.br_cc(CC_E, "jfl_ret")
+    _st_p(1, J_S0)                        # p1 = f_zi
+    _st_p(3, J_S1)                        # p3 = f_zi2
+    # i2 (+8): fadd.d f_mag2, f_zi2, f_zr2 (or f_zr2, f_zi2)
+    a.addi(J_E0, J_PC, 8)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(R_TMP, J_E0, 0xFE00007F)
+    a.cmpl(R_TMP, 0x02000053)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 12)
+    a.andi(R_TMP, R_TMP, 7)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jfl_m_i2rm")
+    a.cmpi(R_TMP, 7)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.label("jfl_m_i2rm")
+    a.shri(J_E2, J_E0, 15)
+    a.andi(J_E2, J_E2, 31)                # rs1
+    a.shri(J_E3, J_E0, 20)
+    a.andi(J_E3, J_E3, 31)                # rs2
+    a.cmp(J_E2, J_S1)
+    a.br_cc(CC_NE, "jfl_m_i2swap")
+    a.cmp(J_E3, J_E5)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.br("jfl_m_i2ok")
+    a.label("jfl_m_i2swap")
+    a.cmp(J_E2, J_E5)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.cmp(J_E3, J_S1)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.label("jfl_m_i2ok")
+    a.shri(J_E2, J_E0, 7)
+    a.andi(J_E2, J_E2, 31)                # f_mag2
+    a.cmpi(J_E2, 25)
+    a.br_cc(CC_AE, "jfl_ret")
+    for rchk in (J_E4, J_E5, J_S0, J_S1):
+        a.cmp(J_E2, rchk)
+        a.br_cc(CC_E, "jfl_ret")
+    _st_p(4, J_E2)                        # p4 = f_mag2
+    # i3 (+12): flt.d r_tmp, f_four, f_mag2 -> f7=0x51(0xA2), f3=1, op=0x53, rs2==f_mag2, r_tmp in 8..15
+    a.addi(J_E0, J_PC, 12)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(R_TMP, J_E0, 0xFE00707F)
+    a.cmpl(R_TMP, 0xA2001053)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(J_E2, J_E0, 20)
+    a.andi(J_E2, J_E2, 31)
+    _ld_p(R_TMP2, 4)                      # f_mag2 (J_E2 holds rs2; _ld_p clobbers R_TMP!)
+    a.cmp(J_E2, R_TMP2)                   # rs2 == f_mag2?
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(J_E3, J_E0, 15)
+    a.andi(J_E3, J_E3, 31)                # f_four
+    a.cmpi(J_E3, 25)
+    a.br_cc(CC_AE, "jfl_ret")
+    for rchk in (J_E4, J_E5, J_S0, J_S1):
+        a.cmp(J_E3, rchk)
+        a.br_cc(CC_E, "jfl_ret")
+    a.cmp(J_E3, R_TMP2)
+    a.br_cc(CC_E, "jfl_ret")
+    _st_p(5, J_E3)                        # p5 = f_four
+    a.shri(J_E3, J_E0, 7)
+    a.andi(J_E3, J_E3, 31)                # rv_tmp (must be 8..15 for c.bnez)
+    a.cmpi(J_E3, 8)
+    a.br_cc(CC_B, "jfl_ret")
+    a.cmpi(J_E3, 16)
+    a.br_cc(CC_AE, "jfl_ret")
+    _st_p(11, J_E3)                       # p11 = rv_tmp (scratch during match)
+    # i4 (+16): c.bnez r_tmp, escape -> (i4 & 0xE383) == (0xE001 | ((r_tmp-8) << 7))
+    a.addi(J_E0, J_PC, 16)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 2)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(J_E2, J_E0, 0xE383)
+    _ld_p(R_TMP2, 11)                     # rv_tmp
+    a.addi(R_TMP2, R_TMP2, -8)
+    a.shli(R_TMP2, R_TMP2, 7)
+    a.orl(R_TMP2, R_TMP2, 0xE001)
+    a.cmp(J_E2, R_TMP2)
+    a.br_cc(CC_NE, "jfl_ret")
+    # i5 (+18): fadd.d f_zr, f_zr, f_zr
+    a.addi(J_E0, J_PC, 18)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(R_TMP, J_E0, 0xFE00007F)
+    a.cmpl(R_TMP, 0x02000053)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 7)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(R_TMP, J_E4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 15)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(R_TMP, J_E4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 20)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(R_TMP, J_E4)
+    a.br_cc(CC_NE, "jfl_ret")
+    # i6 (+22): fmadd.d f_zi, f_zr, f_zi, f_ci -> op=0x43, fmt=1 (bits26:25=01), rd==f_zi, rs1==f_zr, rs2==f_zi
+    a.addi(J_E0, J_PC, 22)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(R_TMP, J_E0, 0x0600007F)
+    a.cmpl(R_TMP, 0x02000043)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 12)
+    a.andi(R_TMP, R_TMP, 7)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jfl_m_i6rm")
+    a.cmpi(R_TMP, 7)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.label("jfl_m_i6rm")
+    a.shri(R_TMP, J_E0, 7)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(R_TMP, J_S0)                    # rd == f_zi
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 15)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(R_TMP, J_E4)                    # rs1 == f_zr
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 20)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(R_TMP, J_S0)                    # rs2 == f_zi
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(J_E3, J_E0, 27)                # f_ci
+    a.cmpi(J_E3, 25)
+    a.br_cc(CC_AE, "jfl_ret")
+    for rchk in (J_E4, J_E5, J_S0, J_S1):
+        a.cmp(J_E3, rchk)
+        a.br_cc(CC_E, "jfl_ret")
+    _ld_p(R_TMP, 4)                       # f_mag2
+    a.cmp(J_E3, R_TMP)
+    a.br_cc(CC_E, "jfl_ret")
+    _st_p(6, J_E3)                        # p6 = f_ci
+    # i7 (+26): fsub.d f_zr, f_zr2, f_zi2 -> f7=0x05(0x0A), op=0x53
+    a.addi(J_E0, J_PC, 26)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(R_TMP, J_E0, 0xFE00007F)
+    a.cmpl(R_TMP, 0x0A000053)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 7)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(R_TMP, J_E4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 15)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(R_TMP, J_E5)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 20)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(R_TMP, J_S1)
+    a.br_cc(CC_NE, "jfl_ret")
+    # i8 (+30): c.addi r_iter, 1 -> (i8 & 0xF07F) == 0x0005
+    a.addi(J_E0, J_PC, 30)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 2)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(R_TMP, J_E0, 0xF07F)
+    a.cmpi(R_TMP, 0x0005)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(J_E3, J_E0, 7)
+    a.andi(J_E3, J_E3, 31)                # rv_iter
+    a.cmpi(J_E3, 0)
+    a.br_cc(CC_E, "jfl_ret")
+    _ld_p(R_TMP, 11)                      # rv_tmp
+    a.cmp(J_E3, R_TMP)
+    a.br_cc(CC_E, "jfl_ret")
+    _st_p(8, J_E3)                        # p8 = rv_iter
+    # i9 (+32): li r_tmp, lim -> addi r_tmp, x0, lim (lim in 2..127)
+    a.addi(J_E0, J_PC, 32)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(J_E2, J_E0, 0x000FFFFF)
+    _ld_p(R_TMP2, 11)                     # rv_tmp
+    a.shli(R_TMP2, R_TMP2, 7)
+    a.ori(R_TMP2, R_TMP2, 0x13)
+    a.cmp(J_E2, R_TMP2)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.srai(R_TMP, J_E0, 20)               # lim
+    a.cmpi(R_TMP, 2)
+    a.br_cc(CC_L, "jfl_ret")
+    a.cmpi(R_TMP, 127)
+    a.br_cc(CC_LE, "jfl_m_limok")
+    a.br("jfl_ret")
+    a.label("jfl_m_limok")
+    a.addi(R_TMP, R_TMP, -1)              # lim - 1 (leave last 1 iter for scalar_tail!)
+    _st_p(9, R_TMP)                       # p9 = lim - 1
+    # i10 (+36): fadd.d f_zr, f_cr, f_zr (or f_zr, f_cr)
+    a.addi(J_E0, J_PC, 36)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(R_TMP, J_E0, 0xFE00007F)
+    a.cmpl(R_TMP, 0x02000053)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(R_TMP, J_E0, 7)
+    a.andi(R_TMP, R_TMP, 31)
+    a.cmp(R_TMP, J_E4)                    # rd == f_zr
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(J_E3, J_E0, 15)
+    a.andi(J_E3, J_E3, 31)                # rs1
+    a.shri(R_TMP, J_E0, 20)
+    a.andi(R_TMP, R_TMP, 31)              # rs2
+    a.cmp(R_TMP, J_E4)
+    a.br_cc(CC_E, "jfl_m_i10ok")          # rs2 == f_zr -> f_cr = rs1 (J_E3)
+    a.cmp(J_E3, J_E4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.mov(J_E3, R_TMP)                    # rs1 == f_zr -> f_cr = rs2
+    a.label("jfl_m_i10ok")
+    a.cmpi(J_E3, 25)
+    a.br_cc(CC_AE, "jfl_ret")
+    for rchk in (J_E4, J_E5, J_S0, J_S1):
+        a.cmp(J_E3, rchk)
+        a.br_cc(CC_E, "jfl_ret")
+    _ld_p(R_TMP, 4)                       # f_mag2
+    a.cmp(J_E3, R_TMP)
+    a.br_cc(CC_E, "jfl_ret")
+    _st_p(7, J_E3)                        # p7 = f_cr
+    # i11 (+40): bne r_iter, r_tmp, -40 -> (i11 & 0xFE0FFFFF) == (0xFC001CE3 | (rv_iter << 15))
+    a.addi(J_E0, J_PC, 40)
+    a.call("jit_peek_insn")
+    a.cmpi(J_E1, 4)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.andl(J_E2, J_E0, 0xFE0FFFFF)
+    _ld_p(R_TMP2, 8)                      # rv_iter
+    a.shli(R_TMP2, R_TMP2, 15)
+    a.orl(R_TMP2, R_TMP2, 0xFC001CE3)
+    a.cmp(J_E2, R_TMP2)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.shri(J_E2, J_E0, 20)
+    a.andi(J_E2, J_E2, 31)
+    _ld_p(R_TMP2, 11)                     # rv_tmp
+    a.cmp(J_E2, R_TMP2)
+    a.br_cc(CC_NE, "jfl_ret")
+
+    # --- MATCHED MANDELBROT! Emit 48-cycle/iter software-pipelined Dekker FMA + FBRCC loop! ---
+    # Compute dirty_mask = 0x80000000 (FPSR) | (1<<f_zr)|(1<<f_zi)|(1<<f_zr2)|(1<<f_zi2)|(1<<f_mag2) into J_E4!
+    # (Use J_E1 instead of R_TMP2 because RV32Asm.sll uses R_TMP2 as temp when R_TMP is an operand!)
+    a.movl(J_E4, 0x80000000)
+    for pi in (0, 1, 2, 3, 4):
+        _ld_p(R_TMP, pi)
+        a.addi(J_E1, 63, 1)
+        a.sll(J_E1, J_E1, R_TMP)
+        a.or_(J_E4, J_E4, J_E1)
+    # Map rv_iter (p8) -> host_iter
+    _ld_p(J_E0, 8)
+    a.call("jit_rv_to_host")
+    _st_p(8, J_E0)                        # p8 = host_iter
+    a.movl(R_TMP, FL_PATCH_BASE)
+    a.st32_cms(R_TMP, 63)                 # patch_cnt = 0
+
+    # Header: check R_IRQ_CNT >= 24, r_iter <u (lim - 1),
+    # clamp end_iter = min(lim-1, r_iter + (R_IRQ_CNT>>4) + (R_IRQ_CNT>>6)) (<= R_IRQ_CNT/12.8 iters!)
+    _emit_imm(0x173, 62, R_IRQ_CNT, 24)
+    _emit_exit_br(CC_L)
+    _emit_imm(0x103, R_M0, 63, ("p", 9))  # R_M0 = lim - 1
+    _emit_rr(0x170, 62, ("p", 8), R_M0)   # r_iter >=u (lim - 1)?
+    _emit_exit_br(CC_AE)
+    _emit_imm(0x09B, R_T1, R_IRQ_CNT, 4, alu1=True)  # R_IRQ_CNT / 16
+    _emit_imm(0x09B, R_T2, R_IRQ_CNT, 6, alu1=True)  # R_IRQ_CNT / 64
+    _emit_rr(0x100, R_T1, R_T1, R_T2)                # (5/64) * R_IRQ_CNT (12*n <= 0.94*R_IRQ_CNT!)
+    _emit_rr(0x100, R_T1, ("p", 8), R_T1)            # r_iter + budget_iters
+    _emit_min_u(R_M0, R_T1)
+    _emit_rr(0x170, 62, ("p", 8), R_M0)
+    _emit_exit_br(CC_AE)
+    # Setup CMS pointers & mark R_FP_DIRTY (5 bundles -> satisfies lsu_delay=2 for R_T0/R_M4!)
+    _emit_lit(0x183, R_T0, R_STATE, OFF_JIT_FMA_SPLIT)
+    _emit_lit(0x183, R_M4, R_STATE, s2.OFF_FP_SCRATCH)
+    # Emit `orl R_FP_DIRTY, R_FP_DIRTY, J_E4` (dirty_mask)
+    a.mov(J_W0, J_E4)
+    a.movl(J_W1, W1_ALU0_COMMIT | (0x1BB << 20) | (R_FP_DIRTY << 14) | (R_FP_DIRTY << 8))
+    a.call("jit_emit_pair")
+    _emit_rr(0x138, R_TMP2, R_IRQ_CNT, 63)  # saved_irq for exact R_TIME_LO at exit!
+    a.call("jit_emit_nop")                  # ensure lsu_delay=2 for R_M4 before fst80_hi!
+
+    # Prologue (7 cycles ONCE per pixel): f_zr2 = f_zr*f_zr, w26 = C, w25 = 2*zr, w29 = ta = (2*zr)*C
+    _emit_fpu_f1((0x324, ("p", 2), ("p", 0), ("p", 0)), W1_LSU_COMMIT | (0x080 << 20) | (26 << 14) | (4 << 8) | (R_T0 << 2) | 3)
+    _emit_fpu_f2((0x340, 25, ("p", 0), ("p", 0)), None)
+    a.call("jit_emit_2nops")
+    a.call("jit_emit_nop")
+    _emit_fpu_f2((0x320, 29, 25, 26), None)
+    a.call("jit_emit_nop")
+
+    # Record loop_top = J_CUR in p10!
+    _st_p(10, J_CUR)
+    # --- 51-bundle (48-cycle fast path, ZERO cancellation bailouts via Sterbenz's Lemma!) ---
+    # By Sterbenz's Lemma, when exp_p > exp_s + 1, s = p_hi + c is 100% exact (s_lo == 0), so
+    # err = p_lo is exact and 0x3C38 <= exp_s <= 0x43FD guarantees s + err never overflows or
+    # underflows into a subnormal! Zero exp_p bailouts on interior/boundary Mandelbrot pixels!
+    W1_FST80_M4_W30 = W1_LSU_COMMIT | (0x094 << 20) | (12 << 14) | (30 << 8) | (R_M4 << 2) | 1
+    W1_LD32_M2_M4   = W1_LSU_COMMIT | (0x050 << 20) | (R_M2 << 14) | (20 << 8) | (R_M4 << 2) | 3
+    W1_FLD64_W29_T0 = W1_LSU_COMMIT | (0x080 << 20) | (29 << 14) | (4 << 8) | (R_T0 << 2) | 3
+    W1_FLD64_W26_T0 = W1_LSU_COMMIT | (0x080 << 20) | (26 << 14) | (4 << 8) | (R_T0 << 2) | 3
+    W1_LDR_M1_8     = W1_LSU_COMMIT | (0x053 << 20) | (R_M1 << 14) | (21 << 8) | 8
+    W1_LDR_TMP_9    = W1_LSU_COMMIT | (0x053 << 20) | (R_TMP << 14) | (21 << 8) | 9
+
+    # t=0:  fmul w27, f_zi, w26 (tb = zi * C, rdy 4)
+    _emit_fpu_f2((0x320, 27, ("p", 1), 26), None)
+    # t=1:  fmul w31, w25, f_zi (p_hi = two_zr * zi, rdy 5)
+    _emit_fpu_f2((0x320, 31, 25, ("p", 1)), None)
+    # t=2:  fsub w28, w29, w25 (da = ta - two_zr, rdy 6)
+    _emit_fpu_f2((0x348, 28, 29, 25), None)
+    # t=3:  fmul|4 f_zi2, f_zi, f_zi (zi2, rdy 7)
+    _emit_fpu_f2((0x324, ("p", 3), ("p", 1), ("p", 1)), None)
+    # t=4:  fsub w26, w27, f_zi (db = tb - zi, rdy 8)
+    _emit_fpu_f2((0x348, 26, 27, ("p", 1)), None)
+    # t=5:  fadd w30, w31, f_ci (s = p_hi + ci, rdy 9)
+    _emit_fpu_f2((0x340, 30, 31, ("p", 6)), None)
+    # t=6:  fsub w28, w29, w28 (ah = ta - da, rdy 10)
+    _emit_fpu_f2((0x348, 28, 29, 28), None)
+    # t=7:  fadd|4 f_mag2, f_zi2, f_zr2 (mag2, rdy 11)
+    _emit_fpu_f2((0x344, ("p", 4), ("p", 3), ("p", 2)), None)
+    # t=8:  fsub w29, w27, w26 (bh = tb - db, rdy 12)
+    _emit_fpu_f2((0x348, 29, 27, 26), None)
+    # t=9:  nop (wait for ah rdy 10 & s FST dist 5 at t=10)
+    a.call("jit_emit_nop")
+    # t=10: form=1 { fsub w27, w25, w28 (al = two_zr - ah, rdy 14) | fst80_hi [R_M4], w30 }
+    _emit_fpu_f1((0x348, 27, 25, 28), W1_FST80_M4_W30)
+    # t=11: fcom|4 f_mag2, f_four (dist 4 from mag2 at t=7!)
+    _emit_fpu_f2((0x35C, 0, ("p", 4), ("p", 5)), None)
+    # t=12: fsub w25, f_zi, w29 (bl = zi - bh, rdy 16)
+    _emit_fpu_f2((0x348, 25, ("p", 1), 29), None)
+    # t=13: fbrcc.a exit_bail (+304 -> t=51! dist 2 from fcom at t=11! ESCAPE CHECK!)
+    a.addi(J_E3, 63, CC_A)
+    a.addl(J_E2, J_CUR, (51 - 13) * 8)
+    a.call("jit_emit_fbrcc")
+    # t=14: form=1 { fmul w26, w28, w29 (hh = ah * bh, rdy 18) | ld32_cms R_M2, R_M4 }
+    _emit_fpu_f1((0x320, 26, 28, 29), W1_LD32_M2_M4)
+    # t=15: fmul w29, w27, w29 (lh = al * bh, rdy 19)
+    _emit_fpu_f2((0x320, 29, 27, 29), None)
+    # t=16: fmul w28, w28, w25 (hl = ah * bl, rdy 20)
+    _emit_fpu_f2((0x320, 28, 28, 25), None)
+    # t=17: fmul w25, w27, w25 (ll = al * bl, rdy 21; w27 FREE!)
+    _emit_fpu_f2((0x320, 25, 27, 25), None)
+    # t=18: fsub w26, w26, w31 (e1 = hh - p_hi, rdy 22)
+    _emit_fpu_f2((0x348, 26, 26, 31), None)
+    # t=19: fsub w27, w30, w31 (v = s - p_hi, rdy 23!)
+    _emit_fpu_f2((0x348, 27, 30, 31), None)
+    # t=20: andl R_M2, R_M2, 0x7FFF (exp_s, dist 6 from t=14!)
+    _emit_lit(0x1A3, R_M2, R_M2, 0x7FFF)
+    # t=21: addl R_TMP, R_M2, (-0x3C38) & MASK32 (checks 0x3C38 <= exp_s <= 0x43FD!)
+    _emit_lit(0x183, R_TMP, R_M2, (-0x3C38) & MASK32)
+    # t=22: fadd w26, w26, w29 (e2 = e1 + lh, rdy 26)
+    _emit_fpu_f2((0x340, 26, 26, 29), None)
+    # t=23: fsub w29, w30, w27 (u = s - v, rdy 27)
+    _emit_fpu_f2((0x348, 29, 30, 27), None)
+    # t=24: fsub w27, f_ci, w27 (w = ci - v, rdy 28)
+    _emit_fpu_f2((0x348, 27, ("p", 6), 27), None)
+    # t=25: cmpl R_TMP, 0x07C6 (0x43FD - 0x3C38 + 1)
+    _emit_lit(0x1F3, 62, R_TMP, 0x07C6)
+    # t=26: fadd w26, w26, w28 (e3 = e2 + hl, rdy 30)
+    _emit_fpu_f2((0x340, 26, 26, 28), None)
+    # t=27: fsub w29, w31, w29 (q = p_hi - u, rdy 31)
+    _emit_fpu_f2((0x348, 29, 31, 29), None)
+    # t=28: br.ae exit_bail (+184 -> t=51! 0 guest state modified!)
+    _emit_br_rel(CC_AE, (51 - 28) * 8)
+    # t=29: fsub|4 w28, f_zr2, f_zi2 (diff, rdy 33)
+    _emit_fpu_f2((0x34C, 28, ("p", 2), ("p", 3)), None)
+    # t=30: fadd w26, w26, w25 (p_lo = e3 + ll, rdy 34)
+    _emit_fpu_f2((0x340, 26, 26, 25), None)
+    # t=31: fadd w27, w29, w27 (s_lo = q + w, rdy 35)
+    _emit_fpu_f2((0x340, 27, 29, 27), None)
+    # t=32: nop (diff rdy 33)
+    a.call("jit_emit_nop")
+    # t=33: fadd|4 w28, f_cr, w28 (zr_next, rdy 37)
+    _emit_fpu_f2((0x344, 28, ("p", 7), 28), None)
+    # t=34: nop (s_lo rdy 35)
+    a.call("jit_emit_nop")
+    # t=35: form=1 { fadd w26, w27, w26 (err = s_lo + p_lo, rdy 39, FIST at 40!) | fld64_cms w29, [R_T0] }
+    _emit_fpu_f1((0x340, 26, 27, 26), W1_FLD64_W29_T0)
+    # t=36: nop (zr_next rdy 37!)
+    a.call("jit_emit_nop")
+    # t=37: fadd w25, w28, w28 (two_zr_next, rdy 41; ta_next at t=41? Wait: put ta_next at t=41!)
+    _emit_fpu_f2((0x340, 25, 28, 28), None)
+    # t=38..39: 2 NOPs (Rule 11: FPU -> FIST.local.64 >= 5!)
+    a.call("jit_emit_2nops")
+    # t=40: FIST.local.64 [8], w26 (dist 5 from err at t=35!)
+    _emit_fpu_f1(None, 0xA8F75A08)
+    # t=41: form=1 { fmul w29, w25, w29 (ta_next, rdy 45!) | LDR.local R_M1, [8] (lo, rdy 42!) }
+    _emit_fpu_f1((0x320, 29, 25, 29), W1_LDR_M1_8)
+    # t=42: form=1 { cmpi 62, R_M1, 0 (ALU1) | LDR.local R_TMP, [9] (hi, rdy 43) }
+    a.movl(J_W0, _imm(0x173, 62, R_M1, 0))
+    a.movl(J_W1, W1_LDR_TMP_9)
+    a.call("jit_emit_pair")
+    # t=43: form=3 { br.ne commit_ok (+32 -> t=47!) | cmpi 62, R_TMP, 0 }
+    _emit_br_rel(CC_NE, 32, (0x173, 62, R_TMP, 0, True))
+    # t=44: br.e commit_ok (+24 -> t=47!)
+    _emit_br_rel(CC_E, 24)
+    # t=45: testl 62, R_TMP, 0x3FFFFFFF
+    _emit_lit(0x1E3, 62, R_TMP, 0x3FFFFFFF)
+    # t=46: br.e exit_bail (+40 -> t=51!)
+    _emit_br_rel(CC_E, (51 - 46) * 8)
+    # t=47 (commit_ok): form=2 { fadd|4 f_zi, w30, w26 (zi_next, rdy 51=cyc 0!) | addi r_iter, r_iter, 1 }
+    _emit_fpu_f2((0x344, ("p", 1), 30, 26), (0x103, ("p", 8), ("p", 8), 1, True))
+    # t=48: form=1 { fmul|4 f_zr2, w28, w28 (zr2_next, rdy 52=cyc 1!) | fld64_cms w26, [R_T0] (C, rdy 50=cyc 0!) }
+    _emit_fpu_f1((0x324, ("p", 2), 28, 28), W1_FLD64_W26_T0)
+    # t=49: form=2 { fmovf f_zr, w28 (zr_next) | cmp 62, r_iter, R_M0 }
+    _emit_fpu_f2((0x350, ("p", 0), 28, 28), (0x170, 62, ("p", 8), R_M0, False))
+    # t=50: form=3 { br.b loop_top | addi R_IRQ_CNT, R_IRQ_CNT, -12 }
+    _emit_f3_back(CC_B, 10, (0x103, R_IRQ_CNT, R_IRQ_CNT, -12, True))
+
+    # t=51 (exit_bail): charge exact R_TIME_LO += (saved_irq - R_IRQ_CNT) + drain 2 NOPs into scalar_tail!
+    _emit_rr(0x130, R_TMP2, R_TMP2, R_IRQ_CNT)
+    _emit_rr(0x100, R_TIME_LO, R_TIME_LO, R_TMP2)
+    a.call("jit_emit_2nops")
     a.call("jfl_patch_all_exits")
 
     a.label("jfl_ret")
