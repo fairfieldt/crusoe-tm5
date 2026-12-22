@@ -211,15 +211,19 @@ JIT_FAULT_MAP_WATERMARK = 24576                     # 75% max load factor
 #     0x67 ^ 0x38 = 0x5F (RW+A+D, WB cacheable RAM, bit 5 SMC = 0)
 #     0x25 ^ 0x38 = 0x1D (RO+A, W=0, WB cacheable RAM, bit 5 SMC = 0)
 #   IRAM slot = 0x11000 + offset // 8 (IRAM+0x010=0x11002 vec1, +0x080=0x11010 prot, +0x090=0x11012 miss)
-HW_TLB_PTE_RW = 0x5F
-HW_TLB_PTE_RO = 0x1D
-IRAM_SLOT_UNIFIED = 0x11002    # IRAM+0x010: unified non-speculative (CMIT=1) MMU/TLB exception vector
-IRAM_SLOT_TLB_PROT = 0x11010   # IRAM+0x080: general/protection MMU fault
-IRAM_SLOT_TLB_MISS = 0x11012   # IRAM+0x090: read TLB miss
-IRAM_SLOT_TLB_WMISS = 0x11014  # IRAM+0x0A0: write TLB miss / W=0 store fault
-IRAM_SLOT_UTLB_MISS = 0x11016  # IRAM+0x0B0: 32-entry micro-TLB / SMC miss on store
-IRAM_SLOT_VEC12 = 0x11018      # IRAM+0x0C0: async hardware INTR / event vector (cause 14 -> stock 0x113830)
-IRAM_SLOT_VEC13 = 0x1101A      # IRAM+0x0D0: shared async/misc exception vector (stock 0x11acb0)
+from tm5_jit_common import (
+    IRAM_SLOT_DMA0 as IRAM_SLOT_VEC12,
+    IRAM_SLOT_DMA1 as IRAM_SLOT_VEC13,
+    IRAM_SLOT_PROT as IRAM_SLOT_TLB_PROT,
+    IRAM_SLOT_RMISS as IRAM_SLOT_TLB_MISS,
+    IRAM_SLOT_UTLB as IRAM_SLOT_UTLB_MISS,
+    IRAM_SLOT_VEC1 as IRAM_SLOT_UNIFIED,
+    IRAM_SLOT_WMISS as IRAM_SLOT_TLB_WMISS,
+    PTE_RO as HW_TLB_PTE_RO,
+    PTE_RW as HW_TLB_PTE_RW,
+    emit_hwtlb_flush,
+    emit_rule7_publish_loop,
+)
 
 # Compile-time stub descriptor queue inside STAGE2_STATE_BASE (64 x 32 B = 2 KiB)
 JIT_STUB_QUEUE_BASE = STAGE2_STATE_BASE + 0x400
@@ -1563,24 +1567,7 @@ def _emit_jit_runtime(
     # Preserves r1..r15, r16..r31, J_CUR..J_BLK_START; clobbers J_E0, J_E1, J_E2, J_LR, R_TMP, R_TMP2.
     a.label("jit_publish_range")
     a.push_lr(J_LR)
-    a.andl(J_E0, J_E0, 0xFFFFFFC0)
-    a.addi(J_E1, J_E1, 63)
-    a.andl(J_E1, J_E1, 0xFFFFFFC0)
-    a.fence()
-    a.label("jit_pub_loop")
-    a.cmp(J_E0, J_E1)
-    a.br_cc(CC_AE, "jit_pub_done")
-    a.flushc(J_E0)
-    a.addi(J_E2, J_E0, 32)
-    a.flushc(J_E2)
-    a.fence()
-    a.mtlr(J_E0)  # RV32Asm.mtlr emits MTLR + 3 NOPs + FENCE!
-    a.inval()     # Invalidates 64-byte L1 I-cache line at %link
-    a.fence()
-    a.addi(J_E0, J_E0, 64)
-    a.br("jit_pub_loop")
-    a.label("jit_pub_done")
-    a.fence()
+    emit_rule7_publish_loop(a, J_E0, J_E1, J_E0, J_E1, J_E2, label_prefix="jit_pub")
     a.pop(J_LR)
     a.mtlr(J_LR)
     a.ret()
@@ -8064,30 +8051,7 @@ def _emit_hw_tlb_runtime(
         a.ld_state(R_M0, OFF_JIT_HW_TLB_FLUSHES)
         a.addi(R_M0, R_M0, 1)
         a.st_state(OFF_JIT_HW_TLB_FLUSHES, R_M0)
-        a.addi(R_M0, 63, 3)                   # way = 3..0
-        a.movl(R_M2, 0x80000)                 # 32 x 0x4000 per way (covers bit 18 / 128 sets & 64 sets)
-        a.label("hwtf_way_loop")
-        a.st_local6(0x20, R_M0)               # select TLB way
-        a.addi(R_M1, 63, 1)                   # BIT 0 = 1 (exact stock 0x127d00 bulk-invalidate mode!)
-        a.label("hwtf_set_loop")
-        a.st_local6(0x10, R_M1)               # tag/set VA | 1 (0x00001..0x7C001)
-        a.st_local6(0x18, 63)                 # PTE = 0 (invalidate)
-        a.addl(R_M1, R_M1, 0x4000)
-        a.cmp(R_M1, R_M2)
-        a.br_cc(CC_B, "hwtf_set_loop")
-        a.addi(R_M0, R_M0, -1)
-        a.cmpi(R_M0, 0)
-        a.br_cc(CC_GE, "hwtf_way_loop")
-        # Flush all 32 micro-TLB entries (local6[0x50]=0, then 0x00000..0x1F000 step 0x1000 via 0x48/0x40)
-        a.st_local6(0x50, 63)
-        a.mov(R_M1, 63)
-        a.movl(R_M2, 0x20000)
-        a.label("hwtf_utlb_loop")
-        a.st_local6(0x48, R_M1)
-        a.st_local6(0x40, 63)
-        a.addl(R_M1, R_M1, 0x1000)
-        a.cmp(R_M1, R_M2)
-        a.br_cc(CC_B, "hwtf_utlb_loop")
+        emit_hwtlb_flush(a, R_M0, R_M1, R_M2, r_idx1=R_TMP, label_prefix="hwtf", utlb=True)
         a.ret()
 
         # --- hw_tlb_init (non-leaf, CMIT=0): patch ALL 4 IRAM MMU vectors + set local6[0x02]=0x09 ---

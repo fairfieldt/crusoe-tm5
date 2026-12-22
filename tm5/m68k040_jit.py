@@ -169,6 +169,7 @@ from m68k040_stage2 import (
     _tlb_lookup,
 )
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE, CC_NS, CC_S
+from tm5_jit_common import emit_rule7_publish_loop
 
 # --- CMS RAM map ---
 J_TB = 0x00540000
@@ -1298,26 +1299,16 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.label("jit_publish")
     a.push_lr(R_LR)
     emit_phase(a, PH_PUBLISH, push=True)
-    a.andl(R_V0, R_A0, 0xFFFFFFC0)
-    a.addi(R_V1, R_A1, 63)
-    a.andl(R_V1, R_V1, 0xFFFFFFC0)
-    a.fence()
-    a.label("jpub_lp")
-    a.cmp(R_V0, R_V1)
-    a.br_cc(CC_AE, "jpub_done")
-    a.flushc(R_V0)
-    a.addi(R_V2, R_V0, 32)
-    a.flushc(R_V2)
-    a.fence()
-    a.mtlr(R_V0)
-    a.inval()
-    a.fence()
-    if JIT_TIME:
-        emit_jit_count(a, "PT_LINES")
-    a.addi(R_V0, R_V0, 64)
-    a.br("jpub_lp")
-    a.label("jpub_done")
-    a.fence()
+    emit_rule7_publish_loop(
+        a,
+        R_A0,
+        R_A1,
+        R_V0,
+        R_V1,
+        R_V2,
+        label_prefix="jpub",
+        per_line_hook=(lambda: emit_jit_count(a, "PT_LINES")) if JIT_TIME else None,
+    )
     emit_phase(a, PH_PUBLISH, pop=True)
     a.pop_lr_ret()
 

@@ -104,6 +104,7 @@ from m68k_stage2_bus import (
     M68kStage2Asm,
 )
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE
+from tm5_jit_common import emit_rule7_publish_loop
 
 # Compiler working registers (live during `jit_compile_block` only; r1..r16 untouched!):
 #   R_M0 = emit cursor (CMS code write pointer in [JIT_CODE_BASE, JIT_CODE_END))
@@ -570,24 +571,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     # --- jit_publish_range(R_A0 = start_addr, R_A1 = end_addr) — Rule-7 silicon I-cache sync! ---
     a.label("jit_publish_range")
     a.push_lr(R_LR)
-    a.andl(R_V0, R_A0, 0xFFFFFFC0)
-    a.addi(R_V1, R_A1, 63)
-    a.andl(R_V1, R_V1, 0xFFFFFFC0)
-    a.fence()
-    a.label("jpub_lp")
-    a.cmp(R_V0, R_V1)
-    a.br_cc(CC_AE, "jpub_done")
-    a.flushc(R_V0)
-    a.addi(R_V2, R_V0, 32)
-    a.flushc(R_V2)
-    a.fence()
-    a.mtlr(R_V0)
-    a.inval()
-    a.fence()
-    a.addi(R_V0, R_V0, 64)
-    a.br("jpub_lp")
-    a.label("jpub_done")
-    a.fence()
+    emit_rule7_publish_loop(a, R_A0, R_A1, R_V0, R_V1, R_V2, label_prefix="jpub")
     a.pop_lr_ret()
 
     # --- j_emit(R_A0 = w0, R_A1 = w1) ---

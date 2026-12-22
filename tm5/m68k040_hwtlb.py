@@ -40,6 +40,21 @@ import struct
 from cms_mod_loader import CC_E, CC_NE
 from rv32_stage2_cms import CC_GE
 from m68k_stage2_bus import R_A0, R_LR, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
+from tm5_jit_common import (
+    IRAM_BR_W1,
+    IRAM_NOP_W0,
+    IRAM_SLOT_DMA0 as SLOT_DMA0,
+    IRAM_SLOT_DMA1 as SLOT_DMA1,
+    IRAM_SLOT_PROT as SLOT_PROT,
+    IRAM_SLOT_RMISS as SLOT_RMISS,
+    IRAM_SLOT_UTLB as SLOT_UTLB,
+    IRAM_SLOT_VEC1 as SLOT_VEC1,
+    IRAM_SLOT_WMISS as SLOT_WMISS,
+    PTE_RO,
+    PTE_RW,
+    STOCK_BR_11B0A0,
+    emit_hwtlb_flush,
+)
 
 HWT_MAP = 0x00C00000                    # fault map: (molecule address, stub address) pairs, open addressing
 HWT_MAP_N = 65536
@@ -50,14 +65,8 @@ HWT_END = 0x00AF8040
 L2_SWEEP = (0x00600000, 0x00E00000)
 L2_LINE = 64
 
-PTE_RW, PTE_RO = 0x5F, 0x1D
 SAVE = (R_V0, R_V1, R_V2, R_V3, R_V4)  # at HWT_SAVE; R_TMP in local5[0xC1] (the IRAM slot), R_TMP2 in local5[0xC2]
 S_MODE = 4 * len(SAVE)                  # HWT_SAVE + S_MODE: 0 = entered through vec1, 1 = through a fast vector
-# IRAM slots (0x11000 + offset / 8)
-SLOT_VEC1, SLOT_PROT, SLOT_RMISS, SLOT_WMISS, SLOT_UTLB, SLOT_DMA0, SLOT_DMA1 = (
-    0x11002, 0x11010, 0x11012, 0x11014, 0x11016, 0x11018, 0x1101A)
-STOCK_BR_11B0A0 = (0x80023614, 0x74800003)
-IRAM_NOP_W0, IRAM_BR_W1 = 0x14800003, 0x74800003
 
 
 def emit_hwtlb(a, J) -> None:
@@ -105,33 +114,8 @@ def emit_hwtlb(a, J) -> None:
 
     def flush(utlb: bool = True) -> None:
         """invalidate every TLB entry, with `utlb` every micro-TLB entry too (stock 0x127d00..0x127dc8;
-        clobbers V0..V2)"""
-        way, set_, lp = a.uid("hwtf"), a.uid("hwtf"), a.uid("hwtf")
-        a.addi(R_V0, 63, 3)
-        a.movl(R_V2, 0x80001)
-        a.label(way)
-        a.st_local6(0x20, R_V0)
-        a.addi(R_V1, 63, 1)
-        a.label(set_)
-        a.st_local6(0x10, R_V1)
-        a.st_local6(0x18, 63)
-        a.addl(R_V1, R_V1, 0x4000)
-        a.cmp(R_V1, R_V2)
-        a.br_cc(CC_NE, set_)
-        a.addi(R_V0, R_V0, -1)
-        a.cmpi(R_V0, 0)
-        a.br_cc(CC_GE, way)
-        if not utlb:
-            return
-        a.st_local6(0x50, 63)
-        a.addi(R_V1, 63, 0)
-        a.movl(R_V2, 0x20000)
-        a.label(lp)
-        a.st_local6(0x48, R_V1)
-        a.st_local6(0x40, 63)
-        a.addl(R_V1, R_V1, 0x1000)
-        a.cmp(R_V1, R_V2)
-        a.br_cc(CC_NE, lp)
+        clobbers V0..V2, TMP)"""
+        emit_hwtlb_flush(a, R_V0, R_V1, R_V2, r_idx1=R_TMP, label_prefix=a.uid("hwtf"), utlb=utlb)
 
     prev = a.commit_default
     # hwt_lost (normal code): a fault without a stub.  V0 = raw exception PC, V1 = VA, V2 = local6[0x22].
