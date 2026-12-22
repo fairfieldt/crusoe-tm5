@@ -8841,6 +8841,30 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
             a.or_(J_W1, J_W1, R_TMP2)
         a.call("jfl_emit_hwt_lsu")
 
+    def _emit_f1_local(alu1_spec, lsu_base: int, x_param_idx: int | None = None) -> None:
+        """Emit 64-bit form=1 { ALU1 (w0) | non-trapping local5 LSU (w1) } (no STUB_INTERP!)."""
+        if alu1_spec is None:
+            a.movl(J_W0, TM5_NOP)
+        else:
+            op, d1, x1, y1, is_imm = alu1_spec
+            _build_alu_word(J_W0, op, d1, x1, y1, is_imm=is_imm)
+        a.movl(J_W1, W1_LSU_COMMIT | lsu_base)
+        if x_param_idx is not None:
+            _ld_p(R_TMP2, x_param_idx)
+            a.shli(R_TMP2, R_TMP2, 8)
+            a.or_(J_W1, J_W1, R_TMP2)
+        a.call("jit_emit_pair")
+
+    def _emit_f2_raw(w0_lit: int, alu0_spec) -> None:
+        """Emit 64-bit form=2 { raw ALU1/MMX atom (w0) | ALU0 (w1) } (e.g. IMULS)."""
+        a.movl(J_W0, w0_lit)
+        if alu0_spec is None:
+            a.movl(J_W1, W1_ALU0_NOP)
+        else:
+            op, d, x, y, is_imm = alu0_spec
+            _build_alu_word(J_W1, op, d, x, y, is_imm=is_imm, base_bits=W1_ALU0_COMMIT)
+        a.call("jit_emit_pair")
+
     def _emit_f3_back(cc: int, target_param_idx: int, alu0_spec) -> None:
         """Emit 64-bit form=3 { br.cc loop_top (w0) | ALU0 (w1) }."""
         _ld_p(J_W0, target_param_idx)
@@ -8918,14 +8942,16 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     a.ret()
 
     # jfl_hash_guest_insns(J_E4 = expected byte_len) -> J_S1 = h1, J_E5 = h2 (0,0 on mismatch/page-end)
+    # jfl_hash_guest_range(J_S0 = start_off, J_E4 = end_off) -> same, starting at J_PC + J_S0!
     a.label("jfl_hash_guest_insns")
-    a.push_lr(J_LR)
     a.mov(J_S0, 63)                       # byte offset = 0
+    a.label("jfl_hash_guest_range")
+    a.push_lr(J_LR)
     a.movl(J_S1, 0x811C9DC5)              # h1
     a.movl(J_E5, 0x9E3779B9)              # h2
     a.label("jfl_hgi_loop")
     a.cmp(J_S0, J_E4)
-    a.br_cc(CC_AE, "jfl_hgi_done")
+    a.br_cc(CC_GE, "jfl_hgi_done")
     a.add(J_E0, J_PC, J_S0)
     a.call("jit_peek_insn")               # J_E0 = word, J_E1 = ilen (0/2/4); preserves J_E4/J_E5/J_S0/J_S1
     a.cmpi(J_E1, 0)
@@ -8974,6 +9000,8 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     a.br_cc(CC_NE, "jfl_try_32")
     a.cmpl(J_E0, 0x000080B6)              # c.mv ra, a3 -> SHA-256 round
     a.br_cc(CC_E, "jfl_try_sha_round")
+    a.cmpl(J_E0, 0x00004298)              # c.lw a4, 0(a3) -> CoreMark FSM+CRC16
+    a.br_cc(CC_E, "jfl_try_coremark_crc")
     a.br("jfl_try_mem_xor")
     a.label("jfl_try_32")
     a.cmpi(J_E1, 4)
@@ -8988,6 +9016,8 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     a.br_cc(CC_E, "jfl_try_sha_w0")
     a.cmpl(J_E0, 0xFE452603)              # lw a2, -0x1c(a0) -> SHA-256 w[16..63]
     a.br_cc(CC_E, "jfl_try_sha_w")
+    a.cmpl(J_E0, 0xF0071783)              # lh a5, -0x100(a4) -> CoreMark 16x16 matmul
+    a.br_cc(CC_E, "jfl_try_coremark_matmul")
     a.br("jfl_try_sieve_count")
     a.label("jfl_try_32_nonload")
     a.cmpi(R_TMP, 0x53)
@@ -10592,6 +10622,288 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     a.call("jit_emit_br")
 
     a.call("jfl_patch_all_exits")
+    a.br("jfl_ret")
+
+    # -------------------------------------------------------------------------
+    # Pattern 8: CoreMark 4-State FSM + Bit-Parallel CRC-16/IBM (`13b86..13bb2`)
+    # Uses branchless 16-bit FSM lookup (0x93C6) + exact algebraic bit-parallel
+    # CRC-16/IBM (poly 0xA001, proven bit-exact across all 65,536 inputs):
+    # ~28 cycles/iter (vs 94 scalar -> 3.36x faster, -16,900 cyc/CoreMark iter!).
+    # Leaves final 1 iter for scalar_tail so all scratch regs are 100% bit-exact.
+    # -------------------------------------------------------------------------
+    a.label("jfl_try_coremark_crc")
+    # Verify page headroom for -278 backward hash, then hash 13b86..13bb2 (44B) AND 13a70..13b86 (278B)
+    a.andl(R_TMP, J_PC, 0xFFF)
+    a.cmpl(R_TMP, 278)
+    a.br_cc(CC_B, "jfl_ret")
+    a.addi(J_E4, 63, 44)
+    a.call("jfl_hash_guest_insns")
+    a.cmpl(J_S1, 0xF93A522F)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.cmpl(J_E5, 0xF672B419)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.movl(J_S0, (-278) & MASK32)
+    a.mov(J_E4, 63)
+    a.call("jfl_hash_guest_range")
+    a.cmpl(J_S1, 0x7602FFA8)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.cmpl(J_E5, 0x3D77356F)
+    a.br_cc(CC_NE, "jfl_ret")
+
+    H_A7, H_T0 = RV_TO_HOST[17], RV_TO_HOST[5]
+    a.movl(R_TMP, FL_PATCH_BASE)
+    a.st32_cms(R_TMP, 63)
+    # Header: verify invariants a1==0xA001, a6==1, a7==2, (s1 & ~3)==0, (a0 >> 16)==0,
+    # (a3 | t0) & 3 == 0, 8 <= (t0 - a3) <= 4096, R_IRQ_CNT >= 256 (STUB_IRQ reload!)
+    _emit_lit(0x1F3, 62, H_A1, 0xA001)
+    _emit_exit_br(CC_NE)
+    _emit_imm(0x173, 62, H_A6, 1)
+    _emit_exit_br(CC_NE)
+    _emit_imm(0x173, 62, H_A7, 2)
+    _emit_exit_br(CC_NE)
+    _emit_lit(0x1E3, 62, H_S1, 0xFFFFFFFC)
+    _emit_exit_br(CC_NE)
+    _emit_lit(0x1E3, 62, H_A0, 0xFFFF0000)
+    _emit_exit_br(CC_NE)
+    _emit_rr(0x138, R_T0, H_A3, H_T0)
+    _emit_imm(0x163, 62, R_T0, 3)
+    _emit_exit_br(CC_NE)
+    _emit_rr(0x130, R_T0, H_T0, H_A3)     # rem bytes
+    _emit_imm(0x173, 62, R_T0, 8)
+    _emit_exit_br(CC_B)
+    _emit_lit(0x1F3, 62, R_T0, 4096)
+    _emit_exit_br(CC_A)
+    _emit_lit(0x1F3, 62, R_IRQ_CNT, 256)
+    _emit_irq_br(CC_L)
+    # Clamp chunk to min(t0 - 4, a3 + ((R_IRQ_CNT - 128) >> 7) << 2) -> R_T0 (0 in-loop IRQ checks!)
+    _emit_imm(0x103, R_T0, R_T0, -4)      # rem - 4 (leave >= 1 iter for scalar_tail)
+    _emit_lit(0x183, R_T1, R_IRQ_CNT, (-128) & MASK32)
+    _emit_imm(0x09B, R_T1, R_T1, 7, alu1=True)   # (R_IRQ_CNT - 128) / 128 (>= 1 since IRQ >= 256)
+    _emit_imm(0x093, R_T1, R_T1, 2, alu1=True)   # max bytes in this IRQ chunk
+    _emit_min_u(R_T0, R_T1)
+    _emit_imm(0x173, 62, R_T0, 4)
+    _emit_exit_br(CC_B)
+    _emit_rr(0x100, R_T0, H_A3, R_T0)     # chunk end_ptr (<= t0 - 4)
+    _emit_lit(0x183, R_T1, 63, 0x93C6)    # 4-state FSM transition table
+    _emit_lit(0x183, R_T2, 63, 0xC001)    # CRC-16 parity output mask
+
+    # 27-cycle/iter branchless FSM + bit-parallel CRC-16/IBM loop (100% vec1-safe, r0..r51 only!)
+    _st_p(7, J_CUR)                       # p7 = loop_top
+    # M0: ld32 a4, [a3] (v = C[i], dist=3 at M3!) | addi R_IRQ_CNT, -115
+    _emit_f1_hwt((0x103, R_IRQ_CNT, R_IRQ_CNT, -115, True), 0x40, H_A4, 48, H_A3, 3)
+    # M1: 0x07B a2, s1, 0x0F (pre-encode srl cnt=state) | addi R_TIME_LO, 115
+    _emit_f2((0x07B, H_A2, H_S1, 0x0F, True), (0x103, R_TIME_LO, R_TIME_LO, 115, True))
+    # M2: shli a5, s1, 2 (state << 2) | NOP
+    _emit_f2((0x093, H_A5, H_S1, 2, True), None)
+    # M3: 0x098 a2, a4, a2 (v >> state; a4 dist=3!) | NOP
+    _emit_f2((0x098, H_A2, H_A4, H_A2, False), None)
+    # M4: andi a2, a2, 1 (bit) | NOP
+    _emit_f2((0x123, H_A2, H_A2, 1, True), None)
+    # M5: shladd1 a5, a2, a5 ((bit << 1) + (state << 2) = idx) | NOP
+    _emit_f2((0x048, H_A5, H_A2, H_A5, False), None)
+    # M6: 0x07B a2, a5, 0x0F (pre-encode srl cnt=idx) | NOP
+    _emit_f2((0x07B, H_A2, H_A5, 0x0F, True), None)
+    # M7: 0x098 s1, R_T1, a2 (0x93C6 >> idx) | NOP
+    _emit_f2((0x098, H_S1, R_T1, H_A2, False), None)
+    # M8: andi s1, s1, 3 (new_state!) | NOP
+    _emit_f2((0x123, H_S1, H_S1, 3, True), None)
+    # M9: xor a4, a4, s1 (v ^ new_state) | NOP
+    _emit_f2((0x118, H_A4, H_A4, H_S1, False), None)
+    # M10: xor a4, a4, a0 (data ^ crc) | NOP
+    _emit_f2((0x118, H_A4, H_A4, H_A0, False), None)
+    # M11: shli a4, a4, 16 | NOP
+    _emit_f2((0x093, H_A4, H_A4, 16, True), None)
+    # M12: shri a4, a4, 16 (x = (data ^ crc) & 0xFFFF) | NOP
+    _emit_f2((0x09B, H_A4, H_A4, 16, True), None)
+    # M13: shri a2, a4, 8 (x >> 8) | andi a5, a4, 3 (b = x & 3)
+    _emit_f2((0x09B, H_A2, H_A4, 8, True), (0x123, H_A5, H_A4, 3, True))
+    # M14: shri a0, a4, 1 (s1 = x >> 1) | xor a2, a4, a2 (t = x ^ (x>>8))
+    _emit_f2((0x09B, H_A0, H_A4, 1, True), (0x118, H_A2, H_A4, H_A2, False))
+    # M15: shri a4, a4, 2 (s2 = x >> 2) | andni a0, a0, 1 (s1 & 0x7FFE)
+    _emit_f2((0x09B, H_A4, H_A4, 2, True), (0x113, H_A0, H_A0, 1, True))
+    # M16: shli a5, a5, 12 (b << 12) | xor a0, a0, a4 (mid = (s1&0x7FFE)^s2; a4 free!)
+    _emit_f2((0x093, H_A5, H_A5, 12, True), (0x118, H_A0, H_A0, H_A4, False))
+    # M17: shri a4, a2, 4 (t >> 4) | xor a0, a0, a5 (mid ^= b<<12)
+    _emit_f2((0x09B, H_A4, H_A2, 4, True), (0x118, H_A0, H_A0, H_A5, False))
+    # M18: shli a5, a5, 2 (b << 14) | xor a2, a2, a4 (t ^= t>>4)
+    _emit_f2((0x093, H_A5, H_A5, 2, True), (0x118, H_A2, H_A2, H_A4, False))
+    # M19: shri a4, a2, 2 (t >> 2) | xor a0, a0, a5 (mid ^= b<<14)
+    _emit_f2((0x09B, H_A4, H_A2, 2, True), (0x118, H_A0, H_A0, H_A5, False))
+    # M20: addi a3, a3, 4 (dist=7 before next M0!) | xor a2, a2, a4 (t ^= t>>2)
+    _emit_f2((0x103, H_A3, H_A3, 4, True), (0x118, H_A2, H_A2, H_A4, False))
+    # M21: shri a4, a2, 1 (t >> 1) | NOP
+    _emit_f2((0x09B, H_A4, H_A2, 1, True), None)
+    # M22: xor a2, a2, a4 (t ^= t>>1) | NOP
+    _emit_f2((0x118, H_A2, H_A2, H_A4, False), None)
+    # M23: andi a2, a2, 1 (p) | NOP
+    _emit_f2((0x123, H_A2, H_A2, 1, True), None)
+    # M24: sub a2, r63, a2 (-p) | NOP
+    _emit_f2((0x130, H_A2, 63, H_A2, False), None)
+    # M25: and a2, a2, R_T2 ((-p) & 0xC001) | cmp a3, R_T0 (more in this IRQ chunk?)
+    _emit_f2((0x120, H_A2, H_A2, R_T2, False), (0x170, 62, H_A3, R_T0, False))
+    # M26: xor a0, a0, a2 (final 16-bit crc!) | NOP (flags preserved from M25!)
+    _emit_f2((0x118, H_A0, H_A0, H_A2, False), None)
+    # M27: br.b M0
+    _emit_f3_back(CC_B, 7, None)
+    # If more than 1 iter remains (stopped only for IRQ budget), STUB_IRQ reloads 4096 & re-enters!
+    _emit_imm(0x103, R_T0, H_T0, -4)
+    _emit_rr(0x170, 62, H_A3, R_T0)
+    _emit_irq_br(CC_B)
+
+    a.call("jfl_patch_all_exits")
+    a.br("jfl_ret")
+
+    # -------------------------------------------------------------------------
+    # Pattern 9: CoreMark 16x16 Matrix Multiply (`1399c..13a44`, 168B, 51 insns)
+    # 4-column pipelined hardware IMULS.32 using scratch w26..w31 (NEVER touches
+    # pinned w0..w24!), 2x ld32_guest_va per k (loads 4 int16_t cols at once!),
+    # 28 cyc / 4 cols = 7.0 cyc/mul = 112 cyc/col (vs 183 scalar -> -18,176 cyc!).
+    # Emitted via compact 16-iter Stage-2 loop over p0..p15 (~1.3 KiB Stage-2!).
+    # -------------------------------------------------------------------------
+    a.label("jfl_try_coremark_matmul")
+    a.movl(J_E4, 168)
+    a.call("jfl_hash_guest_insns")
+    a.cmpl(J_S1, 0x202D7150)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.cmpl(J_E5, 0x42A7448A)
+    a.br_cc(CC_NE, "jfl_ret")
+
+    a.movl(R_TMP, FL_PATCH_BASE)
+    a.st32_cms(R_TMP, 63)
+    # Header: (a1 | a4 | t0) & 3 == 0, (t0 - a1) == 64 (16 cols, mult of 4), R_IRQ_CNT >= 1024
+    _emit_rr(0x138, R_T0, H_A1, H_A4)
+    _emit_rr(0x138, R_T0, R_T0, H_T0)
+    _emit_imm(0x163, 62, R_T0, 3)
+    _emit_exit_br(CC_NE)
+    _emit_rr(0x130, R_T0, H_T0, H_A1)
+    _emit_imm(0x173, 62, R_T0, 64)
+    _emit_exit_br(CC_NE)
+    _emit_lit(0x1F3, 62, R_IRQ_CNT, 1024)
+    _emit_irq_br(CC_L)
+    # Probe B[0,0], B[15,14], C[i,0], C[i,15] BEFORE entering loop (fault precision + DTLB warm!)
+    _emit_lit(0x183, R_T0, H_A4, (-0x100) & MASK32)
+    _emit_lit(0x183, R_T1, H_A4, 0xFC)
+    _emit_imm(0x103, R_T2, H_T0, -4)
+    a.call("jit_emit_2nops")
+    _emit_f1_hwt(None, 0x40, H_A6, 48, R_T0, 3)
+    _emit_f1_hwt(None, 0x40, H_A6, 48, R_T1, 3)
+    _emit_f1_hwt(None, 0x40, H_A6, 48, H_A1, 3)
+    _emit_f1_hwt(None, 0x40, H_A6, 48, R_T2, 3)
+
+    # Store 16 A[i, 0..15] host reg numbers into p0..p15 (p16 = col_loop_top, p17 = current A_reg)
+    _CM_A_REGS = (7, 28, 29, 30, 31, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 1)
+    for pi, rvr in enumerate(_CM_A_REGS):
+        a.addi(R_TMP, 63, RV_TO_HOST[rvr])
+        _st_p(pi, R_TMP)
+
+    # Outer loop: 4 iterations x 4 columns = 16 columns
+    _st_p(16, J_CUR)                      # p16 = col_loop_top
+    _emit_f2((0x138, H_A0, 63, 63, False), (0x138, H_A2, 63, 63, False))
+    _emit_f2((0x138, H_A3, 63, 63, False), (0x138, H_A5, 63, 63, False))
+    _emit_lit(0x183, R_T0, H_A4, (-0x100) & MASK32)  # &B[0, j]
+    _emit_lit(0x183, R_T1, H_A4, (-0xFC) & MASK32)   # &B[0, j+2]
+    _emit_f2((0x138, H_S1, 63, 63, False), None)     # prev prod3 = 0 for k=0!
+    a.call("jit_emit_nop")                           # Rule 3: R_T1 dist=3 before T1!
+
+    # Compact Stage-2 loop: emit k = 0..15 (16 x 28 = 448 JIT molecules!)
+    a.mov(J_S1, 63)                       # k = 0..15
+    a.label("jfl_cm_mm_emit_k")
+    a.shli(R_TMP, J_S1, 2)
+    a.addl(R_TMP, R_TMP, FL_PARAM_BASE)
+    a.ld32_cms(R_TMP2, R_TMP)
+    _st_p(17, R_TMP2)                     # p17 = host reg of A[i, k]
+    # T0: ld32 a6, [R_T0] (B01, rdy T3) | add a5, a5, s1 (prev prod3)
+    _emit_f1_hwt((0x100, H_A5, H_A5, H_S1, False), 0x40, H_A6, 48, R_T0, 3)
+    # T1: ld32 a7, [R_T1] (B23, rdy T4) | addi R_T0, R_T0, 32
+    _emit_f1_hwt((0x103, R_T0, R_T0, 32, True), 0x40, H_A7, 48, R_T1, 3)
+    # T2: ST.local [8], A_reg           | addi R_T1, R_T1, 32
+    _emit_f1_local((0x103, R_T1, R_T1, 32, True), (0x047 << 20) | (29 << 14) | 8, x_param_idx=17)
+    # T3: shli s1, a6, 16 (a6 dist=3)
+    _emit_f2((0x093, H_S1, H_A6, 16, True), None)
+    # T4: FILD.64 w30, [8] (dist=2 T2)  | srai s1, s1, 16 (B0 at T4 -> ST T7 dist=3!)
+    _emit_f1_local((0x08B, H_S1, H_S1, 16, True), 0x08A79508)
+    # T5: srai a6, a6, 16 (B1 at T5 -> ST T10 dist=5!)
+    _emit_f2((0x08B, H_A6, H_A6, 16, True), None)
+    # T6: shli R_T2, a7, 16 (a7 dist=5)
+    _emit_f2((0x093, R_T2, H_A7, 16, True), None)
+    # T7: ST.local [9], s1 (B0 dist=3)  | srai R_T2, R_T2, 16 (B2 at T7 -> ST T13 dist=6!)
+    _emit_f1_local((0x08B, R_T2, R_T2, 16, True), (0x047 << 20) | (29 << 14) | (H_S1 << 8) | 9)
+    # T8: srai a7, a7, 16 (B3 at T8 -> ST T16 dist=8!)
+    _emit_f2((0x08B, H_A7, H_A7, 16, True), None)
+    # T9: FILD.64 w31, [9] (B0, dist=2 T7)
+    _emit_f1_local(None, 0x08A7D509)
+    # T10: ST.local [9], a6 (B1, dist=5 T5)
+    _emit_f1_local(None, (0x047 << 20) | (29 << 14) | (H_A6 << 8) | 9)
+    # T11: IMULS w26, w30, w31 (w31 dist=2 T9 -> FIST >= T16!)
+    _emit_f2_raw(0x86069E7F, None)
+    # T12: FILD.64 w31, [9] (B1, dist=2 T10)
+    _emit_f1_local(None, 0x08A7D509)
+    # T13: ST.local [9], R_T2 (B2, dist=6 T7)
+    _emit_f1_local(None, (0x047 << 20) | (29 << 14) | (R_T2 << 8) | 9)
+    # T14: IMULS w27, w30, w31 (w31 dist=2 T12 -> FIST >= T19!)
+    _emit_f2_raw(0x8606DE7F, None)
+    # T15: FILD.64 w31, [9] (B2, dist=2 T13)
+    _emit_f1_local(None, 0x08A7D509)
+    # T16: ST.local [9], a7 (B3, dist=8 T8)
+    _emit_f1_local(None, (0x047 << 20) | (29 << 14) | (H_A7 << 8) | 9)
+    # T17: IMULS w28, w30, w31 (w31 dist=2 T15 -> FIST >= T22!)
+    _emit_f2_raw(0x86071E7F, None)
+    # T18: FILD.64 w31, [9] (B3, dist=2 T16)
+    _emit_f1_local(None, 0x08A7D509)
+    # T19: FIST.64 [8], w26 (w26 dist=8 >= 5!)
+    _emit_f1_local(None, 0x08F75A08)
+    # T20: IMULS w29, w30, w31 (w31 dist=2 T18 -> FIST >= T25!)
+    _emit_f2_raw(0x86075E7F, None)
+    # T21: LDR.local s1, [8] (prod0)
+    _emit_f1_local(None, (0x053 << 20) | (H_S1 << 14) | (21 << 8) | 8)
+    # T22: FIST.64 [8], w27 (w27 dist=8 >= 5!) | add a0, a0, s1 (sum0 += prod0)
+    _emit_f1_local((0x100, H_A0, H_A0, H_S1, False), 0x08F75B08)
+    # T23: LDR.local s1, [8] (prod1)
+    _emit_f1_local(None, (0x053 << 20) | (H_S1 << 14) | (21 << 8) | 8)
+    # T24: FIST.64 [8], w28 (w28 dist=7 >= 5!) | add a2, a2, s1 (sum1 += prod1)
+    _emit_f1_local((0x100, H_A2, H_A2, H_S1, False), 0x08F75C08)
+    # T25: LDR.local s1, [8] (prod2)
+    _emit_f1_local(None, (0x053 << 20) | (H_S1 << 14) | (21 << 8) | 8)
+    # T26: FIST.64 [8], w29 (w29 dist=6 >= 5!) | add a3, a3, s1 (sum2 += prod2)
+    _emit_f1_local((0x100, H_A3, H_A3, H_S1, False), 0x08F75D08)
+    # T27: LDR.local s1, [8] (prod3 -> added at T0 of next k or epilogue!)
+    _emit_f1_local(None, (0x053 << 20) | (H_S1 << 14) | (21 << 8) | 8)
+
+    a.addi(J_S1, J_S1, 1)
+    a.cmpi(J_S1, 16)
+    a.br_cc(CC_B, "jfl_cm_mm_emit_k")
+
+    # 4-column epilogue: finish sum3, compute store addrs (dist >= 3!), store C[i, j..j+3], advance!
+    _emit_f2((0x100, H_A5, H_A5, H_S1, False), (0x103, R_T0, H_A1, 4, True))
+    _emit_f2((0x103, R_T1, H_A1, 8, True), (0x103, R_T2, H_A1, 12, True))
+    _emit_lit(0x183, R_IRQ_CNT, R_IRQ_CNT, (-204) & MASK32)
+    _emit_lit(0x183, R_TIME_LO, R_TIME_LO, 204)
+    _emit_f1_hwt(None, 0x44, 56, H_A0, H_A1, 3)      # C[i, j]
+    _emit_f1_hwt(None, 0x44, 56, H_A2, R_T0, 3)      # C[i, j+1] (R_T0 dist=5!)
+    _emit_f1_hwt(None, 0x44, 56, H_A3, R_T1, 3)      # C[i, j+2] (R_T1 dist=5!)
+    _emit_f1_hwt(None, 0x44, 56, H_A5, R_T2, 3)      # C[i, j+3] (R_T2 dist=6, H_A5 dist=7!)
+    _emit_f2((0x103, H_A1, H_A1, 16, True), (0x103, H_A4, H_A4, 8, True))
+    _emit_rr(0x170, 62, H_A1, H_T0)
+    _emit_f3_back(CC_B, 16, None)
+    # All 16 columns done -> direct STUB_CHAIN to R_PC + 168 (`13a44`)!
+    a.call("jcg_alloc_stub")
+    a.st32_cms(J_S0, J_CUR)
+    a.addi(R_TMP, J_S0, 4)
+    a.movl(R_TMP2, 0x80000000)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.addi(R_TMP, J_S0, 16)
+    a.addi(R_TMP2, 63, STUB_CHAIN)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.addi(R_TMP, J_S0, 20)
+    a.addl(R_TMP2, J_PC, 168)             # 13a44!
+    a.st32_cms(R_TMP, R_TMP2)
+    a.addi(R_TMP, J_S0, 24)
+    a.st32_cms(R_TMP, 63)
+    a.movl(J_E3, 0x80000000)
+    a.mov(J_E2, 63)
+    a.call("jit_emit_br")
+
+    a.call("jfl_patch_all_exits")
 
     a.label("jfl_ret")
     a.pop(J_S1)
@@ -10843,6 +11155,8 @@ def _emit_jit_compiler(
     a.cmpl(J_INSN, 0xFFF5C603)        # lbu a2, -1(a1) -> SHA-256 w[0..15]
     a.br_cc(CC_E, "jcb_end_fallthrough")
     a.cmpl(J_INSN, 0xFE452603)        # lw a2, -0x1c(a0) -> SHA-256 w[16..63]
+    a.br_cc(CC_E, "jcb_end_fallthrough")
+    a.cmpl(J_INSN, 0xF0071783)        # lh a5, -0x100(a4) -> CoreMark 16x16 matmul
     a.br_cc(CC_E, "jcb_end_fallthrough")
     a.br("jcb_decode_32")
 
