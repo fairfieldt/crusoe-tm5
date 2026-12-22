@@ -757,7 +757,11 @@ class Stage2TestCPU(tm5.CPU):
                                     f"before ready (cyc={cyc} < ready={self._w_fpu_ready[wreg]})"
                                 )
                             got_fmt = self._w_fmt[wreg]
-                            if got_fmt != expect_fmt and not (expect_fmt == "raw" and got_fmt in ("raw", "i32", "i64")):
+                            # Quirk 2.6: FE2S/FE2D round in place while keeping 80-bit extended representation
+                            if got_fmt != expect_fmt and not (
+                                (expect_fmt == "raw" and got_fmt in ("raw", "i32", "i64"))
+                                or (expect_fmt == "ext80" and got_fmt in ("f64", "f32"))
+                            ):
                                 raise SiliconViolation(
                                     f"FPU format mismatch: PC=0x{self.pc:08x} op=0x{op:03x} reads w{wreg} "
                                     f"with fmt={got_fmt!r}, expected {expect_fmt!r}"
@@ -853,9 +857,9 @@ class Stage2TestCPU(tm5.CPU):
                 elif op == 0x0B0:
                     fp_updates.append(("fpcr", cyc + 2))
                     fp_updates.append(("fpsr_st", cyc + 5))
-            elif op in (0x084, 0x08C, 0x0B4, 0x0BC):  # FP LSU stores (FST, FIST, FSTSR, FSTCR)
+            elif op in (0x084, 0x08C, 0x094, 0x0B4, 0x0BC):  # FP LSU stores (FST, FIST, FST80, FSTSR, FSTCR)
                 chk_lsu(y, f"FP ST op=0x{op:03x} addr")
-                if op in (0x084, 0x08C):
+                if op in (0x084, 0x08C, 0x094):
                     if cyc < self._w_fst_ready[x]:
                         raise SiliconViolation(
                             f"Rule 12 (FPU->FST latency): PC=0x{self.pc:08x} op=0x{op:03x} stores w{x} "
