@@ -168,6 +168,7 @@ from m68k_stage2_bus import (
     emit_mac_bus_and_via,
 )
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE, CC_NS, CC_S
+from tm5_jit_common import emit_mmx_mul32
 
 
 def build_mac_config(
@@ -1175,52 +1176,20 @@ def emit_m68k_core_helpers(a: M68kStage2Asm) -> None:
     a.pop_lr_ret()
 
     # --- do_mul16(R_A0 = a16, R_A1 = b16, R_A2 = is_signed) -> R_V0 = u32 prod ---
+    # do_mul16(R_A0 = dst16, R_A1 = src16, R_A2 = signed) -> R_V0 (leaf, hardware TM5800 MMX!)
+    # Shared with 68040 Commit 4 via tm5_jit_common.emit_mmx_mul32 (64-bit Form 2 IMULS/IMULUS).
     a.label("do_mul16")
-    a.push_lr(R_LR)
-    a.push(R_M0)
-    a.push(R_M1)
-    a.push(R_M2)
-    a.push(R_M3)
-    a.addi(R_M3, 63, 0)                # neg_sign = 0
     a.cmpi(R_A2, 0)
     a.br_cc(CC_NE, "dmul_s")
-    a.andl(R_M0, R_A0, 0xFFFF)
-    a.andl(R_M1, R_A1, 0xFFFF)
-    a.br("dmul_go")
+    a.andl(R_V1, R_A0, 0xFFFF)
+    a.andl(R_V2, R_A1, 0xFFFF)
+    emit_mmx_mul32(a, R_V0, R_V1, R_V2, signed=False, local_slot=8)
+    a.ret()
     a.label("dmul_s")
-    a.sext16(R_M0, R_A0)
-    a.sext16(R_M1, R_A1)
-    a.cmpi(R_M0, 0)
-    a.br_cc(CC_GE, "dmul_s1")
-    a.sub(R_M0, 63, R_M0)
-    a.xori(R_M3, R_M3, 1)
-    a.label("dmul_s1")
-    a.cmpi(R_M1, 0)
-    a.br_cc(CC_GE, "dmul_go")
-    a.sub(R_M1, 63, R_M1)
-    a.xori(R_M3, R_M3, 1)
-    a.label("dmul_go")
-    a.addi(R_V0, 63, 0)
-    a.addi(R_M2, 63, 16)
-    a.label("dmul_lp")
-    a.testi(R_M1, 1)
-    a.br_cc(CC_E, "dmul_sh")
-    a.add(R_V0, R_V0, R_M0)
-    a.label("dmul_sh")
-    a.shli(R_M0, R_M0, 1)
-    a.shri(R_M1, R_M1, 1)
-    a.addi(R_M2, R_M2, -1)
-    a.cmpi(R_M2, 0)
-    a.br_cc(CC_NE, "dmul_lp")
-    a.cmpi(R_M3, 0)
-    a.br_cc(CC_E, "dmul_done")
-    a.sub(R_V0, 63, R_V0)
-    a.label("dmul_done")
-    a.pop(R_M3)
-    a.pop(R_M2)
-    a.pop(R_M1)
-    a.pop(R_M0)
-    a.pop_lr_ret()
+    a.sext16(R_V1, R_A0)
+    a.sext16(R_V2, R_A1)
+    emit_mmx_mul32(a, R_V0, R_V1, R_V2, signed=True, local_slot=8)
+    a.ret()
 
     # --- do_div(R_A0 = num32, R_A1 = den16, R_A2 = is_signed) -> R_V0 = (rem<<16)|q, R_V1 = status(0=ok,1=ovf,2=div0) ---
     a.label("do_div")

@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(__file__))
 
 from m68k040_stage2 import M040_CODE_BASE, build_m68k040_binary
+from m68k_jit_vliw import emit_m68k_jit
 from m68k_stage2_bus import STAGE2_CODE_BASE as M68K_CODE_BASE
 from m68k_stage2_cms import build_m68k_stage2_binary
 from rv32_stage2_cms import STAGE2_CODE_BASE as RV32_CODE_BASE, build_rv32_stage2
@@ -33,7 +34,7 @@ class TestTm5JitCommon(unittest.TestCase):
 
     def test_cross_frontend_subword_audit(self) -> None:
         # 68000 Stage-2 + JIT: 0 width violations, 0 subword violations
-        m68k_blob, _ = build_m68k_stage2_binary()
+        m68k_blob, _ = build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit)
         w_bad, s_bad = audit_stage2_blob(m68k_blob, M68K_CODE_BASE)
         self.assertEqual(w_bad, [])
         self.assertEqual(s_bad, [])
