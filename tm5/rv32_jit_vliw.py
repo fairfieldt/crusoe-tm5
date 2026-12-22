@@ -196,13 +196,14 @@ OFF_JIT_FP_CYC = 0x290         # Compile-time: emitted molecule count in current
 # Compile-time FPU register scoreboard (32 x 4B = 128B: +0x300..+0x37F, clear of +0x400 stub queue)
 JIT_FP_SCORE_BASE = STAGE2_STATE_BASE + 0x300
 
-# Hardware-TLB Fault-PC -> Cold-Stub open-addressed table (256 KiB @ 0x00C80000..0x00CBFFFF)
+# Hardware-TLB Fault-PC -> Cold-Stub open-addressed table (512 KiB @ 0x00C80000..0x00CFFFFF,
+# matching 68040's 64K HWT_MAP to cut FL_FULL code-cache flushes in half!)
 # Entry layout (8 B): +0 = faulting lsu_native_pc (0=empty), +4 = stub_native_pc
 JIT_FAULT_MAP_BASE = 0x00C80000
-JIT_FAULT_MAP_ENTRIES = 32768
+JIT_FAULT_MAP_ENTRIES = 65536
 JIT_FAULT_MAP_MASK = JIT_FAULT_MAP_ENTRIES - 1
-JIT_FAULT_MAP_BYTES = JIT_FAULT_MAP_ENTRIES * 8     # 0x40000 (256 KiB)
-JIT_FAULT_MAP_WATERMARK = 24576                     # 75% max load factor
+JIT_FAULT_MAP_BYTES = JIT_FAULT_MAP_ENTRIES * 8     # 0x80000 (512 KiB)
+JIT_FAULT_MAP_WATERMARK = 49152                     # 75% max load factor
 
 # Verified Sony VAIO CMS 4.3.0#7 TM5800 HW TLB PTE attributes & IRAM vector slots:
 #   local6[0x18] = (guest_phys_page & ~0xFFF) | attr
@@ -541,6 +542,9 @@ class _PackedAsm(RV32Asm):
 
     def __init__(self, base: RV32Asm) -> None:
         super().__init__()
+        self.load_delay = 0
+        self.lsu_delay = 0
+        self.st_cms_delay = 0
         self._base = base
         self.code = base.code
         self._labels = base._labels
@@ -553,6 +557,7 @@ class _PackedAsm(RV32Asm):
         self._flags_rd_cyc: int = -100
         self._st_cms_cyc: int = -100
         self._fpcr_cyc: int = -100
+        self._fp_ld_cyc: int = -100
         self._fpu_cyc: int = -100
         self._last_lsu_cyc: int = -100
         self._barrier_cyc: int = 0
@@ -575,6 +580,7 @@ class _PackedAsm(RV32Asm):
             self._flags_rd_cyc = -100
             self._st_cms_cyc = -100
             self._fpcr_cyc = -100
+            self._fp_ld_cyc = -100
             self._fpu_cyc = -100
             self._max_wr_cyc = -100
             self._max_ld_cyc = -100
@@ -902,7 +908,7 @@ class _PackedAsm(RV32Asm):
             reads = (x, y) if (op & 3) == 0 else (x,)
             self._place_alu1_only(w, reads, (d,))
         elif 0x308 <= ((w >> 20) & 0xFFF) <= 0x3EF:
-            min_c = max(0, self._fpcr_cyc + 2)
+            min_c = max(0, self._fpcr_cyc + 2, self._fp_ld_cyc + 2, self._fpu_cyc + 4)
             c = self._place_alu1_only(w, (), (), min_cyc=min_c, barrier=True)
             self._fpu_cyc = c
         else:
@@ -928,8 +934,8 @@ class _PackedAsm(RV32Asm):
         is_flushc = op == 0x024
         is_load = op in (0x040, 0x050, 0x058)
         is_store = op in (0x044, 0x054, 0x05C)
-        is_fp_ld = op in (0x080, 0x088, 0x0B0, 0x0B8)
-        is_fp_st = op in (0x084, 0x08C, 0x0B4, 0x0BC)
+        is_fp_ld = op in (0x080, 0x088, 0x090, 0x0B0, 0x0B8)
+        is_fp_st = op in (0x084, 0x08C, 0x094, 0x0B4, 0x0BC)
         is_ld_cms = (op == 0x050 and x == 20) or (op == 0x040 and x in (16, 17, 18)) or (is_fp_ld and x in (4, 20))
         is_st_cms = (op == 0x044 and d in (12, 28, 16, 24)) or (is_fp_st and d in (12, 28))
         is_io = (is_load and x in (17, 18)) or (is_store and d in (10, 25))
@@ -955,6 +961,7 @@ class _PackedAsm(RV32Asm):
                 self._min_cycle_for_regs(reads, writes, is_lsu=True),
                 self._last_lsu_cyc + 1,
                 self._fpu_cyc + 5,
+                self._fp_ld_cyc + 5,
             )
         elif is_load:
             reads = (y,)
@@ -995,6 +1002,8 @@ class _PackedAsm(RV32Asm):
         self._last_lsu_cyc = c
         if is_st_cms:
             self._st_cms_cyc = c
+        if op in (0x080, 0x088, 0x090):
+            self._fp_ld_cyc = c
         if op in (0x0B0, 0x0B8):  # FLDSR / FLDCR
             self._fpcr_cyc = c
         if op == 0x0B0:  # FLDSR -> FSTSR >= 5
@@ -1035,6 +1044,11 @@ class _PackedAsm(RV32Asm):
         # Rule 4: drain load_delay=2 across ALL branches/calls/rets!
         if self._max_ld_cyc + 2 > e:
             e = self._max_ld_cyc + 2
+        # Rule 10/11: drain FLDCR/FLD -> FPU >= 2 across branches/rets!
+        if self._fpcr_cyc + 1 > e:
+            e = self._fpcr_cyc + 1
+        if self._fp_ld_cyc + 1 > e:
+            e = self._fp_ld_cyc + 1
         # Rule 3 & 9: drain lsu_delay=2 & st_cms_delay=2 across external br/call/ret!
         if drain_lsu:
             if self._max_wr_cyc + 2 > e:
@@ -1281,11 +1295,86 @@ def _emit_jit_runtime(
     a.label("jfp_stm_fast_ret")
     a.ret()
 
-    # --- jit_fp_fma_d (non-leaf): zero-sync exact IEEE-754 binary64 FMA for JIT (Option A) ---
+    # --- jit_fp_fma_d: zero-sync exact IEEE-754 binary64 FMA for JIT ---
     # Inputs: OFF_FMA_SCRATCH +0/+8/+16 = f64 (a, b, c), R_T0 = op (0=FMADD,1=FMSUB,2=FNMSUB,3=FNMADD).
-    # Outputs: w30 = exact IEEE-754 f64 result (ext80); exact fflags raised in OFF_FCSR.
+    # Outputs: w30 = exact IEEE-754 f64 result (ext80); exact fflags raised in HW FPSR / OFF_FCSR.
     # Preserves ALL 31 pinned RV32 GPRs, w0..w29, FPCR=0x027F, and HW FPSR!
+    #
+    # Exact leaf fast path (using shared TM5Asm.fst80_cms from 68040):
+    #   Evaluates p = RN_64(a'*b) and s = RN_64(p + c') in 80-bit PC=3 (no update_sr).
+    #   When s is strictly normal in binary64 (0x3C02 <= exp_s <= 0x43FE), no cancellation
+    #   occurred (exp_p <= exp_s + 1, so total |s - (a'*b+c')| <= 1.5 ulp_64(s)), and
+    #   low11(s) is strictly outside [0x7FE..0x002] and [0x3FE..0x402] (checked in one shot via
+    #   ((s_lo + 2) & 0x3FF) > 4), RN_53(s) is mathematically proven bit-identical to exact
+    #   single-rounded IEEE-754 binary64 FMA and strictly inexact (fflags = {NX}), returning
+    #   as a leaf with zero w26..w29 flush/reload and zero stack push/pop!
+    #   Any edge case (Inf/NaN, zero, overflow/underflow, cancellation, midpoint/exact tie)
+    #   falls through cleanly to the full Veltkamp/Dekker + bracket slow path (`fpu_hw_exact_fma64`).
     a.label("jit_fp_fma_d")
+    a.addl(R_M0, R_STATE, s2.OFF_FMA_SCRATCH)   # bundle 0 (satisfies Rule 8 CALL->MFLR!)
+    a.addi(R_M1, R_M0, 4)                        # &a_hi
+    a.addi(R_M2, R_M0, 20)                       # &c_hi
+    a.movl(R_TMP, 0x80000000)
+    a.testi(R_T0, 2)
+    a.br_cc(CC_E, "jfpfma_f_no_nega")
+    a.ld32_cms(R_M3, R_M1)
+    a.xor(R_M3, R_M3, R_TMP)
+    a.st32_cms(R_M1, R_M3)
+    a.label("jfpfma_f_no_nega")
+    a.testi(R_T0, 1)
+    a.br_cc(CC_E, "jfpfma_f_no_negc")
+    a.ld32_cms(R_M3, R_M2)
+    a.xor(R_M3, R_M3, R_TMP)
+    a.st32_cms(R_M2, R_M3)
+    a.label("jfpfma_f_no_negc")
+    a.mov(R_T0, 63)                              # signs now applied in OFF_FMA_SCRATCH!
+    # Switch HW FPCR to 0x037F (PC=3 64-bit ext80, RNE)
+    a.movl(R_M4, 0x037F)
+    a.addl(R_M5, R_STATE, s2.OFF_HW_FPCR)
+    a.st32_cms(R_M5, R_M4)
+    a.addi(R_M1, R_M0, 8)                        # &b
+    a.addi(R_M2, R_M0, 16)                       # &c'
+    a.fldcr_cms(R_M5)
+    a.fld64_cms(30, R_M0)                        # w30 = a'
+    a.fld64_cms(31, R_M1)                        # w31 = b
+    a.fmul(30, 30, 31)                           # w30 = p = RN_64(a' * b) (no update_sr!)
+    a.fld64_cms(31, R_M2)                        # w31 = c' (hides fmul latency!)
+    a.addl(R_M4, R_STATE, s2.OFF_FP_SCRATCH)     # &scratch_lo
+    a.addi(R_M5, R_M4, 8)                        # &scratch_se
+    a.fst80_cms(R_M4, R_M5, 30)                  # spill p -> [R_M4..R_M5]
+    a.fadd(31, 30, 31)                           # w31 = s = RN_64(p + c') (no update_sr!)
+    a.ld32_cms(R_T1, R_M5)                       # p_se (hides fadd -> fst80_cms latency!)
+    a.andl(R_T1, R_T1, 0x7FFF)                   # R_T1 = exp_p
+    a.fst80_cms(R_M4, R_M5, 31)                  # spill s -> [R_M4..R_M5]
+    a.ld32_cms(R_M1, R_M4)                       # R_M1 = s_lo (low 32 bits of 64-bit sig)
+    a.ld32_cms(R_M2, R_M5)                       # s_se
+    a.andl(R_M2, R_M2, 0x7FFF)                   # R_M2 = exp_s
+    # 1. Check 0x3C02 <= exp_s <= 0x43FE (strictly normal binary64, catches Inf/NaN/0/ovf/udf)
+    a.addl(R_TMP, R_M2, (-0x3C02) & MASK32)
+    a.cmpl(R_TMP, 0x43FE - 0x3C02)
+    a.br_cc(CC_A, "jfpfma_slow")
+    # 2. Check exp_p <= exp_s + 1 (no cancellation -> |s - (a'*b+c')| <= 1.5 ulp_64(s))
+    a.addi(R_TMP, R_M2, 1)
+    a.cmp(R_T1, R_TMP)
+    a.br_cc(CC_A, "jfpfma_slow")
+    # 3. Check low11(s) not in [0x7FE..0x002] or [0x3FE..0x402] -> ((s_lo + 2) & 0x3FF) > 4
+    a.addi(R_TMP, R_M1, 2)
+    a.andl(R_TMP, R_TMP, 0x3FF)
+    a.cmpi(R_TMP, 4)
+    a.br_cc(CC_BE, "jfpfma_slow")
+    # FAST EXACT HIT: round w31 -> binary64 via fe2d (raises PE/NX only!), reload as ext80 into w30,
+    # restore FPCR=0x027F, and leaf ret! (fe2d produces 'f64' format; fst64+fld64 yields 'ext80'!)
+    a.fe2d(30, 31, update_sr=True)
+    a.movl(R_M2, 0x027F)
+    a.addl(R_M5, R_STATE, s2.OFF_HW_FPCR)
+    a.st32_cms(R_M5, R_M2)
+    a.fst64_cms(R_M4, 30)
+    a.fld64_cms(30, R_M4)
+    a.fldcr_cms(R_M5)
+    a.ret()
+
+    # Slow path: full exact Dekker/TwoProduct/TwoSum + bracket (`fpu_hw_exact_fma64`)
+    a.label("jfpfma_slow")
     a.push_lr(J_LR)
     a.push(R_A0)
     a.push(R_A1)

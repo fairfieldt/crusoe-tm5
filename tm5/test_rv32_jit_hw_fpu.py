@@ -936,6 +936,45 @@ class TestRV32JitHwFpu(unittest.TestCase):
         for idx, (name, exp_f) in enumerate(expected):
             self.assertEqual(got[idx], exp_f, f"fflags mismatch on {name!r}: got 0x{got[idx]:02x}, expected 0x{exp_f:02x}")
 
+    def test_11_exact_fma_fastpath_and_edges(self) -> None:
+        """Exact fast-path + slow-path IEEE-754 binary64 FMA across normal, cancel, tie, ovf/udf, Inf/NaN."""
+        cases = [
+            (0.375123456789, 0.712345678912, -1.234567890123),
+            (-0.812345678901, 0.456789012345, 0.256789012345),
+            (1.0 + 2**-26, 1.0 - 2**-26, -1.0),
+            (1.0 + 2**-52, 1.0 + 2**-52, -(1.0 + 2**-51)),
+            (1.0 + 2**-52, 1.0 + 2**-52, 2**-53),
+            (1.5, 2.0, -3.0),
+            (0.0, 1e100, -0.0),
+            (-0.0, 1.0, -0.0),
+            (1e200, 1e200, -1e308),
+            (1e-200, 1e-200, 1e-310),
+            (float("inf"), 0.0, 1.0),
+            (float("nan"), 1.0, 2.0),
+        ]
+        data_va = 0x80008000
+        out_va = 0x80009000
+        init = bytearray()
+        for a, b, c in cases:
+            init += struct.pack("<ddd", a, b, c)
+        p = tjit.RV32Prog()
+        p.lui(tjit.A0, data_va)
+        p.lui(tjit.A1, out_va)
+        for idx in range(len(cases)):
+            off = idx * 24
+            p.w32(enc_fld(1, tjit.A0, off))
+            p.w32(enc_fld(2, tjit.A0, off + 8))
+            p.w32(enc_fld(3, tjit.A0, off + 16))
+            for k, opc in enumerate((0x43, 0x47, 0x4B, 0x4F)):
+                p.w32(enc_csrrwi(0, 0x001, 0))
+                p.w32(tfp.enc_fmadd(opc, 3, 1, 2, 1, 0, 4))
+                p.w32(enc_csrrs(tjit.T1, 0x001, 0))
+                p.w32(enc_fsd(4, tjit.A1, (idx * 4 + k) * 16))
+                p.sw(tjit.T1, (idx * 4 + k) * 16 + 8, tjit.A1)
+        p.addi(tjit.A7, tjit.ZERO, 8)
+        p.ecall()
+        run_both(p.finalize(), init_mem={data_va: bytes(init)}, budget=1_500_000, audit_name="JIT_CACHE_T11_FMA")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -251,34 +251,6 @@ class M68k040Asm(M68kStage2Asm):
         self.movl(R_TMP, addr)
         self.ld32_cms(d, R_TMP)
 
-    # --- 80-bit TM5800 FPU register <-> CMS RAM (stock CMS 4.3.0#7 x87 FSAVE/FRSTOR pairs:
-    #     0x99b08 `op=0x090 x=4 k=3` + 0x99b58 `op=0x090 x=4 k=1`, 0x99ac8 `op=0x094 d=12 k=3`
-    #     + 0x99ad0 `op=0x094 d=12 k=1`; 429/430 and 393/394 occurrences in stock CMS) ---
-
-    def fld80_cms(self, wd: int, lo_addr: int, hi_addr: int) -> None:
-        """w[wd] = {u64 [lo_addr], u16 [hi_addr]} (raw 80-bit, no conversion)."""
-        assert 0 <= wd < 32
-        while any(r in self._recent_writes[-self.lsu_delay:] for r in (lo_addr, hi_addr)):
-            self.nop()
-        while any(self._recent_cms_stores[-self.st_cms_delay:]):
-            self.nop()
-        self.lsu((0x090 << 20) | (wd << 14) | (4 << 8) | ((lo_addr & 63) << 2) | 3)
-        self.lsu((0x090 << 20) | (wd << 14) | (4 << 8) | ((hi_addr & 63) << 2) | 1)
-        cyc = self._fp_cycle
-        self._w_fpu_ready[wd] = cyc + 2
-        self._w_fst_ready[wd] = cyc + 5
-
-    def fst80_cms(self, lo_addr: int, hi_addr: int, wx: int) -> None:
-        """{u64 [lo_addr], u16 [hi_addr]} = w[wx] (raw 80-bit)."""
-        assert 0 <= wx < 32
-        while any(r in self._recent_writes[-self.lsu_delay:] for r in (lo_addr, hi_addr)):
-            self.nop()
-        self._wait_fp_until(self._w_fst_ready[wx])
-        self.lsu((0x094 << 20) | (12 << 14) | (wx << 8) | ((lo_addr & 63) << 2) | 3)
-        self._recent_cms_stores[-1] = True
-        self.lsu((0x094 << 20) | (12 << 14) | (wx << 8) | ((hi_addr & 63) << 2) | 1)
-        self._recent_cms_stores[-1] = True
-
 
 # =============================================================================
 # Small emit helpers

@@ -320,11 +320,11 @@ class TM5Asm:
         d = (atom >> 14) & 63
         x = (atom >> 8) & 63
         y = (atom >> 2) & 63
-        is_fp_ld = op in (0x080, 0x088, 0x0B0, 0x0B8)
-        is_fp_st = op in (0x084, 0x08C, 0x0B4, 0x0BC)
+        is_fp_ld = op in (0x080, 0x088, 0x090, 0x0B0, 0x0B8)
+        is_fp_st = op in (0x084, 0x08C, 0x094, 0x0B4, 0x0BC)
         # Rule 12: FPU ALU1 / FP load -> FST / FIST / FSTSR requires >= 5 cycles
         if is_fp_st and self.load_delay > 0:
-            if op in (0x084, 0x08C):
+            if op in (0x084, 0x08C, 0x094):
                 self._wait_fp_until(self._w_fst_ready[x & 31], commit=commit)
             elif op == 0x0B4:
                 self._wait_fp_until(self._fpsr_st_ready, commit=commit)
@@ -353,7 +353,7 @@ class TM5Asm:
         self.code.extend(struct.pack("<II", TM5_NOP, self._cbit(commit) | 0x20000000 | atom))
         if atom == 0x02C00003:  # FENCE drains store buffer
             self._recent_cms_stores.clear()
-        if op in (0x080, 0x088):
+        if op in (0x080, 0x088, 0x090):
             wd = d & 31
             self._w_fpu_ready[wd] = cyc + 2
             self._w_fst_ready[wd] = cyc + 5
@@ -466,6 +466,18 @@ class TM5Asm:
     def fst64_cms(self, addr_reg: int, wx: int, *, commit: bool | None = None) -> None:
         # FST f64 after FE2D (op=0x084, d=12, k=3)
         self.lsu((0x084 << 20) | (12 << 14) | ((wx & 31) << 8) | ((addr_reg & 63) << 2) | 3, commit=commit)
+
+    def fld80_cms(self, wd: int, lo_addr: int, hi_addr: int, *, commit: bool | None = None) -> None:
+        """w[wd] = {u64 [lo_addr], u16 [hi_addr]} (raw 80-bit, stock CMS 4.3.0#7 0x99b08/0x99b58)."""
+        assert 0 <= wd < 32
+        self.lsu((0x090 << 20) | (wd << 14) | (4 << 8) | ((lo_addr & 63) << 2) | 3, commit=commit)
+        self.lsu((0x090 << 20) | (wd << 14) | (4 << 8) | ((hi_addr & 63) << 2) | 1, commit=commit)
+
+    def fst80_cms(self, lo_addr: int, hi_addr: int, wx: int, *, commit: bool | None = None) -> None:
+        """{u64 [lo_addr], u16 [hi_addr]} = w[wx] (raw 80-bit, stock CMS 4.3.0#7 0x99ac8/0x99ad0)."""
+        assert 0 <= wx < 32
+        self.lsu((0x094 << 20) | (12 << 14) | (wx << 8) | ((lo_addr & 63) << 2) | 3, commit=commit)
+        self.lsu((0x094 << 20) | (12 << 14) | (wx << 8) | ((hi_addr & 63) << 2) | 1, commit=commit)
 
     def fild32_cms(self, wd: int, addr_reg: int, *, commit: bool | None = None) -> None:
         # CMS 4.3.0#7 (0x122bc0): FILD raw int32 (op=0x088, x=4, k=2)

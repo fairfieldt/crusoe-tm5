@@ -3118,6 +3118,48 @@ class CPU:
                     self.mem.locate(RAM, addr, 4)
                     stores[addr] = val & MASK
                     ops.append("fst.32" if op == 0x084 else "fist.32")
+            elif self.sony and op == 0x090 and x in (4, 20) and d < 32 and atom & 3 in (1, 3):
+                # General TM5800 #p95 CMS RAM FLD80 raw 80-bit (k=3: u64 sig, k=1: u16 sign|exp)
+                addr = self.read_reg(y)
+                is64 = (atom & 3) == 3
+                if addr & (7 if is64 else 1):
+                    raise Stop("alignment", addr)
+                old = self.csrs.get((WIDE, d), 0)
+                if is64:
+                    lo = self.pending.get(addr, int.from_bytes(self.mem.read(RAM, addr, 4), "little"))
+                    hi = self.pending.get(addr + 4, int.from_bytes(self.mem.read(RAM, addr + 4, 4), "little"))
+                    raw = lo | (hi << 32)
+                    csr_writes[WIDE, d] = (old & (0xFFFF << 64)) | raw
+                    reads.append((RAM, addr, raw))
+                    ops.append("fld80.lo")
+                else:
+                    base_w, shift = addr & ~3, (addr & 3) * 8
+                    word = self.pending.get(base_w, int.from_bytes(self.mem.read(RAM, base_w, 4), "little"))
+                    se = (word >> shift) & 0xFFFF
+                    csr_writes[WIDE, d] = (se << 64) | (old & 0xFFFFFFFFFFFFFFFF)
+                    reads.append((RAM, addr, se))
+                    ops.append("fld80.hi")
+            elif self.sony and op == 0x094 and d in (12, 28) and x < 32 and atom & 3 in (1, 3):
+                # General TM5800 #p95 CMS RAM FST80 raw 80-bit (k=3: u64 sig, k=1: u16 sign|exp)
+                addr = self.read_reg(y)
+                is64 = (atom & 3) == 3
+                if addr & (7 if is64 else 1):
+                    raise Stop("alignment", addr)
+                if (WIDE, x) not in self.csrs:
+                    raise Stop("wide-input", x)
+                val = self.csrs[WIDE, x]
+                if is64:
+                    self.mem.locate(RAM, addr, 8)
+                    stores[addr] = val & MASK
+                    stores[addr + 4] = (val >> 32) & MASK
+                    ops.append("fst80.lo")
+                else:
+                    base_w, shift = addr & ~3, (addr & 3) * 8
+                    self.mem.locate(RAM, base_w, 4)
+                    old = self.pending.get(base_w, int.from_bytes(self.mem.read(RAM, base_w, 4), "little"))
+                    se = (val >> 64) & 0xFFFF
+                    stores[base_w] = (old & ~(0xFFFF << shift)) | (se << shift)
+                    ops.append("fst80.hi")
             elif self.sony and op in (0x0B8, 0x0B0) and x in (4, 20) and atom & 3 in (1, 2):
                 # General TM5800 #p95 CMS RAM FLDCR (0x0B8, k=1) / FLDSR (0x0B0, k=1,2)
                 addr = self.read_reg(y)
