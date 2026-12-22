@@ -11939,7 +11939,7 @@ def _emit_jit_compiler(
         a.mov(J_E4, 63)               # 0 = swap (no ALU op needed)
         a.cmpi(J_E5, 0x01)
         a.br_cc(CC_E, "j32_amo_rmw")
-        a.movl(J_E4, 0x140)           # xor
+        a.movl(J_E4, 0x118)           # xor (TM5800 XOR is 0x118, NOT 0x140!)
         a.cmpi(J_E5, 0x04)
         a.br_cc(CC_E, "j32_amo_rmw")
         a.movl(J_E4, 0x138)           # or_
@@ -12001,40 +12001,40 @@ def _emit_jit_compiler(
         a.addi(J_E1, 63, 3)
         a.call("jit_align_set_host")
         a.label("j32_amo_rmw_ld")
-        # 1. ld32_guest_va R_M0, host_rs1 (preserves host_rd if st32 later faults!)
+        # 1. ld32_guest_va R_T0, host_rs1 (R_T0=r38 is vec1-safe! Preserves host_rd if st32 faults!)
         a.pop(J_W1)                   # load_stub
         a.addi(J_W1, J_W1, 12)        # patch_ptr = load_stub + 12
-        a.addi(J_E0, 63, R_M0)
+        a.addi(J_E0, 63, R_T0)
         a.addi(J_E1, 63, 48)
         a.mov(J_E2, J_E4)
         a.addi(J_S0, 63, 3)
         a.movl(J_E3, 0x40)
         a.call("jit_sched_lsu_hwt")
-        # 2. Compute new_val into R_M1 (or use host_rs2 directly for AMOSWAP)
+        # 2. Compute new_val into R_T1 (r39 is vec1-safe! Or use host_rs2 directly for AMOSWAP)
         a.pop(J_S1)                   # store_stub
         a.pop(J_E3)                   # alu_op (0 = SWAP)
         a.mov(J_E1, J_E5)             # st_val = host_rs2
         a.cmpi(J_E3, 0)
         a.br_cc(CC_E, "j32_amo_rmw_st")
-        a.addi(J_E0, 63, R_M1)
-        a.addi(J_E1, 63, R_M0)
+        a.addi(J_E0, 63, R_T1)
+        a.addi(J_E1, 63, R_T0)
         a.mov(J_E2, J_E5)
-        a.call("jit_sched_alu_rr")    # R_M1 = op(R_M0, host_rs2)
-        a.addi(J_E1, 63, R_M1)        # st_val = R_M1
+        a.call("jit_sched_alu_rr")    # R_T1 = op(R_T0, host_rs2)
+        a.addi(J_E1, 63, R_T1)        # st_val = R_T1
         a.label("j32_amo_rmw_st")
-        # 3. st32_guest_va host_rs1, st_val
+        # 3. st32_guest_va host_rs1, st_val (if cold uTLB fires vec1, r38/r39 are 100% preserved!)
         a.addi(J_W1, J_S1, 12)        # patch_ptr = store_stub + 12
         a.addi(J_E0, 63, 56)
         a.mov(J_E2, J_E4)
         a.addi(J_S0, 63, 3)
         a.movl(J_E3, 0x44)
         a.call("jit_sched_lsu_hwt")
-        # 4. Write old value (R_M0) -> host_rd (co-bundles in ALU1 of st32, rolls back on fault!)
+        # 4. Write old value (R_T0) -> host_rd (rolls back on fault!)
         a.cmpi(J_RD, 0)
         a.br_cc(CC_E, "jcb_next")
         a.mov(J_E0, J_RD)
         a.call("jit_rv_to_host")
-        a.addi(J_E1, 63, R_M0)
+        a.addi(J_E1, 63, R_T0)
         a.addi(J_E2, 63, 63)
         a.movl(J_E3, 0x138)
         a.call("jit_sched_alu_rr")
@@ -12078,8 +12078,8 @@ def _emit_jit_compiler(
         a.addi(J_E1, 63, 3)
         a.call("jit_align_set_host")
         a.label("j32_amo_lr_ld")
-        # If J_RD == 0 or J_RD == J_RS1: load into R_M0 first so host_rs1 stays intact for R_RESV!
-        a.addi(J_E5, 63, R_M0)
+        # If J_RD == 0 or J_RD == J_RS1: load into R_T0 (vec1-safe!) so host_rs1 stays intact for R_RESV!
+        a.addi(J_E5, 63, R_T0)
         a.cmpi(J_RD, 0)
         a.br_cc(CC_E, "j32_amo_lr_go")
         a.cmp(J_RD, J_RS1)
@@ -12107,7 +12107,7 @@ def _emit_jit_compiler(
         a.cmp(J_RD, J_RS1)
         a.br_cc(CC_NE, "jcb_next")
         a.mov(J_E0, J_E4)             # host_rd == host_rs1
-        a.addi(J_E1, 63, R_M0)
+        a.addi(J_E1, 63, R_T0)
         a.addi(J_E2, 63, 63)
         a.movl(J_E3, 0x138)
         a.call("jit_sched_alu_rr")
@@ -13011,56 +13011,56 @@ def _emit_jit_compiler(
         a.call("jit_rv_to_host")
         a.mov(J_E2, J_E0)             # host[src]
         a.addi(J_W1, J_E5, 12)        # ld_stub + 12
-        a.addi(J_E0, 63, R_M0)
+        a.addi(J_E0, 63, R_T0)        # R_T0 (r38) is vec1-safe across st32 cold DTLB/uTLB!
         a.addi(J_E1, 63, 48)
         a.addi(J_S0, 63, 3)
-        a.movl(J_E3, 0x40)            # ld32_guest_va R_M0, host[src]
+        a.movl(J_E3, 0x40)            # ld32_guest_va R_T0, host[src]
         a.call("jit_sched_lsu_hwt")
         a.pop(J_E0)                   # dst
         a.call("jit_rv_to_host")
         a.mov(J_E2, J_E0)             # host[dst]
         a.addi(J_W1, J_S1, 12)        # st_stub + 12
         a.addi(J_E0, 63, 56)
-        a.addi(J_E1, 63, R_M0)
+        a.addi(J_E1, 63, R_T0)
         a.addi(J_S0, 63, 3)
-        a.movl(J_E3, 0x44)            # st32_guest_va host[dst], R_M0
+        a.movl(J_E3, 0x44)            # st32_guest_va host[dst], R_T0
         a.call("jit_sched_lsu_hwt")
         # Unpack exact architectural bytes into r3 (J_RD), r2, r1, r0 AFTER st32 succeeds!
         a.mov(J_E0, J_RD)
         a.call("jit_rv_to_host")
-        a.addi(J_E1, 63, R_M0)
+        a.addi(J_E1, 63, R_T0)
         a.addi(J_E2, 63, 24)
-        a.movl(J_E3, 0x09B)           # r3 = R_M0 >> 24
+        a.movl(J_E3, 0x09B)           # r3 = R_T0 >> 24
         a.call("jit_sched_alu1_imm")
         a.pop(J_E0)                   # r2
         a.call("jit_rv_to_host")
         a.push(J_E0)
-        a.addi(J_E1, 63, R_M0)
+        a.addi(J_E1, 63, R_T0)
         a.addi(J_E2, 63, 16)
         a.movl(J_E3, 0x09B)
         a.call("jit_sched_alu1_imm")
         a.pop(J_E0)
         a.mov(J_E1, J_E0)
         a.movl(J_E2, 0xFF)
-        a.movl(J_E3, 0x1A3)           # r2 = (R_M0 >> 16) & 0xFF
+        a.movl(J_E3, 0x1A3)           # r2 = (R_T0 >> 16) & 0xFF
         a.call("jit_sched_alu0_lit")
         a.pop(J_E0)                   # r1
         a.call("jit_rv_to_host")
         a.push(J_E0)
-        a.addi(J_E1, 63, R_M0)
+        a.addi(J_E1, 63, R_T0)
         a.addi(J_E2, 63, 8)
         a.movl(J_E3, 0x09B)
         a.call("jit_sched_alu1_imm")
         a.pop(J_E0)
         a.mov(J_E1, J_E0)
         a.movl(J_E2, 0xFF)
-        a.movl(J_E3, 0x1A3)           # r1 = (R_M0 >> 8) & 0xFF
+        a.movl(J_E3, 0x1A3)           # r1 = (R_T0 >> 8) & 0xFF
         a.call("jit_sched_alu0_lit")
         a.pop(J_E0)                   # r0
         a.call("jit_rv_to_host")
-        a.addi(J_E1, 63, R_M0)
+        a.addi(J_E1, 63, R_T0)
         a.movl(J_E2, 0xFF)
-        a.movl(J_E3, 0x1A3)           # r0 = R_M0 & 0xFF
+        a.movl(J_E3, 0x1A3)           # r0 = R_T0 & 0xFF
         a.call("jit_sched_alu0_lit")
         for _ in range(7):
             a.addi(J_E0, 63, 4)
