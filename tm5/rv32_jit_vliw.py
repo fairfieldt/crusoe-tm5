@@ -155,7 +155,7 @@ JIT_CODE_WATERMARK = 0x00BF0000                     # 64 KiB safety margin
 
 # Max RV32 instructions per compiled superblock (strictly < 127 signed imm8 R_TIME_LO & < 128 pc_map!)
 JIT_MAX_BLOCK_INSNS = 120
-JIT_IRQ_RELOAD = 16384
+JIT_IRQ_RELOAD = 4096
 
 # Offsets inside STAGE2_STATE_BASE (0x00440000)
 OFF_JIT_CURSOR = 0x200         # Next free native address in code cache
@@ -2074,10 +2074,10 @@ def _emit_jit_runtime(
     a.or_(R_M0, R_TMP, R_TMP2)        # UART_THRE | SIP (already loaded!)
     a.st32_cms(R_M2, R_TIME_LO)       # update LAST_TIME_LO (after all 3 loads -> 0 Rule 9 stalls!)
     if i8042_fifo:
-        # Drain hardware PS/2 i8042 every 2nd jit_check_irqs (2 * 16384 = 32768 insns, same cadence as 64 * 512!)
+        # Drain hardware PS/2 i8042 every 8th jit_check_irqs (8 * 4096 = 32768 insns)
         a.ld_state(R_M1, s2.OFF_PS2_POLL)
         a.addi(R_M1, R_M1, 1)
-        a.andi(R_M1, R_M1, 1)
+        a.andi(R_M1, R_M1, 7)
         a.st_state(s2.OFF_PS2_POLL, R_M1)
         a.cmpi(R_M1, 0)
         a.br_cc(CC_NE, "jit_irq_nops2")
@@ -2103,7 +2103,13 @@ def _emit_jit_runtime(
         a.br_cc(CC_NE, "jit_irq_slow")
         a.label("jit_irq_nops2_irq")
     if pci_passthru:
-        # Poll hardware PCI IRQ 9 on every jit_check_irqs (1 * 16384 = 16384 insns, matching 32 * 512!)
+        # Poll hardware PCI IRQ 9 every 4th jit_check_irqs (4 * 4096 = 16384 insns)
+        a.ld_state(R_M1, s2.OFF_PCI_POLL)
+        a.addi(R_M1, R_M1, 1)
+        a.andi(R_M1, R_M1, 3)
+        a.st_state(s2.OFF_PCI_POLL, R_M1)
+        a.cmpi(R_M1, 0)
+        a.br_cc(CC_NE, "jit_irq_nopci")
         a.ld_state(R_M1, s2.OFF_PLIC_CLM_S)
         a.cmpi(R_M1, 0)
         a.br_cc(CC_NE, "jit_irq_nopci")
@@ -7929,7 +7935,8 @@ def _emit_jit_codegen_helpers(
     a.cmpi(J_OP, 0)
     a.br_cc(CC_NE, "jfma_pc3_path")
 
-    # Setup s0..s2 BEFORE jit_fp_wait_w (hides 3 cycles of preceding FPU latency, e.g. 2*zr in Mandelbrot!)
+    # Setup s0..s3 BEFORE jit_fp_wait_w (hides 4 cycles of preceding FPU latency, e.g. 2*zr in Mandelbrot!)
+    # Issuing fld64_cms w26 at s3 guarantees Quirk 1.1 (dist=3 from s0) AND Quirk 1.2 (dist>=3 to t=2)!
     a.addi(J_E0, 63, R_M0)
     a.addi(J_E1, 63, R_STATE)
     a.movl(J_E2, OFF_JIT_FMA_SPLIT)
@@ -7945,6 +7952,12 @@ def _emit_jit_codegen_helpers(
     a.addi(J_E2, 63, 8)
     a.movl(J_E3, 0x103)
     a.call("jit_emit_alu0_imm")
+    a.addi(J_E0, 63, 26)
+    a.addi(J_E1, 63, 4)
+    a.addi(J_E2, 63, R_M0)
+    a.addi(J_S0, 63, 3)
+    a.movl(J_E3, 0x080)               # fld64_cms w26, [R_M0] (C = 2^27+1, dist=3 from s0, rdy by t=2!)
+    a.call("jit_emit_lsu")
     a.mov(J_E0, J_RS1)
     a.call("jit_fp_wait_w")
     a.mov(J_E0, J_RS2)
@@ -7965,14 +7978,8 @@ def _emit_jit_codegen_helpers(
         a.movl(J_E3, op)
         a.call("jit_emit_fpu")
 
-    # t=0: form=1 dual-issue { fmul w31, a, b (p_hi, rdy 4) | fld64_cms w26, [R_M0] (C=2^27+1, rdy 2) }
-    a.movl(J_W0, (0x320 << 20) | (31 << 14))
-    a.shli(R_TMP, J_RS1, 8)
-    a.or_(J_W0, J_W0, R_TMP)
-    a.shli(R_TMP, J_RS2, 2)
-    a.or_(J_W0, J_W0, R_TMP)
-    a.movl(J_W1, W1_LSU_COMMIT | (0x080 << 20) | (26 << 14) | (4 << 8) | (R_M0 << 2) | 3)
-    a.call("jit_emit_pair")
+    # t=0: fmul w31, a, b (p_hi, rdy 4)
+    _dfpu(0x320, 31, J_RS1, J_RS2, x_is_var=True, y_is_var=True)
     # t=1: addl R_M0, R_STATE, OFF_JIT_FPCR_PC2 (ready for STUB_FMA if slow branch taken)
     a.addi(J_E0, 63, R_M0)
     a.addi(J_E1, 63, R_STATE)
@@ -9411,10 +9418,13 @@ def _emit_jit_compiler(
     # Unsupported opcode -> end block & run 1 insn in interpreter!
     a.br("jcb_end_interp")
 
-    # --- MISC-MEM (0x0F): FENCE (f3==0) is an architectural no-op on uniprocessor RV32! ---
-    # FENCE.I (f3==1) and reserved f3>=2 fall through to interpreter (flushes JIT / traps).
+    # --- MISC-MEM (0x0F): RAM-only FENCE (f3==0, pred/succ I=0 & O=0) is a no-op on UP RV32! ---
+    # Device I/O fences (pred/succ I or O bits = 0x0CC00000, used by PCI/OHCI/Radeon DMA/MMIO)
+    # and FENCE.I (f3==1) MUST exit to interpreter so TM5800 drains its store buffer / MMIO!
     a.label("j32_misc_mem")
     a.cmpi(J_OP, 0)
+    a.br_cc(CC_NE, "jcb_end_interp")
+    a.testl(J_INSN, 0x0CC00000)
     a.br_cc(CC_NE, "jcb_end_interp")
     a.br("jcb_next")
 
