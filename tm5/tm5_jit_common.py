@@ -25,6 +25,8 @@ from tm5_subword_audit import audit_code, audit_widths
 # =============================================================================
 PTE_RW = 0x5F
 PTE_RO = 0x1D
+PTE_S_RW = 0x5B  # Supervisor-only (U=0) RW+A+D WB RAM (0x63 ^ 0x38)
+PTE_S_RO = 0x19  # Supervisor-only (U=0) RO+A   WB RAM (0x21 ^ 0x38)
 
 # IRAM vector commit slots (0x11000 + offset / 8)
 IRAM_SLOT_VEC1 = 0x11002   # IRAM+0x010 (unified CMIT=1 exception vector)

@@ -2307,17 +2307,14 @@ def _emit_traps_irqs_sbi(
     a.cmpi(R_PRIV, 0)
     a.br_cc(CC_E, "tt_wasu")
     a.orl(R_SSTATUS, R_SSTATUS, SSTATUS_SPP)
-    if enable_hw_tlb:
-        a.br("tt_priv_done")
     a.label("tt_wasu")
-    if enable_hw_tlb:
-        # Transitioning U -> S: flush TM5800 HW TLB so user-mode entries cannot leak into S-mode!
-        a.call("hw_tlb_flush")
-        a.label("tt_priv_done")
     a.st_state(OFF_SEPC, R_PC)
     a.st_state(OFF_SCAUSE, R_T0)
     a.st_state(OFF_STVAL, R_T1)
     a.addi(R_PRIV, 63, 1)
+    if enable_hw_tlb:
+        # Zero-flush U->S transition: update hardware CPL=0 in local6[0x02]!
+        a.call("hw_tlb_set_priv")
     a.movl(R_RESV, MASK32)
     a.ld_state(R_T2, OFF_STVEC)
     a.andl(R_PC, R_T2, 0xFFFFFFFC)
@@ -3103,7 +3100,7 @@ def _emit_csr(
     a.br_cc(CC_NE, "csrw_satp")
     if enable_hw_tlb:
         a.andl(R_M0, R_T6, SSTATUS_MASK)
-        a.xor(R_TMP, R_SSTATUS, R_M0)
+        a.andn(R_TMP, R_SSTATUS, R_M0)        # bits cleared (old & ~new)
         a.mov(R_SSTATUS, R_M0)
         skip_sstat_hwf = a.uid("sstat_hwf_skip")
         a.testl(R_TMP, SSTATUS_SUM | SSTATUS_MXR)
@@ -4444,12 +4441,8 @@ def _emit_main_loop(
     a.shri(R_PRIV, R_SSTATUS, 8)
     a.andi(R_PRIV, R_PRIV, 1)          # PRIV = SPP
     if enable_hw_tlb:
-        # Transitioning S -> U (R_PRIV became 0): flush TM5800 HW TLB so S-mode entries cannot leak!
-        skip_sret_hwf = a.uid("sret_hwf_skip")
-        a.cmpi(R_PRIV, 0)
-        a.br_cc(CC_NE, skip_sret_hwf)
-        a.call("hw_tlb_flush")
-        a.label(skip_sret_hwf)
+        # Zero-flush S->U transition: sync hardware CPL (CPL=3 when R_PRIV==0) in local6[0x02]!
+        a.call("hw_tlb_set_priv")
     a.andl(R_T1, R_SSTATUS, SSTATUS_SPIE)
     a.andl(R_SSTATUS, R_SSTATUS, (~(SSTATUS_SIE | SSTATUS_SPIE | SSTATUS_SPP)) & MASK32)
     a.cmpi(R_T1, 0)

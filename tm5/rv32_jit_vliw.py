@@ -185,6 +185,9 @@ OFF_JIT_FL_FCSR = 0x25C        # Flush reason: CSRW fcsr/frm rounding-mode chang
 OFF_JIT_FL_FULL = 0x294        # Flush reason: code cache / fault map full
 OFF_JIT_FL_RFNC = 0x298        # Flush reason: SBI RFNC
 OFF_JIT_VEC1_FLAG = 0x2C0      # HW-TLB IRAM+0x010 unified vec1 entry flag (avoids stock 0x11b0c0 local5[0xC0]!)
+OFF_JIT_L6_02_S = 0x2C4        # Saved local6[0x02] S-mode value (CPL=0, WP=1, AC=0); U-mode = | 0x08 (CPL=3)
+OFF_JIT_SUM_CNT = 0x2C8        # Count of U=1 pages installed in HW-TLB during S-mode SUM=1 window
+OFF_JIT_SUM_VA = 0x2CC         # Last U=1 page VA installed during S-mode SUM=1 (for 1-page flush on SUM 1->0)
 
 # Track E inline HW FPU compile/runtime state (+0x280..+0x293; +0x260..+0x27F owned by Stage-2 FPU state)
 OFF_JIT_FP_USED = 0x280        # 1 once any JIT block has compiled inline HW FP ops
@@ -222,6 +225,8 @@ from tm5_jit_common import (
     IRAM_SLOT_WMISS as IRAM_SLOT_TLB_WMISS,
     PTE_RO as HW_TLB_PTE_RO,
     PTE_RW as HW_TLB_PTE_RW,
+    PTE_S_RO as HW_TLB_PTE_S_RO,
+    PTE_S_RW as HW_TLB_PTE_S_RW,
     emit_hwtlb_flush,
     emit_rule7_publish_loop,
 )
@@ -440,6 +445,7 @@ class _JitTargetTable:
         "jit_ecall_s_fast",
         "jit_sret_fast",
         "jit_csr_recheck_irq",
+        "jit_sstatus_recheck",
         "hw_tlb_miss_sv32",
         "hw_tlb_wmiss_sv32",
         "hw_tlb_prot_sv32",
@@ -2067,7 +2073,13 @@ def _emit_jit_runtime(
     a.movl(R_RESV, MASK32)            # clear LR/SC reservation (hides st_cms_delay=2!)
     a.andl(R_PC, R_T2, 0xFFFFFFFC)    # direct/vectored base (cause=8 >= 0, synchronous!)
     if enable_hw_tlb:
-        a.call("hw_tlb_flush")        # U->S privilege transition invalidates HW TLB
+        # Zero-flush U->S transition: switch HW CPL 3->0 (local6[0x02] bit 3 = 0, WP=1)!
+        # U=0 kernel entries become accessible; U=1 user entries stay cached in HW TLB!
+        a.ld_state(R_M3, OFF_JIT_L6_02_S)
+        a.st_local6(0x02, R_M3)
+        a.nop()                       # stock CMS 0x093b48..0x093b58: 3 cycles after ST local6[0x02]
+        a.nop()
+        a.nop()
     a.br("jit_dispatch")
 
     # --- jit_ecall_s_fast: S-mode ECALL fast path for SBI SET_TIMER (0x54494D45) ---
@@ -2089,11 +2101,35 @@ def _emit_jit_runtime(
     a.st32_cms(R_M2, R_M0)
     a.br("jit_csr_recheck_irq")
 
-    # --- jit_csr_recheck_irq: zero-sync pending-IRQ guard after SRET / csrw sstatus / csrw sie / SBI SET_TIMER ---
-    # Preserves ALL 31 pinned RV32 GPRs; jumps directly to `jit_dispatch` if no IRQ is pending!
-    a.label("jit_csr_recheck_irq")
+    # --- jit_sstatus_recheck: zero-flush sstatus write handler (R_T0=old_sstatus, R_SSTATUS=new_sstatus) ---
+    # Only flushes HW-TLB on MXR 1->0 (full) or SUM 1->0 (selective 1-VA flush if <=1 U-page installed)!
+    a.label("jit_sstatus_recheck")
     if enable_hw_tlb:
-        a.call("hw_tlb_flush")        # sstatus SUM/MXR may have changed
+        a.andn(R_M0, R_T0, R_SSTATUS)         # bits cleared by this sstatus write (old & ~new)
+        a.testl(R_M0, s2.SSTATUS_MXR)
+        a.br_cc(CC_NE, "jss_full_flush")
+        a.testl(R_M0, s2.SSTATUS_SUM)
+        a.br_cc(CC_E, "jit_csr_recheck_irq")
+        # SUM 1 -> 0: invalidate only U=1 pages installed during SUM=1 (0 flushes if none, 1-VA if 1!)
+        a.ld_state(R_M1, OFF_JIT_SUM_CNT)
+        a.cmpi(R_M1, 0)
+        a.br_cc(CC_E, "jit_csr_recheck_irq")
+        a.st_state(OFF_JIT_SUM_CNT, 63)
+        a.cmpi(R_M1, 1)
+        a.br_cc(CC_NE, "jss_full_flush")
+        a.ld_state(R_M1, OFF_JIT_SUM_VA)
+        a.call("hw_tlb_flush_va")
+        a.br("jit_csr_recheck_irq")
+        a.label("jss_full_flush")
+        a.st_state(OFF_JIT_SUM_CNT, 63)
+        a.call("hw_tlb_flush")
+    # Fall through to jit_csr_recheck_irq!
+
+    # --- jit_csr_recheck_irq: zero-sync pending-IRQ guard after csrw sstatus / csrw sie / SBI SET_TIMER ---
+    # Preserves ALL 31 pinned RV32 GPRs; jumps directly to `jit_dispatch` if IRQs disabled or none pending!
+    a.label("jit_csr_recheck_irq")
+    a.testi(R_SSTATUS, s2.SSTATUS_SIE)
+    a.br_cc(CC_E, "jit_dispatch")             # IRQs disabled (e.g. local_irq_disable / SUM toggle): instant dispatch!
     a.addl(R_M1, R_STATE, OFF_JIT_LAST_TIME_LO)
     a.addl(R_M2, R_STATE, s2.OFF_SIP)
     a.addl(R_M5, R_STATE, s2.OFF_UART_THRE)
@@ -2102,16 +2138,20 @@ def _emit_jit_runtime(
     a.ld32_cms(R_M5, R_M5)
     a.br("jit_recheck_irq_loaded")
 
-    # --- jit_sret_fast: zero-sync S-mode SRET -> pending-IRQ check -> jit_dispatch ---
+    # --- jit_sret_fast: zero-sync S-mode SRET -> HW CPL update -> pending-IRQ check -> jit_dispatch ---
     # Inputs: R_PRIV == 1 (guaranteed by TB tag_flags!), R_TIME_LO updated.
-    # Pipelines OFF_SEPC / LAST_TIME_LO / SIP / UART_THRE loads across branchless sstatus update!
+    # Pipelines OFF_SEPC / LAST_TIME_LO / SIP / UART_THRE loads across branchless sstatus & CPL update!
     a.label("jit_sret_fast")
     if enable_hw_tlb:
-        skip_sret_fl = a.uid("sret_no_hwtf")
+        skip_sret_cpl = a.uid("sret_keep_cpl")
         a.testl(R_SSTATUS, s2.SSTATUS_SPP)
-        a.br_cc(CC_NE, skip_sret_fl)  # S->S keeps same privilege
-        a.call("hw_tlb_flush")        # S->U privilege transition invalidates HW TLB
-        a.label(skip_sret_fl)
+        a.br_cc(CC_NE, skip_sret_cpl)  # S->S keeps CPL=0
+        # Zero-flush S->U transition: switch HW CPL 0->3 (local6[0x02] bit 3 = 1, WP=1)!
+        # Hardware now blocks U-mode from all U=0 (0x5B/0x19) kernel PTEs with ZERO TLB flush!
+        a.ld_state(R_M3, OFF_JIT_L6_02_S)
+        a.ori(R_M3, R_M3, 0x08)
+        a.st_local6(0x02, R_M3)
+        a.label(skip_sret_cpl)
     a.addl(R_M0, R_STATE, s2.OFF_SEPC)
     a.addl(R_M1, R_STATE, OFF_JIT_LAST_TIME_LO)
     a.addl(R_M2, R_STATE, s2.OFF_SIP)
@@ -7500,13 +7540,25 @@ def _emit_jit_compiler(
         a.br("jcb_next")
         a.label(nxt)
 
-    # 2. sstatus (0x100): inline read stays in superblock; inline write rechecks IRQs & TB tag_flags!
+    # 2. sstatus (0x100): inline read stays in superblock; inline write rechecks SUM/MXR & IRQs!
     a.cmpl(J_IMM, 0x100)
     a.br_cc(CC_NE, "j32_csr_not_sstatus")
     a.call("jcg_csr_sstatus")
     a.cmpi(J_E0, 0)
     a.br_cc(CC_E, "jcb_next")
-    a.br("jcg_csr_term_recheck")
+    a.call("jit_fp_flush_and_drain")
+    a.call("jit_inc_insns")
+    a.addi(J_E0, 63, 2)
+    a.call("jit_sched_flush")
+    a.addi(J_E0, 63, R_PC)
+    a.addi(J_E1, 63, 63)
+    a.add(J_E2, J_PC, J_ILEN)
+    a.movl(J_E3, 0x183)
+    a.call("jit_emit_alu0_lit")
+    a.movl(J_E3, 0x80000000)
+    syms.emit_movl_sym(a, J_E2, "jit_sstatus_recheck")
+    a.call("jit_emit_br_time")
+    a.br("jit_finish_block")
 
     # 3. sie (0x104): inline read stays in superblock; inline write rechecks IRQs!
     a.label("j32_csr_not_sstatus")
@@ -8140,7 +8192,28 @@ def _emit_hw_tlb_runtime(
         a.ld_state(R_M0, OFF_JIT_HW_TLB_FLUSHES)
         a.addi(R_M0, R_M0, 1)
         a.st_state(OFF_JIT_HW_TLB_FLUSHES, R_M0)
+        a.st_state(OFF_JIT_SUM_CNT, 63)
         emit_hwtlb_flush(a, R_M0, R_M1, R_M2, r_idx1=R_TMP, label_prefix="hwtf", utlb=True)
+        a.ret()
+
+        # --- hw_tlb_flush_va(R_M1 = va_page) (leaf, CMIT=0): 16-bundle single-VA HW-TLB + uTLB flush ---
+        # Uses exact stock bit-0=1 bulk-invalidate mode on the 4-set group containing `va_page`
+        # across ways 3..0 (4 writes instead of 128!) + matching uTLB slot. Clobbers R_M0..R_M2!
+        a.label("hw_tlb_flush_va")
+        a.andl(R_M2, R_M1, 0x0001F000)        # uTLB slot index
+        a.andl(R_M1, R_M1, 0x0007C000)
+        a.ori(R_M1, R_M1, 1)                  # exact stock bit-0=1 bulk-invalidate for this 16 KiB group
+        a.addi(R_M0, 63, 3)
+        a.label("hwtfv_way")
+        a.st_local6(0x20, R_M0)
+        a.st_local6(0x10, R_M1)
+        a.st_local6(0x18, 63)
+        a.addi(R_M0, R_M0, -1)
+        a.cmpi(R_M0, 0)
+        a.br_cc(CC_GE, "hwtfv_way")
+        a.st_local6(0x50, 63)
+        a.st_local6(0x48, R_M2)
+        a.st_local6(0x40, 63)
         a.ret()
 
         # --- hw_tlb_init (non-leaf, CMIT=0): patch ALL 4 IRAM MMU vectors + set local6[0x02]=0x09 ---
@@ -8257,14 +8330,20 @@ def _emit_hw_tlb_runtime(
         a.movl(R_M1, 0x247340C1 | (R_M0 << 8))
         _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UNIFIED)
 
-        # Enforce hardware W=0 write protection via RMW on local6[0x02]:
-        # Stage-1 takeover enters with CPL=0, CR0.WP=0 (bits 3 & 0 clear), so TM5800 HW TLB
-        # ignores W=0 on stores. Set bit 3 (CPL=3) & bit 0 (CR0.WP=1), clear bit 2 (AC=0),
-        # preserving all other hardware bits in local6[0x02] (stock CMS 0x093b10/0x175960).
+        # Enforce hardware W=0 and U=0 protection via RMW on local6[0x02]:
+        # Save S-mode value (CPL=0, CR0.WP=1, AC=0) in OFF_JIT_L6_02_S; U-mode sets bit 3 (CPL=3).
+        # This lets TM5800 hardware enforce U-mode isolation against U=0 (0x5B/0x19) kernel PTEs
+        # with ZERO HW-TLB flushes across U<->S ecall/sret transitions!
         a.ld_local6(R_M0, 0x02)
         _hwt_vga_hex32_c1(23, 9, R_M0, R_M1, R_M2, attr=0x1E)
-        a.ori(R_M0, R_M0, 0x09)
-        a.andl(R_M0, R_M0, 0xFFFFFFFB)
+        a.ori(R_M0, R_M0, 0x01)               # CR0.WP = 1 (enforce W=0 even at CPL=0!)
+        a.andl(R_M0, R_M0, 0xFFFFFFF3)        # clear bit 3 (CPL=0) and bit 2 (AC=0)
+        a.st_state(OFF_JIT_L6_02_S, R_M0)
+        a.st_state(OFF_JIT_SUM_CNT, 63)
+        a.cmpi(R_PRIV, 0)
+        a.br_cc(CC_NE, "hwti_cpl_wr")
+        a.ori(R_M0, R_M0, 0x08)               # U-mode: CPL=3
+        a.label("hwti_cpl_wr")
         a.st_local6(0x02, R_M0)
         a.nop()                               # stock CMS 0x093b48..0x093b58: 3 NOPs after ST local6[0x02]
         a.nop()
@@ -8276,6 +8355,20 @@ def _emit_hw_tlb_runtime(
         _hwt_vga_mark_c1(23, 18, "I", attr=0x2F)
 
         a.mtlr(R_M4)
+        a.ret()
+
+        # --- hw_tlb_set_priv (leaf, CMIT=1): sync hardware CPL (local6[0x02] bit 3) with R_PRIV ---
+        # Clobbers ONLY R_M0; preserves ALL r0..r51, R_M1..R_M5, J_LR!
+        a.label("hw_tlb_set_priv")
+        a.ld_state(R_M0, OFF_JIT_L6_02_S)
+        a.cmpi(R_PRIV, 0)
+        a.br_cc(CC_NE, "hwtsp_wr")
+        a.ori(R_M0, R_M0, 0x08)               # R_PRIV==0 (U-mode) -> CPL=3, WP=1
+        a.label("hwtsp_wr")
+        a.st_local6(0x02, R_M0)
+        a.nop()
+        a.nop()
+        a.nop()
         a.ret()
 
         a.commit_default = False
@@ -8300,7 +8393,9 @@ def _emit_hw_tlb_runtime(
         a.br_cc(CC_E, "hw_tlb_v1_miss")
         a.cmpi(R_M2, 6)                       # 32-entry micro-TLB / SMC miss on store
         a.br_cc(CC_E, "hw_tlb_v1_utlb")
-        a.cmpi(R_M2, 4)                       # W=0 write-protection fault
+        a.cmpi(R_M2, 4)                       # W=0 or U=0 protection fault
+        a.br_cc(CC_E, "hw_tlb_v1_prot")
+        a.cmpi(R_M2, 7)                       # alternate protection cause (if any)
         a.br_cc(CC_E, "hw_tlb_v1_prot")
         # Non-TLB exception -> restore r54, CSR 460:1 flags, and r52, then BR 0x11b0a0!
         a.ld_local5(R_M2, 0xC2)
@@ -8486,14 +8581,28 @@ def _emit_hw_tlb_runtime(
         a.cmp(R_TMP, R_RAM_SIZE)
         a.br_cc(CC_AE, "hw_tlb_divert_to_stub")
         a.sub(R_M5, R_M5, R_RAM_OFF)          # R_M5 = guest_page_base (4 KiB aligned)
-        # Install W=1 (0x5F) iff leaf PTE has BOTH W=1 and D=1; otherwise W=0 (0x1D)!
+        # Install W=1 iff leaf PTE has BOTH W=1 and D=1; tag U (bit 2 = 0x04) from Sv32 PTE.U (bit 4 = 16)!
+        #   Sv32 U=0 (kernel): 0x5B (RW) / 0x19 (RO) -> blocked in hardware when CPL=3 (U-mode)!
+        #   Sv32 U=1 (user):   0x5F (RW) / 0x1D (RO) -> accessible in U-mode (and S-mode when SUM=1)!
         a.andl(R_TMP, R_M4, 0x84)
         a.cmpl(R_TMP, 0x84)
         a.br_cc(CC_E, "hwt_attr_rw")
-        a.ori(R_M5, R_M5, HW_TLB_PTE_RO)
-        a.br("hwt_commit_pte")
+        a.ori(R_M5, R_M5, HW_TLB_PTE_S_RO)
+        a.br("hwt_tag_u")
         a.label("hwt_attr_rw")
-        a.ori(R_M5, R_M5, HW_TLB_PTE_RW)
+        a.ori(R_M5, R_M5, HW_TLB_PTE_S_RW)
+        a.label("hwt_tag_u")
+        a.testi(R_M4, 16)                     # Sv32 PTE.U?
+        a.br_cc(CC_E, "hwt_commit_pte")
+        a.ori(R_M5, R_M5, 0x04)               # set HW TLB PTE.U bit (0x5B->0x5F, 0x19->0x1D)
+        # If installed by S-mode (SUM=1), track VA so SUM 1->0 can flush ONLY this page!
+        a.cmpi(R_PRIV, 0)
+        a.br_cc(CC_E, "hwt_commit_pte")
+        a.andl(R_TMP, R_M1, 0xFFFFF000)
+        a.st_state(OFF_JIT_SUM_VA, R_TMP)
+        a.ld_state(R_TMP2, OFF_JIT_SUM_CNT)
+        a.addi(R_TMP2, R_TMP2, 1)
+        a.st_state(OFF_JIT_SUM_CNT, R_TMP2)
         a.label("hwt_commit_pte")
         a.st_local6(0x18, R_M5)               # commit HW TLB entry for hardware-latched VA
         a.br("hw_tlb_epilogue")               # return via BRU_IND_04 (fast) or wrs49(0)+BRU_IND_00 (vec1)!

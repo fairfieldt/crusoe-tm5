@@ -1234,6 +1234,10 @@ class Stage2TestCPU(tm5.CPU):
                 self.hw_tlb_misses += 1
                 self._enter_hw_tlb_trap(0x04000090, va, is_miss=True, cause22=3)
                 return True
+            if (pte & 4) == 0 and (self.hw_local6.get(0x02, 0) & 0x08) != 0:
+                self.hw_tlb_prots += 1
+                self._enter_hw_tlb_trap(0x04000080, va, is_miss=False, cause22=4)
+                return True
             self.hw_tlb_hits += 1
             addr = (pte & 0xFFFFF000) | (va & 0xFFF)
             if addr + width > len(self.guest_ram):
@@ -1258,7 +1262,9 @@ class Stage2TestCPU(tm5.CPU):
                 self.hw_tlb_misses += 1
                 self._enter_hw_tlb_trap(0x040000A0, va, is_miss=True, cause22=5)
                 return True
-            if (pte & 2) == 0 and (self.hw_local6.get(0x02, 0) & 0x09) != 0:
+            if ((pte & 4) == 0 and (self.hw_local6.get(0x02, 0) & 0x08) != 0) or (
+                (pte & 2) == 0 and (self.hw_local6.get(0x02, 0) & 0x09) != 0
+            ):
                 self.hw_tlb_prots += 1
                 self._enter_hw_tlb_trap(0x040000A0, va, is_miss=False, cause22=4)
                 return True
@@ -3424,9 +3430,9 @@ class TestRv32JitVliw(unittest.TestCase):
         self.assertEqual(rx[S10], 0xFFD4DDD8)
         self.assertEqual(bytes(c_hw.serial_out), b"HW")
         st = c_hw.read_jit_stats()
-        self.assertGreaterEqual(st["hw_tlb_prots"], 2, "Both warm RO and D=0 stores must hit IRAM+0x080 prot fault!")
+        self.assertGreaterEqual(st["hw_tlb_prots"], 3, "Warm RO, D=0, and U->S load must hit hardware protection fault!")
         self.assertGreater(st["hw_tlb_diverts_sw"], 0)
-        self.assertGreaterEqual(st["hw_tlb_flushes_sw"], 5)
+        self.assertGreaterEqual(st["hw_tlb_flushes_sw"], 2)
 
     def test_12_hw_tlb_eviction_stress_300_pages(self) -> None:
         """Touch 300 distinct 4 KiB Sv32 pages (> 256-entry 4-way x 64-set HW TLB capacity)
