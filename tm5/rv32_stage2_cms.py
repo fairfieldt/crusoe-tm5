@@ -2274,6 +2274,7 @@ def _emit_traps_irqs_sbi(
     i8042_fifo: bool = False,
     hw_reboot: bool = False,
     pci_passthru: bool = False,
+    enable_jit: bool = False,
     enable_hw_tlb: bool = False,
     hw_tsc_time: bool = False,
 ) -> None:
@@ -2330,7 +2331,10 @@ def _emit_traps_irqs_sbi(
 
     # --- check_irqs: poll timer & PLIC, deliver highest-priority enabled IRQ ---
     a.label("check_irqs")
-    a.addi(R_IRQ_CNT, 63, 64)
+    if enable_jit:
+        a.movl(R_IRQ_CNT, 512)          # strictly > JIT_MAX_BLOCK_INSNS (96) so superblock prologue never livelocks!
+    else:
+        a.addi(R_IRQ_CNT, 63, 64)
     if i8042_fifo:
         # Drain hardware PS/2 i8042 every 8th check_irqs (every 512 RV32 insns) so
         # keystrokes & pointing stick packets queue cleanly even during slow redraws!
@@ -4686,6 +4690,7 @@ def build_rv32_stage2(
         i8042_fifo=i8042_fifo,
         hw_reboot=hw_reboot,
         pci_passthru=pci_passthru,
+        enable_jit=enable_jit,
         enable_hw_tlb=enable_hw_tlb,
         hw_tsc_time=hw_tsc_time,
     )
