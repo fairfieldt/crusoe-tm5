@@ -3810,11 +3810,31 @@ def _emit_jit_vliw_scheduler(a: RV32Asm) -> None:
     a.st32_cms(J_P0, J_E0)                     # MAX_CYC = c
     a.label("jsp_st_commit")
     # Update COMMIT_CYC = max(COMMIT_CYC, c) for all real guest ops (skip pure-scratch SAFL_HOIST_EA!)
+    # Also seal any in-flight MUL rollback window (OFF_SH_MMX_RB_PC = 0, COMMIT_CYC >= RB_CYC)
+    # whenever a non-MUL guest register write, store, or branch executes, so a later hoisted load
+    # can NEVER roll back past an already-executed non-MUL guest instruction!
     a.cmpi(J_E1, SKIND_LSU_LD)
     a.br_cc(CC_AE, "jsp_upd_commit")
     a.testi(J_E2, SAFL_HOIST_EA)
     a.br_cc(CC_NE, "jsp_st_fast_ret")
+    a.cmpl(J_P2, JIT_SCHED_SB + 248)           # d >= 62 (flags-only cmp/testi)?
+    a.br_cc(CC_AE, "jsp_upd_commit_only")
     a.label("jsp_upd_commit")
+    a.cmpi(J_E1, SKIND_LSU_LD)
+    a.br_cc(CC_E, "jsp_upd_commit_only")       # jcg_load manages RB_PC itself!
+    a.addi(R_TMP2, J_P0, OFF_SH_MMX_RB_PC)
+    a.ld32_cms(R_TMP, R_TMP2)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jsp_upd_commit_only")
+    a.st32_cms(R_TMP2, 63)                     # seal RB_PC = 0
+    a.addi(R_TMP2, J_P0, OFF_SH_MMX_RB_CYC)
+    a.ld32_cms(R_TMP, R_TMP2)                  # rb_cyc
+    a.addi(R_TMP2, J_P0, OFF_SH_COMMIT_CYC)
+    a.ld32_cms(J_E3, R_TMP2)                   # old commit_cyc
+    a.cmp(R_TMP, J_E3)
+    a.br_cc(CC_BE, "jsp_upd_commit_only")
+    a.st32_cms(R_TMP2, R_TMP)                  # advance COMMIT_CYC = rb_cyc
+    a.label("jsp_upd_commit_only")
     a.addi(R_TMP2, J_P0, OFF_SH_COMMIT_CYC)
     a.ld32_cms(R_TMP, R_TMP2)
     a.cmp(J_E0, R_TMP)
@@ -9451,28 +9471,22 @@ def _emit_jit_compiler(
         a.mov(J_E0, J_RS2)
         a.call("jit_rv_to_host")
         a.mov(J_E5, J_E0)             # J_E5 = host_rs2
-        # Allocate STUB_STORE (alignment + store fault/MMIO) & STUB_LOAD (load fault/MMIO)
-        a.call("jcg_alloc_stub")      # J_S0 = store_stub
+        # Allocate STUB_INTERP(J_PC) for alignment/fault/COW/MMIO (100% precise architectural fallback!)
+        a.movl(R_TMP, JIT_SCHED_HDR + OFF_SH_MMX_RB_PC)
+        a.st32_cms(R_TMP, 63)         # never hoist AMO load over an in-flight MUL
+        a.call("jcg_alloc_stub")      # J_S0 = store_stub (also catches misalignment)
         a.addi(R_TMP, J_S0, 16)
-        a.addi(R_TMP2, 63, STUB_STORE)
+        a.addi(R_TMP2, 63, STUB_INTERP)
         a.st32_cms(R_TMP, R_TMP2)
         a.addi(R_TMP, J_S0, 20)
         a.st32_cms(R_TMP, J_PC)
-        a.add(R_TMP2, J_PC, J_ILEN)
-        a.ori(R_TMP2, R_TMP2, 1)
-        a.addi(R_TMP, J_S0, 24)
-        a.st32_cms(R_TMP, R_TMP2)
         a.push(J_S0)                  # [SP+0] = store_stub, [SP+4] = alu_op
         a.call("jcg_alloc_stub")      # J_S0 = load_stub
         a.addi(R_TMP, J_S0, 16)
-        a.addi(R_TMP2, 63, STUB_LOAD)
+        a.addi(R_TMP2, 63, STUB_INTERP)
         a.st32_cms(R_TMP, R_TMP2)
         a.addi(R_TMP, J_S0, 20)
         a.st32_cms(R_TMP, J_PC)
-        a.add(R_TMP2, J_PC, J_ILEN)
-        a.ori(R_TMP2, R_TMP2, 1)
-        a.addi(R_TMP, J_S0, 24)
-        a.st32_cms(R_TMP, R_TMP2)
         a.push(J_S0)                  # [SP+0] = load_stub, [SP+4] = store_stub, [SP+8] = alu_op
         # 4B alignment check on host_rs1 (skip if proven 4B-aligned!)
         a.mov(J_E0, J_E4)
@@ -9544,16 +9558,14 @@ def _emit_jit_compiler(
         a.mov(J_E0, J_RS1)
         a.call("jit_rv_to_host")
         a.mov(J_E4, J_E0)             # J_E4 = host_rs1
-        a.call("jcg_alloc_stub")      # J_S0 = load_stub
+        a.movl(R_TMP, JIT_SCHED_HDR + OFF_SH_MMX_RB_PC)
+        a.st32_cms(R_TMP, 63)         # never hoist LR.W over an in-flight MUL
+        a.call("jcg_alloc_stub")      # J_S0 = STUB_INTERP(J_PC) (alignment + load fault/MMIO)
         a.addi(R_TMP, J_S0, 16)
-        a.addi(R_TMP2, 63, STUB_LOAD)
+        a.addi(R_TMP2, 63, STUB_INTERP)
         a.st32_cms(R_TMP, R_TMP2)
         a.addi(R_TMP, J_S0, 20)
         a.st32_cms(R_TMP, J_PC)
-        a.add(R_TMP2, J_PC, J_ILEN)
-        a.ori(R_TMP2, R_TMP2, 1)
-        a.addi(R_TMP, J_S0, 24)
-        a.st32_cms(R_TMP, R_TMP2)
         a.push(J_S0)                  # [SP+0] = load_stub
         a.mov(J_E0, J_E4)
         a.call("jit_align_get_host")
@@ -9655,16 +9667,12 @@ def _emit_jit_compiler(
         a.mov(J_E2, 63)
         a.movl(J_E3, (5 << 29) | (CC_NE << 25))
         a.call("jit_sched_br")
-        a.call("jcg_alloc_stub")      # J_S0 = STUB_STORE (alignment + write fault/COW)
+        a.call("jcg_alloc_stub")      # J_S0 = STUB_INTERP(J_PC) (alignment + write fault/COW/MMIO)
         a.addi(R_TMP, J_S0, 16)
-        a.addi(R_TMP2, 63, STUB_STORE)
+        a.addi(R_TMP2, 63, STUB_INTERP)
         a.st32_cms(R_TMP, R_TMP2)
         a.addi(R_TMP, J_S0, 20)
         a.st32_cms(R_TMP, J_PC)
-        a.add(R_TMP2, J_PC, J_ILEN)
-        a.ori(R_TMP2, R_TMP2, 1)
-        a.addi(R_TMP, J_S0, 24)
-        a.st32_cms(R_TMP, R_TMP2)
         a.push(J_S0)
         a.mov(J_E0, J_E4)
         a.call("jit_align_get_host")
@@ -10488,6 +10496,8 @@ def _emit_jit_compiler(
         a.br_cc(CC_NE, "j32_ld_try_be4")
         # ALL 8 INSNS MATCHED! Emit ld32_guest_va R_M0, src -> st32_guest_va dst, R_M0 -> unpack r3,r2,r1,r0!
         a.call("jit_fp_flush_and_drain")
+        a.movl(R_TMP, JIT_SCHED_HDR + OFF_SH_MMX_RB_PC)
+        a.st32_cms(R_TMP, 63)         # never hoist Pattern A load over an in-flight MUL
         a.push(J_S0)                  # [SP+12]=r0
         a.push(J_E5)                  # [SP+8]=r1
         a.push(J_E4)                  # [SP+4]=r2
@@ -10720,6 +10730,8 @@ def _emit_jit_compiler(
         a.br_cc(CC_NE, "j32_load_plain")
         # ALL 10 INSNS MATCHED! Emit EA + single unaligned ld32_guest_va + 3-cycle bswap32 + exact r1/r2/r3!
         a.call("jit_fp_flush_and_drain")
+        a.movl(R_TMP, JIT_SCHED_HDR + OFF_SH_MMX_RB_PC)
+        a.st32_cms(R_TMP, 63)         # never hoist Pattern B load over an in-flight MUL
         a.push(J_S0)                  # [SP+8]=r3
         a.push(J_E5)                  # [SP+4]=r2
         a.push(J_E4)                  # [SP+0]=r1
