@@ -2993,8 +2993,16 @@ def _emit_jit_vliw_scheduler(a: RV32Asm) -> None:
     a.label("jsp_chk_flags")
     a.testl(J_E2, SAFL_SOLO_LSU)
     a.br_cc(CC_E, "jsp_chk_fl_norm")
-    # Solo trapping HW-TLB LSU: never hoist before already-scheduled ops (precise exceptions!)
+    # Solo trapping HW-TLB LSU: never hoist before already-scheduled ops AND never execute
+    # while an earlier load is still in flight (MAX_LD_CYC + 3 -> precise IRAM+0x010 retry & stub divert!)
     a.ld32_cms(R_TMP, J_P0)                    # MAX_CYC
+    a.cmp(R_TMP, J_E0)
+    a.br_cc(CC_BE, "jsp_solo_ldchk")
+    a.mov(J_E0, R_TMP)
+    a.label("jsp_solo_ldchk")
+    a.addi(R_TMP, J_P0, OFF_SH_MAX_LD_CYC)
+    a.ld32_cms(R_TMP, R_TMP)
+    a.addi(R_TMP, R_TMP, 3)
     a.cmp(R_TMP, J_E0)
     a.br_cc(CC_BE, "jsp_search")
     a.mov(J_E0, R_TMP)
@@ -4685,7 +4693,7 @@ def _emit_jit_codegen_helpers(
         a.movl(J_E3, (5 << 29) | (CC_NE << 25))
         a.st32_cms(R_TMP, J_E3)           # +4: br_prefix1 = br.ne
         a.mov(J_E0, J_S0)                 # patch_ptr = stub + 0 (br_addr1)
-        a.addi(J_E1, 63, SAFL_HAS_PATCH_BR)
+        a.addi(J_E1, 63, SAFL_HAS_PATCH_BR | SAFL_IS_BLOCK_EXIT)
         a.mov(J_E2, 63)
         a.call("jit_sched_br")
         a.label("jld_hwt_emit_lsu")
@@ -4999,7 +5007,7 @@ def _emit_jit_codegen_helpers(
         a.movl(J_E3, (5 << 29) | (CC_NE << 25))
         a.st32_cms(R_TMP, J_E3)           # +4: br_prefix1 = br.ne
         a.mov(J_E0, J_S0)                 # patch_ptr = stub + 0 (br_addr1)
-        a.addi(J_E1, 63, SAFL_HAS_PATCH_BR)
+        a.addi(J_E1, 63, SAFL_HAS_PATCH_BR | SAFL_IS_BLOCK_EXIT)
         a.mov(J_E2, 63)
         a.call("jit_sched_br")
         a.label("jst_hwt_emit_lsu")

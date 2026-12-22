@@ -881,6 +881,11 @@ class Stage2TestCPU(tm5.CPU):
                     is_st_cms = True
             elif op in (0x040, 0x050):  # Load
                 chk_lsu(y, f"LD op=0x{op:03x} addr")
+                if op == 0x040 and x == 48 and load_haz:
+                    raise SiliconViolation(
+                        f"Rule 14 (trapping HW-TLB LD with in-flight load): PC=0x{self.pc:08x} "
+                        f"ld*_guest_va executed while {sorted(load_haz)} still in load_delay pipeline"
+                    )
                 if x == 20 and self._steps_since_st_cms < 3:
                     raise SiliconViolation(
                         f"Rule 9 (#p95 st->ld): PC=0x{self.pc:08x} ld_cms only {self._steps_since_st_cms} "
@@ -928,6 +933,11 @@ class Stage2TestCPU(tm5.CPU):
             elif op in (0x044, 0x054, 0x05C):  # Store
                 chk_lsu(x, f"ST op=0x{op:03x} val")
                 chk_lsu(y, f"ST op=0x{op:03x} addr")
+                if op == 0x044 and d == 56 and load_haz:
+                    raise SiliconViolation(
+                        f"Rule 14 (trapping HW-TLB ST with in-flight load): PC=0x{self.pc:08x} "
+                        f"st*_guest_va executed while {sorted(load_haz)} still in load_delay pipeline"
+                    )
                 if op == 0x044 and d in (12, 28):
                     is_st_cms = True
                     addr = self.read_reg(y)
