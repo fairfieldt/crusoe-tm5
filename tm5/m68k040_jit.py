@@ -144,10 +144,15 @@ from m68k_stage2_bus import (
 )
 from m68k040_stage2 import (
     OFF_D0,
+    OFF4_FP0,
+    OFF4_FPCR,
+    OFF4_FPIAR,
+    OFF4_FPSR,
     OFF4_TLB_FLUSHES,
     OFF4_TLB_MISSES,
     OFF4_HWT_N,
     M040_CODE_BASE,
+    M040_STATE_BASE,
     R4_IPC,
     R4_UNDO,
     R4_FA,
@@ -243,6 +248,7 @@ _JV_NAMES = (
     "FX", "FX_X", "FX_OD",
     "OP", "SZ", "SRC", "DST", "IMMV", "SK", "SV", "DK", "DV", "DN", "AN", "TGT", "CC",
     "SAVE0", "SAVE1", "SAVE2", "SAVE3", "PROA",
+    "FP_ACT", "FP_CW", "FP_RM", "FP_WM", "FP_LAST", "FP_IAR", "FP_STUB", "FP_PATCH",
     "JO_NOW",             # block optimiser: time stamp
     "CK_R", "CK_V",       # last MOVEQ: data register (-1: none) known to hold the constant CK_V
     "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES", "ST_GBAIL", "ST_CHAIN",
@@ -1098,6 +1104,47 @@ def _define_templates() -> None:
         a.cmpi(R_V0, 0)
         a.br_cc(CC_NE, p.t)
 
+    # ---- transactional hardware FPU (reg-to-reg F*/FS*/FD*, FCMP.D #imm, FBcc) ----
+    @template("fp_begin", "l:rm l:cw b:x", raw=True)
+    def _(a, p):
+        a.movl(R_V0, p.rm)
+        a.movl(R_V1, p.cw)
+        a.call("jf_begin")
+        a.cmpi(R_V0, 0)
+        a.br_cc(CC_NE, p.x)
+
+    @template("fp_commit", "l:wm l:li l:iar b:x", raw=True)
+    def _(a, p):
+        a.movl(R_V0, p.wm)
+        a.movl(R_V1, p.li)
+        a.movl(R_V2, p.iar)
+        a.call("jf_commit")
+        a.cmpi(R_V0, 0)
+        a.br_cc(CC_NE, p.x)
+
+    @template("fp_op", "l:w", raw=True)
+    def _(a, p):
+        a.alu1(0x32400000 ^ p.w)
+
+    @template("fp_w9", "l:lo l:hi", raw=True)
+    def _(a, p):
+        a.movl(R_V0, p.lo)
+        a.movl(R_V1, p.hi)
+        a.call("jf_load_w9")
+
+    @template("fp_cond", "i:pred b:x")
+    def _(a, p):
+        a.addi(R_V0, 63, p.pred)
+        a.call("jcc_fp")
+        a.mov(XV, R_V0)
+        a.cmpi(XV, 1)
+        a.br_cc(CC_A, p.x)
+
+    @template("tfp_br", "b:t")
+    def _(a, p):
+        a.cmpi(XV, 0)
+        a.br_cc(CC_NE, p.t)
+
     # ---- status register ----
     @template("sup", "b:x")
     def _(a, p):                           # user mode: side exit (privilege violation)
@@ -1480,6 +1527,148 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.label("jm_dyn")
     _chain(a, KIND, [(K_LOGIC, "jm_logic"), (K_CMP, "jm_sub"), (K_SUB, "jm_sub"), (K_ADD, "jm_add"),
                      (K_SHF, "jm_shf"), (K_ROT, "jm_rot"), (K_ASL, "jm_asl")], "jc_ret")
+
+    # --- Transactional hardware FPU helpers (leaf, preserve all guest GPRs & lazy CCR!) ---
+    # Must match m68k040_fpu.py layout constants:
+    _FT_ONE, _FT_TMP, _FP_PEND, _FCC_TAB = 0x8B0, 0x8D0, 0x8E0, 0xA80
+    _CC_Z, _CC_N = 0x04000000, 0x08000000
+
+    # jf_begin(V0 = read_mask, V1 = x87 cw) -> V0 = 0 (ok) | 1 (bail to FP_STUB)
+    a.label("jf_begin")
+    a.ld_st(R_V2, OFF4_FPCR)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "jfb_bail")
+    a.ld_st(R_V2, _FP_PEND)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "jfb_bail")
+    for i in range(8):
+        sk = f"jfb_s{i}"
+        nz = f"jfb_nz{i}"
+        if i == 7:
+            a.testl(R_V0, 128)
+        else:
+            a.testi(R_V0, 1 << i)
+        a.br_cc(CC_E, sk)
+        base_i = M040_STATE_BASE + OFF4_FP0 + 16 * i
+        a.movl(R_TMP, base_i)
+        a.addi(R_V2, R_TMP, 4)
+        a.addi(R_TMP2, R_TMP, 8)
+        a.ld32_cms(R_V3, R_TMP)             # lo
+        a.ld32_cms(R_V4, R_V2)              # hi
+        a.ld32_cms(R_V5, R_TMP2)            # se
+        a.andl(R_V5, R_V5, 0x7FFF)          # exp
+        a.cmpl(R_V5, 0x7FFF)
+        a.br_cc(CC_E, "jfb_bail")           # Inf or NaN -> interpreter
+        a.or_(R_V2, R_V3, R_V4)
+        a.cmpi(R_V2, 0)
+        a.br_cc(CC_E, nz)                   # exact +/-0.0 -> valid
+        a.cmpi(R_V5, 0)
+        a.br_cc(CC_E, "jfb_bail")           # denormal -> vector 55
+        a.testl(R_V4, 0x80000000)
+        a.br_cc(CC_E, "jfb_bail")           # unnormal -> vector 55
+        a.label(nz)
+        a.fld80_cms(i, R_TMP, R_TMP2)
+        a.label(sk)
+    a.movl(R_TMP, M040_STATE_BASE + _FT_ONE)
+    a.addi(R_TMP2, R_TMP, 8)
+    a.fld80_cms(8, R_TMP, R_TMP2)           # w8 = 1.0 (rounding multiplier)
+    a.movl(R_TMP, M040_STATE_BASE + _FT_TMP)
+    a.addi(R_TMP2, R_TMP, 4)
+    a.st32_cms(R_TMP, R_V1)
+    a.st32_cms(R_TMP2, 63)
+    a.fldcr_cms(R_TMP)
+    a.fldsr_cms(R_TMP2)                     # clear HW FPSR sticky flags
+    a.addi(R_V0, 63, 0)
+    a.ret()
+    a.label("jfb_bail")
+    a.addi(R_V0, 63, 1)
+    a.ret()
+
+    # jf_load_w9(V0 = f64_lo, V1 = f64_hi) -> loads w9 from immediate binary64 (leaf)
+    a.label("jf_load_w9")
+    a.movl(R_TMP, M040_STATE_BASE + _FT_TMP)
+    a.addi(R_TMP2, R_TMP, 4)
+    a.st32_cms(R_TMP, R_V0)
+    a.st32_cms(R_TMP2, R_V1)
+    a.fld64_cms(9, R_TMP)
+    a.ret()
+
+    # jf_commit(V0 = write_mask, V1 = last_info (0..7 or 16=FCMP), V2 = last_fpiar) -> V0 = 0 | 1
+    a.label("jf_commit")
+    a.cmpi(R_V1, 16)
+    a.br_cc(CC_B, "jfc_chk")
+    a.fbr_cc(CC_A, "jfc_gt")
+    a.fbr_cc(CC_B, "jfc_lt")
+    a.movl(R_V5, _CC_Z)
+    a.br("jfc_chk")
+    a.label("jfc_gt")
+    a.addi(R_V5, 63, 0)
+    a.br("jfc_chk")
+    a.label("jfc_lt")
+    a.movl(R_V5, _CC_N)
+    a.label("jfc_chk")
+    a.movl(R_TMP, M040_STATE_BASE + _FT_TMP)
+    a.st32_cms(R_TMP, 63)
+    a.fstsr16_cms(R_TMP)
+    a.ld32_cms(R_V3, R_TMP)
+    a.testl(R_V3, 0x041D)                   # C2 (unordered) | IE | DE | ZE | OE | UE
+    a.br_cc(CC_NE, "jfb_bail")
+    for i in range(8):
+        sk = f"jfc_s{i}"
+        if i == 7:
+            a.testl(R_V0, 128)
+        else:
+            a.testi(R_V0, 1 << i)
+        a.br_cc(CC_E, sk)
+        base_i = M040_STATE_BASE + OFF4_FP0 + 16 * i
+        a.movl(R_TMP, base_i)
+        a.addi(R_TMP2, R_TMP, 8)
+        a.fst80_cms(R_TMP, R_TMP2, i)
+        a.label(sk)
+    a.cmpi(R_V1, 16)
+    a.br_cc(CC_AE, "jfc_setcc")
+    a.shli(R_V3, R_V1, 4)
+    a.addl(R_V3, R_V3, M040_STATE_BASE + OFF4_FP0)
+    a.addi(R_TMP, R_V3, 4)
+    a.addi(R_TMP2, R_V3, 8)
+    a.ld32_cms(R_V0, R_V3)                  # lo
+    a.ld32_cms(R_V4, R_TMP)                 # hi
+    a.ld32_cms(R_V3, R_TMP2)                # se
+    a.shli(R_V5, R_V3, 12)
+    a.andl(R_V5, R_V5, _CC_N)
+    a.or_(R_V0, R_V0, R_V4)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "jfc_setcc")
+    a.orl(R_V5, R_V5, _CC_Z)
+    a.label("jfc_setcc")
+    a.ld_st(R_V3, OFF4_FPSR)
+    a.andl(R_V3, R_V3, 0x00FF00FF)
+    a.or_(R_V3, R_V3, R_V5)
+    a.st_st(OFF4_FPSR, R_V3)
+    a.st_st(OFF4_FPIAR, R_V2)
+    a.st_st(_FP_PEND, 63)
+    a.addi(R_V0, 63, 0)
+    a.ret()
+
+    # jcc_fp(V0 = predicate 0..31) -> V0 = 0 (false) | 1 (true) | 2 (BSUN -> side exit)
+    a.label("jcc_fp")
+    a.ld_st(R_V1, OFF4_FPSR)
+    a.shri(R_V2, R_V1, 24)
+    a.andi(R_V2, R_V2, 15)
+    a.testi(R_V0, 0x10)
+    a.br_cc(CC_E, "jcfp_go")
+    a.testi(R_V2, 1)
+    a.br_cc(CC_E, "jcfp_go")
+    a.addi(R_V0, 63, 2)                     # NaN with signaling predicate -> BSUN in interpreter
+    a.ret()
+    a.label("jcfp_go")
+    a.andi(R_V3, R_V0, 15)
+    a.movl(R_V4, M040_STATE_BASE + _FCC_TAB)
+    a.shladd(R_V3, R_V3, R_V4, 2)
+    a.ld32_cms(R_V4, R_V3)
+    a.srl(R_V0, R_V4, R_V2)
+    a.andi(R_V0, R_V0, 1)
+    a.ret()
 
     # --- jcc_sr(V0 = 68k condition 0..15) -> V0 = 1 if true (from R_SR; clobbers V0..V5) ---
     # --- js_shift: register shifts.  V0 = operand (zero-extended), V1 = count 0..63,
@@ -4009,6 +4198,8 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     _ab_prof(a, "profe")
     a.addi(R_V0, 63, -1)
     cst(a, "CK_R", R_V0)
+    a.addi(R_V0, 63, 0)
+    cst(a, "FP_ACT", R_V0)
     cst(a, "PROA", C_JH)                  # (the countdown check: its n is filled in at the end)
     a.push(C_JC)
     a.call("jc_swap")
@@ -4055,6 +4246,8 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     cld(a, R_V1, "CK_R")
     a.cmpi(R_V0, 14)
     a.br_cc(CC_E, "jc_ck_ok")
+    a.cmpi(R_V0, 15)
+    a.br_cc(CC_E, "jc_ck_ok")
     a.cmpi(R_V0, 6)
     a.br_cc(CC_E, "jc_ck_ok")
     a.cmpi(R_V0, 4)
@@ -4072,9 +4265,20 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.addi(R_V1, 63, -1)
     cst(a, "CK_R", R_V1)
     a.label("jc_ck_ok")
+    a.cmpi(R_V0, 15)
+    a.br_cc(CC_E, "jc_disp_go")
+    cld(a, R_V1, "FP_ACT")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "jc_disp_go")
+    a.push(R_V0)
+    a.call("jc_fp_commit")
+    cst(a, "S_JH", C_JH)
+    cst(a, "S_JC", C_JC)
+    a.pop(R_V0)
+    a.label("jc_disp_go")
     _chain(a, R_V0, [(0, "jh_0"), (1, "jh_move"), (2, "jh_move"), (3, "jh_move"), (4, "jh_4"),
                      (5, "jh_5"), (6, "jh_6"), (7, "jh_7"), (8, "jh_8"), (9, "jh_9"), (11, "jh_b"),
-                     (12, "jh_c"), (13, "jh_d"), (14, "jh_e")], "jc_bail")
+                     (12, "jh_c"), (13, "jh_d"), (14, "jh_e"), (15, "jh_f")], "jc_bail")
 
     a.label("jc_next")
     a.addi(C_N, C_N, 1)
@@ -4099,6 +4303,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     cld(a, C_NPC, "S_NPC")
     a.cmpi(C_N, 0)
     a.br_cc(CC_E, "jc_fail")
+    a.call("jc_fp_commit")
     # A-line, F-line, RTE are never translated: leave straight to the interpreter, cheaper than a
     # chain exit and a failing lookup (counted as one more instruction, so that the countdown cannot
     # end just before it).  Others may well start a block of their own.
@@ -4117,6 +4322,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.label("jc_end_here")                 # exit at C_NPC after C_N instructions
     a.cmpi(C_N, 0)
     a.br_cc(CC_E, "jc_fail")
+    a.call("jc_fp_commit")
     cst(a, "TGT", C_NPC)
     a.mov(R_A1, C_N)
     a.call("jc_exit_n")
@@ -5537,6 +5743,256 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.mov(C_Y, R_V0)
     T(a, "exg", Rg(C_X), Rg(C_Y))
     a.br("jc_next")
+
+    # ------------------------------------------------------------------ line F (68040 inline HW FPU)
+    # Transactional hardware FPU run helpers:
+    #   jc_fp_begin(A0 = cw): opens a run at C_PC (FP_STUB = side exit before first FP op)
+    #   jc_fp_commit(): patches FP_RM into fp_begin and emits fp_commit (no-op if FP_ACT == 0)
+    a.label("jc_fp_begin")
+    a.push_lr(R_LR)
+    a.push(R_A0)                           # cw
+    a.call("jc_stub")                      # side exit BEFORE first FP op of this run!
+    cst(a, "FP_STUB", R_V0)
+    cst(a, "FP_PATCH", C_JH)               # [FP_PATCH] = literal p.rm in fp_begin's molecule 0
+    a.pop(R_V1)                            # cw
+    cst(a, "FP_CW", R_V1)
+    cld(a, R_V2, "FP_STUB")
+    T(a, "fp_begin", 0, Rg(R_V1), Rg(R_V2))
+    a.addi(R_V0, 63, 1)
+    cst(a, "FP_ACT", R_V0)
+    a.addi(R_V0, 63, 0)
+    cst(a, "FP_RM", R_V0)
+    cst(a, "FP_WM", R_V0)
+    a.pop_lr_ret()
+
+    a.label("jc_fp_commit")
+    cld(a, R_V0, "FP_ACT")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jc_ret")
+    a.push_lr(R_LR)
+    cld(a, R_V0, "FP_PATCH")
+    cld(a, R_V1, "FP_RM")
+    a.st32_cms(R_V0, R_V1)                 # patch read_mask into fp_begin's movl R_V0, p.rm
+    cld(a, R_V0, "FP_WM")
+    cld(a, R_V1, "FP_LAST")
+    cld(a, R_V2, "FP_IAR")
+    cld(a, R_V3, "FP_STUB")
+    T(a, "fp_commit", Rg(R_V0), Rg(R_V1), Rg(R_V2), Rg(R_V3))
+    a.addi(R_V0, 63, 0)
+    cst(a, "FP_ACT", R_V0)
+    a.pop_lr_ret()
+
+    # jh_f: reg-to-reg F*/FS*/FD* (FMOVE/FADD/FSUB/FMUL/FDIV/FSQRT/FCMP), FCMP.D #imm64, FBcc.W/L
+    a.label("jh_f")
+    a.andl(R_V0, C_OP, 0xFE00)
+    a.cmpl(R_V0, 0xF200)
+    a.br_cc(CC_NE, "jc_bail")
+    _field(a, R_V0, C_OP, 6, 3)
+    a.cmpi(R_V0, 2)
+    a.br_cc(CC_AE, "jhf_fbcc")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "jc_bail")
+
+    # General F2xx: support 0xF200 (reg-to-reg) and 0xF23C (FCMP.D #imm64, FPn)
+    a.cmpl(C_OP, 0xF200)
+    a.br_cc(CC_E, "jhf_reg")
+    a.cmpl(C_OP, 0xF23C)
+    a.br_cc(CC_NE, "jc_bail")
+
+    # FCMP.D #imm64, FPn: cmd & 0xFC7F == 0x5438
+    a.call("jc_fetch16")
+    a.mov(C_X, R_V0)
+    a.andl(R_V1, C_X, 0xFC7F)
+    a.cmpl(R_V1, 0x5438)
+    a.br_cc(CC_NE, "jc_bail")
+    a.call("jc_fetch32")                   # IEEE-754 big-endian high 32 bits
+    cst(a, "SAVE1", R_V0)
+    a.call("jc_fetch32")                   # low 32 bits
+    cst(a, "SAVE0", R_V0)
+    cld(a, R_V1, "SAVE1")
+    a.andl(R_V2, R_V1, 0x7FF00000)
+    a.cmpl(R_V2, 0x7FF00000)               # Inf / NaN -> interpreter
+    a.br_cc(CC_E, "jc_bail")
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "jhf_cd_ok")
+    a.andl(R_V2, R_V1, 0x000FFFFF)
+    a.or_(R_V2, R_V2, R_V0)
+    a.cmpi(R_V2, 0)                        # denormal -> vector 55 in interpreter
+    a.br_cc(CC_NE, "jc_bail")
+    a.label("jhf_cd_ok")
+    _field(a, C_Y, C_X, 7, 7)              # dst FPn (0..7)
+    cld(a, R_V0, "FP_ACT")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "jhf_cd_act")
+    a.movl(R_A0, 0x027F)
+    a.call("jc_fp_begin")
+    a.label("jhf_cd_act")
+    # Mark dst in FP_RM if not already written in this run
+    a.addi(R_V0, 63, 1)
+    a.sll(R_V0, R_V0, C_Y)
+    cld(a, R_V1, "FP_WM")
+    a.and_(R_V1, R_V1, R_V0)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jhf_cd_emit")
+    cld(a, R_V1, "FP_RM")
+    a.or_(R_V1, R_V1, R_V0)
+    cst(a, "FP_RM", R_V1)
+    a.label("jhf_cd_emit")
+    cld(a, R_V0, "SAVE0")
+    cld(a, R_V1, "SAVE1")
+    T(a, "fp_w9", Rg(R_V0), Rg(R_V1))
+    a.shli(R_V0, C_Y, 8)
+    a.orl(R_V0, R_V0, (0x35C << 20) | (9 << 2))
+    T(a, "fp_op", Rg(R_V0))
+    a.addi(R_V0, 63, 16)                   # FP_LAST = 16 (FCMP)
+    cst(a, "FP_LAST", R_V0)
+    cst(a, "FP_IAR", C_PC)
+    a.br("jc_next")
+
+    # Reg-to-reg F200: cmd[15:13] == 0, src = cmd[12:10], dst = cmd[9:7], opm = cmd[6:0]
+    a.label("jhf_reg")
+    a.call("jc_fetch16")
+    a.mov(C_X, R_V0)
+    a.shri(R_V1, C_X, 13)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jc_bail")
+    a.andi(R_V2, C_X, 0x7F)                # opmode
+    a.movl(R_V3, 0x037F)                   # default cw = PC=3 (extended)
+    a.mov(R_V4, R_V2)                      # base opmode
+    a.testi(R_V2, 0x40)
+    a.br_cc(CC_E, "jhf_base")
+    a.movl(R_V3, 0x007F)                   # FS* (single)
+    a.testi(R_V2, 4)
+    a.br_cc(CC_E, "jhf_sd_b")
+    a.movl(R_V3, 0x027F)                   # FD* (double)
+    a.label("jhf_sd_b")
+    a.andi(R_V4, R_V2, 0x3B)
+    a.cmpi(R_V4, 1)
+    a.br_cc(CC_NE, "jhf_base")
+    a.addi(R_V4, 63, 4)                    # FSSQRT / FDSQRT
+    a.label("jhf_base")
+    cst(a, "SAVE0", R_V3)                  # cw
+    # Decode base opmode R_V4 -> SAVE1 = encoded ALU1 word, SAVE2 = kind (0=mv, 1=bin, 2=sqrt, 3=cmp)
+    _field(a, C_Y, C_X, 10, 7)             # src
+    _field(a, C_Z, C_X, 7, 7)              # dst
+    a.cmpi(R_V4, 0x00)                     # FMOVE/FSMOVE/FDMOVE -> fmul(dst, src, w8=1.0)
+    a.br_cc(CC_NE, "jhf_n_mv")
+    a.shli(R_V0, C_Z, 14)
+    a.shli(R_V1, C_Y, 8)
+    a.or_(R_V0, R_V0, R_V1)
+    a.orl(R_V0, R_V0, (0x324 << 20) | (8 << 2))
+    a.addi(R_V5, 63, 0)
+    a.br("jhf_enc_ok")
+    a.label("jhf_n_mv")
+    for opm, enc, lbl in ((0x22, 0x344, "jhf_n_add"), (0x28, 0x34C, "jhf_n_sub"),
+                          (0x23, 0x324, "jhf_n_mul"), (0x20, 0x32C, "jhf_n_div")):
+        a.cmpi(R_V4, opm)
+        a.br_cc(CC_NE, lbl)
+        a.shli(R_V0, C_Z, 14)
+        a.shli(R_V1, C_Z, 8)
+        a.or_(R_V0, R_V0, R_V1)
+        a.shli(R_V1, C_Y, 2)
+        a.or_(R_V0, R_V0, R_V1)
+        a.orl(R_V0, R_V0, enc << 20)
+        a.addi(R_V5, 63, 1)
+        a.br("jhf_enc_ok")
+        a.label(lbl)
+    a.cmpi(R_V4, 0x04)                     # FSQRT/FSSQRT/FDSQRT -> fsqrt(dst, src)
+    a.br_cc(CC_NE, "jhf_n_sq")
+    a.shli(R_V0, C_Z, 14)
+    a.shli(R_V1, C_Y, 2)
+    a.or_(R_V0, R_V0, R_V1)
+    a.orl(R_V0, R_V0, 0x3EC << 20)
+    a.addi(R_V5, 63, 2)
+    a.br("jhf_enc_ok")
+    a.label("jhf_n_sq")
+    a.cmpi(R_V2, 0x38)                     # FCMP.X FPm, FPn (only opmode 0x38, no FS/FD)
+    a.br_cc(CC_NE, "jc_bail")
+    a.shli(R_V0, C_Z, 8)
+    a.shli(R_V1, C_Y, 2)
+    a.or_(R_V0, R_V0, R_V1)
+    a.orl(R_V0, R_V0, 0x35C << 20)
+    a.addi(R_V5, 63, 3)
+    a.label("jhf_enc_ok")
+    cst(a, "SAVE1", R_V0)                  # encoded FPU ALU1 word
+    cst(a, "SAVE2", R_V5)                  # kind
+    # Open FP run (or commit first if precision cw changed on a non-FCMP op!)
+    cld(a, R_V0, "FP_ACT")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jhf_open")
+    a.cmpi(R_V5, 3)
+    a.br_cc(CC_E, "jhf_ready")
+    cld(a, R_V0, "FP_CW")
+    cld(a, R_V1, "SAVE0")
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_E, "jhf_ready")
+    a.call("jc_fp_commit")
+    a.label("jhf_open")
+    cld(a, R_A0, "SAVE0")
+    a.call("jc_fp_begin")
+    a.label("jhf_ready")
+    # Update FP_RM for src (and dst if kind in {1, 3}), then FP_WM & FP_LAST
+    cld(a, R_V2, "FP_WM")
+    cld(a, R_V3, "FP_RM")
+    a.addi(R_V0, 63, 1)
+    a.sll(R_V0, R_V0, C_Y)                 # bit(src)
+    a.and_(R_V1, R_V2, R_V0)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jhf_rm_d")
+    a.or_(R_V3, R_V3, R_V0)
+    a.label("jhf_rm_d")
+    cld(a, R_V5, "SAVE2")
+    a.addi(R_V0, 63, 1)
+    a.sll(R_V0, R_V0, C_Z)                 # bit(dst)
+    a.testi(R_V5, 1)                       # kind 1 (binop) or 3 (FCMP) reads dst too
+    a.br_cc(CC_E, "jhf_rm_st")
+    a.and_(R_V1, R_V2, R_V0)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jhf_rm_st")
+    a.or_(R_V3, R_V3, R_V0)
+    a.label("jhf_rm_st")
+    cst(a, "FP_RM", R_V3)
+    a.cmpi(R_V5, 3)
+    a.br_cc(CC_E, "jhf_last_cmp")
+    a.or_(R_V2, R_V2, R_V0)
+    cst(a, "FP_WM", R_V2)
+    cst(a, "FP_LAST", C_Z)
+    a.br("jhf_emit_op")
+    a.label("jhf_last_cmp")
+    a.addi(R_V0, 63, 16)
+    cst(a, "FP_LAST", R_V0)
+    a.label("jhf_emit_op")
+    cst(a, "FP_IAR", C_PC)
+    cld(a, R_V0, "SAVE1")
+    T(a, "fp_op", Rg(R_V0))
+    a.br("jc_next")
+
+    # FBcc.W / FBcc.L (F280..F2FF)
+    a.label("jhf_fbcc")
+    a.andi(C_X, C_OP, 0x3F)                # predicate 0..31
+    a.cmpi(C_X, 32)
+    a.br_cc(CC_AE, "jc_bail")
+    a.mov(C_Y, C_NPC)                      # displacement base = PC + 2
+    a.testi(C_OP, 0x40)
+    a.br_cc(CC_NE, "jhf_fb_l")
+    a.call("jc_fetch16")
+    a.shli(R_V0, R_V0, 16)
+    a.srai(R_V0, R_V0, 16)
+    a.br("jhf_fb_t")
+    a.label("jhf_fb_l")
+    a.call("jc_fetch32")
+    a.label("jhf_fb_t")
+    a.add(R_V0, R_V0, C_Y)
+    a.testi(R_V0, 1)
+    a.br_cc(CC_NE, "jc_bail")
+    cst(a, "TGT", R_V0)
+    a.call("jc_fp_commit")                 # commit any open FP run before testing FPSR
+    a.call("jc_stub")                      # side exit at FBcc PC (for BSUN if pred >= 16 & NaN)
+    T(a, "fp_cond", Rg(C_X), Rg(R_V0))
+    a.addi(R_A1, 63, 4 * _br_word("tfp_br"))
+    a.call("jc_taken")
+    T(a, "tfp_br", Rg(R_V0))
+    a.br("jb_cont")
 
 
 def emit_jit(a: M68k040Asm) -> None:

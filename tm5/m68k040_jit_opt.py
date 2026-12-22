@@ -58,6 +58,8 @@ J_POOL = 0x0085F100                     # TEMPS
 J_PREC = 0x0085F180                     # per LAZY register: record of the operation being held back
 J_READS = 0x0085F200                    # per 32 bytes of the routines of emit_jit_mem: scratch registers they read
                                         # (bits: numbers in TEMPS), << 16: those they set
+J_FPRDY = 0x0085FFB8                    # Pass 3 scratch: ready slot (E+4*M1) per FPU reg w0..w9 (10 x u32)
+J_LFPU = 0x0085FFE0                     # Pass 3 scratch: last hardware FPU ALU1 slot
 J_LMUL = 0x0085FFE4                     # Pass 3 scratch: last local5/IMUL slot
 J_LMA = 0x0085FFE8                      # Pass 3 scratch: st32_local5(8) -> fild(31) -> IMULS/IMULUS slot
 J_LMB = 0x0085FFEC                      # Pass 3 scratch: st32_local5(9) slot
@@ -77,7 +79,7 @@ RT_DM = RT_SRC
 # slot: the words of the molecule (S_W0: literal or branch), which are used, its address
 S_A0, S_A1, S_LSU, S_W0, S_MASK, S_ADDR = range(0, 24, 4)
 SM_A0, SM_A1, SM_LSU, SM_LIT, SM_BR, SM_FLEX, SM_MUL = (1 << i for i in range(7))   # FLEX: ALU0->ALU1; MUL: 64-bit IMUL
-TY_ALU0, TY_ALU1, TY_LIT, TY_BCC, TY_JMP, TY_CALL, TY_BAR, TY_LD, TY_ST, TY_MLSU, TY_MUL = range(11)
+TY_ALU0, TY_ALU1, TY_LIT, TY_BCC, TY_JMP, TY_CALL, TY_BAR, TY_LD, TY_ST, TY_MLSU, TY_MUL, TY_FPU = range(12)
 
 # Branch targets with this address bit set are side exits: their stubs may be entered with operations held back,
 # but do not contain a branch that jit_chain will patch.
@@ -167,7 +169,7 @@ def emit_jit_opt(a, J) -> None:
     # ------------------------------------------------------------------ tables (jit_init)
     lo, hi = a._labels["jm_mem_lo"], a._labels["jm_mem_hi"]
     n_rd = (hi - lo + 31) // 32
-    assert J_READS + 4 * n_rd <= J_LMUL
+    assert J_READS + 4 * n_rd <= J_FPRDY
     a.label("jo_init")
     a.movl(R_V0, J_REGT)
     a.addi(R_V1, 63, -1)
@@ -552,11 +554,18 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_E, "jof_mul")
     a.cmpl(R_V0, 0x868)                     # IMULUS w30, w30, w31
     a.br_cc(CC_E, "jof_mul")
+    a.addl(R_V1, R_V0, (-0x320) & 0xFFFFFFFF)
+    a.cmpl(R_V1, 0x3EF - 0x320)             # hardware FPU ALU1 ops (FADD/FSUB/FMUL/FDIV/FSQRT/FCOM)
+    a.br_cc(CC_BE, "jof_fpu")
     a.label("jof_go")
     a.call("jo_alu")
     a.br("jof_lp")
+    a.label("jof_fpu")
+    a.addi(TYPE, 63, TY_FPU)
+    a.br("jof_mul_emit")
     a.label("jof_mul")
     a.addi(TYPE, 63, TY_MUL)
+    a.label("jof_mul_emit")
     a.addi(D, 63, 63)
     a.addi(X, 63, 63)
     a.addi(Y, 63, 63)
@@ -1018,6 +1027,8 @@ def emit_jit_opt(a, J) -> None:
     a.mov(LIT, TGT)
     a.addi(Y, 63, 0)                        # the scratch registers it reads
     for lbl, regs in (("js_shift", (R_V0, R_V1, R_V2, R_V3)), ("jcc_sr", (R_V0,)), ("hw_mul64", (R_A0,)),
+                      ("jf_begin", (R_V0, R_V1)), ("jf_load_w9", (R_V0, R_V1)),
+                      ("jf_commit", (R_V0, R_V1, R_V2)), ("jcc_fp", (R_V0,)),
                       *((("jprof_enter", (R_V4,)),) if J.JIT_TIME else ())):
         u = a.uid("jofb")
         a.cmpl(TGT, abs_of(lbl))
@@ -1585,6 +1596,8 @@ def emit_jit_opt(a, J) -> None:
     a.br("job_lp")
 
     a.label("job_branch")
+    a.cmpi(TYPE, TY_FPU)
+    a.br_cc(CC_E, "job_keep")
     a.cmpi(TYPE, TY_MUL)
     a.br_cc(CC_E, "job_keep")
     a.cmpi(TYPE, TY_MLSU)
@@ -1834,7 +1847,7 @@ def emit_jit_opt(a, J) -> None:
     a.mov(MAXC, LLSU)
     a.addi(LLD, R_V1, -3 * M1)
     a.movl(R_V0, J_SLOT - 6 * M1)
-    for addr in (J_LMUL, J_LMA, J_LMB):
+    for addr in (J_LFPU, J_LMUL, J_LMA, J_LMB, *(J_FPRDY + 4 * i for i in range(10))):
         a.movl(R_V2, addr)
         a.st32_cms(R_V2, R_V0)
 
@@ -1988,6 +2001,8 @@ def emit_jit_opt(a, J) -> None:
 
     a.label("jos_branch")
     st(REC, R_LDC, LLD)
+    a.cmpi(TYPE, TY_FPU)
+    a.br_cc(CC_E, "jos_fpu")
     a.cmpi(TYPE, TY_MUL)
     a.br_cc(CC_E, "jos_mul")
     a.cmpi(TYPE, TY_MLSU)
@@ -2001,6 +2016,10 @@ def emit_jit_opt(a, J) -> None:
     a.movl(R_V0, J_LMUL)
     a.ld32_cms(R_V0, R_V0)
     mxl(E, R_V0, 1)
+    a.movl(R_V0, J_LFPU)
+    a.ld32_cms(R_V0, R_V0)
+    a.addl(R_V0, R_V0, 5 * M1)              # Rule 12: FPU -> CALL/FST/FSTSR >= 5 cycles
+    mx(E, R_V0)
     regt(R_V3, Y)
     ld(R_V0, R_V3, RT_RL)
     mx(E, R_V0)
@@ -2050,6 +2069,10 @@ def emit_jit_opt(a, J) -> None:
     a.movl(R_V0, J_LMUL)
     a.ld32_cms(R_V0, R_V0)
     mxl(E, R_V0, 1)
+    a.movl(R_V0, J_LFPU)
+    a.ld32_cms(R_V0, R_V0)
+    a.addl(R_V0, R_V0, 5 * M1)              # Rule 12: FPU -> CALL/FST/FSTSR >= 5 cycles
+    mx(E, R_V0)
     a.shri(R_V5, W, 20)
     a.cmpl(R_V5, 0x47)                      # st32_local5(idx, X): X ready dist >= 3
     a.br_cc(CC_NE, "josml_fild")
@@ -2142,6 +2165,10 @@ def emit_jit_opt(a, J) -> None:
     a.movl(R_V0, J_LMUL)
     a.ld32_cms(R_V0, R_V0)
     mxl(E, R_V0, 1)
+    a.movl(R_V0, J_LFPU)
+    a.ld32_cms(R_V0, R_V0)
+    a.addl(R_V0, R_V0, 5 * M1)              # Rule 12: FPU -> CALL/FST/FSTSR >= 5 cycles
+    mx(E, R_V0)
     a.movl(R_V0, J_LMA)
     a.ld32_cms(R_V0, R_V0)
     mxl(E, R_V0, 2)
@@ -2166,6 +2193,63 @@ def emit_jit_opt(a, J) -> None:
     a.st32_cms(R_V0, E)
     a.br("jos_next")
 
+    a.label("jos_fpu")                      # hardware FPU ALU1: solo 64-bit Form-2 slot, RAW >= 4 per w0..w9
+    mx(E, LFLOOR)
+    mx(E, LBR)
+    a.movl(R_V0, J_LFPU)
+    a.ld32_cms(R_V0, R_V0)
+    mxl(E, R_V0, 1)
+    a.shri(R_V5, W, 20)                     # FPU opcode (0x320..0x3EF)
+    a.cmpl(R_V5, 0x3EC)                     # FSQRT ignores wx
+    a.br_cc(CC_E, "josfp_wy")
+    a.shri(R_V1, W, 8)
+    a.andi(R_V1, R_V1, 31)                  # wx
+    a.cmpi(R_V1, 10)
+    a.br_cc(CC_AE, "josfp_wy")
+    a.shli(R_V1, R_V1, 2)
+    a.addl(R_V1, R_V1, J_FPRDY)
+    a.ld32_cms(R_V0, R_V1)
+    mx(E, R_V0)
+    a.label("josfp_wy")
+    a.shri(R_V1, W, 2)
+    a.andi(R_V1, R_V1, 31)                  # wy
+    a.cmpi(R_V1, 10)
+    a.br_cc(CC_AE, "josfp_lp")
+    a.shli(R_V1, R_V1, 2)
+    a.addl(R_V1, R_V1, J_FPRDY)
+    a.ld32_cms(R_V0, R_V1)
+    mx(E, R_V0)
+    a.label("josfp_lp")
+    a.cmp(E, SEND)
+    a.br_cc(CC_B, "josfp_1")
+    a.call("jo_grow")
+    a.label("josfp_1")
+    a.addi(R_V2, E, S_MASK)
+    a.ld32_cms(R_V0, R_V2)
+    a.testi(R_V0, SM_A0 | SM_A1 | SM_LSU | SM_LIT | SM_BR | SM_MUL)
+    a.br_cc(CC_E, "josfp_ok")
+    a.addi(E, E, M1)
+    a.br("josfp_lp")
+    a.label("josfp_ok")
+    st(E, S_A1, W)
+    a.ori(R_V0, R_V0, SM_A1 | SM_MUL)
+    a.st32_cms(R_V2, R_V0)
+    a.movl(R_V0, J_LFPU)
+    a.st32_cms(R_V0, E)
+    a.cmpl(R_V5, 0x35C)                     # FCOM writes flags only, no w reg
+    a.br_cc(CC_E, "jos_next")
+    a.cmpl(R_V5, 0x358)
+    a.br_cc(CC_E, "jos_next")
+    a.shri(R_V1, W, 14)
+    a.andi(R_V1, R_V1, 31)                  # wd
+    a.cmpi(R_V1, 10)
+    a.br_cc(CC_AE, "jos_next")
+    a.shli(R_V1, R_V1, 2)
+    a.addl(R_V1, R_V1, J_FPRDY)
+    a.addl(R_V0, E, 4 * M1)                 # TM5800 FPU RAW latency = 4 cycles
+    a.st32_cms(R_V1, R_V0)
+    a.br("jos_next")
+
     # branches and calls: one per molecule, none in the molecule of an access that can trap
     a.label("jos_bru")
     mx(E, LBR)
@@ -2173,6 +2257,10 @@ def emit_jit_opt(a, J) -> None:
     a.movl(R_V0, J_LMUL)
     a.ld32_cms(R_V0, R_V0)
     mxl(E, R_V0, 1)
+    a.movl(R_V0, J_LFPU)
+    a.ld32_cms(R_V0, R_V0)
+    a.addl(R_V0, R_V0, 5 * M1)              # Rule 12: FPU -> CALL/FST/FSTSR >= 5 cycles
+    mx(E, R_V0)
     a.cmpi(TYPE, TY_BAR)
     a.br_cc(CC_E, "josb_bar")
     a.cmpi(TYPE, TY_BCC)
@@ -2275,6 +2363,9 @@ def emit_jit_opt(a, J) -> None:
     a.mov(FLW, LBR)
     a.movl(R_V0, J_LMUL)
     a.st32_cms(R_V0, E)
+    a.movl(R_V0, J_SLOT - 6 * M1)
+    a.movl(R_V1, J_LFPU)
+    a.st32_cms(R_V1, R_V0)
     a.br("jos_next")
 
     # ---- 4. output from BSTART (16-byte aligned) on

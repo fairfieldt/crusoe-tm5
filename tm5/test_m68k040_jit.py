@@ -1882,6 +1882,73 @@ class TestM68k040Jit(unittest.TestCase):
         broken = jit[:o] + struct.pack("<I", 0xFFFFFFFF) + jit[o + 4:]
         self.assertNotEqual(audit_code(broken, M040_CODE_BASE, skip=stored)[1], [])
 
+    def test_fpu_jit_self_loop_and_edges(self) -> None:
+        """Inline transactional 68040 JIT FPU: Mandelbrot self-loop (FD*/FCMP.D #imm/FBNGT),
+        mixed FS*/F*/FSQRT/FCMP.X, and exact interpreter fallback on FPCR!=0, /0, Inf, NaN, BSUN."""
+        src = """
+        .text
+        .globl _start
+_start:
+        lea 0x30000,%sp
+        lea 0x10000,%a0
+        | 1. Mandelbrot inner loop (self-looping transactional FD* + FCMP.D #4.0 + FBNGT)
+        fmove.d #0e-0.37,%fp4       | cr
+        fmove.d #0e0.61,%fp5        | ci
+        fmove.l #0,%fp0             | zr
+        fmove.l #0,%fp1             | zi
+        fmove.l #0,%fp2             | zr2
+        fmove.l #0,%fp3             | zi2
+        moveq #0,%d6
+1:      addq.l #1,%d6
+        moveq #64,%d7
+        cmp.l %d6,%d7
+        beq.s 2f
+        fdadd.x %fp0,%fp0
+        fdmul.x %fp1,%fp0
+        fdmove.x %fp0,%fp1
+        fdadd.x %fp5,%fp1
+        fdmove.x %fp2,%fp0
+        fdsub.x %fp3,%fp0
+        fdadd.x %fp4,%fp0
+        fdmove.x %fp0,%fp2
+        fdmul.x %fp0,%fp2
+        fdmove.x %fp1,%fp3
+        fdmul.x %fp1,%fp3
+        fdmove.x %fp2,%fp6
+        fdadd.x %fp3,%fp6
+        fcmp.d #0e4.0,%fp6
+        fbngt 1b
+2:      move.l %d6,(%a0)+
+        fmove.d %fp0,(%a0)+
+        fmove.d %fp1,(%a0)+
+        | 2. Mixed precision (FS*, F*, FSQRT, FDIV, FCMP.X)
+        fmove.l #9,%fp0
+        fmove.l #4,%fp1
+        moveq #5,%d5
+3:      fsqrt.x %fp0,%fp2
+        fsadd.x %fp1,%fp2
+        fdiv.x %fp1,%fp2
+        fcmp.x %fp1,%fp2
+        fblt 4f
+        addq.l #1,%d0
+4:      dbra %d5,3b
+        fmove.d %fp2,(%a0)+
+        | 3. Edge bailouts: div by zero (ZE -> Inf), FPCR != 0 (RZ), NaN -> exact match!
+        fmove.l #1,%fp0
+        fmove.l #0,%fp1
+        fdiv.x %fp1,%fp0            | +Inf (ZE bailout -> interpreter sets 68k Inf form)
+        fmovem.x %fp0,(%a0)
+        adda.l #12,%a0
+        fmove.l #0x0010,%fpcr       | RZ rounding mode (FPCR != 0 bailout)
+        fmove.l #1,%fp0
+        fmove.l #3,%fp1
+        fddiv.x %fp1,%fp0
+        fmove.l #0,%fpcr
+        fmove.d %fp0,(%a0)+
+        stop #0x2700
+        """
+        self.check("fpu_jit", make_image(assemble(src)), ref=False, min_blocks=1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

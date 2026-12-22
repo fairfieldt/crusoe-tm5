@@ -37,7 +37,9 @@ class _Mol:
         self.st_local: set[int] = set()
         self.fild_local: set[int] = set()
         self.store = self.load = self.va = self.other = False
-        self.imul = self.fist_local = False
+        self.imul = self.fist_local = self.fpu = False
+        self.fpu_rd: set[int] = set()
+        self.fpu_wr: set[int] = set()
         self.wide = len(w) == 4
         self.branch = br
         self.succ, _ = _flow(pc, br, pc + 4 * len(w))
@@ -73,6 +75,13 @@ class _Mol:
         if a.unit == "sys":
             if a.op in (0x860, 0x868):
                 self.imul = True
+            elif 0x320 <= a.op <= 0x3EF:
+                self.fpu = True
+                if a.op != 0x3EC:
+                    self.fpu_rd.add(a.x & 31)
+                self.fpu_rd.add(a.y & 31)
+                if a.op not in (0x358, 0x35C):
+                    self.fpu_wr.add(a.d & 31)
             else:
                 self.other = True
             return
@@ -116,8 +125,10 @@ def audit_latencies(mem: bytes, base: int = M040_CODE_BASE,
                 bad.append(f"{pc:#x}: hardware TLB access without CMIT")
             if m.imul and m.wide:
                 bad.append(f"{pc:#x}: IMULS/IMULUS in 128-bit form=0 molecule")
+            if m.fpu and m.wide:
+                bad.append(f"{pc:#x}: FPU ALU1 in 128-bit form=0 molecule")
             front = {pc}
-            max_d = 5 if m.imul else _DELAY
+            max_d = 5 if (m.imul or m.fpu) else _DELAY
             for dist in range(1, max_d):
                 front = {s for p in front if (q := mol(p)) is not None for s in q.succ}
                 for p in front:
@@ -136,6 +147,10 @@ def audit_latencies(mem: bytes, base: int = M040_CODE_BASE,
                         bad.append(f"{pc:#x} -> {p:#x}: IMUL {dist} after FILD.local")
                     if m.imul and q.fist_local:
                         bad.append(f"{pc:#x} -> {p:#x}: FIST.local {dist} after IMUL (need >= 5)")
+                    if dist < 4 and (m.fpu_wr & q.fpu_rd):
+                        bad.append(f"{pc:#x} -> {p:#x}: FPU RAW hazard at dist {dist} (need >= 4)")
+                    if m.fpu and q.branch is not None and (q.branch >> 24) == 0x82:
+                        bad.append(f"{pc:#x} -> {p:#x}: CALL {dist} after FPU op (need >= 5)")
             pc += 4 * len(w)
     return n, bad
 
@@ -153,6 +168,8 @@ def audit_cache(mem: bytes, syms: dict[str, int], base: int = M040_CODE_BASE, *,
     args = {**dict.fromkeys(ss, (SS_VAL,)), **dict.fromkeys(mat, ()), **dict.fromkeys(lh, (XI,)), **dict.fromkeys(prn, (XA, XB)),
             **dict.fromkeys(at("shp1", "shp2", "shp4"), (XI, XV)), syms["js_shift"]: (R_V0, R_V1, R_V2, R_V3),
             syms["jcc_sr"]: (R_V0,), syms["hw_mul64"]: (XW,),
+            **({syms[k]: v for k, v in (("jf_begin", (R_V0, R_V1)), ("jf_load_w9", (R_V0, R_V1)),
+                                        ("jf_commit", (R_V0, R_V1, R_V2)), ("jcc_fp", (R_V0,))) if k in syms}),
             **({syms["jprof_enter"]: (R_V4,)} if "jprof_enter" in syms else {})}
 
     def edge(pc: int, to: int, reg: int, call: int | None) -> bool | None:
