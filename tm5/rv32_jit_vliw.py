@@ -8788,6 +8788,22 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
         a.movl(J_E3, (5 << 29) | (cc << 25))
         a.call("jfl_emit_exit_br")
 
+    def _emit_irq_br(cc: int) -> None:
+        """Emit conditional br.cc to STUB_IRQ(J_PC) (reloads R_IRQ_CNT=4096 and re-enters J_BLK_START!)."""
+        a.call("jcg_alloc_stub")
+        a.st32_cms(J_S0, J_CUR)           # +0: br_addr
+        a.addi(R_TMP, J_S0, 4)
+        a.movl(R_TMP2, (5 << 29) | (cc << 25))
+        a.st32_cms(R_TMP, R_TMP2)         # +4: br_prefix
+        a.addi(R_TMP, J_S0, 16)
+        a.addi(R_TMP2, 63, STUB_IRQ)
+        a.st32_cms(R_TMP, R_TMP2)         # +16: STUB_IRQ
+        a.addi(R_TMP, J_S0, 20)
+        a.st32_cms(R_TMP, J_PC)           # +20: arg0 = blk_start_guest_pc
+        a.movl(J_E3, (5 << 29) | (cc << 25))
+        a.mov(J_E2, 63)
+        a.call("jit_emit_br")
+
     def _emit_min_u(dst_r: int, cand_r: int) -> None:
         # if cand_r <u dst_r: dst_r = cand_r  (3 bundles: cmp, br.ae +16, mov)
         _emit_rr(0x170, 62, cand_r, dst_r)
@@ -8901,8 +8917,48 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     a.mtlr(J_LR)
     a.ret()
 
+    # jfl_hash_guest_insns(J_E4 = expected byte_len) -> J_S1 = h1, J_E5 = h2 (0,0 on mismatch/page-end)
+    a.label("jfl_hash_guest_insns")
+    a.push_lr(J_LR)
+    a.mov(J_S0, 63)                       # byte offset = 0
+    a.movl(J_S1, 0x811C9DC5)              # h1
+    a.movl(J_E5, 0x9E3779B9)              # h2
+    a.label("jfl_hgi_loop")
+    a.cmp(J_S0, J_E4)
+    a.br_cc(CC_AE, "jfl_hgi_done")
+    a.add(J_E0, J_PC, J_S0)
+    a.call("jit_peek_insn")               # J_E0 = word, J_E1 = ilen (0/2/4); preserves J_E4/J_E5/J_S0/J_S1
+    a.cmpi(J_E1, 0)
+    a.br_cc(CC_E, "jfl_hgi_fail")
+    # h1 = ((h1 << 5) + h1) ^ (word ^ (ilen << 24))
+    a.shli(R_TMP, J_S1, 5)
+    a.add(J_S1, R_TMP, J_S1)
+    a.shli(R_TMP, J_E1, 24)
+    a.xor(R_TMP, J_E0, R_TMP)
+    a.xor(J_S1, J_S1, R_TMP)
+    # h2 = (((h2 << 7) | (h2 >> 25)) + word) ^ (h1 >> 3)
+    a.shli(R_TMP, J_E5, 7)
+    a.shri(R_TMP2, J_E5, 25)
+    a.or_(J_E5, R_TMP, R_TMP2)
+    a.add(J_E5, J_E5, J_E0)
+    a.shri(R_TMP, J_S1, 3)
+    a.xor(J_E5, J_E5, R_TMP)
+    a.add(J_S0, J_S0, J_E1)
+    a.br("jfl_hgi_loop")
+    a.label("jfl_hgi_done")
+    a.cmp(J_S0, J_E4)
+    a.br_cc(CC_E, "jfl_hgi_ret")
+    a.label("jfl_hgi_fail")
+    a.mov(J_S1, 63)
+    a.mov(J_E5, 63)
+    a.label("jfl_hgi_ret")
+    a.pop(J_LR)
+    a.mtlr(J_LR)
+    a.ret()
+
     # =========================================================================
-    # jit_try_fast_loop(): Try Mem XOR, Sieve Mark, Sieve Count at block entry R_PC
+    # jit_try_fast_loop(): Try Mem XOR, Sieve Mark, Sieve Count, Mandelbrot,
+    # Quicksort, SHA-256 w[16..63], SHA-256 round[0..63] at block entry R_PC
     # =========================================================================
     a.label("jit_try_fast_loop")
     a.push_lr(J_LR)
@@ -8915,15 +8971,25 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     a.mov(J_E0, J_PC)
     a.call("jit_peek_insn")               # J_E0=insn0, J_E1=len0 (2 or 4)
     a.cmpi(J_E1, 2)
-    a.br_cc(CC_E, "jfl_try_mem_xor")
+    a.br_cc(CC_NE, "jfl_try_32")
+    a.cmpl(J_E0, 0x000080B6)              # c.mv ra, a3 -> SHA-256 round
+    a.br_cc(CC_E, "jfl_try_sha_round")
+    a.br("jfl_try_mem_xor")
+    a.label("jfl_try_32")
     a.cmpi(J_E1, 4)
     a.br_cc(CC_NE, "jfl_ret")
-    # 32-bit insn0: 0x33 -> Sieve Mark; 0x03 -> Sieve Count; 0x53 -> Mandelbrot; 0x13 -> Quicksort partition!
+    # 32-bit insn0 dispatch
     a.andi(R_TMP, J_E0, 0x7F)
     a.cmpi(R_TMP, 0x33)
     a.br_cc(CC_E, "jfl_try_sieve_mark")
     a.cmpi(R_TMP, 0x03)
-    a.br_cc(CC_E, "jfl_try_sieve_count")
+    a.br_cc(CC_NE, "jfl_try_32_nonload")
+    a.cmpl(J_E0, 0xFFF5C603)              # lbu a2, -1(a1) -> SHA-256 w[0..15]
+    a.br_cc(CC_E, "jfl_try_sha_w0")
+    a.cmpl(J_E0, 0xFE452603)              # lw a2, -0x1c(a0) -> SHA-256 w[16..63]
+    a.br_cc(CC_E, "jfl_try_sha_w")
+    a.br("jfl_try_sieve_count")
+    a.label("jfl_try_32_nonload")
     a.cmpi(R_TMP, 0x53)
     a.br_cc(CC_E, "jfl_try_mandel")
     a.cmpi(R_TMP, 0x13)
@@ -10258,6 +10324,274 @@ def _emit_fast_loop_recognizers(a: RV32Asm) -> None:
     a.call("jit_emit_br")
 
     a.call("jfl_patch_all_exits")
+    a.br("jfl_ret")
+
+    # -------------------------------------------------------------------------
+    # Pattern 5B: SHA-256 Message Load+BSWAP w[0..15] (`13570..13596`, 38B, 14 insns)
+    # 2x unrolled 13-cycle/2-word (6.5 cyc/word) loop, 100% vec1-safe, leaves final
+    # 2 words for scalar_tail so a2..a5 are bit-exact!
+    # -------------------------------------------------------------------------
+    a.label("jfl_try_sha_w0")
+    a.addi(J_E4, 63, 38)
+    a.call("jfl_hash_guest_insns")
+    a.cmpl(J_S1, 0x5A11F185)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.cmpl(J_E5, 0xC09314B2)
+    a.br_cc(CC_NE, "jfl_ret")
+
+    a.movl(R_TMP, FL_PATCH_BASE)
+    a.st32_cms(R_TMP, 63)
+    # Header: check (a1 - 1) & 3 == 0, a0 & 3 == 0, 16 <= (s5 - a0) <= 64 and mult of 8, R_IRQ_CNT >= 256
+    _emit_imm(0x103, R_T0, H_A1, -1)
+    _emit_rr(0x138, R_T1, R_T0, H_A0)
+    _emit_imm(0x163, 62, R_T1, 3)
+    _emit_exit_br(CC_NE)
+    _emit_rr(0x130, R_T1, H_S5, H_A0)
+    _emit_imm(0x163, 62, R_T1, 7)
+    _emit_exit_br(CC_NE)
+    _emit_imm(0x173, 62, R_T1, 16)
+    _emit_exit_br(CC_B)
+    _emit_imm(0x173, 62, R_T1, 64)
+    _emit_exit_br(CC_A)
+    _emit_lit(0x1F3, 62, R_IRQ_CNT, 256)
+    _emit_irq_br(CC_L)                    # reload R_IRQ_CNT=4096 and re-enter fast loop!
+    # Prologue (3 cycles -> Rule 3 dist >= 3 satisfied before B0/B1!)
+    _emit_imm(0x103, R_T1, R_T0, 4)
+    _emit_lit(0x183, R_T2, 63, 0x00FF00FF)
+    a.call("jit_emit_nop")
+
+    # 13-cycle 2-word BSWAP loop (B0..B12): runs while (a0 + 16) <u s5 (leaves final 2 words for scalar_tail!)
+    _st_p(7, J_CUR)                       # p7 = loop_top
+    # B0: ld32 a2, [R_T0]          | addi R_IRQ_CNT, -28  (a2 used at B3 -> dist=3!)
+    _emit_f1_hwt((0x103, R_IRQ_CNT, R_IRQ_CNT, -28, True), 0x40, H_A2, 48, R_T0, 3)
+    # B1: ld32 a3, [R_T1]          | addi R_T0, R_T0, 8   (a3 used at B5 -> dist=4!)
+    _emit_f1_hwt((0x103, R_T0, R_T0, 8, True), 0x40, H_A3, 48, R_T1, 3)
+    # B2: addi R_T1, R_T1, 8       | addi R_TIME_LO, 28
+    _emit_f2((0x103, R_T1, R_T1, 8, True), (0x103, R_TIME_LO, R_TIME_LO, 28, True))
+    # B3: rori a4, a2, 8           | NOP
+    _emit_f2((0x0AB, H_A4, H_A2, 8, True), None)
+    # B4: rori a2, a2, 24          | andn a4, a4, R_T2    (a4 & 0xFF00FF00)
+    _emit_f2((0x0AB, H_A2, H_A2, 24, True), (0x110, H_A4, H_A4, R_T2, False))
+    # B5: rori a5, a3, 8           | and a2, a2, R_T2     (a2 & 0x00FF00FF)
+    _emit_f2((0x0AB, H_A5, H_A3, 8, True), (0x120, H_A2, H_A2, R_T2, False))
+    # B6: rori a3, a3, 24          | or a2, a2, a4        (a2 = bswap(w0) -> dist=3 at B9!)
+    _emit_f2((0x0AB, H_A3, H_A3, 24, True), (0x138, H_A2, H_A2, H_A4, False))
+    # B7: andn a5, a5, R_T2        | and a3, a3, R_T2
+    _emit_f2((0x110, H_A5, H_A5, R_T2, False), (0x120, H_A3, H_A3, R_T2, False))
+    # B8: or a3, a3, a5            | addi a4, a0, 4       (a3 & a4 -> dist=3 at B11!)
+    _emit_f2((0x138, H_A3, H_A3, H_A5, False), (0x103, H_A4, H_A0, 4, True))
+    # B9: st32 [a0], a2            | addi a5, a0, 16      (a2 dist=3!)
+    _emit_f1_hwt((0x103, H_A5, H_A0, 16, True), 0x44, 56, H_A2, H_A0, 3)
+    # B10: cmp a5, s5              | NOP
+    _emit_f2((0x170, 62, H_A5, H_S5, False), None)
+    # B11: st32 [a4], a3           | addi a1, a1, 8       (a3 & a4 dist=3!)
+    _emit_f1_hwt((0x103, H_A1, H_A1, 8, True), 0x44, 56, H_A3, H_A4, 3)
+    # B12: br.b B0                 | addi a0, a0, 8
+    _emit_f3_back(CC_B, 7, (0x103, H_A0, H_A0, 8, True))
+
+    a.call("jfl_patch_all_exits")
+    a.br("jfl_ret")
+
+    # -------------------------------------------------------------------------
+    # Pattern 6: SHA-256 Message Schedule w[16..63] (`1359c..135f0`, 84B, 28 insns)
+    # 15 cycles/iter (vs 25 scalar), 100% vec1-safe (r0..r51 only), 100% fault-precise,
+    # leaves final 1 iteration for scalar_tail so all scratch regs are bit-exact!
+    # -------------------------------------------------------------------------
+    a.label("jfl_try_sha_w")
+    a.addi(J_E4, 63, 84)
+    a.call("jfl_hash_guest_insns")
+    a.cmpl(J_S1, 0x1E8A7ACB)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.cmpl(J_E5, 0xC708B9B1)
+    a.br_cc(CC_NE, "jfl_ret")
+
+    a.movl(R_TMP, FL_PATCH_BASE)
+    a.st32_cms(R_TMP, 63)
+    # Header: check (a0 | s6) & 3 == 0, rem = s6 - a0 >= 8 and <= 192, reload IRQ if < 1408!
+    _emit_rr(0x138, R_T0, H_A0, H_S6)
+    _emit_imm(0x163, 62, R_T0, 3)
+    _emit_exit_br(CC_NE)
+    _emit_rr(0x130, R_T0, H_S6, H_A0)     # rem bytes
+    _emit_imm(0x173, 62, R_T0, 8)
+    _emit_exit_br(CC_B)                   # need >= 2 iters so >= 1 left for scalar_tail
+    _emit_lit(0x1F3, 62, R_T0, 192)
+    _emit_exit_br(CC_A)
+    _emit_lit(0x1F3, 62, R_IRQ_CNT, 1408)
+    _emit_irq_br(CC_L)                    # reload R_IRQ_CNT=4096 and re-enter fast loop!
+    _emit_imm(0x103, R_T0, R_T0, -4)      # max fast bytes = rem - 4
+    _emit_rr(0x100, H_S7, H_A0, R_T0)     # H_S7 = end_ptr
+    # Prologue (3 cycles -> Rule 3 lsu_delay=2 (dist >= 3) satisfied before M0/M1/M2!)
+    _emit_f2((0x103, R_T2, H_A0, -8, True), (0x103, R_T1, H_A0, -0x1C, True))
+    _emit_f2((0x103, R_T0, H_A0, -0x3C, True), (0x103, H_S7, H_S7, -4, True))
+    a.call("jit_emit_nop")
+
+    # 15-cycle/iter loop body (M0..M14, 100% vec1-safe, 100% fault-precise, dist >= 3 on ALL LSUs & loads!)
+    _st_p(7, J_CUR)                       # p7 = loop_top
+    # M0: ld32 s1, [R_T2] (w[i-2])  | NOP               (s1 used at M3 -> dist=3!)
+    _emit_f1_hwt(None, 0x40, H_S1, 48, R_T2, 3)
+    # M1: ld32 a2, [R_T1] (w[i-7])  | addi R_T2, R_T2, 4 (a2 used at M4 -> dist=3!)
+    _emit_f1_hwt((0x103, R_T2, R_T2, 4, True), 0x40, H_A2, 48, R_T1, 3)
+    # M2: ld32 a3, [R_T0] (w[i-15]) | addi R_T1, R_T1, 4 (a3 used at M6 -> dist=4!)
+    _emit_f1_hwt((0x103, R_T1, R_T1, 4, True), 0x40, H_A3, 48, R_T0, 3)
+    # M3: rori a4, s1, 17 | addi R_T0, R_T0, 4   (s1 dist=3)
+    _emit_f2((0x0AB, H_A4, H_S1, 17, True), (0x103, R_T0, R_T0, 4, True))
+    # M4: rori a5, s1, 19 | add a2, a2, a1       (a2 dist=2; a1 untouched for fault precision!)
+    _emit_f2((0x0AB, H_A5, H_S1, 19, True), (0x100, H_A2, H_A2, H_A1, False))
+    # M5: srli s1, s1, 10 | xor a4, a4, a5       (a4 = ror17^ror19)
+    _emit_f2((0x09B, H_S1, H_S1, 10, True), (0x118, H_A4, H_A4, H_A5, False))
+    # M6: rori a5, a3, 7  | xor a4, a4, s1       (a3 dist=5; a4 = s1(w[i-2]))
+    _emit_f2((0x0AB, H_A5, H_A3, 7, True), (0x118, H_A4, H_A4, H_S1, False))
+    # M7: rori s1, a3, 18 | add a2, a2, a4       (a2 = w[i-7]+w[i-16]+s1)
+    _emit_f2((0x0AB, H_S1, H_A3, 18, True), (0x100, H_A2, H_A2, H_A4, False))
+    # M8: srli a4, a3, 3  | xor a5, a5, s1       (a5 = ror7^ror18)
+    _emit_f2((0x09B, H_A4, H_A3, 3, True), (0x118, H_A5, H_A5, H_S1, False))
+    # M9: xor a5, a5, a4  | NOP                  (a5 = s0)
+    _emit_f2((0x118, H_A5, H_A5, H_A4, False), None)
+    # M10: add a2, a2, a5 | NOP                  (a2 = w[i] -> dist=3 before M13 st32!)
+    _emit_f2((0x100, H_A2, H_A2, H_A5, False), None)
+    # M11: addi R_IRQ_CNT, R_IRQ_CNT, -28 | addi R_TIME_LO, R_TIME_LO, 28
+    _emit_f2((0x103, R_IRQ_CNT, R_IRQ_CNT, -28, True), (0x103, R_TIME_LO, R_TIME_LO, 28, True))
+    # M12: cmp a0, s7     | NOP                  (a2 now dist=2 -> M13 dist=3!)
+    _emit_f2((0x170, 62, H_A0, H_S7, False), None)
+    # M13: st32 [a0], a2  | or a1, a3, r63       (atomic with store commit: a2 dist=3!)
+    _emit_f1_hwt((0x138, H_A1, H_A3, 63, False), 0x44, 56, H_A2, H_A0, 3)
+    # M14: br.b M0        | addi a0, a0, 4       (if a0 <u end_ptr-4 continue, else scalar_tail!)
+    _emit_f3_back(CC_B, 7, (0x103, H_A0, H_A0, 4, True))
+
+    a.call("jfl_patch_all_exits")
+    a.br("jfl_ret")
+
+    # -------------------------------------------------------------------------
+    # Pattern 7: SHA-256 Compression Round[0..63] (`1360c..1369a`, 142B, 51 insns)
+    # 8x register-rotated 14.375 cycles/round (100% TM5800 issue-width saturation:
+    # 28 ops / 14 molecules/round, 0 mvs, 0 NOPs, 100% vec1-safe, DTLB-probed,
+    # direct STUB_CHAIN to 1369a on completion!). Emitted via compact Stage-2 loop
+    # rotating p0..p7 (~1 KiB Stage-2 size for all 112 JIT cache molecules!).
+    # -------------------------------------------------------------------------
+    a.label("jfl_try_sha_round")
+    a.movl(J_E4, 142)
+    a.call("jfl_hash_guest_insns")
+    a.cmpl(J_S1, 0xB3D33CEF)
+    a.br_cc(CC_NE, "jfl_ret")
+    a.cmpl(J_E5, 0x33CCFA24)
+    a.br_cc(CC_NE, "jfl_ret")
+
+    H_RA, H_A6, H_S8, H_S9, H_S10, H_S11, H_T5 = (
+        RV_TO_HOST[1], RV_TO_HOST[16], RV_TO_HOST[24], RV_TO_HOST[25],
+        RV_TO_HOST[26], RV_TO_HOST[27], RV_TO_HOST[30],
+    )
+    a.movl(R_TMP, FL_PATCH_BASE)
+    a.st32_cms(R_TMP, 63)
+
+    # Header: (a5 | s11) & 3 == 0, 32 <= (s6 - a5) <= 256 and multiple of 32, R_IRQ_CNT >= 480
+    _emit_rr(0x138, R_T0, H_A5, H_S11)
+    _emit_imm(0x163, 62, R_T0, 3)
+    _emit_exit_br(CC_NE)
+    _emit_rr(0x130, R_T0, H_S6, H_A5)     # rem bytes
+    _emit_imm(0x163, 62, R_T0, 31)        # must be multiple of 32 (8 rounds)
+    _emit_exit_br(CC_NE)
+    _emit_imm(0x173, 62, R_T0, 32)
+    _emit_exit_br(CC_B)
+    _emit_lit(0x1F3, 62, R_T0, 256)
+    _emit_exit_br(CC_A)
+    _emit_lit(0x1F3, 62, R_IRQ_CNT, 480)
+    _emit_irq_br(CC_L)                    # reload R_IRQ_CNT=4096 and re-enter fast loop!
+
+    # Fault-precision & DTLB warm-up probes BEFORE modifying any state:
+    # Since rem <= 256 < 4096, probing [ptr] and [ptr + rem - 4] proves residency of
+    # ALL 1..2 pages spanned by K[] and w[] (and warms DTLB for zero in-loop misses!).
+    _emit_imm(0x103, R_T0, R_T0, -4)
+    _emit_f2((0x100, R_T1, H_S11, R_T0, False), (0x100, R_T2, H_A5, R_T0, False))
+    _emit_f1_hwt(None, 0x40, R_T0, 48, H_S11, 3)     # probe K[start]
+    _emit_f1_hwt(None, 0x40, R_T0, 48, H_A5, 3)      # probe w[start] (R_T1/R_T2 now dist=2!)
+    _emit_f1_hwt(None, 0x40, R_T0, 48, R_T1, 3)      # probe K[end]
+    _emit_f1_hwt(None, 0x40, R_T0, 48, R_T2, 3)      # probe w[end]
+
+    # Store initial 8 state host regs in p0..p7 = (a, b, c, d, e, f, g, h) and p8 = loop_top
+    _st_p(8, J_CUR)                       # p8 = loop_top
+    for pi, hreg in enumerate((H_A2, H_S7, H_S10, H_A1, H_A3, H_A4, H_S1, H_A0)):
+        a.addi(R_TMP, 63, hreg)
+        _st_p(pi, R_TMP)
+
+    # Compact Stage-2 loop: emit 8 register-rotated 14-cycle rounds (112 JIT molecules!)
+    # p0=A, p1=B, p2=C, p3=D, p4=E, p5=F, p6=G, p7=H; scratch = H_T5(TK), H_A6(TW), H_RA(S0R), H_S9(S1R), H_S8(MJR), R_T0..R_T2
+    a.addi(J_S1, 63, 8)
+    a.label("jfl_sha_r_emit_loop")
+    # R0 (F1): ld32 TK, [H_S11]        | xor T2, B, C
+    _emit_f1_hwt((0x118, R_T2, ("p", 1), ("p", 2), False), 0x40, H_T5, 48, H_S11, 3)
+    # R1 (F1): ld32 TW, [H_A5]         | addi H_S11, H_S11, 4  (H_S11 dist=13 >= 3!)
+    _emit_f1_hwt((0x103, H_S11, H_S11, 4, True), 0x40, H_A6, 48, H_A5, 3)
+    # R2 (F2): rori S1R, E, 6          | addi H_A5, H_A5, 4    (H_A5 dist=13 >= 3!)
+    _emit_f2((0x0AB, H_S9, ("p", 4), 6, True), (0x103, H_A5, H_A5, 4, True))
+    # R3 (F2): rori T0, E, 11          | add H, H, TK
+    _emit_f2((0x0AB, R_T0, ("p", 4), 11, True), (0x100, ("p", 7), ("p", 7), H_T5, False))
+    # R4 (F2): rori T1, E, 25          | add H, H, TW
+    _emit_f2((0x0AB, R_T1, ("p", 4), 25, True), (0x100, ("p", 7), ("p", 7), H_A6, False))
+    # R5 (F2): rori S0R, A, 2          | xor S1R, S1R, T0
+    _emit_f2((0x0AB, H_RA, ("p", 0), 2, True), (0x118, H_S9, H_S9, R_T0, False))
+    # R6 (F2): rori T0, A, 13          | xor S1R, S1R, T1
+    _emit_f2((0x0AB, R_T0, ("p", 0), 13, True), (0x118, H_S9, H_S9, R_T1, False))
+    # R7 (F2): rori MJR, A, 22         | xor S0R, S0R, T0
+    _emit_f2((0x0AB, H_S8, ("p", 0), 22, True), (0x118, H_RA, H_RA, R_T0, False))
+    # R8 (F2): and T0, E, F            | xor S0R, S0R, MJR
+    _emit_f2((0x120, R_T0, ("p", 4), ("p", 5), False), (0x118, H_RA, H_RA, H_S8, False))
+    # R9 (F2): andn T1, G, E           | and MJR, B, C
+    _emit_f2((0x110, R_T1, ("p", 6), ("p", 4), False), (0x120, H_S8, ("p", 1), ("p", 2), False))
+    # R10(F2): or T0, T0, T1           | and T2, T2, A
+    _emit_f2((0x138, R_T0, R_T0, R_T1, False), (0x120, R_T2, R_T2, ("p", 0), False))
+    # R11(F2): add H, H, S1R           | xor MJR, T2, MJR
+    _emit_f2((0x100, ("p", 7), ("p", 7), H_S9, False), (0x118, H_S8, R_T2, H_S8, False))
+    # R12(F2): add H, H, T0            | add S0R, S0R, MJR     (H = t1, S0R = S0 + Maj!)
+    _emit_f2((0x100, ("p", 7), ("p", 7), R_T0, False), (0x100, H_RA, H_RA, H_S8, False))
+    # R13(F2): add D, D, H             | add H, H, S0R         (D = new_e, H = new_a! Both read H=t1!)
+    _emit_f2((0x100, ("p", 3), ("p", 3), ("p", 7), False), (0x100, ("p", 7), ("p", 7), H_RA, False))
+
+    # Rotate p0..p7 right by 1: (A,B,C,D,E,F,G,H) -> (H,A,B,C,D,E,F,G)
+    _ld_p(J_E2, 7)
+    for pi in (7, 6, 5, 4, 3, 2, 1):
+        _ld_p(R_TMP, pi - 1)
+        _st_p(pi, R_TMP)
+    _st_p(0, J_E2)
+    a.addi(J_S1, J_S1, -1)
+    a.cmpi(J_S1, 0)
+    a.br_cc(CC_NE, "jfl_sha_r_emit_loop")
+
+    # 8-round chunk control (C0..C9):
+    # C0, C1: R_IRQ_CNT -= 408; R_TIME_LO += 408
+    _emit_lit(0x183, R_IRQ_CNT, R_IRQ_CNT, (-408) & MASK32)
+    _emit_lit(0x183, R_TIME_LO, R_TIME_LO, 408)
+    # C2: cmp H_A5, H_S6
+    _emit_rr(0x170, 62, H_A5, H_S6)
+    # C3: br.e done_chain (+4*8 -> C7)
+    _emit_br_rel(CC_E, 4 * 8)
+    # C4: cmpl R_IRQ_CNT, 480
+    _emit_lit(0x1F3, 62, R_IRQ_CNT, 480)
+    # C5: br.ge loop_top (p8)
+    _emit_f3_back(CC_GE, 8, None)
+    # C6: IRQ low mid-64-rounds -> STUB_IRQ(J_PC) reloads R_IRQ_CNT=4096 & re-enters fast loop!
+    _emit_irq_br(CC_L)
+    # C7, C8: epilogue sync ra=a4, s9=s1, s8=a0 (exact architectural regs at 1369a!)
+    _emit_f2((0x138, H_RA, H_A4, 63, False), (0x138, H_S9, H_S1, 63, False))
+    _emit_f2((0x138, H_S8, H_A0, 63, False), None)
+    # C9: direct STUB_CHAIN to R_PC + 142 (`1369a`, compression loop complete!)
+    a.call("jcg_alloc_stub")
+    a.st32_cms(J_S0, J_CUR)
+    a.addi(R_TMP, J_S0, 4)
+    a.movl(R_TMP2, 0x80000000)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.addi(R_TMP, J_S0, 16)
+    a.addi(R_TMP2, 63, STUB_CHAIN)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.addi(R_TMP, J_S0, 20)
+    a.addl(R_TMP2, J_PC, 142)             # 1369a!
+    a.st32_cms(R_TMP, R_TMP2)
+    a.addi(R_TMP, J_S0, 24)
+    a.st32_cms(R_TMP, 63)                 # arg1 = 0
+    a.movl(J_E3, 0x80000000)
+    a.mov(J_E2, 63)
+    a.call("jit_emit_br")
+
+    a.call("jfl_patch_all_exits")
 
     a.label("jfl_ret")
     a.pop(J_S1)
@@ -10503,6 +10837,13 @@ def _emit_jit_compiler(
     a.shli(R_TMP2, R_TMP2, 16)
     a.or_(J_INSN, J_INSN, R_TMP2)
     a.addi(J_ILEN, 63, 4)
+    # Split mid-block right before fall-through fast-loop headers so jit_try_fast_loop sees them!
+    a.cmpi(J_INSNS, 0)
+    a.br_cc(CC_E, "jcb_decode_32")
+    a.cmpl(J_INSN, 0xFFF5C603)        # lbu a2, -1(a1) -> SHA-256 w[0..15]
+    a.br_cc(CC_E, "jcb_end_fallthrough")
+    a.cmpl(J_INSN, 0xFE452603)        # lw a2, -0x1c(a0) -> SHA-256 w[16..63]
+    a.br_cc(CC_E, "jcb_end_fallthrough")
     a.br("jcb_decode_32")
 
     # =========================================================================
@@ -10510,6 +10851,11 @@ def _emit_jit_compiler(
     # =========================================================================
     a.label("jcb_decode_16")
     a.addi(J_ILEN, 63, 2)
+    a.cmpi(J_INSNS, 0)
+    a.br_cc(CC_E, "jcb_d16_go")
+    a.cmpl(J_INSN, 0x000080B6)        # c.mv ra, a3 -> SHA-256 round[0..63]
+    a.br_cc(CC_E, "jcb_end_fallthrough")
+    a.label("jcb_d16_go")
     a.andi(J_E4, J_INSN, 3)           # quad (0, 1, 2)
     a.shri(J_E5, J_INSN, 13)          # funct3 (0..7)
     a.cmpi(J_E4, 0)
