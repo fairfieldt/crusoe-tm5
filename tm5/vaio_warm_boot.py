@@ -599,8 +599,15 @@ def build_multiboot_elf(
         )
         entry_shim = build_rv32_entry_shim(entry_pc=entry_pc, fdt_pa=fdt_pa, stage2_len=len(stage2_bin))
 
+    # Place Stage-2 package at 0x20000 when it fits below PCI snapshot (0x40000),
+    # otherwise relocate to 0x60000 (256 KiB free RAM strictly below the 0xA0000 VGA hole).
+    stage2_pkg_pa = 0x00020000
+    if stage2_pkg and enable_pci and (0x00020000 + len(stage2_pkg) > LOADER_PCI_SNAPSHOT[0]):
+        stage2_pkg_pa = 0x00060000
+
     header_src = "\n".join([
         f"#define DEFAULT_MODE {mode_id}",
+        f"#define STAGE2_PKG_GUEST_PA 0x{stage2_pkg_pa:08X}U",
         f"#define VLIW_HELLO_P1_LEN {len(vliw_hello_p1)}U",
         f"#define VLIW_HELLO_HI_VA 0x{WARM_HI_LADDER_VA:08X}U",
         f"#define VLIW_HELLO_HI_LEN {len(vliw_hello_hi)}U",
@@ -685,7 +692,7 @@ def build_multiboot_elf(
             **({"PCI snapshot": LOADER_PCI_SNAPSHOT} if enable_pci else {}),
             "x86 loader ELF": elf_load_extent(out_path),
         }
-        check_stage2_pkg_placement(stage2_pkg_guest_pa(len(stage2_pkg), None), len(stage2_pkg), pkg_regions)
+        check_stage2_pkg_placement(stage2_pkg_pa, len(stage2_pkg), pkg_regions)
     if use_low_ram and elf_link_addr + elf_bytes >= 0x06E00000:
         raise ValueError(
             f"ELF end 0x{elf_link_addr + elf_bytes:x} approaches VAIO ACPI tables at 0x06EF0000"
