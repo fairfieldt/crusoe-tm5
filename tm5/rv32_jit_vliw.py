@@ -376,6 +376,7 @@ OFF_SH_SPEC_PC = 0x50          # Guest PC at start of current CMIT=0 window (0 =
 OFF_SH_SPEC_ST = 0x54          # Count of gated d=40 stores in current CMIT=0 window (cap at 8!)
 OFF_SH_SPEC_HAS_LSU = 0x58     # 1 once any speculative HW-TLB LSU or CMIT=0 guard entered current window
 OFF_SH_SCR_CYC = 0x80          # Last cycle touching vec1-scratch r52..r60 (0 = none; +0x60..+0x77 is JIT_SCHED_ARG!)
+OFF_SH_EA_BARRIER = 0x84       # Barrier for SAFL_HOIST_EA ops in CMIT=0 mode: branches, returns and CMS stores, not guest stores
 OFF_SH_LAST_ST = 0x5C          # Cycle of latest guest store in current window (0 = none; loads stay > LAST_ST!)
 
 # Argument offsets (relative to JIT_SCHED_ARG)
@@ -3297,6 +3298,8 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.st32_cms(R_TMP, 63)                      # +0x24 INIT_HI = 0
     a.addi(R_TMP, J_W0, OFF_SH_BR_BARRIER)
     a.st32_cms(R_TMP, J_E1)                    # +0x28 BR_BARRIER = 16
+    a.addl(R_TMP, J_W0, OFF_SH_EA_BARRIER)
+    a.st32_cms(R_TMP, J_E1)                    # +0x84 EA_BARRIER = 16
     a.addi(R_TMP, J_W0, OFF_SH_COMMIT_CYC)
     a.st32_cms(R_TMP, J_E0)                    # +0x40 COMMIT_CYC = 15 (empty)
     a.addl(R_TMP, J_W0, OFF_SH_SCR_CYC)
@@ -3841,9 +3844,17 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
         a.cmpi(J_P1, 0)
         a.br_cc(CC_E, "jsp_bar_nospec")
         a.cmpi(J_E1, SKIND_LSU_LD)
-        a.br_cc(CC_B, "jsp_bar_use_br")
+        a.br_cc(CC_B, "jsp_bar_spec_alu")
         a.testl(J_E2, SAFL_SOLO_LSU)
         a.br_cc(CC_NE, "jsp_bar_use_br")
+        a.br("jsp_bar_nospec")
+        a.label("jsp_bar_spec_alu")
+        # An EA scratch reg is not guest state, and a trap in CMIT=0 mode always restarts at a guest PC (STUB_ROLLBACK),
+        # so its calc may move above earlier guest stores. RAW on the base and WAR on the scratch still bound it.
+        a.testi(J_E2, SAFL_HOIST_EA)
+        a.br_cc(CC_E, "jsp_bar_use_br")
+        a.addl(J_E0, J_P0, OFF_SH_EA_BARRIER)
+        a.br("jsp_bar_ok")
         a.label("jsp_bar_nospec")
     a.cmpi(J_E1, SKIND_LSU_LD)
     a.br_cc(CC_AE, "jsp_bar_ok")
@@ -4662,6 +4673,8 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
         a.st32_cms(R_TMP, R_TMP2)
         a.addi(R_TMP, J_P0, OFF_SH_BARRIER)
         a.st32_cms(R_TMP, R_TMP2)
+        a.addl(R_TMP, J_P0, OFF_SH_EA_BARRIER)
+        a.st32_cms(R_TMP, R_TMP2)
         a.addi(R_TMP, J_P0, OFF_SH_SPEC_PC)
         a.st32_cms(R_TMP, 63)
         a.addi(R_TMP, J_P0, OFF_SH_SPEC_HAS_LSU)
@@ -4694,6 +4707,8 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.addi(R_TMP, J_P0, OFF_SH_BARRIER)
     a.st32_cms(R_TMP, R_TMP2)
     a.addi(R_TMP, J_P0, OFF_SH_BR_BARRIER)
+    a.st32_cms(R_TMP, R_TMP2)
+    a.addl(R_TMP, J_P0, OFF_SH_EA_BARRIER)
     a.st32_cms(R_TMP, R_TMP2)
     a.testl(J_E2, 0x800)
     a.br_cc(CC_E, "jsp_bru_chk_spec")
@@ -4766,6 +4781,8 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.st32_cms(R_TMP, J_E2)                    # BARRIER_CYC = c_ret
     a.addi(R_TMP, J_E1, OFF_SH_BR_BARRIER)
     a.st32_cms(R_TMP, J_E2)                    # BR_BARRIER_CYC = c_ret
+    a.addl(R_TMP, J_E1, OFF_SH_EA_BARRIER)
+    a.st32_cms(R_TMP, J_E2)                    # EA_BARRIER_CYC = c_ret
     a.addi(R_TMP, J_E1, OFF_SH_MAX_RET)
     a.ld32_cms(R_TMP2, R_TMP)
     a.cmp(J_E2, R_TMP2)

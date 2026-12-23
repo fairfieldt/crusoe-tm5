@@ -4667,6 +4667,38 @@ class TestRv32JitVliw(unittest.TestCase):
         seen, _ = ports(idle)
         self.assertGreaterEqual(seen.count(0xA0), n_wfi // 8)      # one block holds up to 8 unrolled WFIs
 
+    def test_29_store_runs_issue_one_per_molecule(self) -> None:
+        """Address calcs move above earlier guest stores, so a run of `sw rs, imm(base)` does not wait out
+        lsu_delay once per store (3 molecules each before)."""
+        _, code = _get_stage2_binaries(enable_hw_tlb=True)
+
+        def steps(n: int) -> int:
+            p = RV32Prog()
+            p.li(T0, 0x80000000 | (0x80030000 >> 12))
+            p.csrrw(ZERO, 0x180, T0)
+            p.li(A1, 0x80010000)
+            p.li(A2, n)
+            p.label("hot")
+            for i in range(16):
+                p.sw(A2, 4 * i, A1)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "hot")
+            p.addi(A7, ZERO, 8)
+            p.ecall()
+            blob = p.finalize()
+            ram = bytearray(s2.RV_GUEST_BASE + 0x40000)
+            ram[s2.RV_GUEST_BASE : s2.RV_GUEST_BASE + len(blob)] = blob
+            # one 4 MiB identity megapage, S-mode RWX
+            struct.pack_into("<I", ram, s2.RV_GUEST_BASE + 0x30000 + 0x200 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+            c = Stage2TestCPU(code, ram, s2.RV_RAM_BASE)
+            while not c.halted and c.steps < 3_000_000:
+                c.step()
+            self.assertTrue(c.halted)
+            self.assertEqual(struct.unpack_from("<16I", ram, s2.RV_GUEST_BASE + 0x10000), (1,) * 16)
+            return c.steps
+
+        self.assertLess((steps(2400) - steps(2000)) / (400 * 16), 1.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
