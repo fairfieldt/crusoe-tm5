@@ -209,6 +209,8 @@ OFF_JIT_FP_CYC = 0x290         # Compile-time: emitted molecule count in current
 
 # Compile-time FPU register scoreboard (32 x 4B = 128B: +0x300..+0x37F, clear of +0x400 stub queue)
 JIT_FP_SCORE_BASE = STAGE2_STATE_BASE + 0x300
+# Compile-time FPU WAW/WAR tracker (32 x 4B = 128B @ +0x1700..+0x177F): ((last_wr_abs+1)<<16)|(last_rd_abs+1)
+JIT_FP_RD_BASE = STAGE2_STATE_BASE + 0x1700
 
 # 1-entry runtime native target caches for ECALL -> stvec and SRET -> sepc (+0x380..+0x39F)
 OFF_JIT_ECALL_PC = 0x380
@@ -222,6 +224,7 @@ OFF_JIT_SRET_NAT = 0x39C
 OFF_JIT_FMA_SPLIT = 0x3A0      # Permanent 8B read-only CMS double constant: 2^27 + 1 (134217729.0) for zero-FLDCR Dekker FMA!
 OFF_JIT_SPEC_RA = 0x3A8        # Compile-time predicted x1 (ra) for runtime-guarded speculative RET folding (0 = none)
 OFF_JIT_UNROLL_BODY = 0x3AC    # Compile-time single-iteration J_INSNS for self-loop unroll budget sizing
+OFF_JIT_FP_START_CYC = 0x3B0   # Compile-time OFF_JIT_FP_CYC snapshot at start of jit_sched_flush (for alignment pad bump)
 
 # Hardware-TLB Fault-PC -> Cold-Stub open-addressed table (512 KiB @ 0x00C80000..0x00CFFFFF,
 # matching 68040's 64K HWT_MAP to cut FL_FULL code-cache flushes in half!)
@@ -2812,6 +2815,7 @@ def _emit_jit_molecule_helpers(a: RV32Asm) -> None:
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_NE, "jfpc_fast_ret")
     a.push_lr(J_LR)
+    a.call("jit_sched_seal_spec")
     a.addi(R_TMP, 63, 1)
     a.st_state(OFF_JIT_FP_BLK_USED, R_TMP)
     a.st_state(OFF_JIT_FP_USED, R_TMP)
@@ -2824,6 +2828,13 @@ def _emit_jit_molecule_helpers(a: RV32Asm) -> None:
     a.addi(J_E0, J_E0, 4)
     a.cmp(J_E0, J_E1)
     a.br_cc(CC_B, "jfpc_zero_loop")
+    a.movl(J_E0, JIT_FP_RD_BASE)
+    a.movl(J_E1, JIT_FP_RD_BASE + 128)
+    a.label("jfpc_zero_rd_loop")
+    a.st32_cms(J_E0, 63)
+    a.addi(J_E0, J_E0, 4)
+    a.cmp(J_E0, J_E1)
+    a.br_cc(CC_B, "jfpc_zero_rd_loop")
     a.ld_state(R_TMP, s2.OFF_JIT_FP_SYNC)
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, "jfpc_done")
@@ -2863,9 +2874,15 @@ def _emit_jit_molecule_helpers(a: RV32Asm) -> None:
 
     # --- jit_fp_mark_w(J_E0 = wreg 0..31, J_E1 = lat_cycles): record ready cycle for wreg ---
     a.label("jit_fp_mark_w")
-    a.shli(J_E0, J_E0, 2)
-    a.addl(J_E0, J_E0, JIT_FP_SCORE_BASE)
     a.ld_state(R_TMP2, OFF_JIT_FP_CYC)
+    a.shli(J_E0, J_E0, 2)
+    a.addl(R_TMP, J_E0, JIT_FP_RD_BASE)
+    a.ld32_cms(J_W0, R_TMP)           # preserve rd_p1 in lower 16 bits
+    a.andl(J_W0, J_W0, 0xFFFF)
+    a.shli(J_W1, R_TMP2, 16)          # wr_p1 = (OFF_JIT_FP_CYC - 1) + 1 = OFF_JIT_FP_CYC!
+    a.or_(J_W0, J_W0, J_W1)
+    a.st32_cms(R_TMP, J_W0)
+    a.addl(J_E0, J_E0, JIT_FP_SCORE_BASE)
     a.add(R_TMP2, R_TMP2, J_E1)
     a.st32_cms(J_E0, R_TMP2)
     a.ld_state(R_TMP, OFF_JIT_FP_MAX_RDY)
@@ -2886,13 +2903,13 @@ def _emit_jit_molecule_helpers(a: RV32Asm) -> None:
 
     # --- jit_fp_flush_and_drain / jit_fp_flush_for_br ---
     # `jit_fp_flush_and_drain`: full drain (OFF_JIT_FP_CYC >= MAX_RDY) for raw FP/interp/trap exits.
-    # `jit_fp_flush_for_br`: branch-tail drain (MAX_RDY - 2; br + 2-bundle target prologue adds >= 3,
-    # guaranteeing dist >= 5 for both Rule 11 FPU ALU and Rule 12 FST even with subi.c fusion!).
+    # `jit_fp_flush_for_br`: branch-tail drain (MAX_RDY - 1; br executes at MAX_RDY - 1 so target
+    # bundle 0 executes at >= MAX_RDY -> exact dist >= 4 for Rule 11 even with scheduled cmp/orl!).
     a.label("jit_fp_flush_for_br")
     a.ld_state(R_TMP, OFF_JIT_FP_BLK_USED)
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, "jffad_fast_ret")
-    a.addi(J_E1, 63, 2)               # slack = 2 bundles (covered by br + target prologue)
+    a.addi(J_E1, 63, 1)               # slack = 1 bundle (covered by emitted br!)
     a.br("jffad_entry")
 
     a.label("jit_fp_flush_and_drain")
@@ -2912,18 +2929,19 @@ def _emit_jit_molecule_helpers(a: RV32Asm) -> None:
     a.label("jffad_work")
     a.push_lr(J_LR)
     a.push(J_E1)                      # preserve slack across jit_sched_flush!
-    # Flush Track B's pending integer bundles FIRST so they advance OFF_JIT_FP_CYC!
-    a.addi(J_E0, 63, 2)
-    a.call("jit_sched_flush")
+    # Schedule `orl R_FP_DIRTY, R_FP_DIRTY, blk_dirty` INTO the open VLIW window BEFORE flushing
+    # so it dual-issues with pending FPU/ALU ops (0x1BB does NOT modify flags!).
     a.ld_state(J_E2, OFF_JIT_FP_BLK_DIRTY)
     a.cmpi(J_E2, 0)
-    a.br_cc(CC_E, "jffad_drain")
+    a.br_cc(CC_E, "jffad_do_flush")
     a.st_state(OFF_JIT_FP_BLK_DIRTY, 63)
     a.addi(J_E0, 63, R_FP_DIRTY)
     a.addi(J_E1, 63, R_FP_DIRTY)
     a.movl(J_E3, 0x1BB)               # orl R_FP_DIRTY, R_FP_DIRTY, blk_dirty
-    a.call("jit_emit_alu0_lit")
-    a.label("jffad_drain")
+    a.call("jit_sched_alu0_lit")
+    a.label("jffad_do_flush")
+    a.addi(J_E0, 63, 2)
+    a.call("jit_sched_flush")
     a.pop(J_E1)
     a.ld_state(J_E0, OFF_JIT_FP_MAX_RDY)
     a.sub(J_E0, J_E0, J_E1)
@@ -4465,6 +4483,11 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
 
     a.addi(J_E4, 63, JIT_SCHED_BASE_CYC)       # c = 16
     a.movl(J_S0, JIT_SCHED_SLOTS)              # slot_ptr = &slots[0]
+    a.ld_state(R_TMP, OFF_JIT_FP_BLK_USED)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jsfl_loop")
+    a.ld_state(R_TMP, OFF_JIT_FP_CYC)
+    a.st_state(OFF_JIT_FP_START_CYC, R_TMP)
 
     a.label("jsfl_loop")
     a.addi(R_TMP, J_S0, OFF_SL_FLAGS)
@@ -4648,6 +4671,57 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.cmp(J_E4, J_E5)
     a.br_cc(CC_BE, "jsfl_loop")
 
+    # If alignment pad NOPs were inserted in an FP block (actual emitted > end_cyc - 15),
+    # shift live FP scoreboard entries by `extra` so Rule 11 remains 100% exact!
+    # (Strictly before `jsfl_done` so `jsfl_empty_chk -> jsfl_done` never runs this!)
+    a.ld_state(R_TMP, OFF_JIT_FP_BLK_USED)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jsfl_done")
+    a.ld_state(J_E1, OFF_JIT_FP_START_CYC)     # start_fp_cyc
+    a.ld_state(J_E2, OFF_JIT_FP_CYC)           # end_fp_cyc
+    a.sub(J_E2, J_E2, J_E1)                    # actual_emitted
+    a.addi(R_TMP, J_E5, -(JIT_SCHED_BASE_CYC - 1))  # expected_emitted = end_cyc - 15
+    a.sub(J_E2, J_E2, R_TMP)                   # extra_pads
+    a.cmpi(J_E2, 0)
+    a.br_cc(CC_LE, "jsfl_done")
+    a.ld_state(R_TMP, OFF_JIT_FP_MAX_RDY)
+    a.cmp(R_TMP, J_E1)
+    a.br_cc(CC_BE, "jsfl_fp_mr_ok")
+    a.add(R_TMP, R_TMP, J_E2)
+    a.st_state(OFF_JIT_FP_MAX_RDY, R_TMP, tmp=R_TMP2)
+    a.label("jsfl_fp_mr_ok")
+    a.movl(J_E0, JIT_FP_SCORE_BASE)
+    a.movl(J_E3, JIT_FP_RD_BASE)
+    a.movl(J_S0, JIT_FP_SCORE_BASE + 128)
+    a.label("jsfl_fp_pad_loop")
+    a.ld32_cms(R_TMP, J_E0)
+    a.cmp(R_TMP, J_E1)
+    a.br_cc(CC_BE, "jsfl_fp_pad_rd")
+    a.add(R_TMP, R_TMP, J_E2)
+    a.st32_cms(J_E0, R_TMP)
+    a.label("jsfl_fp_pad_rd")
+    a.ld32_cms(R_TMP, J_E3)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jsfl_fp_pad_next")
+    a.shri(R_TMP2, R_TMP, 16)
+    a.andl(R_TMP, R_TMP, 0xFFFF)
+    a.cmp(R_TMP, J_E1)
+    a.br_cc(CC_BE, "jsfl_fp_pad_hi")
+    a.add(R_TMP, R_TMP, J_E2)
+    a.label("jsfl_fp_pad_hi")
+    a.cmp(R_TMP2, J_E1)
+    a.br_cc(CC_BE, "jsfl_fp_pad_st")
+    a.add(R_TMP2, R_TMP2, J_E2)
+    a.label("jsfl_fp_pad_st")
+    a.shli(R_TMP2, R_TMP2, 16)
+    a.or_(R_TMP, R_TMP, R_TMP2)
+    a.st32_cms(J_E3, R_TMP)
+    a.label("jsfl_fp_pad_next")
+    a.addi(J_E0, J_E0, 4)
+    a.addi(J_E3, J_E3, 4)
+    a.cmp(J_E0, J_S0)
+    a.br_cc(CC_B, "jsfl_fp_pad_loop")
+
     a.label("jsfl_done")
     a.call("jit_sched_reset")
     a.cmpi(61, 3)
@@ -4682,6 +4756,221 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.cmpi(61, 0)
     a.br_cc(CC_NE, "jsfl_pop_ret")
     a.br("jsfl_done")
+
+    # --- jit_sched_fpu(J_E0=wd, J_E1=wx, J_E2=wy, J_E3=fpu_op) ---
+    # Schedules a TM5800 hardware FPU ALU1 atom directly into JIT_SCHED_SLOTS alongside
+    # integer ALU0/LSU ops (Form-2 { FPU | ALU0 }, Form-1 { FPU | LSU }, Form-0 { LIT | ALU0 | FPU | NOP })!
+    # Enforces exact Rule 11 RAW (SCORE[w]), WAW (wr_p1), WAR (rd_p1), and BARRIER_CYC.
+    # Preserves J_INSN..J_OP, J_E4..J_E5, J_CUR..J_S1!
+    a.label("jit_sched_fpu")
+    a.push_lr(J_LR)
+    a.push(J_E4)
+    a.push(J_E5)
+    a.push(J_S0)
+    a.push(J_S1)
+    a.mov(J_E4, J_E0)                          # wd (0..31)
+    a.mov(J_E5, J_E1)                          # wx (0..31, or 63 = unused -> encode 0)
+    a.mov(J_S0, J_E2)                          # wy (0..31)
+    a.mov(J_S1, J_E3)                          # fpu_op
+
+    a.label("jsfp_retry")
+    a.ld_state(J_W1, OFF_JIT_FP_CYC)           # base = OFF_JIT_FP_CYC
+    a.movl(R_TMP, JIT_SCHED_HDR + OFF_SH_BARRIER)
+    a.ld32_cms(J_W0, R_TMP)                    # c = BARRIER_CYC (>= 16)
+
+    # RAW on wx (if J_E5 < 32)
+    a.cmpi(J_E5, 32)
+    a.br_cc(CC_AE, "jsfp_chk_wy")
+    a.shli(R_TMP, J_E5, 2)
+    a.addl(R_TMP, R_TMP, JIT_FP_SCORE_BASE)
+    a.ld32_cms(R_TMP, R_TMP)
+    a.cmp(R_TMP, J_W1)
+    a.br_cc(CC_BE, "jsfp_chk_wy")
+    a.sub(R_TMP, R_TMP, J_W1)
+    a.addi(R_TMP, R_TMP, JIT_SCHED_BASE_CYC)
+    a.cmp(R_TMP, J_W0)
+    a.br_cc(CC_BE, "jsfp_chk_wy")
+    a.mov(J_W0, R_TMP)
+
+    # RAW on wy (if J_S0 < 32)
+    a.label("jsfp_chk_wy")
+    a.cmpi(J_S0, 32)
+    a.br_cc(CC_AE, "jsfp_chk_wd")
+    a.shli(R_TMP, J_S0, 2)
+    a.addl(R_TMP, R_TMP, JIT_FP_SCORE_BASE)
+    a.ld32_cms(R_TMP, R_TMP)
+    a.cmp(R_TMP, J_W1)
+    a.br_cc(CC_BE, "jsfp_chk_wd")
+    a.sub(R_TMP, R_TMP, J_W1)
+    a.addi(R_TMP, R_TMP, JIT_SCHED_BASE_CYC)
+    a.cmp(R_TMP, J_W0)
+    a.br_cc(CC_BE, "jsfp_chk_wd")
+    a.mov(J_W0, R_TMP)
+
+    # WAW (wr_p1 -> abs_c >= wr_p1) & WAR (rd_p1 -> abs_c >= rd_p1 - 1) on wd (if J_E4 < 32)
+    a.label("jsfp_chk_wd")
+    a.cmpi(J_E4, 32)
+    a.br_cc(CC_AE, "jsfp_search")
+    a.shli(R_TMP, J_E4, 2)
+    a.addl(R_TMP, R_TMP, JIT_FP_RD_BASE)
+    a.ld32_cms(J_E0, R_TMP)
+    a.cmpi(J_E0, 0)
+    a.br_cc(CC_E, "jsfp_search")
+    a.shri(R_TMP, J_E0, 16)                    # wr_p1 (needs abs_c >= wr_p1)
+    a.cmp(R_TMP, J_W1)
+    a.br_cc(CC_BE, "jsfp_chk_war")
+    a.sub(R_TMP, R_TMP, J_W1)
+    a.addi(R_TMP, R_TMP, JIT_SCHED_BASE_CYC)
+    a.cmp(R_TMP, J_W0)
+    a.br_cc(CC_BE, "jsfp_chk_war")
+    a.mov(J_W0, R_TMP)
+    a.label("jsfp_chk_war")
+    a.andl(R_TMP, J_E0, 0xFFFF)                # rd_p1 (needs abs_c >= rd_p1 - 1)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_E, "jsfp_search")
+    a.addi(R_TMP, R_TMP, -1)
+    a.cmp(R_TMP, J_W1)
+    a.br_cc(CC_BE, "jsfp_search")
+    a.sub(R_TMP, R_TMP, J_W1)
+    a.addi(R_TMP, R_TMP, JIT_SCHED_BASE_CYC)
+    a.cmp(R_TMP, J_W0)
+    a.br_cc(CC_BE, "jsfp_search")
+    a.mov(J_W0, R_TMP)
+
+    # Search slots starting at c = J_W0 (keep c in J_E3 across ensure_slot!)
+    a.label("jsfp_search")
+    a.mov(J_E3, J_W0)
+    a.label("jsfp_sloop")
+    a.cmpi(J_E3, JIT_SCHED_BASE_CYC + JIT_SCHED_SOFT_LIMIT)
+    a.br_cc(CC_B, "jsfp_fit")
+    a.addi(J_E0, 63, 2)
+    a.call("jit_sched_flush")
+    a.br("jsfp_retry")
+    a.label("jsfp_fit")
+    a.addi(J_W0, J_E3, -JIT_SCHED_BASE_CYC)
+    a.call("jit_sched_ensure_slot")            # preserves J_E0..J_E5, J_S0, J_S1!
+    a.shli(J_E0, J_W0, 5)
+    a.addl(J_E0, J_E0, JIT_SCHED_SLOTS)        # J_E0 = slot_ptr
+    a.addi(R_TMP, J_E0, OFF_SL_FLAGS)
+    a.ld32_cms(J_E1, R_TMP)                    # J_E1 = fl
+    a.testl(J_E1, SLF_HAS_ALU1 | SLF_NO_128 | SLF_SOLO_LSU)
+    a.br_cc(CC_NE, "jsfp_next")
+    # Keep FDIV|4 (0x32C) and FSQRT|4 (0x3EC) strictly 64-bit Form-2 (no LIT/BRU/LSU)!
+    a.cmpl(J_S1, 0x32C)
+    a.br_cc(CC_E, "jsfp_chk_no128")
+    a.cmpl(J_S1, 0x3EC)
+    a.br_cc(CC_NE, "jsfp_place")
+    a.label("jsfp_chk_no128")
+    a.testi(J_E1, SLF_HAS_LIT | SLF_HAS_BRU | SLF_HAS_LSU)
+    a.br_cc(CC_NE, "jsfp_next")
+    a.orl(J_E1, J_E1, SLF_NO_128)
+    a.br("jsfp_place")
+    a.label("jsfp_next")
+    a.addi(J_E3, J_E3, 1)
+    a.br("jsfp_sloop")
+
+    # Place FPU atom in slot_ptr[OFF_SL_ALU1]
+    a.label("jsfp_place")
+    a.shli(J_W0, J_S1, 20)
+    a.andi(R_TMP, J_E4, 31)
+    a.shli(R_TMP, R_TMP, 14)
+    a.or_(J_W0, J_W0, R_TMP)
+    a.cmpi(J_E5, 32)
+    a.br_cc(CC_AE, "jsfp_enc_wy")
+    a.shli(R_TMP, J_E5, 8)
+    a.or_(J_W0, J_W0, R_TMP)
+    a.label("jsfp_enc_wy")
+    a.andi(R_TMP, J_S0, 31)
+    a.shli(R_TMP, R_TMP, 2)
+    a.or_(J_W0, J_W0, R_TMP)
+    a.addi(R_TMP, J_E0, OFF_SL_ALU1)
+    a.st32_cms(R_TMP, J_W0)
+    a.ori(J_E1, J_E1, SLF_HAS_ALU1)
+    a.addi(R_TMP, J_E0, OFF_SL_FLAGS)
+    a.st32_cms(R_TMP, J_E1)
+
+    # Update MAX_CYC & COMMIT_CYC in JIT_SCHED_HDR
+    a.movl(J_E0, JIT_SCHED_HDR)
+    a.ld32_cms(R_TMP, J_E0)
+    a.cmp(J_E3, R_TMP)
+    a.br_cc(CC_BE, "jsfp_mc_ok")
+    a.st32_cms(J_E0, J_E3)
+    a.label("jsfp_mc_ok")
+    a.addi(R_TMP2, J_E0, OFF_SH_COMMIT_CYC)
+    a.ld32_cms(R_TMP, R_TMP2)
+    a.cmp(J_E3, R_TMP)
+    a.br_cc(CC_BE, "jsfp_cc_ok")
+    a.st32_cms(R_TMP2, J_E3)
+    a.label("jsfp_cc_ok")
+
+    # Compute abs_c = OFF_JIT_FP_CYC + (c - 16); abs_p1 = abs_c + 1 (J_E2)
+    a.ld_state(J_E1, OFF_JIT_FP_CYC)
+    a.addi(R_TMP, J_E3, -JIT_SCHED_BASE_CYC)
+    a.add(J_E1, J_E1, R_TMP)                   # J_E1 = abs_c
+    a.addi(J_E2, J_E1, 1)                      # J_E2 = abs_c + 1
+
+    # Update rd_p1[wx] (if wx < 32)
+    a.cmpi(J_E5, 32)
+    a.br_cc(CC_AE, "jsfp_upd_wy")
+    a.shli(R_TMP2, J_E5, 2)
+    a.addl(R_TMP2, R_TMP2, JIT_FP_RD_BASE)
+    a.ld32_cms(R_TMP, R_TMP2)
+    a.andl(J_W0, R_TMP, 0xFFFF)
+    a.cmp(J_E2, J_W0)
+    a.br_cc(CC_BE, "jsfp_upd_wy")
+    a.andl(R_TMP, R_TMP, 0xFFFF0000)
+    a.or_(R_TMP, R_TMP, J_E2)
+    a.st32_cms(R_TMP2, R_TMP)
+
+    # Update rd_p1[wy] (if wy < 32)
+    a.label("jsfp_upd_wy")
+    a.cmpi(J_S0, 32)
+    a.br_cc(CC_AE, "jsfp_upd_wd")
+    a.shli(R_TMP2, J_S0, 2)
+    a.addl(R_TMP2, R_TMP2, JIT_FP_RD_BASE)
+    a.ld32_cms(R_TMP, R_TMP2)
+    a.andl(J_W0, R_TMP, 0xFFFF)
+    a.cmp(J_E2, J_W0)
+    a.br_cc(CC_BE, "jsfp_upd_wd")
+    a.andl(R_TMP, R_TMP, 0xFFFF0000)
+    a.or_(R_TMP, R_TMP, J_E2)
+    a.st32_cms(R_TMP2, R_TMP)
+
+    # Update wr_p1[wd], SCORE[wd] = abs_c + 4, OFF_JIT_FP_MAX_RDY (if wd < 32)
+    a.label("jsfp_upd_wd")
+    a.cmpi(J_E4, 32)
+    a.br_cc(CC_AE, "jsfp_done")
+    a.shli(R_TMP2, J_E4, 2)
+    a.addl(J_W1, R_TMP2, JIT_FP_RD_BASE)
+    a.ld32_cms(R_TMP, J_W1)
+    a.shri(J_W0, R_TMP, 16)
+    a.cmp(J_E2, J_W0)
+    a.br_cc(CC_BE, "jsfp_upd_score")
+    a.andl(R_TMP, R_TMP, 0xFFFF)
+    a.shli(J_W0, J_E2, 16)
+    a.or_(R_TMP, R_TMP, J_W0)
+    a.st32_cms(J_W1, R_TMP)
+    a.label("jsfp_upd_score")
+    a.addi(J_E1, J_E1, 4)                      # rdy = abs_c + 4 (Rule 11!)
+    a.addl(J_W1, R_TMP2, JIT_FP_SCORE_BASE)
+    a.ld32_cms(R_TMP, J_W1)
+    a.cmp(J_E1, R_TMP)
+    a.br_cc(CC_BE, "jsfp_upd_mr")
+    a.st32_cms(J_W1, J_E1)
+    a.label("jsfp_upd_mr")
+    a.ld_state(R_TMP, OFF_JIT_FP_MAX_RDY)
+    a.cmp(J_E1, R_TMP)
+    a.br_cc(CC_BE, "jsfp_done")
+    a.st_state(OFF_JIT_FP_MAX_RDY, J_E1)
+
+    a.label("jsfp_done")
+    a.pop(J_S1)
+    a.pop(J_S0)
+    a.pop(J_E5)
+    a.pop(J_E4)
+    a.pop(J_LR)
+    a.mtlr(J_LR)
+    a.ret()
 
     # =========================================================================
     # Drop-In Tail-Call Scheduler Wrappers (ZERO memory args, ZERO frame overhead!)
@@ -6952,7 +7241,6 @@ def _emit_jit_codegen_helpers(
     #    and continue compiling the fallthrough path into the same superblock!
     # 3. Else: emit two chainable exits and finish block.
     a.label("jcg_branch")
-    a.call("jit_fp_flush_for_br")
     a.call("jit_inc_insns")
     # Map rs1 -> J_E4, rs2 -> J_E5 (0 bundles emitted!)
     a.mov(J_E0, J_RS1)
@@ -7324,12 +7612,42 @@ def _emit_jit_codegen_helpers(
     a.xor(R_TMP, J_OP, R_TMP2)        # exact TM5800 inverted CC!
     a.shli(J_E3, R_TMP, 25)
     a.orl(J_E3, J_E3, 5 << 29)
+    a.ld_state(R_TMP, OFF_JIT_FP_BLK_USED)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "jbr_unroll_fp_exit")
     a.mov(J_E2, J_E5)                 # fall_pc (loop exit)
     a.call("jcg_queue_chain_br_time")
     a.mov(J_PC, R_PC)                 # restart at loop head for next unrolled iteration!
     a.br("jcb_loop")
 
+    a.label("jbr_unroll_fp_exit")
+    # Zero-flush FP unroll exit: hot fallthrough stays in the VLIW window with ZERO `orl R_FP_DIRTY`
+    # and ZERO drain NOPs; cold taken exit branches to STUB_FP_BR (host_rd=63) to flush blk_dirty!
+    a.call("jcg_alloc_stub")          # J_S0 = stub_ptr
+    a.addi(R_TMP, J_S0, 4)
+    a.st32_cms(R_TMP, J_E3)           # +4: br_prefix1
+    a.addi(R_TMP, J_S0, 16)
+    a.addi(R_TMP2, 63, STUB_FP_BR)
+    a.st32_cms(R_TMP, R_TMP2)         # +16: kind = STUB_FP_BR
+    a.addi(R_TMP, J_S0, 20)
+    a.st32_cms(R_TMP, J_E5)           # +20: arg0 = fall_pc
+    a.ld_state(R_TMP2, OFF_JIT_SEG_INSNS)
+    a.shli(R_TMP2, R_TMP2, 8)
+    a.ori(R_TMP2, R_TMP2, 62)         # host_rd = 62 (skip write in STUB_FP_BR!)
+    a.addi(R_TMP, J_S0, 24)
+    a.st32_cms(R_TMP, R_TMP2)         # +24: arg1 = (seg_insns << 8) | 63
+    a.ld_state(R_TMP2, OFF_JIT_FP_BLK_DIRTY)
+    a.addi(R_TMP, J_S0, 28)
+    a.st32_cms(R_TMP, R_TMP2)         # +28: arg2 = blk_dirty_mask
+    a.mov(J_E0, J_S0)                 # patch_ptr = stub+0
+    a.addi(J_E1, 63, SAFL_HAS_PATCH_BR | SAFL_READS_FLAGS)
+    a.mov(J_E2, 63)
+    a.call("jit_sched_br")
+    a.mov(J_PC, R_PC)                 # restart at loop head for next unrolled iteration!
+    a.br("jcb_loop")
+
     a.label("jbr_self_close")
+    a.call("jit_fp_flush_for_br")
     a.mov(J_E0, 63)                   # no patch_ptr (target J_BLK_START is already known!)
     a.addi(J_E1, 63, SAFL_IS_BLOCK_EXIT)
     a.mov(J_E2, J_BLK_START)
@@ -7351,6 +7669,7 @@ def _emit_jit_codegen_helpers(
 
     # Case 2: Continue compiling fallthrough path into multi-block superblock!
     a.label("jbr_not_self")
+    a.call("jit_fp_flush_for_br")
     a.cmpi(J_INSNS, JIT_MAX_BLOCK_INSNS)
     a.br_cc(CC_AE, "jbr_term_chain")
     a.cmp(J_E5, J_PAGE_END)
@@ -8069,18 +8388,21 @@ def _emit_jit_codegen_helpers(
     a.label("jcg_fp_binop")
     a.push_lr(J_LR)
     a.call("jit_fp_prepare_compile")
+    a.cmpi(J_RS2, 25)
+    a.br_cc(CC_AE, "jfpb_rs2_mem")
+    # Fast scheduled path: co-bundles FPU in ALU1 alongside integer ALU0/LSU with ZERO flush!
+    a.mov(J_E0, J_RD)
+    a.mov(J_E1, J_RS1)
+    a.mov(J_E2, J_RS2)
+    a.mov(J_E3, J_OP)
+    a.call("jit_sched_fpu")
+    a.br("jfpb_mark_dirty")
+    a.label("jfpb_rs2_mem")
+    # Unpinned RV32 f25..f31: load authoritative f64 from state[OFF_FPR + rs2*8] into scratch w25!
     a.addi(J_E0, 63, 1)
     a.call("jit_sched_flush")
     a.mov(J_E0, J_RS1)
     a.call("jit_fp_wait_w")
-    a.cmpi(J_RS2, 25)
-    a.br_cc(CC_AE, "jfpb_rs2_mem")
-    a.mov(J_E0, J_RS2)
-    a.call("jit_fp_wait_w")
-    a.mov(J_E2, J_RS2)
-    a.br("jfpb_do_op")
-    a.label("jfpb_rs2_mem")
-    # Unpinned RV32 f25..f31: load authoritative f64 from state[OFF_FPR + rs2*8] into scratch w25!
     a.addi(J_E0, 63, R_M0)
     a.addi(J_E1, 63, R_STATE)
     a.shli(J_E2, J_RS2, 3)
@@ -8092,15 +8414,15 @@ def _emit_jit_codegen_helpers(
     a.movl(J_W1, W1_LSU_COMMIT | (0x080 << 20) | (25 << 14) | (4 << 8) | (R_M0 << 2) | 3)  # fld64_cms w25, [R_M0]
     a.call("jit_emit_pair")
     a.call("jit_emit_2nops")          # Rule 4/Quirk 1.2: load_delay=2 for w25
-    a.addi(J_E2, 63, 25)
-    a.label("jfpb_do_op")
     a.mov(J_E0, J_RD)
     a.mov(J_E1, J_RS1)
+    a.addi(J_E2, 63, 25)
     a.mov(J_E3, J_OP)
     a.call("jit_emit_fpu")
     a.mov(J_E0, J_RD)
     a.addi(J_E1, 63, 3)               # Rule 11: ready at +4 bundles (+3 cycles after emit)
     a.call("jit_fp_mark_w")
+    a.label("jfpb_mark_dirty")
     a.mov(J_E0, J_RD)
     a.call("jit_fp_mark_dirty")
     a.addi(J_E0, 63, 31)              # bit 31 = HW FPSR may have sticky flags
@@ -8113,22 +8435,15 @@ def _emit_jit_codegen_helpers(
     a.label("jcg_fp_unop")
     a.push_lr(J_LR)
     a.call("jit_fp_prepare_compile")
-    a.addi(J_E0, 63, 1)
-    a.call("jit_sched_flush")
-    a.mov(J_E0, J_RS1)
-    a.call("jit_fp_wait_w")
     a.mov(J_E0, J_RD)
     a.mov(J_E1, J_RS1)
-    a.cmpl(J_OP, 0x3EC)               # FSQRT|4 encodes wx=0, wy=rs1
+    a.cmpl(J_OP, 0x3EC)               # FSQRT|4 encodes wx=0 (pass 63=unused), wy=rs1
     a.br_cc(CC_NE, "jfpu_wx_ok")
-    a.mov(J_E1, 63)
+    a.addi(J_E1, 63, 63)
     a.label("jfpu_wx_ok")
     a.mov(J_E2, J_RS1)
     a.mov(J_E3, J_OP)
-    a.call("jit_emit_fpu")
-    a.mov(J_E0, J_RD)
-    a.addi(J_E1, 63, 3)
-    a.call("jit_fp_mark_w")
+    a.call("jit_sched_fpu")
     a.mov(J_E0, J_RD)
     a.call("jit_fp_mark_dirty")
     a.cmpl(J_OP, 0x3EC)
@@ -8700,8 +9015,6 @@ def _emit_jit_codegen_helpers(
     a.label("jcg_fp_fma")
     a.push_lr(J_LR)
     a.call("jit_fp_prepare_compile")
-    a.addi(J_E0, 63, 1)
-    a.call("jit_sched_flush")
 
     # Allocate cold STUB_FMA: arg0=(op<<24)|(rd<<16)|(rs1<<8)|rs2, arg2=rs3
     a.call("jcg_alloc_stub")          # J_S0 = stub_ptr
@@ -8721,37 +9034,33 @@ def _emit_jit_codegen_helpers(
     a.st32_cms(R_TMP, J_IMM)          # +28: arg2 = rs3
 
     # --- ZERO-FLDCR Exact Dekker TwoProduct + Knuth TwoSum + Sterbenz Fast Path for ALL 4 FMA Ops! ---
-    # Real-silicon VAIO telemetry proved 2x FLDCR costs ~50-64 hidden stall cycles/iter on TM5800.
-    # Because TM5800 ext80 keeps a 15-bit exponent even in PC=2, Veltkamp split (C = 2^27+1)
-    # NEVER overflows or underflows for any finite binary64 input (including subnormals!).
-    # Handles ALL 4 ops (J_OP: 0=FMADD +ab+c, 1=FMSUB +ab-c, 2=FNMSUB -(ab-c), 3=FNMADD -(ab+c))
-    # with ZERO extra cycles! Uses Sterbenz's Lemma (exp_p <= exp_s + 50: for exp_p > exp_s + 1,
-    # p_hi +/- c is 100% exact so s_lo == 0 and err == p_lo with |p_lo| <= |s|/8 -> zero bailouts!).
-    # Uses scratch w25..w31 (ZERO FLDCR, 100% IEEE-754 exact result + fflags!).
-
-    # Setup s0..s3 BEFORE jit_fp_wait_w (hides 4 cycles of preceding FPU latency, e.g. 2*zr in Mandelbrot!)
-    # Issuing fld64_cms w26 at s3 guarantees Quirk 1.1 (dist=3 from s0) AND Quirk 1.2 (dist>=3 to t=2)!
+    # Schedule setup s0..s3 (`addl R_M0`, `addl R_M4`, `addi R_M5`, `fld64_cms w26`) directly into
+    # JIT_SCHED_SLOTS so they dual-issue with preceding FPU/ALU ops (hiding 4 cycles of setup & latency!),
+    # then flush(0) so fld64_cms w26 is at t <= -1 (guaranteed dist >= 3 to t=2 `fmul w28, a, w26`!).
     a.addi(J_E0, 63, R_M0)
     a.addi(J_E1, 63, R_STATE)
     a.movl(J_E2, OFF_JIT_FMA_SPLIT)
     a.movl(J_E3, 0x183)
-    a.call("jit_emit_alu0_lit")
+    a.call("jit_sched_alu0_lit")
     a.addi(J_E0, 63, R_M4)
     a.addi(J_E1, 63, R_STATE)
     a.movl(J_E2, s2.OFF_FP_SCRATCH)
     a.movl(J_E3, 0x183)
-    a.call("jit_emit_alu0_lit")
+    a.call("jit_sched_alu0_lit")
     a.addi(J_E0, 63, R_M5)
     a.addi(J_E1, 63, R_M4)
     a.addi(J_E2, 63, 8)
     a.movl(J_E3, 0x103)
-    a.call("jit_emit_alu0_imm")
-    a.addi(J_E0, 63, 26)
-    a.addi(J_E1, 63, 4)
-    a.addi(J_E2, 63, R_M0)
-    a.addi(J_S0, 63, 3)
-    a.movl(J_E3, 0x080)               # fld64_cms w26, [R_M0] (C = 2^27+1, dist=3 from s0, rdy by t=2!)
-    a.call("jit_emit_lsu")
+    a.call("jit_sched_alu_imm")
+    # Schedule `fld64_cms w26, [R_M0]` directly via jit_sched_place (d=63 avoids integer SB[26],
+    # y=R_M0 enforces lsu_delay=2 & Rule 9 st_cms_delay=2 automatically!).
+    a.movl(J_W0, (0x080 << 20) | (26 << 14) | (4 << 8) | (R_M0 << 2) | 3)
+    a.movl(J_E3, (63 << 16) | (63 << 8) | R_M0)
+    a.addi(J_E2, 63, SAFL_IS_LD_CMS)
+    a.addi(J_E1, 63, SKIND_LSU_LD)
+    a.call("jit_sched_place")
+    a.mov(J_E0, 63)                   # flush(0): emit setup & preceding FPU ops with 0 extra drain NOPs!
+    a.call("jit_sched_flush")
     a.mov(J_E0, J_RS1)
     a.call("jit_fp_wait_w")
     a.mov(J_E0, J_RS2)
@@ -8774,12 +9083,8 @@ def _emit_jit_codegen_helpers(
 
     # t=0: fmul w31, a, b (p_hi, rdy 4)
     _dfpu(0x320, 31, J_RS1, J_RS2, x_is_var=True, y_is_var=True)
-    # t=1: addl R_M0, R_STATE, OFF_JIT_FPCR_PC2 (ready for STUB_FMA if slow branch taken)
-    a.addi(J_E0, 63, R_M0)
-    a.addi(J_E1, 63, R_STATE)
-    a.movl(J_E2, OFF_JIT_FPCR_PC2)
-    a.movl(J_E3, 0x183)
-    a.call("jit_emit_alu0_lit")
+    # t=1: nop (guarantees Quirk 1.2 dist >= 3 from fld64_cms w26 at <= -1 to t=2!)
+    a.call("jit_emit_nop")
     # t=2: fmul w28, a, w26 (ta, dist=2 from fld64_cms! rdy 6)
     _dfpu(0x320, 28, J_RS1, 26, x_is_var=True)
     # t=3: fmul w29, b, w26 (tb, dist=3 from fld64_cms! rdy 7)
@@ -8864,9 +9169,9 @@ def _emit_jit_codegen_helpers(
     _dfpu(0x320, 26, 26, 27)
     # t=22: fsub w27, w30, w31 (v = s - p_hi, rdy 26)
     _dfpu(0x348, 27, 30, 31)
-    # t=23: br.a slow_jump (+232 -> t=52!) (checks exp_p > exp_s + 1; flags from t=19 intact!)
+    # t=23: br.a slow_jump (+216 -> t=50!) (checks exp_p > exp_s + 50; flags from t=19 intact!)
     a.movl(J_E3, (5 << 29) | (CC_A << 25))
-    a.addl(J_E2, J_CUR, 232)
+    a.addl(J_E2, J_CUR, 216)
     a.call("jit_emit_br")
     # t=24: fadd w25, w25, w29 (e2 = e1 + lh, rdy 28)
     _dfpu(0x340, 25, 25, 29)
@@ -8900,9 +9205,9 @@ def _emit_jit_codegen_helpers(
     a.call("jit_emit_alu0_lit")
     # t=30: fsub w29, w31, w29 (q = p_hi - u, dist=4 from t=26! rdy 34)
     _dfpu(0x348, 29, 31, 29)
-    # t=31: br.ae slow_jump (+168 -> t=52!)
+    # t=31: br.ae slow_jump (+152 -> t=50!)
     a.movl(J_E3, (5 << 29) | (CC_AE << 25))
-    a.addl(J_E2, J_CUR, 168)
+    a.addl(J_E2, J_CUR, 152)
     a.call("jit_emit_br")
     # t=32: fadd w25, w25, w26 (p_lo = e3 + ll, dist=4 from t=28! 100% exact 53-bit p_lo! rdy 36)
     _dfpu(0x340, 25, 25, 26)
@@ -8939,7 +9244,7 @@ def _emit_jit_codegen_helpers(
     a.call("jit_emit_2nops")
     a.call("jit_emit_2nops")
     # t=43: form=1 { fchs w26, w26 (for FNMSUB/FNMADD) or NOP | FIST.local.64 [local5+8], w26 (dist=5 from t=38!) }
-    # (FIST reads pre-fchs w26 in same cycle; fchs ready at t=47, so t=46 br.ne -> t=50 has dist=4 >= Rule 11!)
+    # (FIST reads pre-fchs w26 in same cycle; fchs ready at t=47, so t=46 br.ne -> t=51 has dist=4 >= Rule 11!)
     a.movl(J_W0, TM5_NOP)
     a.testi(J_OP, 2)
     a.br_cc(CC_E, "jfma_t43_emit")
@@ -8957,16 +9262,16 @@ def _emit_jit_codegen_helpers(
     a.movl(J_W0, _imm(0x173, 62, R_M1, 0))
     a.movl(J_W1, W1_LSU_COMMIT | (0x053 << 20) | (R_TMP << 14) | (21 << 8) | 9)
     a.call("jit_emit_pair")
-    # t=46: form=3 dual-issue { br.ne +32 (to t=50 fadd|4!) | cmpi 62, R_TMP, 0 (ALU0) }
-    a.addi(J_W0, J_CUR, 32)
+    # t=46: form=3 dual-issue { br.ne +40 (to t=51 fadd|4!) | cmpi 62, R_TMP, 0 (ALU0) }
+    a.addi(J_W0, J_CUR, 40)
     a.shri(J_W0, J_W0, 3)
     a.andl(J_W0, J_W0, 0x7FFFFF)
     a.orl(J_W0, J_W0, (5 << 29) | (CC_NE << 25))
     a.movl(J_W1, 0xE0000000 | _imm(0x173, 62, R_TMP, 0))
     a.call("jit_emit_pair")
-    # t=47: br.e +24 (to t=50 fadd|4!) (err == 0 exact fast hit!)
+    # t=47: br.e +32 (to t=51 fadd|4!) (err == 0 exact fast hit!)
     a.movl(J_E3, (5 << 29) | (CC_E << 25))
-    a.addi(J_E2, J_CUR, 24)
+    a.addi(J_E2, J_CUR, 32)
     a.call("jit_emit_br")
     # t=48: testl 62, R_TMP, 0x3FFFFFFF (midpoint ties ONLY have lo==0 & hi in {0x80000000, 0xC0000000}!)
     a.addi(J_E0, 63, 62)
@@ -8974,21 +9279,11 @@ def _emit_jit_codegen_helpers(
     a.movl(J_E2, 0x3FFFFFFF)
     a.movl(J_E3, 0x1E3)
     a.call("jit_emit_alu0_lit")
-    # t=49: br.e slow_jump (+24 -> t=52!)
-    a.movl(J_E3, (5 << 29) | (CC_E << 25))
-    a.addi(J_E2, J_CUR, 24)
-    a.call("jit_emit_br")
-    # t=50: FAST EXACT HIT! fadd|4 w[J_RD], w30, w26 (ZERO FLDCR! exact result + exact NX flag!)
-    a.mov(J_E0, J_RD)
-    a.addi(J_E1, 63, 30)
-    a.addi(J_E2, 63, 26)
-    a.movl(J_E3, 0x344)               # fadd|4
-    a.call("jit_emit_fpu")
-    # t=51: br done (+16 -> t=53 over slow_jump!)
-    a.movl(J_E3, 0x80000000)
+    # t=49: br.ne +16 (to t=51 fadd|4!) (non-tie falls straight into fadd|4; tie falls through to t=50 slow_jump!)
+    a.movl(J_E3, (5 << 29) | (CC_NE << 25))
     a.addi(J_E2, J_CUR, 16)
     a.call("jit_emit_br")
-    # t=52 (`slow_jump`): patchable `br STUB_FMA` (stub+0 = J_CUR, stub+4 = 0x80000000!)
+    # t=50 (`slow_jump`): patchable `br STUB_FMA` (stub+0 = J_CUR, stub+4 = 0x80000000!)
     a.label("jfma_emit_slow_jump")
     a.pop(J_S0)
     a.st32_cms(J_S0, J_CUR)           # +0: br_addr1 = slow_jump
@@ -8998,12 +9293,18 @@ def _emit_jit_codegen_helpers(
     a.movl(J_E3, 0x80000000)
     a.mov(J_E2, 63)
     a.call("jit_emit_br")
-    # +96 (`done`): record return_native_pc = J_CUR at stub+24!
+    # t=51: FAST EXACT HIT! fadd|4 w[J_RD], w30, w26 -> FALLS STRAIGHT THROUGH (ZERO br done!)
+    a.mov(J_E0, J_RD)
+    a.addi(J_E1, 63, 30)
+    a.addi(J_E2, 63, 26)
+    a.movl(J_E3, 0x344)               # fadd|4
+    a.call("jit_emit_fpu")
+    # t=52 (`done`): record return_native_pc = J_CUR at stub+24!
     a.addi(R_TMP, J_S0, 24)
     a.st32_cms(R_TMP, J_CUR)          # +24: arg1 = return_native_pc
-    # Mark w[J_RD] ready at +2 (fadd|4 at +104 -> br +112 -> done +128 = dist 2 -> +2 = total dist 4 >= Rule 11!)
+    # Mark w[J_RD] ready at +3 (fadd|4 just emitted at -1 -> +3 = exact dist 4 >= Rule 11!)
     a.mov(J_E0, J_RD)
-    a.addi(J_E1, 63, 2)
+    a.addi(J_E1, 63, 3)
     a.call("jit_fp_mark_w")
     a.mov(J_E0, J_RD)
     a.call("jit_fp_mark_dirty")
@@ -12333,14 +12634,7 @@ def _emit_jit_compiler(
     a.push(J_E4)                      # save arg0
     a.push(J_E5)                      # save return_native_pc
     a.push(J_S1)                      # save rs3
-    # Restore FPCR=0x027F (R_M0 already holds &OFF_JIT_FPCR_PC2 from fast path!)
-    a.mov(J_E0, 63)
-    a.addi(J_E1, 63, 4)
-    a.addi(J_E2, 63, R_M0)
-    a.addi(J_S0, 63, 1)
-    a.movl(J_E3, 0x0B8)               # fldcr_cms [R_M0]
-    a.call("jit_emit_lsu")
-    a.call("jit_emit_nop")            # Rule 10: FLDCR -> FE2D >= 2
+    # FPCR is already permanently 0x027F (zero-FLDCR fast path never alters FPCR!)
     # fe2d|4 w30, w[rs1]
     a.addi(J_E0, 63, 30)
     a.mov(J_E1, 63)
@@ -12430,8 +12724,10 @@ def _emit_jit_compiler(
     # --- STUB_FP_BR (9): cold exit for fused `FLE.D/FLT.D + BNE/C.BNEZ` (taken branch!) ---
     # arg0 (J_E4) = target_pc, arg1 (J_E5) = (seg_insns << 8) | host_rd, arg2 (J_S1) = blk_dirty_mask
     a.label("jfb_fp_br_stub")
-    # 1. addi host_rd, 63, (0 if bit7(arg1) else 1) (exact architectural result for taken comparison!)
+    # 1. addi host_rd, 63, (0 if bit6(arg1) else 1) (skip if host_rd >= 62, e.g. unroll exit!)
     a.andi(J_E0, J_E5, 63)
+    a.cmpi(J_E0, 62)
+    a.br_cc(CC_AE, "jfbfb_skip_rd")
     a.addi(J_E1, 63, 63)
     a.addi(J_E2, 63, 1)
     a.testi(J_E5, 0x40)
@@ -12440,6 +12736,7 @@ def _emit_jit_compiler(
     a.label("jfbfb_val_ok")
     a.movl(J_E3, 0x103)
     a.call("jit_emit_alu0_imm")
+    a.label("jfbfb_skip_rd")
     # 2. orl R_FP_DIRTY, R_FP_DIRTY, blk_dirty_mask (if non-zero)
     a.cmpi(J_S1, 0)
     a.br_cc(CC_E, "jfbfb_nodirty")
