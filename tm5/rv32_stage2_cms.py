@@ -189,8 +189,11 @@ OFF_JIT_FP_DIRTY = 0x27C   # Compile-time spill slot for R_FP_DIRTY (r61) around
 # Placed at +0xC00..+0x10FF to leave +0x200..+0xBFF clear for Phase 2 JIT state & stub queue.
 OFF_PS2_HEAD = 0xC00       # read index (0..255)
 OFF_PS2_TAIL = 0xC04       # write index (0..255)
-OFF_PS2_POLL = 0xC08       # periodic poll divider in check_irqs / jit_check_irqs
-OFF_PCI_POLL = 0xC0C       # periodic PCI IRQ 9 poll divider in jit_check_irqs
+OFF_PS2_POLL = 0xC08       # i8042 poll in check_irqs / jit_check_irqs: last TSC (hw_tsc_time) or divider
+OFF_PCI_POLL = 0xC0C       # PCI IRQ 9 poll in jit_check_irqs: last TSC (hw_tsc_time) or divider
+# A read of ports 0x64 / 0xA0 takes microseconds, so busy guests poll them by time, not by instruction count.
+PS2_POLL_CYCLES = 430_000  # 0.5 ms at 860 MHz: under one PS/2 byte time
+PCI_POLL_CYCLES = 110_000  # 128 us
 OFF_PLIC_PRIO_I8042 = 0xC10  # i8042 PS/2 FIFO IRQ 12 priority
 OFF_PS2_BUF = 0xD00        # 256 x 4B entries: (hw_status << 8) | data_byte (+0xD00..+0x10FF)
 
@@ -553,6 +556,15 @@ class RV32Asm(TM5Asm):
     def rdcsr1_tsc_hi(self, d: int, *, commit: bool | None = None) -> None:
         # RDCSR1 d, 4e0:63 (exact CMS 4.3.0#7 0x0a5d08/0x0a5d18 TM5800 64-bit hardware TSC high 32 bits)
         self.alu1(0x4E003F03 | ((d & 63) << 14), commit=commit)
+
+    def emit_poll_due(self, off: int, cycles: int, skip: str, now: int, last: int) -> None:
+        """Branch to `skip` unless `cycles` TSC cycles have passed since the stamp at `off`; else restamp it."""
+        self.rdcsr1_tsc_lo(now)
+        self.ld_state(last, off)
+        self.sub(last, now, last)
+        self.cmpl(last, cycles)
+        self.br_cc(CC_B, skip)
+        self.st_state(off, now)
 
     def emit_rd_hw_time(self, lo_reg: int, hi_reg: int, tmp_reg: int) -> None:
         # Tear-free 64-bit TM5800 hardware TSC (860.05 MHz) >> 6 = 13,438,281 Hz.
@@ -1706,7 +1718,11 @@ def _emit_mmio(
     a.testl(R_M4, 0x80)
     a.br_cc(CC_NE, "uw_0_dll")
     # THR write -> real COM1 0x3f8 + VGA 0xB8000 mirror!
-    a.addi(R_TMP, 63, 1)
+    # Latch THRE only when its interrupt is enabled (IER bit 1). The JIT's IRQ poll and SRET
+    # fast paths treat a set latch as pending; enabling IER bit 1 latches it anyway.
+    a.ld_state(R_TMP, OFF_UART_IER)
+    a.shri(R_TMP, R_TMP, 1)
+    a.andi(R_TMP, R_TMP, 1)
     a.st_state(OFF_UART_THRE, R_TMP)
     a.br("console_putc")
     a.label("uw_0_dll")
@@ -2444,14 +2460,17 @@ def _emit_traps_irqs_sbi(
     else:
         a.addi(R_IRQ_CNT, 63, 64)
     if i8042_fifo:
-        # Drain hardware PS/2 i8042 every 8th check_irqs (every 512 RV32 insns) so
+        # Drain hardware PS/2 i8042 every 0.5 ms (or every 8th check_irqs) so
         # keystrokes & pointing stick packets queue cleanly even during slow redraws!
-        a.ld_state(R_T2, OFF_PS2_POLL)
-        a.addi(R_T2, R_T2, 1)
-        a.andi(R_T2, R_T2, 7)
-        a.st_state(OFF_PS2_POLL, R_T2)
-        a.cmpi(R_T2, 0)
-        a.br_cc(CC_NE, "ci_nops2")
+        if hw_tsc_time:
+            a.emit_poll_due(OFF_PS2_POLL, PS2_POLL_CYCLES, "ci_nops2", R_T2, R_T3)
+        else:
+            a.ld_state(R_T2, OFF_PS2_POLL)
+            a.addi(R_T2, R_T2, 1)
+            a.andi(R_T2, R_T2, 7)
+            a.st_state(OFF_PS2_POLL, R_T2)
+            a.cmpi(R_T2, 0)
+            a.br_cc(CC_NE, "ci_nops2")
         a.call("ps2_drain_hw")
         a.label("ci_nops2")
     a.ld_state(R_T2, OFF_SIP)

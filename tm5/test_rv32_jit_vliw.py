@@ -4569,6 +4569,104 @@ class TestRv32JitVliw(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(msg, "")
 
+    def test_27_polled_uart_output_keeps_fast_irq_polls(self) -> None:
+        """Console output with the THR-empty interrupt off must not leave an IRQ pending for the JIT's polls.
+
+        A set latch sent every poll and SRET through the slow path, and hot loops never reached Tier-2."""
+        for ier, want_iir in ((0, 0xC1), (2, 0xC2)):
+            with self.subTest(ier=ier):
+                p = RV32Prog()
+                p.li(T0, 0x10000000)
+                p.li(T1, 1)
+                p.sb(T1, 2, T0)                   # FCR: FIFO on
+                p.li(T1, ier)
+                p.sb(T1, 1, T0)
+                p.lbu(A3, 2, T0)                  # enabling THRI latches it once; IIR read acknowledges
+                p.li(T1, ord("K"))
+                p.sb(T1, 0, T0)
+                p.lbu(A1, 2, T0)
+                p.li(A2, 2600)
+                p.label("hot")
+                p.addi(A0, A0, 3)
+                p.xor(A0, A0, A2)
+                p.addi(A2, A2, -1)
+                p.bne(A2, ZERO, "hot")
+                p.addi(A7, ZERO, 8)
+                p.ecall()
+                _, c = run_compare(p.finalize())
+                self.assertEqual(c.read_rv_xregs()[A1], want_iir)
+                n = int.from_bytes(c.mem.read("ram", s2.STAGE2_STATE_BASE + jit.OFF_JIT_TIER2_PROMOTES, 4), "little")
+                self.assertGreater(n, 0)
+
+    def test_28_device_ports_are_polled_by_time(self) -> None:
+        """A busy guest reads the (slow) ISA ports by elapsed time, not once per few thousand instructions;
+        an idle guest still reads the PCI IRQ port at every poll after WFI."""
+        code, _ = s2.build_rv32_stage2(
+            vga_text_mirror=False, i8042_fifo=True, wfi_fast_forward=False, enable_jit=True, enable_hw_tlb=True,
+            pci_passthru=True, hw_tsc_time=True,
+        )
+        n_wfi = 40
+
+        def ports(body) -> tuple[list[int], int]:
+            p = RV32Prog()
+            # PLIC: priority 1 for the PCI IRQ, enabled for S-mode context 1
+            p.li(T0, 0x0C000000 + 4 * s2.PCI_IRQ)
+            p.li(T1, 1)
+            p.sw(T1, 0, T0)
+            p.li(T0, 0x0C002080)
+            p.li(T1, 1 << s2.PCI_IRQ)
+            p.sw(T1, 0, T0)
+            body(p)
+            p.sbi_shutdown()
+            blob = p.finalize()
+            ram = bytearray(s2.RV_GUEST_BASE + 0x30000)
+            ram[s2.RV_GUEST_BASE : s2.RV_GUEST_BASE + len(blob)] = blob
+            c = Stage2TestCPU(code, ram, s2.RV_RAM_BASE)
+            c.csrs[(0x4E0, 62)] = c.csrs[(0x4E0, 63)] = 0
+            seen, special = [], c._exec_stage2_special
+
+            def with_ports(b: tm5.Bundle) -> bool:
+                if (b.memory or 0) & 0x1FFFFFFF == 0x040012A1:  # IN AL, DX: no device has anything to report
+                    seen.append(c.read_reg(40))
+                    c.regs[0] = 0
+                    c.pc += 8
+                    c.steps += 1
+                    return True
+                return special(b)
+
+            c._exec_stage2_special = with_ports
+            while not c.halted and c.steps < 3_000_000:
+                try:
+                    c.step()
+                except tm5.Stop as e:               # OUT to the 8259A / i8042: accepted, no effect
+                    if e.args[0] != "unmodeled-port":
+                        raise
+                    c.pc += 8
+                    c.steps += 1
+            self.assertTrue(c.halted)
+            return seen, c.steps
+
+        def busy(p: RV32Prog) -> None:
+            p.li(A2, 100_000)
+            p.label("hot")
+            p.addi(A0, A0, 3)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "hot")
+
+        def idle(p: RV32Prog) -> None:
+            p.li(A2, n_wfi)
+            p.label("hot")
+            p.w32(0x10500073)
+            p.addi(A2, A2, -1)
+            p.bne(A2, ZERO, "hot")
+
+        seen, steps = ports(busy)
+        self.assertLessEqual(seen.count(0xA0), steps // s2.PCI_POLL_CYCLES + 2)
+        self.assertLessEqual(seen.count(0x64), steps // s2.PS2_POLL_CYCLES + 2)
+        self.assertGreater(seen.count(0xA0), 0)
+        seen, _ = ports(idle)
+        self.assertGreaterEqual(seen.count(0xA0), n_wfi // 8)      # one block holds up to 8 unrolled WFIs
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

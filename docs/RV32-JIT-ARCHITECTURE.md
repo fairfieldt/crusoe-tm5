@@ -65,6 +65,7 @@ TM5800 provides 64 32-bit integer registers (`r0..r63`, `r63 == 0`) and 32 80-bi
 
 ### Tier-2 (Zero-Overhead Hot-Block Optimizer)
 - Reuses the existing `STUB_IRQ` poll (`JIT_IRQ_RELOAD = 4096` guest insns) with a 2 KiB 2-hit filter (`JIT_T1_SEEN_BITMAP`, promoting on the 2nd hit = `~8,192` guest instructions, `< 0.05 ms` on 867 MHz VAIO, zero hot-path cycles).
+- **Device ports in the poll:** a busy guest reads the PCI IRQ port (`0xA0`) every 128 us and the i8042 (`0x64`) every 0.5 ms by TSC; each read costs about 2,000 cycles on the VAIO (QUIRKS 5.7). `wfi` sets `R_IRQ_CNT = JIT_IRQ_CNT_WFI`, which makes the next poll read the PCI IRQ port at once. The UART latches THR-empty only while its interrupt is enabled, so polled console output does not send every poll and `sret` through the slow path.
 - Recompiles with **`232`-instruction budget**, up to **`12` cross-page `JAL` inline hops**, and aggressive unrolling (**`8×`** for `<=10`-insn loops, **`4×`** for `11..32`-insn loops, **`2×`** for `33..72`-insn loops, **`2×`** for `<=16`-insn FP loops).
 - Installs the Tier-2 block into `JIT_TB_BASE` and **patches bundle 0 of the old Tier-1 `J_BLK_START` in-place to `br nat2`** (Rule-7 `FLUSHC + FENCE`), upgrading all existing chained callers and ICs with zero code-cache flush.
 

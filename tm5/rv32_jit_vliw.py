@@ -158,6 +158,7 @@ JIT_CODE_WATERMARK = 0x00AF0000                     # 64 KiB safety margin
 JIT_MAX_BLOCK_INSNS = 56       # Tier-1 max instructions per superblock (fast compile, compact I-cache, ~3.5 fault-map/blk)
 JIT_TIER2_MAX_INSNS = 192      # Tier-2 hot-block max instructions per superblock (wide unrolling + cross-page JAL/RET inlining)
 JIT_IRQ_RELOAD = 4096
+JIT_IRQ_CNT_WFI = -128           # R_IRQ_CNT after WFI: below any busy expiry, so the poll knows the guest is idle
 
 # Offsets inside STAGE2_STATE_BASE (0x00440000)
 OFF_JIT_CURSOR = 0x200         # Next free native address in code cache
@@ -2255,6 +2256,14 @@ def _emit_jit_runtime(
     a.label("jit_check_irqs")
     if debug_vga:
         a.vga_mark(26, "I", vga_sel=vga_sel, attr=0x4F)
+    if hw_tsc_time and pci_passthru:
+        # An idle guest (WFI left R_IRQ_CNT <= JIT_IRQ_CNT_WFI) polls the PCI IRQ at once.
+        a.cmpi(R_IRQ_CNT, JIT_IRQ_CNT_WFI)
+        a.br_cc(CC_G, "jit_irq_busy")
+        a.rdcsr1_tsc_lo(R_M1)
+        a.addl(R_M1, R_M1, -s2.PCI_POLL_CYCLES & MASK32)
+        a.st_state(s2.OFF_PCI_POLL, R_M1)
+        a.label("jit_irq_busy")
     # Precompute all 3 state pointers up front & issue ALL 3 loads BEFORE the store (0 Rule 9 stalls!)
     a.movl(R_IRQ_CNT, JIT_IRQ_RELOAD)
     a.addl(R_M2, R_STATE, OFF_JIT_LAST_TIME_LO)
@@ -2270,13 +2279,16 @@ def _emit_jit_runtime(
     a.or_(R_M0, R_TMP, R_TMP2)        # UART_THRE | SIP (already loaded!)
     a.st32_cms(R_M2, R_TIME_LO)       # update LAST_TIME_LO (after all 3 loads -> 0 Rule 9 stalls!)
     if i8042_fifo:
-        # Drain hardware PS/2 i8042 every 8th jit_check_irqs (8 * 4096 = 32768 insns)
-        a.ld_state(R_M1, s2.OFF_PS2_POLL)
-        a.addi(R_M1, R_M1, 1)
-        a.andi(R_M1, R_M1, 7)
-        a.st_state(s2.OFF_PS2_POLL, R_M1)
-        a.cmpi(R_M1, 0)
-        a.br_cc(CC_NE, "jit_irq_nops2")
+        # Drain hardware PS/2 i8042 every 0.5 ms (or every 8 * 4096 = 32768 insns)
+        if hw_tsc_time:
+            a.emit_poll_due(s2.OFF_PS2_POLL, s2.PS2_POLL_CYCLES, "jit_irq_nops2", R_M1, R_M2)
+        else:
+            a.ld_state(R_M1, s2.OFF_PS2_POLL)
+            a.addi(R_M1, R_M1, 1)
+            a.andi(R_M1, R_M1, 7)
+            a.st_state(s2.OFF_PS2_POLL, R_M1)
+            a.cmpi(R_M1, 0)
+            a.br_cc(CC_NE, "jit_irq_nops2")
         a.push_lr(J_LR)
         a.call("ps2_drain_hw")
         a.pop(J_LR)
@@ -2299,13 +2311,16 @@ def _emit_jit_runtime(
         a.br_cc(CC_NE, "jit_irq_slow")
         a.label("jit_irq_nops2_irq")
     if pci_passthru:
-        # Poll hardware PCI IRQ 9 every 4th jit_check_irqs (4 * 4096 = 16384 insns)
-        a.ld_state(R_M1, s2.OFF_PCI_POLL)
-        a.addi(R_M1, R_M1, 1)
-        a.andi(R_M1, R_M1, 3)
-        a.st_state(s2.OFF_PCI_POLL, R_M1)
-        a.cmpi(R_M1, 0)
-        a.br_cc(CC_NE, "jit_irq_nopci")
+        # Poll hardware PCI IRQ 9 every 128 us (or every 4 * 4096 = 16384 insns)
+        if hw_tsc_time:
+            a.emit_poll_due(s2.OFF_PCI_POLL, s2.PCI_POLL_CYCLES, "jit_irq_nopci", R_M1, R_M2)
+        else:
+            a.ld_state(R_M1, s2.OFF_PCI_POLL)
+            a.addi(R_M1, R_M1, 1)
+            a.andi(R_M1, R_M1, 3)
+            a.st_state(s2.OFF_PCI_POLL, R_M1)
+            a.cmpi(R_M1, 0)
+            a.br_cc(CC_NE, "jit_irq_nopci")
         a.ld_state(R_M1, s2.OFF_PLIC_CLM_S)
         a.cmpi(R_M1, 0)
         a.br_cc(CC_NE, "jit_irq_nopci")
@@ -12734,7 +12749,7 @@ def _emit_jit_compiler(
     a.label("j32_sys_not_sret")
     if hw_tsc_time:
         # WFI (0x10500073) in wall-clock hw_tsc_time mode (wfi_fast_forward=False):
-        # legal in S-mode (R_PRIV >= 1); set R_IRQ_CNT = 1 so the next block immediately
+        # legal in S-mode (R_PRIV >= 1); set R_IRQ_CNT below zero so the next block immediately
         # checks hardware/timer IRQs without bouncing through jcb_bail_zero + interpreter!
         a.cmpl(J_INSN, 0x10500073)
         a.br_cc(CC_NE, "jcb_end_interp")
@@ -12742,7 +12757,7 @@ def _emit_jit_compiler(
         a.br_cc(CC_E, "jcb_end_interp")
         a.addi(J_E0, 63, R_IRQ_CNT)
         a.addi(J_E1, 63, 63)
-        a.addi(J_E2, 63, 1)
+        a.addi(J_E2, 63, JIT_IRQ_CNT_WFI)
         a.movl(J_E3, 0x103)
         a.call("jit_sched_alu_imm")
         a.br("jcb_next")

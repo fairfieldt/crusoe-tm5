@@ -297,3 +297,10 @@ Verified live on physical Sony VAIO PCG-C1MSX (`TM5800`, CMS `4.3.0#7`) via `tm5
 - **Do not put an op of the new window into the bundle that commits the old one.** `ROLLBK` restarts at the new window's first instruction, so such an op runs twice.
 - **After `ROLLBK`, replay the whole window up to the faulting access.** Going back to translated code after each interpreted instruction hits the same device access once per window instruction: 131 million diverts during Linux boot instead of 21 million, boot in 142 s instead of 60 s, and benchmarks 2–4 times slower while drivers were active.
 - **EPC top byte:** a divert out of vec1 must use `0x7F`; with `0xFF`, the next `CMIT=0` trap goes to unpatched `IRAM+0x040/+0x050` and hangs.
+
+### 5.7 Measured Costs, Warm Code (VAIO, TSC, 2026-12-23)
+- **One molecule is one cycle.** 16-molecule bodies (4,096 passes) of NOPs, `{ALU1|ALU0}`, `{ALU1|LD}`, `x=48`/`x=16` loads, byte loads, `d=56` stores to one address or a run, store then load (same or different address), load then store, `CMIT=0` with a commit every 2 or 8 molecules, and untaken `br.cc` all took 20.06–20.11 cycles for 20 molecules. `d=56` stores and `x=48` loads therefore need no gap after each other; the turnaround in 1.5 is for `d=12` CMS stores.
+- **An access that crosses a 32-byte line costs 8 more cycles** (load and store). An unaligned access inside the line costs nothing.
+- **Load latency by footprint** (64-byte stride, over the L1-hit time): L2 about 9 cycles, DRAM about 58.
+- **The core clock is 1:1 with the TSC under Linux** (81,920 molecules in 82,067 cycles), so a kernel that runs slower than its molecule count is losing cycles to something else, not to LongRun.
+- **An ISA port read (`IN AL, DX` from `0x64` or `0xA0`) costs about 2,000 cycles**, derived from the drop below. The simulator counts it as one. The IRQ poll read port `0xA0` every 4th time and `0x64` every 8th, one poll per 4,096 guest instructions, and that added about 0.2 cycles to every guest instruction (SHA-256: 13.4 → 16.7 MiB/s without it). Busy guests now poll by TSC (`PCI_POLL_CYCLES`, `PS2_POLL_CYCLES`).
