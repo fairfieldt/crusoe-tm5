@@ -372,18 +372,29 @@ def emit_tm5800_hw_probe(a: RV32Asm, syms) -> None:
     a.vga_mark(35, "b")
 
     # =========================================================================
-    # T6: limit.geu (0x030, d=31) FAIL under CMIT=0
+    # T6: limit.geu (0x030, d=31) FAIL under CMIT=0 -> IRAM+0x050 -> ROLLBK (0x44000000)!
+    # Also empirically tests WHICH register banks (r10, r32, r48) are hardware-shadowed by ROLLBK!
     # =========================================================================
     def _t6_body():
-        a.addi(10, 63, 5)
+        a.movl(10, 0x11111111)
+        a.movl(32, 0x33333333)
+        a.movl(48, 0x55555555)
         a.addi(11, 63, 10)
         a.fence()
-        _raw_f2(a, _rr(0x030, 31, 10, 11), TM5_NOP, commit=False)  # limit.geu 5 >=u 10 (FAIL!)
+        a.movl(10, 0xAAAA1010, commit=False)
+        a.movl(32, 0xAAAA3232, commit=False)
+        a.movl(48, 0xAAAA4848, commit=False)
+        a.addi(14, 63, 5, commit=False)
+        _raw_f2(a, _rr(0x030, 31, 14, 11), TM5_NOP, commit=False)  # limit.geu 5 >=u 10 (FAIL -> ROLLBK!)
         a.nop(commit=False)
         a.nop(commit=True)
     _run_trapped("t6", _t6_body)
     a.shli(R_T1, R_M0, 16); a.or_(R_T1, R_T1, R_M2)
     _store_res(11, R_T1)
+    # Record EXACT post-ROLLBK values of r10, r32, r48 into [15..17]!
+    _store_res(15, 10)
+    _store_res(16, 32)
+    _store_res(17, 48)
     a.vga_mark(36, "6")
 
     # =========================================================================
@@ -455,17 +466,32 @@ def emit_tm5800_hw_probe(a: RV32Asm, syms) -> None:
         _store_res(res_mem_idx, 11)
 
     a.vga_mark(38, "7")
-    # T8: LDP slot=0 (0x100, x=0) + STAM amask=1 (0x144, d=1) on VA_A -> EXPECT ALIAS TRAP (cause 24) + ROLLBK!
-    _run_alias_test("t8", 0x100, 10, 0, 0x144, 1, 14, 0x55555555, 15, 16, 17)
+    # T8_0F: LDP slot=0 (0x100, x=0) + STAM d=0x0F (0x144) on VA_A -> [18]=vc, [19]=r10, [20]=[VA_A]
+    _run_alias_test("t8_0f", 0x100, 10, 0, 0x144, 0x0F, 14, 0x55555555, 18, 19, 20)
     a.vga_mark(39, "8")
-    # T9: LDP slot=0 (0x100, x=0) + STP slot=1, amask=1 (0x10C, d=1) on VA_A -> EXPECT ALIAS TRAP (cause 24) + ROLLBK!
-    _run_alias_test("t9", 0x100, 10, 0, 0x10C, 1, 14, 0x66666666, 18, 19, 20)
-    a.vga_mark(40, "9")
-    # T10a: STP slot=1 (0x10C, d=0) + LDAM amask=2 (0x140, x=2) on VA_A -> EXPECT ALIAS TRAP (cause 18) + ROLLBK!
-    _run_alias_test("t10a", 0x10C, 0, 14, 0x140, 10, 2, 0x77777777, 21, None, 22)
-    a.vga_mark(41, "A")
-    # T10b: LDP slot=0 (0x100, x=0) + plain ST (0x044, d=56) on VA_A -> plain ST does NOT check alias!
-    _run_alias_test("t10b", 0x100, 10, 0, 0x044, 56, 14, 0x88888888, 23, None, 24)
+    # Exact 4-slot x 6-bit (d = 1,2,4,8,16,32) silicon STAM alias-mask truth table -> [21..24]!
+    for sl in range(4):
+        a.mov(15, 63)
+        for bit_i in range(6):
+            d_mask = 1 << bit_i
+            def _sw_body(sl=sl, d_mask=d_mask):
+                a.movl(14, 0x12345678)
+                a.nop(); a.nop()
+                _raw_f1(a, TM5_NOP, _lsu_word(0x044, 56, 14, 12, 3), commit=True)
+                a.movl(14, 0x66666666)
+                a.nop(); a.nop()
+                a.fence()
+                _raw_f1(a, TM5_NOP, _lsu_word(0x100 | (sl << 3), 10, 0, 12, 3), commit=False)
+                a.nop(commit=False); a.nop(commit=False)
+                _raw_f1(a, TM5_NOP, _lsu_word(0x144, d_mask, 14, 12, 3), commit=False)
+                a.nop(commit=False); a.nop(commit=False)
+                a.nop(commit=True)
+            _run_trapped(f"sw_{sl}_{bit_i}", _sw_body)
+            a.cmpi(R_M2, 0x0B)
+            a.br_cc(CC_NE, f"prb_sw_{sl}_{bit_i}_no")
+            a.ori(15, 15, d_mask)
+            a.label(f"prb_sw_{sl}_{bit_i}_no")
+        _store_res(21 + sl, 15)
     a.vga_mark(42, "B")
 
     # =========================================================================
