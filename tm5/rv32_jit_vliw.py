@@ -152,12 +152,12 @@ JIT_TB_ENTRY_BYTES = 16
 JIT_TB_BYTES = JIT_TB_ENTRIES * JIT_TB_ENTRY_BYTES  # 0x80000 (512 KiB)
 
 JIT_CODE_BASE = 0x00540000
-JIT_CODE_END = 0x00C00000                           # 6.75 MiB code cache (1 MiB Stage-2 @ 0x00400000..0x004FFFFF)
-JIT_CODE_WATERMARK = 0x00BF0000                     # 64 KiB safety margin
+JIT_CODE_END = 0x00B00000                           # 5.75 MiB code cache (clear of 0xB00000..0xBFFFFF platform reserved!)
+JIT_CODE_WATERMARK = 0x00AF0000                     # 64 KiB safety margin
 
 # Max RV32 instructions per compiled superblock (strictly < 127 signed imm8 R_TIME_LO & < 128 pc_map!)
-JIT_MAX_BLOCK_INSNS = 112      # Tier-1 max instructions per superblock (fast compile, compact I-cache)
-JIT_TIER2_MAX_INSNS = 232      # Tier-2 hot-block max instructions per superblock (2x wider inlining/unrolling)
+JIT_MAX_BLOCK_INSNS = 56       # Tier-1 max instructions per superblock (fast compile, compact I-cache, ~3.5 fault-map/blk)
+JIT_TIER2_MAX_INSNS = 192      # Tier-2 hot-block max instructions per superblock (wide unrolling + cross-page JAL/RET inlining)
 JIT_IRQ_RELOAD = 4096
 
 # Offsets inside STAGE2_STATE_BASE (0x00440000)
@@ -235,18 +235,18 @@ OFF_JIT_RA_DEPTH = 0x3B4       # Compile-time saved outer RA stack depth (0..3) 
 OFF_JIT_XPAGE_HOPS = 0x3B8     # Compile-time cross-page JAL inline count in current superblock
 OFF_JIT_SP_CNT = 0x3BC         # Compile-time active entries in JIT_SP_CACHE_BASE (0..8)
 OFF_JIT_SP_DELTA = 0x3C0       # Compile-time cumulative sp offset delta within current basic block
-OFF_JIT_BLK_MAX_INSNS = 0x3C4  # Compile-time max insns for current block (112 Tier-1 / 232 Tier-2)
+OFF_JIT_BLK_MAX_INSNS = 0x3C4  # Compile-time max insns for current block (56 Tier-1 / 192 Tier-2)
 OFF_JIT_TIER2 = 0x3C8          # 1 while compiling a Tier-2 promoted hot block (0 = Tier-1)
 OFF_JIT_TIER2_PROMOTES = 0x3CC # Diagnostic count of Tier-1 -> Tier-2 hot-block promotions
 
-# Hardware-TLB Fault-PC -> Cold-Stub open-addressed table (512 KiB @ 0x00C80000..0x00CFFFFF,
-# matching 68040's 64K HWT_MAP to cut FL_FULL code-cache flushes in half!)
+# Hardware-TLB Fault-PC -> Cold-Stub open-addressed table (1 MiB @ 0x00C80000..0x00D7FFFF,
+# 2x expanded to 131,072 entries so lean Tier-1 blocks hold ~28,000 blocks with ZERO FL_FULL flushes!)
 # Entry layout (8 B): +0 = faulting lsu_native_pc (0=empty), +4 = stub_native_pc
 JIT_FAULT_MAP_BASE = 0x00C80000
-JIT_FAULT_MAP_ENTRIES = 65536
+JIT_FAULT_MAP_ENTRIES = 131072
 JIT_FAULT_MAP_MASK = JIT_FAULT_MAP_ENTRIES - 1
-JIT_FAULT_MAP_BYTES = JIT_FAULT_MAP_ENTRIES * 8     # 0x80000 (512 KiB)
-JIT_FAULT_MAP_WATERMARK = 49152                     # 75% max load factor
+JIT_FAULT_MAP_BYTES = JIT_FAULT_MAP_ENTRIES * 8     # 0x100000 (1 MiB, clear below OEM @ 0xEFF000!)
+JIT_FAULT_MAP_WATERMARK = 98304                     # 75% max load factor (~28,000 Tier-1 blocks!)
 
 # Verified Sony VAIO CMS 4.3.0#7 TM5800 HW TLB PTE attributes & IRAM vector slots:
 #   local6[0x18] = (guest_phys_page & ~0xFFF) | attr
@@ -1195,6 +1195,40 @@ def _emit_eff_satp(a: RV32Asm, dst: int, tmp: int) -> None:
     a.label(keep)
 
 
+def _emit_tag_flags_fs(a: RV32Asm, dst: int, eff_satp_reg: int, tmp: int) -> None:
+    """OR bit 3 (`FS_DIRTY = 8`) into `dst` iff `eff_satp_reg != 0x80000000` (not Sv32 S-mode
+    kernel) AND `sstatus.FS == Dirty (0x6000)`.
+    Excluding `FS_DIRTY` from global Sv32 kernel TB tags prevents `handle_exception` and kernel
+    blocks from thrashing whenever user processes alternate between FP-Dirty and non-FP states!
+    """
+    skip = a.uid("tfl_nofs")
+    a.cmpl(eff_satp_reg, 0x80000000)
+    a.br_cc(CC_E, skip)
+    a.shli(tmp, R_SSTATUS, 1)
+    a.and_(tmp, tmp, R_SSTATUS)
+    a.shri(tmp, tmp, 11)
+    a.andi(tmp, tmp, 8)
+    a.or_(dst, dst, tmp)
+    a.label(skip)
+
+
+def _emit_fp_fs_guard(a: RV32Asm, fail_label: str = "jcb_end_interp") -> None:
+    """Guard inline HW FP compilation: require `sstatus.FS == Dirty (0x6000)` AND NOT Sv32 S-mode
+    kernel (`R_SATP < 0 && R_PRIV != 0 && R_PC >= 0xC0000000`, matching `_emit_tag_flags_fs`)."""
+    a.andl(R_TMP, R_SSTATUS, SSTATUS_FS)
+    a.cmpl(R_TMP, SSTATUS_FS)
+    a.br_cc(CC_NE, fail_label)
+    ok = a.uid("fp_ok")
+    a.cmpi(R_SATP, 0)
+    a.br_cc(CC_GE, ok)
+    a.cmpi(R_PRIV, 0)
+    a.br_cc(CC_E, ok)
+    a.movl(R_TMP, 0xC0000000)
+    a.cmp(R_PC, R_TMP)
+    a.br_cc(CC_AE, fail_label)
+    a.label(ok)
+
+
 def _emit_jit_runtime(
     a: RV32Asm,
     syms: _JitTargetTable,
@@ -1586,6 +1620,10 @@ def _emit_jit_runtime(
     a.movl(R_M2, 0x7FC00000)
     a.label("jit_flush_asid_loop")
     a.ld32_cms(R_M1, R_M0)
+    # RISC-V Privileged Spec 4.2.1: `sfence.vma x0, rs2` (rs2 != x0) does NOT invalidate
+    # global mappings! Never wipe global kernel TB entries (tag_satp == 0x80000000)!
+    a.cmpl(R_M1, 0x80000000)
+    a.br_cc(CC_E, "jit_flush_asid_next")
     a.and_(R_TMP, R_M1, R_M2)
     a.cmp(R_TMP, R_M3)
     a.br_cc(CC_NE, "jit_flush_asid_next")
@@ -1595,7 +1633,6 @@ def _emit_jit_runtime(
     a.addi(R_M0, R_M0, 16)
     a.cmp(R_M0, R_M4)
     a.br_cc(CC_B, "jit_flush_asid_loop")
-    a.st_state(OFF_JIT_ECALL_NAT, 63)
     a.st_state(OFF_JIT_SRET_NAT, 63)
     a.nop(commit=True)
     a.ret()
@@ -1830,11 +1867,7 @@ def _emit_jit_runtime(
     a.shri(R_T2, R_SSTATUS, 17)
     a.andi(R_T2, R_T2, 6)
     a.or_(R_T2, R_T2, R_PRIV)
-    a.shli(R_TMP, R_SSTATUS, 1)
-    a.and_(R_TMP, R_TMP, R_SSTATUS)
-    a.shri(R_TMP, R_TMP, 11)
-    a.andi(R_TMP, R_TMP, 8)           # bit 3 = 1 iff sstatus.FS == Dirty
-    a.or_(R_T2, R_T2, R_TMP)
+    _emit_tag_flags_fs(a, R_T2, R_TMP2, R_TMP)
     a.shli(R_M5, R_M5, 4)
     a.or_(R_T2, R_T2, R_M5)           # expected tag_flags
     # Issue all 4 TB loads back-to-back -> ZERO lsu_delay and ZERO load_delay NOPs!
@@ -1892,11 +1925,7 @@ def _emit_jit_runtime(
     a.shri(R_T2, R_SSTATUS, 17)
     a.andi(R_T2, R_T2, 6)
     a.or_(R_T2, R_T2, R_PRIV)
-    a.shli(R_TMP2, R_SSTATUS, 1)
-    a.and_(R_TMP2, R_TMP2, R_SSTATUS)
-    a.shri(R_TMP2, R_TMP2, 11)
-    a.andi(R_TMP2, R_TMP2, 8)
-    a.or_(R_T2, R_T2, R_TMP2)
+    _emit_tag_flags_fs(a, R_T2, R_M4, R_TMP2)
     a.shli(R_TMP, R_TMP, 4)
     a.or_(R_T2, R_T2, R_TMP)
     a.ld32_cms(R_T3, R_T0)
@@ -1967,10 +1996,11 @@ def _emit_jit_runtime(
     a.push(R_TMP)                     # old_gen
     a.testi(R_PC, 1)
     a.br_cc(CC_NE, "jit_chain_to_interp")
+    _emit_eff_satp(a, R_M4, R_TMP)
     a.shri(R_T0, R_PC, 1)
     a.shri(R_T1, R_PC, 14)
     a.xor(R_T0, R_T0, R_T1)
-    a.shri(R_T1, R_SATP, 18)
+    a.shri(R_T1, R_M4, 18)
     a.xor(R_T0, R_T0, R_T1)
     a.andl(R_T0, R_T0, JIT_TB_MASK)
     a.shli(R_T0, R_T0, 4)
@@ -1980,11 +2010,7 @@ def _emit_jit_runtime(
     a.shri(R_T2, R_SSTATUS, 17)
     a.andi(R_T2, R_T2, 6)
     a.or_(R_T2, R_T2, R_PRIV)
-    a.shli(R_TMP2, R_SSTATUS, 1)
-    a.and_(R_TMP2, R_TMP2, R_SSTATUS)
-    a.shri(R_TMP2, R_TMP2, 11)
-    a.andi(R_TMP2, R_TMP2, 8)
-    a.or_(R_T2, R_T2, R_TMP2)
+    _emit_tag_flags_fs(a, R_T2, R_M4, R_TMP2)
     a.shli(R_TMP, R_TMP, 4)
     a.or_(R_T2, R_T2, R_TMP)
     a.ld32_cms(R_T3, R_T0)
@@ -1995,7 +2021,7 @@ def _emit_jit_runtime(
     a.ld32_cms(R_T3, R_T4)
     a.addi(R_T6, R_T0, 12)
     a.ld32_cms(R_T7, R_T5)
-    a.cmp(R_T3, R_SATP)
+    a.cmp(R_T3, R_M4)
     a.br_cc(CC_NE, "jit_ic_compile")
     a.ld32_cms(R_T3, R_T6)
     a.cmp(R_T3, R_T2)
@@ -2271,27 +2297,24 @@ def _emit_jit_runtime(
     a.movl(R_RESV, MASK32)            # clear LR/SC reservation (hides st_cms_delay=2!)
     a.andl(R_PC, R_T2, 0xFFFFFFFC)    # direct/vectored base (cause=8 >= 0, synchronous!)
     # Compute expected S-mode tag_flags (R_T0) and check 1-entry ECALL native target cache!
+    _emit_eff_satp(a, R_T2, R_TMP)
     a.shri(R_T0, R_SSTATUS, 17)
     a.andi(R_T0, R_T0, 6)
     a.ori(R_T0, R_T0, 1)              # R_PRIV == 1
-    a.andl(R_TMP, R_SSTATUS, s2.SSTATUS_FS)
-    a.cmpl(R_TMP, s2.SSTATUS_FS)
-    a.br_cc(CC_NE, "jec_fl_ok")
-    a.ori(R_T0, R_T0, 8)
-    a.label("jec_fl_ok")
+    _emit_tag_flags_fs(a, R_T0, R_T2, R_TMP)
     a.addl(R_M0, R_STATE, OFF_JIT_ECALL_NAT)
     a.addl(R_M1, R_STATE, OFF_JIT_ECALL_PC)
     a.addl(R_M2, R_STATE, OFF_JIT_ECALL_SATP)
     a.addl(R_M4, R_STATE, OFF_JIT_ECALL_FL)
     a.ld32_cms(R_M5, R_M0)            # cached_nat
     a.ld32_cms(R_M1, R_M1)            # cached_pc
-    a.ld32_cms(R_M2, R_M2)            # cached_satp
+    a.ld32_cms(R_M2, R_M2)            # cached_satp (eff_satp!)
     a.ld32_cms(R_M4, R_M4)            # cached_fl
     a.cmpi(R_M5, 0)
     a.br_cc(CC_E, "jec_miss")
     a.cmp(R_M1, R_PC)
     a.br_cc(CC_NE, "jec_miss")
-    a.cmp(R_M2, R_SATP)
+    a.cmp(R_M2, R_T2)
     a.br_cc(CC_NE, "jec_miss")
     a.cmp(R_M4, R_T0)
     a.br_cc(CC_NE, "jec_miss")
@@ -2324,30 +2347,33 @@ def _emit_jit_runtime(
     a.shri(R_M0, R_PC, 1)
     a.shri(R_TMP, R_PC, 14)
     a.xor(R_M0, R_M0, R_TMP)
+    a.shri(R_TMP, R_T2, 18)
+    a.xor(R_M0, R_M0, R_TMP)
     a.andl(R_M0, R_M0, JIT_TB_MASK)
     a.shli(R_M0, R_M0, 4)
     a.addl(R_M0, R_M0, JIT_TB_BASE)
     a.addi(R_M1, R_M0, 4)
     a.addi(R_M2, R_M0, 8)
     a.addi(R_M3, R_M0, 12)
-    a.ld32_cms(R_M0, R_M0)            # tb.guest_pc
-    a.ld32_cms(R_M1, R_M1)            # tb.satp
-    a.ld32_cms(R_M2, R_M2)            # tb.tag_flags
-    a.ld32_cms(R_M3, R_M3)            # tb.native_pc
-    a.cmp(R_M0, R_PC)
+    a.ld32_cms(R_M0, R_M0)            # +0: tag_pc (R_PC | 1)
+    a.ld32_cms(R_M1, R_M1)            # +4: tag_satp (eff_satp)
+    a.ld32_cms(R_M2, R_M2)            # +8: native_pc
+    a.ld32_cms(R_M3, R_M3)            # +12: tag_flags
+    a.ori(R_TMP, R_PC, 1)
+    a.cmp(R_M0, R_TMP)
     a.br_cc(CC_NE, "jit_dispatch")
-    a.cmp(R_M1, R_SATP)
+    a.cmp(R_M1, R_T2)
     a.br_cc(CC_NE, "jit_dispatch")
-    a.cmp(R_M2, R_T1)
+    a.cmp(R_M3, R_T1)
     a.br_cc(CC_NE, "jit_dispatch")
-    a.cmpi(R_M3, 0)
+    a.cmpi(R_M2, 0)
     a.br_cc(CC_E, "jit_dispatch")
     # Populate 1-entry ECALL cache and jump immediately!
     a.st_state(OFF_JIT_ECALL_PC, R_PC)
-    a.st_state(OFF_JIT_ECALL_SATP, R_SATP)
+    a.st_state(OFF_JIT_ECALL_SATP, R_T2)
     a.st_state(OFF_JIT_ECALL_FL, R_T0)
-    a.st_state(OFF_JIT_ECALL_NAT, R_M3)
-    a.mtlr(R_M3)
+    a.st_state(OFF_JIT_ECALL_NAT, R_M2)
+    a.mtlr(R_M2)
     a.nop()
     a.nop()
     a.nop()
@@ -2458,27 +2484,24 @@ def _emit_jit_runtime(
         a.cmpi(R_IRQ_CNT, 0)
         a.br_cc(CC_LE, "jri_slow")
         # Compute expected return tag_flags (R_T0) and check 1-entry SRET native target cache!
+        _emit_eff_satp(a, R_T2, R_TMP)
         a.shri(R_T0, R_SSTATUS, 17)
         a.andi(R_T0, R_T0, 6)
         a.or_(R_T0, R_T0, R_PRIV)
-        a.andl(R_TMP, R_SSTATUS, s2.SSTATUS_FS)
-        a.cmpl(R_TMP, s2.SSTATUS_FS)
-        a.br_cc(CC_NE, "jsr_fl_ok")
-        a.ori(R_T0, R_T0, 8)
-        a.label("jsr_fl_ok")
+        _emit_tag_flags_fs(a, R_T0, R_T2, R_TMP)
         a.addl(R_M0, R_STATE, OFF_JIT_SRET_NAT)
         a.addl(R_M1, R_STATE, OFF_JIT_SRET_PC)
         a.addl(R_M2, R_STATE, OFF_JIT_SRET_SATP)
         a.addl(R_M4, R_STATE, OFF_JIT_SRET_FL)
         a.ld32_cms(R_M5, R_M0)        # cached_nat
         a.ld32_cms(R_M1, R_M1)        # cached_pc
-        a.ld32_cms(R_M2, R_M2)        # cached_satp
+        a.ld32_cms(R_M2, R_M2)        # cached_satp (eff_satp!)
         a.ld32_cms(R_M4, R_M4)        # cached_fl
         a.cmpi(R_M5, 0)
         a.br_cc(CC_E, "jsr_miss")
         a.cmp(R_M1, R_PC)
         a.br_cc(CC_NE, "jsr_miss")
-        a.cmp(R_M2, R_SATP)
+        a.cmp(R_M2, R_T2)
         a.br_cc(CC_NE, "jsr_miss")
         a.cmp(R_M4, R_T0)
         a.br_cc(CC_NE, "jsr_miss")
@@ -2495,29 +2518,32 @@ def _emit_jit_runtime(
         a.shri(R_M0, R_PC, 1)
         a.shri(R_TMP, R_PC, 14)
         a.xor(R_M0, R_M0, R_TMP)
+        a.shri(R_TMP, R_T2, 18)
+        a.xor(R_M0, R_M0, R_TMP)
         a.andl(R_M0, R_M0, JIT_TB_MASK)
         a.shli(R_M0, R_M0, 4)
         a.addl(R_M0, R_M0, JIT_TB_BASE)
         a.addi(R_M1, R_M0, 4)
         a.addi(R_M2, R_M0, 8)
         a.addi(R_M3, R_M0, 12)
-        a.ld32_cms(R_M0, R_M0)
-        a.ld32_cms(R_M1, R_M1)
-        a.ld32_cms(R_M2, R_M2)
-        a.ld32_cms(R_M3, R_M3)
-        a.cmp(R_M0, R_PC)
+        a.ld32_cms(R_M0, R_M0)        # +0: tag_pc (R_PC | 1)
+        a.ld32_cms(R_M1, R_M1)        # +4: tag_satp (eff_satp)
+        a.ld32_cms(R_M2, R_M2)        # +8: native_pc
+        a.ld32_cms(R_M3, R_M3)        # +12: tag_flags
+        a.ori(R_TMP, R_PC, 1)
+        a.cmp(R_M0, R_TMP)
         a.br_cc(CC_NE, "jit_dispatch")
-        a.cmp(R_M1, R_SATP)
+        a.cmp(R_M1, R_T2)
         a.br_cc(CC_NE, "jit_dispatch")
-        a.cmp(R_M2, R_T1)
+        a.cmp(R_M3, R_T1)
         a.br_cc(CC_NE, "jit_dispatch")
-        a.cmpi(R_M3, 0)
+        a.cmpi(R_M2, 0)
         a.br_cc(CC_E, "jit_dispatch")
         a.st_state(OFF_JIT_SRET_PC, R_PC)
-        a.st_state(OFF_JIT_SRET_SATP, R_SATP)
+        a.st_state(OFF_JIT_SRET_SATP, R_T2)
         a.st_state(OFF_JIT_SRET_FL, R_T0)
-        a.st_state(OFF_JIT_SRET_NAT, R_M3)
-        a.mtlr(R_M3)
+        a.st_state(OFF_JIT_SRET_NAT, R_M2)
+        a.mtlr(R_M2)
         a.nop()
         a.nop()
         a.nop()
@@ -8184,17 +8210,16 @@ def _emit_jit_codegen_helpers(
     a.cmp(J_E4, J_PAGE_END)
     a.br_cc(CC_B, "jjal_page_ready")
     a.label("jjal_try_xpage")
+    # Tier-1 (cold): 0 cross-page hops (keep cold blocks compact & ~3.5 fault-map entries/blk!);
+    # Tier-2 (hot): up to 4 cross-page hops (inline full hot call trees across pages!).
+    a.ld_state(J_E0, OFF_JIT_TIER2, tmp=J_W0)
+    a.cmpi(J_E0, 0)
+    a.br_cc(CC_E, "jjal_chain")
     a.addi(R_TMP2, R_TMP2, -8)
     a.cmp(J_INSNS, R_TMP2)
     a.br_cc(CC_AE, "jjal_chain")
     a.ld_state(R_TMP, OFF_JIT_XPAGE_HOPS)
-    a.addi(R_TMP2, 63, 4)
-    a.ld_state(J_E0, OFF_JIT_TIER2, tmp=J_W0)
-    a.cmpi(J_E0, 0)
-    a.br_cc(CC_E, "jjal_xhop_cmp")
-    a.addi(R_TMP2, 63, 12)
-    a.label("jjal_xhop_cmp")
-    a.cmp(R_TMP, R_TMP2)
+    a.cmpi(R_TMP, 4)
     a.br_cc(CC_AE, "jjal_chain")
     a.label("jjal_page_ready")
     a.cmpi(J_IMM, 0)
@@ -10222,6 +10247,18 @@ def _emit_jit_compiler(
     a.add(R_TMP, R_TMP, J_STUB_CNT)
     a.cmpi(R_TMP, JIT_STUB_MAX - 4)
     a.br_cc(CC_AE, "jcb_end_fallthrough")
+    # Keep OFF_JIT_SEG_INSNS < 120 so every `addi R_TIME_LO, R_TIME_LO, seg_insns`
+    # stays strictly within signed imm8 (-128..+127) even in 232-insn Tier-2 blocks!
+    a.ld_state(R_TMP, OFF_JIT_SEG_INSNS)
+    a.cmpi(R_TMP, 120)
+    a.br_cc(CC_B, "jcb_seg_ok")
+    a.st_state(OFF_JIT_SEG_INSNS, 63, tmp=R_TMP2)
+    a.addi(J_E0, 63, R_TIME_LO)
+    a.addi(J_E1, 63, R_TIME_LO)
+    a.mov(J_E2, R_TMP)
+    a.movl(J_E3, 0x103)
+    a.call("jit_sched_alu_imm")
+    a.label("jcb_seg_ok")
 
     # 2. Check if J_PC is already in pc_map (ONLY possible when a backward JAL was inlined!)
     a.ld_state(R_TMP, OFF_JIT_HAS_BACK_JAL)
@@ -10363,9 +10400,7 @@ def _emit_jit_compiler(
     a.cmpi(J_E5, 6)
     a.br_cc(CC_E, "jc0_lw_sw")
     # Compressed FP Q0: C.FLD(1), C.FLW(3), C.FSD(5), C.FSW(7) when sstatus.FS == Dirty
-    a.andl(R_TMP, R_SSTATUS, SSTATUS_FS)
-    a.cmpl(R_TMP, SSTATUS_FS)
-    a.br_cc(CC_NE, "jcb_end_interp")
+    _emit_fp_fs_guard(a)
     a.cmpi(J_E5, 1)                   # C.FLD
     a.br_cc(CC_E, "jc0_fld_fsd")
     a.cmpi(J_E5, 5)                   # C.FSD
@@ -10703,9 +10738,7 @@ def _emit_jit_compiler(
     a.br("jcb_next")
 
     a.label("jc2_fp_sp")
-    a.andl(R_TMP, R_SSTATUS, SSTATUS_FS)
-    a.cmpl(R_TMP, SSTATUS_FS)
-    a.br_cc(CC_NE, "jcb_end_interp")
+    _emit_fp_fs_guard(a)
     a.cmpi(J_E5, 1)                   # C.FLDSP
     a.br_cc(CC_NE, "jc2_not_fldsp")
     a.cmpi(J_RD, 25)
@@ -10816,14 +10849,21 @@ def _emit_jit_compiler(
     # Unsupported opcode -> end block & run 1 insn in interpreter!
     a.br("jcb_end_interp")
 
-    # --- MISC-MEM (0x0F): RAM-only FENCE (f3==0, pred/succ I=0 & O=0) is a no-op on UP RV32! ---
-    # Device I/O fences (pred/succ I or O bits = 0x0CC00000, used by PCI/OHCI/Radeon DMA/MMIO)
-    # and FENCE.I (f3==1) MUST exit to interpreter so TM5800 drains its store buffer / MMIO!
+    # --- MISC-MEM (0x0F): FENCE (f3==0) compiled inline! ---
+    # RAM-only FENCE (pred/succ I=0 & O=0) is a zero-cycle no-op on UP RV32;
+    # Device I/O fences (pred/succ I or O bits = 0x0CC00000, used by PCI/OHCI/Radeon DMA/MMIO
+    # and Linux `do_idle`/`arch_cpu_idle`) flush the scheduler and emit a 1-cycle TM5800 FENCE
+    # (`0x02C00003`) inline instead of bouncing to the interpreter! FENCE.I (f3==1) exits to interp.
     a.label("j32_misc_mem")
     a.cmpi(J_OP, 0)
     a.br_cc(CC_NE, "jcb_end_interp")
     a.testl(J_INSN, 0x0CC00000)
-    a.br_cc(CC_NE, "jcb_end_interp")
+    a.br_cc(CC_E, "jcb_next")
+    a.call("jit_sched_seal_spec")
+    a.call("jit_sched_flush")
+    a.movl(J_W0, TM5_NOP)
+    a.movl(J_W1, W1_LSU_COMMIT | 0x02C00003)
+    a.call("jit_emit_pair")
     a.br("jcb_next")
 
     # --- AMO (0x2F): inline LR.W, SC.W (fail + success), and AMOADD/SWAP/XOR/OR/AND ---
@@ -12409,9 +12449,7 @@ def _emit_jit_compiler(
 
     # --- LOAD-FP (0x07): FLD (f3=3) / FLW (f3=2) ---
     a.label("j32_fload")
-    a.andl(R_TMP, R_SSTATUS, SSTATUS_FS)
-    a.cmpl(R_TMP, SSTATUS_FS)
-    a.br_cc(CC_NE, "jcb_end_interp")
+    _emit_fp_fs_guard(a)
     a.cmpi(J_RD, 25)
     a.br_cc(CC_AE, "jcb_end_interp")
     a.cmpi(J_OP, 2)
@@ -12425,9 +12463,7 @@ def _emit_jit_compiler(
 
     # --- STORE-FP (0x27): FSD (f3=3) / FSW (f3=2) ---
     a.label("j32_fstore")
-    a.andl(R_TMP, R_SSTATUS, SSTATUS_FS)
-    a.cmpl(R_TMP, SSTATUS_FS)
-    a.br_cc(CC_NE, "jcb_end_interp")
+    _emit_fp_fs_guard(a)
     a.cmpi(J_RS2, 25)
     a.br_cc(CC_AE, "jcb_end_interp")
     a.cmpi(J_OP, 2)
@@ -12443,9 +12479,7 @@ def _emit_jit_compiler(
 
     # --- FMADD/FMSUB/FNMSUB/FNMADD.D (0x43/0x47/0x4B/0x4F, fmt=1) ---
     a.label("j32_op_fmadd")
-    a.andl(R_TMP, R_SSTATUS, SSTATUS_FS)
-    a.cmpl(R_TMP, SSTATUS_FS)
-    a.br_cc(CC_NE, "jcb_end_interp")
+    _emit_fp_fs_guard(a)
     a.shri(R_TMP, J_INSN, 25)
     a.andi(R_TMP, R_TMP, 3)
     a.cmpi(R_TMP, 1)                  # fmt == 1 (.D)
@@ -12475,9 +12509,7 @@ def _emit_jit_compiler(
 
     # --- OP-FP (0x53): native HW FPU double-precision arithmetic, compares, FMV/FNEG, FCVT.D.W/WU ---
     a.label("j32_op_fp")
-    a.andl(R_TMP, R_SSTATUS, SSTATUS_FS)
-    a.cmpl(R_TMP, SSTATUS_FS)
-    a.br_cc(CC_NE, "jcb_end_interp")
+    _emit_fp_fs_guard(a)
     a.shri(J_E4, J_INSN, 25)          # funct7 (0..127)
 
     # 1. FLE.D / FLT.D / FEQ.D (f7 = 0x51, f3 = 0/1/2; J_RD is int GPR!)
@@ -12592,10 +12624,27 @@ def _emit_jit_compiler(
     a.br_cc(CC_E, "jcg_ecall")
     # SRET (0x10200073) — legal ONLY in S-mode (R_PRIV >= 1); U-mode traps via interpreter!
     a.cmpl(J_INSN, 0x10200073)
-    a.br_cc(CC_NE, "jcb_end_interp")
+    a.br_cc(CC_NE, "j32_sys_not_sret")
     a.cmpi(R_PRIV, 0)
     a.br_cc(CC_E, "jcb_end_interp")
     a.br("jcg_sret")
+    a.label("j32_sys_not_sret")
+    if hw_tsc_time:
+        # WFI (0x10500073) in wall-clock hw_tsc_time mode (wfi_fast_forward=False):
+        # legal in S-mode (R_PRIV >= 1); set R_IRQ_CNT = 1 so the next block immediately
+        # checks hardware/timer IRQs without bouncing through jcb_bail_zero + interpreter!
+        a.cmpl(J_INSN, 0x10500073)
+        a.br_cc(CC_NE, "jcb_end_interp")
+        a.cmpi(R_PRIV, 0)
+        a.br_cc(CC_E, "jcb_end_interp")
+        a.addi(J_E0, 63, R_IRQ_CNT)
+        a.addi(J_E1, 63, 63)
+        a.addi(J_E2, 63, 1)
+        a.movl(J_E3, 0x103)
+        a.call("jit_sched_alu_imm")
+        a.br("jcb_next")
+    else:
+        a.br("jcb_end_interp")
 
     a.label("j32_sys_csr")
     a.cmpi(J_OP, 4)                   # funct3 == 4 is illegal!
@@ -12778,14 +12827,20 @@ def _emit_jit_compiler(
     a.label("jfb_fwd_done")
 
     # 1. Write bundle 0 + bundle 1 w1 at J_BLK_START (dual-issue ALU1+ALU0!):
-    #    w0 (ALU1): addi R_IRQ_CNT, R_IRQ_CNT, -J_INSNS
-    #    w1 (ALU0): commit | form=2 | cmpi R_IRQ_CNT, J_INSNS  (samples OLD R_IRQ_CNT!)
+    #    w0 (ALU1): addi R_IRQ_CNT, R_IRQ_CNT, -min(J_INSNS, 127)
+    #    w1 (ALU0): commit | form=2 | cmpi R_IRQ_CNT, min(J_INSNS, 127)  (samples OLD R_IRQ_CNT!)
+    #    Clamp to 127 (signed imm8 max!) so Tier-2 blocks (128..232 insns) NEVER wrap positive!
     #    bundle 1 w1 (+12): W1_BRU_NOP (bundle 1 w0 at +8 is written by STUB_IRQ below!)
-    a.sub(R_TMP, 63, J_INSNS)
+    a.mov(R_TMP2, J_INSNS)
+    a.cmpi(R_TMP2, 127)
+    a.br_cc(CC_BE, "jfb_irq_imm_ok")
+    a.addi(R_TMP2, 63, 127)
+    a.label("jfb_irq_imm_ok")
+    a.sub(R_TMP, 63, R_TMP2)
     a.andl(R_TMP, R_TMP, 0xFF)
     a.movl(J_W0, (0x103 << 20) | (R_IRQ_CNT << 14) | (R_IRQ_CNT << 8))
     a.or_(J_W0, J_W0, R_TMP)
-    a.andl(R_TMP, J_INSNS, 0xFF)
+    a.andl(R_TMP, R_TMP2, 0xFF)
     a.movl(J_W1, W1_ALU0_COMMIT | (0x173 << 20) | (62 << 14) | (R_IRQ_CNT << 8))
     a.or_(J_W1, J_W1, R_TMP)
     a.st32_cms(J_BLK_START, J_W0, commit=True)
@@ -13286,11 +13341,7 @@ def _emit_jit_compiler(
     a.shri(R_TMP, R_SSTATUS, 17)
     a.andi(R_TMP, R_TMP, 6)
     a.or_(R_TMP, R_TMP, R_PRIV)
-    a.shli(J_E0, R_SSTATUS, 1)
-    a.and_(J_E0, J_E0, R_SSTATUS)
-    a.shri(J_E0, J_E0, 11)
-    a.andi(J_E0, J_E0, 8)
-    a.or_(R_TMP, R_TMP, J_E0)
+    _emit_tag_flags_fs(a, R_TMP, R_M5, J_E0)
     a.shli(R_TMP2, R_TMP2, 4)
     a.or_(R_TMP, R_TMP, R_TMP2)       # tag_flags = (gen << 4) | FS_DIRTY | priv | SUM | MXR
     a.addi(R_TMP2, J_S0, 12)
@@ -13375,7 +13426,7 @@ def _emit_hw_tlb_runtime(
     # Clobbers J_E2, J_E3, R_TMP, R_TMP2; preserves J_S0, J_STUB_CNT, J_CUR, J_BLK_START!
     a.label("jit_fault_map_insert")
     a.shri(J_E2, J_E0, 3)
-    a.shri(J_E3, J_E0, 15)
+    a.shri(J_E3, J_E0, 16)
     a.xor(J_E2, J_E2, J_E3)
     a.andl(J_E2, J_E2, JIT_FAULT_MAP_MASK)
     a.label("jfmi_probe")
@@ -13972,7 +14023,7 @@ def _emit_hw_tlb_runtime(
         a.shri(R_M3, R_M3, 5)
         # Probe open-addressed JIT_FAULT_MAP_BASE for fault_pc -> stub_pc (bounded + empty-slot guarded!)
         a.shri(R_M4, R_M3, 3)
-        a.shri(R_M5, R_M3, 15)
+        a.shri(R_M5, R_M3, 16)
         a.xor(R_M4, R_M4, R_M5)
         a.andl(R_M4, R_M4, JIT_FAULT_MAP_MASK)
         a.movl(R_TMP, JIT_FAULT_MAP_ENTRIES)

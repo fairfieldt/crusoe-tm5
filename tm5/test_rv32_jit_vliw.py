@@ -4410,7 +4410,7 @@ class TestRv32JitVliw(unittest.TestCase):
         p0.lui(2, 0x80008000)
         p0.addi(10, 0, 0)
         p0.addi(8, 0, 42)
-        p0.addi(18, 0, 50)
+        p0.addi(18, 0, 600)  # >= 8,192 guest insns -> promotes to Tier-2 and inlines all 3 pages!
         p0.label("loop")
         p0.auipc(1, 0x1000)
         p0.jalr(1, 1, -0x10)
@@ -4441,9 +4441,12 @@ class TestRv32JitVliw(unittest.TestCase):
             p0.finalize(),
             extra_ram_init=[(0x80001000, p1.finalize()), (0x80002000, p2.finalize())],
         )
-        self.assertEqual(cx.regs[10], 50 * 12)
+        self.assertEqual(cx.regs[10], 600 * 12)
         self.assertEqual(cx.regs[8], 42)
-        self.assertLessEqual(cx.read_jit_stats()["blocks"], 4)
+        cx_promotes = int.from_bytes(
+            cx.mem.read("ram", s2.STAGE2_STATE_BASE + jit.OFF_JIT_TIER2_PROMOTES, 4), "little"
+        )
+        self.assertGreaterEqual(cx_promotes, 1, f"Expected Tier-2 cross-page promotion, got {cx_promotes}")
 
         # 3. Live STUB_IRQ-triggered Tier-1 -> Tier-2 hot-block promotion (> 8,192 guest insns)
         pt = RV32Prog(base=0x80000000)

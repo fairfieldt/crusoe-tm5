@@ -806,15 +806,18 @@ def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False, enable_hw_tlb: bool
         from rv32_jit_vliw import (
             JIT_CODE_BASE,
             JIT_CODE_PAGE_BITMAP,
-            JIT_CODE_PAGE_BITMAP_BYTES,
+            JIT_T1_SEEN_BITMAP,
+            JIT_T1_SEEN_BYTES,
             OFF_JIT_CURSOR,
+            OFF_JIT_ECALL_NAT,
             OFF_JIT_FLUSHES,
             OFF_JIT_GEN,
+            OFF_JIT_SRET_NAT,
         )
 
-        # Zero compiled-code VA-page bitmap (128 x 4 B)
+        # Zero compiled-code VA-page bitmap + Tier-1 seen bitmap (contiguous!)
         a.movl(R_M0, JIT_CODE_PAGE_BITMAP)
-        a.addl(R_M1, R_M0, JIT_CODE_PAGE_BITMAP_BYTES)
+        a.movl(R_M1, JIT_T1_SEEN_BITMAP + JIT_T1_SEEN_BYTES)
         a.label("tlb_flush_bmp_loop")
         a.st32_cms(R_M0, 63)
         a.addi(R_M0, R_M0, 4)
@@ -829,6 +832,8 @@ def _emit_tlb_flush(a: RV32Asm, *, enable_jit: bool = False, enable_hw_tlb: bool
 
         a.movl(R_M0, JIT_CODE_BASE)
         a.st_state(OFF_JIT_CURSOR, R_M0)
+        a.st_state(OFF_JIT_ECALL_NAT, 63)
+        a.st_state(OFF_JIT_SRET_NAT, 63)
         a.ld_state(R_M0, OFF_JIT_FLUSHES)
         a.addi(R_M0, R_M0, 1)
         a.st_state(OFF_JIT_FLUSHES, R_M0)
@@ -1534,6 +1539,10 @@ def _emit_mmio(
             (0x48, 0x25C),  # OFF_JIT_FL_FCSR
             (0x4C, 0x294),  # OFF_JIT_FL_FULL
             (0x50, 0x298),  # OFF_JIT_FL_RFNC
+            (0x54, 0x3CC),  # OFF_JIT_TIER2_PROMOTES
+            (0x58, 0x214),  # OFF_JIT_CHAIN_PATCHES
+            (0x5C, 0x230),  # OFF_JIT_SUPERBLOCKS
+            (0x60, 0x244),  # OFF_JIT_FAULT_CNT
         ):
             nxt_st = a.uid("jitstat")
             a.cmpi(R_M2, off_b)
@@ -1549,12 +1558,50 @@ def _emit_mmio(
         a.mov(R_T2, R_M4)
         a.ret()
         a.label(nxt_tsc)
-        # Stage 1B TM5800 Silicon Hardware Probe results (0x10002100..0x1000217F -> STAGE2_STATE_BASE + 0x9100)
+        # Stage 1B TM5800 Silicon Hardware Probe results (0x10002100..0x1000217F -> STAGE2_STATE_BASE + 0x9100);
+        # when no HW probe ran ([+0x9100] == 0), expose live JIT telemetry counters at 0x10002100..0x1000213F!
         nxt_prb = a.uid("acpiprb")
         a.cmpl(R_M2, 0x100)
         a.br_cc(CC_B, nxt_prb)
         a.cmpl(R_M2, 0x180)
         a.br_cc(CC_AE, nxt_prb)
+        a.movl(R_M3, STAGE2_STATE_BASE + 0x9100)
+        a.ld32_cms(R_M1, R_M3)
+        lbl_prb_raw = a.uid("acpiprb_raw")
+        a.cmpi(R_M1, 0)
+        a.br_cc(CC_NE, lbl_prb_raw)
+        a.cmpl(R_M2, 0x100)
+        lbl_prb_t1 = a.uid("acpiprb_t1")
+        a.br_cc(CC_NE, lbl_prb_t1)
+        a.movl(R_M1, 0x4A495433)  # "JIT3" live telemetry sentinel
+        a.mov(R_T2, R_M4)
+        a.ret()
+        a.label(lbl_prb_t1)
+        for off_b, st_off in (
+            (0x104, 0x20C),  # [01] OFF_JIT_BLOCKS
+            (0x108, 0x210),  # [02] OFF_JIT_FLUSHES
+            (0x10C, 0x200),  # [03] OFF_JIT_CURSOR
+            (0x110, 0x3CC),  # [04] OFF_JIT_TIER2_PROMOTES
+            (0x114, 0x214),  # [05] OFF_JIT_CHAIN_PATCHES
+            (0x118, 0x230),  # [06] OFF_JIT_SUPERBLOCKS
+            (0x11C, 0x244),  # [07] OFF_JIT_FAULT_CNT
+            (0x120, 0x248),  # [08] OFF_JIT_HW_TLB_MISSES
+            (0x124, 0x24C),  # [09] OFF_JIT_HW_TLB_DIVERTS
+            (0x128, 0x250),  # [10] OFF_JIT_HW_TLB_FLUSHES
+            (0x12C, 0x254),  # [11] OFF_JIT_FL_FENCEI
+            (0x130, 0x258),  # [12] OFF_JIT_FL_SFENCE
+            (0x134, 0x25C),  # [13] OFF_JIT_FL_FCSR
+            (0x138, 0x294),  # [14] OFF_JIT_FL_FULL
+            (0x13C, 0x298),  # [15] OFF_JIT_FL_RFNC
+        ):
+            nxt_t = a.uid("jittelem")
+            a.cmpl(R_M2, off_b)
+            a.br_cc(CC_NE, nxt_t)
+            a.ld_state(R_M1, st_off)
+            a.mov(R_T2, R_M4)
+            a.ret()
+            a.label(nxt_t)
+        a.label(lbl_prb_raw)
         a.addl(R_M3, R_M2, STAGE2_STATE_BASE + 0x9000)
         a.ld32_cms(R_M1, R_M3)
         a.mov(R_T2, R_M4)
