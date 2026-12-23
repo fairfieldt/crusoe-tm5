@@ -1559,7 +1559,7 @@ def _emit_mmio(
         a.ret()
         a.label(nxt_tsc)
         # Stage 1B TM5800 Silicon Hardware Probe results (0x10002100..0x1000217F -> STAGE2_STATE_BASE + 0x9100);
-        # when no HW probe ran ([+0x9100] == 0), expose live JIT telemetry counters at 0x10002100..0x1000213F!
+        # when no HW probe ran ([+0x9100] == 0), expose live JIT telemetry counters at 0x10002100..0x10002147!
         nxt_prb = a.uid("acpiprb")
         a.cmpl(R_M2, 0x100)
         a.br_cc(CC_B, nxt_prb)
@@ -1593,6 +1593,8 @@ def _emit_mmio(
             (0x134, 0x25C),  # [13] OFF_JIT_FL_FCSR
             (0x138, 0x294),  # [14] OFF_JIT_FL_FULL
             (0x13C, 0x298),  # [15] OFF_JIT_FL_RFNC
+            (0x140, 0x3E0),  # [16] OFF_JIT_ROLLBACKS
+            (0x144, 0x3E4),  # [17] OFF_JIT_RB_RETRANS
         ):
             nxt_t = a.uid("jittelem")
             a.cmpl(R_M2, off_b)

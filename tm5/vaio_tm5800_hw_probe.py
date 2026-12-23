@@ -728,7 +728,7 @@ def emit_tm5800_hw_probe(a: RV32Asm, syms) -> None:
         a.ld_state(R_M5, PROBE_RECOV_OFF)
         a.shri(R_M5, R_M5, 3)
         a.andl(R_M5, R_M5, 0x7FFFFF)
-        a.orl(R_M5, R_M5, 0xFF000000)
+        a.orl(R_M5, R_M5, 0x7F000000)
         a.wrcsr_epc(R_M5)                # +3 NOPs built in
         a.wrs49(0)
         a.nop(); a.nop()
@@ -761,7 +761,7 @@ def emit_tm5800_hw_probe(a: RV32Asm, syms) -> None:
         a.ld_state(R_M5, PROBE_RECOV_OFF)
         a.shri(R_M5, R_M5, 3)
         a.andl(R_M5, R_M5, 0x7FFFFF)
-        a.orl(R_M5, R_M5, 0xFF000000)
+        a.orl(R_M5, R_M5, 0x7F000000)
         a.wrcsr_epc(R_M5)                # +3 NOPs built in
         a.nop()
         a.rfe()

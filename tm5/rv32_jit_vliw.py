@@ -61,7 +61,6 @@ Host Register Allocation in JIT Mode (ALL 31 RV32 GPRs hardware-pinned!):
 
 from __future__ import annotations
 
-import os
 import struct
 import sys
 from pathlib import Path
@@ -238,6 +237,12 @@ OFF_JIT_SP_DELTA = 0x3C0       # Compile-time cumulative sp offset delta within 
 OFF_JIT_BLK_MAX_INSNS = 0x3C4  # Compile-time max insns for current block (56 Tier-1 / 192 Tier-2)
 OFF_JIT_TIER2 = 0x3C8          # 1 while compiling a Tier-2 promoted hot block (0 = Tier-1)
 OFF_JIT_TIER2_PROMOTES = 0x3CC # Diagnostic count of Tier-1 -> Tier-2 hot-block promotions
+OFF_JIT_RB_CNT = 0x3D0         # Rollback replay: interpreter steps left before the JIT resumes (0 = not replaying)
+OFF_JIT_RB_NEXT = 0x3D4        # Rollback replay: (PC after the faulting access) | 1
+OFF_JIT_RB_BLK = 0x3D8         # Rollback replay: native start of the block that rolled back
+OFF_JIT_RB_GEN = 0x3DC         # Rollback replay: OFF_JIT_GEN at the rollback (block is gone if it changed)
+OFF_JIT_ROLLBACKS = 0x3E0      # Diagnostic: total speculative rollbacks
+OFF_JIT_RB_RETRANS = 0x3E4     # Diagnostic: blocks retranslated because of a repeat-offender access
 
 # Hardware-TLB Fault-PC -> Cold-Stub open-addressed table (1 MiB @ 0x00C80000..0x00D7FFFF,
 # 2x expanded to 131,072 entries so lean Tier-1 blocks hold ~28,000 blocks with ZERO FL_FULL flushes!)
@@ -310,6 +315,15 @@ JIT_SCHED_ARG = STAGE2_STATE_BASE + 0x3160     # 6 x 4 B argument block (OFF_SA_
 JIT_CODE_PAGE_BITMAP = STAGE2_STATE_BASE + 0x4000
 JIT_CODE_PAGE_BITMAP_BYTES = 16384
 
+# Non-speculative access sites (1024 x 8 B = 8 KiB @ +0xC000..+0xDFFF), direct-mapped on the PC after the access:
+#   +0x00: (J_PC + J_ILEN) | 1   +0x04: rollbacks that ended in a completed access (device or unaligned)
+# Once a site reaches JIT_NOSPEC_THRESH, new translations perform it outside any CMIT=0 window, and a block that
+# still rolls back on it is retranslated in place. Accesses that end in a guest trap never count.
+JIT_NOSPEC_BASE = STAGE2_STATE_BASE + 0xC000
+JIT_NOSPEC_ENTRIES = 1024
+JIT_NOSPEC_THRESH = 4
+JIT_RB_MAX_REPLAY = 64
+
 # Slot 32-byte offsets
 OFF_SL_ALU0 = 0x00
 OFF_SL_ALU1 = 0x04
@@ -360,6 +374,7 @@ OFF_SH_SPEC_OK = 0x4C          # 1 when current window may use CMIT=0 + d=40 + R
 OFF_SH_SPEC_PC = 0x50          # Guest PC at start of current CMIT=0 window (0 = unlatched)
 OFF_SH_SPEC_ST = 0x54          # Count of gated d=40 stores in current CMIT=0 window (cap at 8!)
 OFF_SH_SPEC_HAS_LSU = 0x58     # 1 once any speculative HW-TLB LSU or CMIT=0 guard entered current window
+OFF_SH_SCR_CYC = 0x80          # Last cycle touching vec1-scratch r52..r60 (0 = none; +0x60..+0x77 is JIT_SCHED_ARG!)
 OFF_SH_LAST_ST = 0x5C          # Cycle of latest guest store in current window (0 = none; loads stay > LAST_ST!)
 
 # Argument offsets (relative to JIT_SCHED_ARG)
@@ -506,6 +521,7 @@ class _JitTargetTable:
         "jit_chain_dispatch",
         "jit_ic_dispatch",
         "jit_enter_interp",
+        "jit_spec_rollback",
         "jit_fp_store_w30_canon",
         "jit_fp_fma_d",
         "hw_div",
@@ -1176,6 +1192,16 @@ def _emit_pipelined_reg_sync(a: RV32Asm, indices: list[int], *, store: bool) -> 
             a.addi(p, p, (indices[i + 3] - idx) * 4)
 
 
+def _emit_nospec_slot(a: RV32Asm, dst: int, key: int, tmp: int) -> None:
+    """dst = JIT_NOSPEC_BASE entry for key = (PC after the access) | 1."""
+    a.shri(dst, key, 1)
+    a.shri(tmp, key, 11)
+    a.xor(dst, dst, tmp)
+    a.andl(dst, dst, JIT_NOSPEC_ENTRIES - 1)
+    a.shli(dst, dst, 3)
+    a.addl(dst, dst, JIT_NOSPEC_BASE)
+
+
 def _emit_eff_satp(a: RV32Asm, dst: int, tmp: int) -> None:
     """Compute canonical TB `satp` tag in `dst` (clobbers `tmp` and flags):
     For Sv32 S-mode kernel code (`R_SATP < 0 && R_PRIV != 0 && R_PC >= 0xC0000000`),
@@ -1741,6 +1767,16 @@ def _emit_jit_runtime(
     a.st_state(OFF_JIT_UNROLL_CNT, 63)
     a.st_state(OFF_JIT_UNROLL_BODY, 63)
     a.st_state(OFF_JIT_EA_ROT, 63)
+    a.st_state(OFF_JIT_RB_CNT, 63)
+    a.st_state(OFF_JIT_ROLLBACKS, 63)
+    a.st_state(OFF_JIT_RB_RETRANS, 63)
+    a.movl(R_M0, JIT_NOSPEC_BASE)
+    a.movl(R_M1, JIT_NOSPEC_BASE + JIT_NOSPEC_ENTRIES * 8)
+    a.label("jit_init_nospec_loop")
+    a.st32_cms(R_M0, 63)
+    a.addi(R_M0, R_M0, 4)
+    a.cmp(R_M0, R_M1)
+    a.br_cc(CC_B, "jit_init_nospec_loop")
     a.call("jit_align_clear_all")
     a.st_state(OFF_JIT_SUPERBLOCKS, 63)
     a.st_state(OFF_JIT_FAST_ECALLS, 63)
@@ -1825,6 +1861,11 @@ def _emit_jit_runtime(
     a.ld_state(R_M0, OFF_JIT_SYNC_STATE)
     a.cmpi(R_M0, 0)
     a.br_cc(CC_E, "jit_dispatch")
+    if enable_hw_tlb:
+        a.ld_state(R_M1, OFF_JIT_RB_CNT)
+        a.cmpi(R_M1, 0)
+        a.br_cc(CC_NE, "jit_rb_step")
+        a.label("jit_main_resume")
     a.st_state(OFF_JIT_SYNC_STATE, 63)
     a.cmpi(R_M0, 2)
     a.br_cc(CC_E, "jit_main_reload_a03")
@@ -2110,6 +2151,100 @@ def _emit_jit_runtime(
     a.st_state(s2.OFF_JIT_FP_SYNC, R_TMP)
     a.call("jit_sync_time_hi")
     a.br("interp_main_step")
+
+    if enable_hw_tlb:
+        # --- jit_spec_rollback: STUB_ROLLBACK lands here after ROLLBK (architectural state = window start) ---
+        # R_PC = window start, R_T0 = (PC after the faulting access) | 1, R_T1 = J_BLK_START of the faulting block.
+        # Interprets the window up to and including the faulting access before the JIT resumes: re-entering after
+        # every instruction would run into the same fault once per window instruction.
+        a.label("jit_spec_rollback")
+        a.st_state(OFF_JIT_RB_NEXT, R_T0)
+        a.st_state(OFF_JIT_RB_BLK, R_T1)
+        a.addi(R_M0, 63, JIT_RB_MAX_REPLAY)
+        a.st_state(OFF_JIT_RB_CNT, R_M0)
+        a.ld_state(R_M0, OFF_JIT_GEN)
+        a.st_state(OFF_JIT_RB_GEN, R_M0)
+        a.ld_state(R_M0, OFF_JIT_ROLLBACKS)
+        a.addi(R_M0, R_M0, 1)
+        a.st_state(OFF_JIT_ROLLBACKS, R_M0)
+        a.br("jit_enter_interp")
+
+        # --- jit_rb_step: one interpreter step of a rollback replay is done (all guest state in CMS RAM) ---
+        # R_M0 = OFF_JIT_SYNC_STATE (preserved into jit_main_resume), R_M1 = OFF_JIT_RB_CNT
+        a.label("jit_rb_step")
+        a.ld_state(R_M2, OFF_JIT_RB_NEXT)
+        a.ori(R_M3, R_PC, 1)
+        a.cmp(R_M3, R_M2)
+        a.br_cc(CC_E, "jit_rb_done")
+        a.addi(R_M1, R_M1, -1)
+        a.st_state(OFF_JIT_RB_CNT, R_M1)
+        a.cmpi(R_M1, 0)
+        a.br_cc(CC_E, "jit_main_resume")
+        a.br("interp_main_step")
+
+        a.label("jit_rb_done")
+        a.st_state(OFF_JIT_RB_CNT, 63)
+        # The access completed without a guest trap: count it against its site.
+        _emit_nospec_slot(a, R_M4, R_M2, R_TMP)
+        a.addi(R_M5, R_M4, 4)
+        a.ld32_cms(R_M3, R_M4)
+        a.ld32_cms(R_M1, R_M5)
+        a.cmp(R_M3, R_M2)
+        a.br_cc(CC_E, "jit_rb_count")
+        a.st32_cms(R_M4, R_M2)                # new (or colliding) site: start over
+        a.mov(R_M1, 63)
+        a.label("jit_rb_count")
+        a.addi(R_M1, R_M1, 1)
+        a.st32_cms(R_M5, R_M1)
+        a.cmpi(R_M1, JIT_NOSPEC_THRESH)
+        a.br_cc(CC_L, "jit_main_resume")
+        # Repeat offender: retranslate the block that rolled back, at its own tier, and redirect its old entry.
+        a.ld_state(R_M1, OFF_JIT_RB_GEN)
+        a.ld_state(R_M2, OFF_JIT_GEN)
+        a.cmp(R_M1, R_M2)
+        a.br_cc(CC_NE, "jit_main_resume")
+        a.push(R_M0)
+        a.push(R_PC)
+        a.push(R_M1)                          # gen
+        a.ld_state(R_M4, OFF_JIT_RB_BLK)
+        a.push(R_M4)                          # old_entry
+        # Bundle 1 of every block is `br.le stub0`, and stub 0 opens with `movl R_T0, guest_pc | is_tier1`.
+        a.addi(R_M4, R_M4, 8)
+        a.ld32_cms(R_M1, R_M4)
+        a.shli(R_M1, R_M1, 9)
+        a.shri(R_M1, R_M1, 6)
+        a.ld32_cms(R_M1, R_M1)
+        a.andl(R_PC, R_M1, 0xFFFFFFFE)
+        a.andi(R_M1, R_M1, 1)
+        a.addi(R_TMP, 63, 1)
+        a.sub(R_M1, R_TMP, R_M1)
+        a.st_state(OFF_JIT_TIER2, R_M1)
+        a.call("jit_compile_block")
+        a.st_state(OFF_JIT_TIER2, 63)
+        a.pop(R_M4)                           # old_entry
+        a.pop(R_M3)                           # gen
+        a.cmpi(J_E0, 0)
+        a.br_cc(CC_E, "jit_rb_retrans_done")
+        a.ld_state(R_TMP, OFF_JIT_GEN)
+        a.cmp(R_TMP, R_M3)
+        a.br_cc(CC_NE, "jit_rb_retrans_done")
+        a.shri(R_TMP, J_E0, 3)
+        a.andl(R_TMP, R_TMP, 0x7FFFFF)
+        a.orl(R_TMP, R_TMP, 0x80000000)       # BR new entry
+        a.movl(R_TMP2, W1_BRU_NOP)
+        a.st32_cms(R_M4, R_TMP, commit=True)
+        a.addi(R_TMP, R_M4, 4)
+        a.st32_cms(R_TMP, R_TMP2, commit=True)
+        a.mov(J_E0, R_M4)
+        a.addi(J_E1, R_M4, 8)
+        a.call("jit_publish_range")
+        a.ld_state(R_TMP, OFF_JIT_RB_RETRANS)
+        a.addi(R_TMP, R_TMP, 1)
+        a.st_state(OFF_JIT_RB_RETRANS, R_TMP)
+        a.label("jit_rb_retrans_done")
+        a.pop(R_PC)
+        a.pop(R_M0)
+        a.br("jit_main_resume")
 
     # --- jit_check_irqs (leaf fast-path for STUB_IRQ; R_T0 = blk_start_guest_pc) ---
     # 99.9% of IRQ polls have no timer/UART/SIP pending -> returns directly to the
@@ -3147,6 +3282,8 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.st32_cms(R_TMP, J_E1)                    # +0x28 BR_BARRIER = 16
     a.addi(R_TMP, J_W0, OFF_SH_COMMIT_CYC)
     a.st32_cms(R_TMP, J_E0)                    # +0x40 COMMIT_CYC = 15 (empty)
+    a.addl(R_TMP, J_W0, OFF_SH_SCR_CYC)
+    a.st32_cms(R_TMP, 63)
     a.addi(R_TMP, J_W0, OFF_SH_SPEC_PC)
     a.st32_cms(R_TMP, 63)
     a.addi(R_TMP, J_W0, OFF_SH_SPEC_ST)
@@ -3156,7 +3293,7 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.addi(R_TMP, J_W0, OFF_SH_LAST_ST)
     a.st32_cms(R_TMP, 63)
     a.mov(J_E2, 63)                            # SPEC_OK = 0 by default
-    if enable_hw_tlb and os.environ.get("RV32_JIT_SPEC_CMIT0", "1") != "0":
+    if enable_hw_tlb:
         a.cmpi(R_SATP, 0)
         a.br_cc(CC_GE, "jsr_spec_wr")
         a.ld_state(R_TMP, OFF_JIT_FP_BLK_USED)
@@ -3190,7 +3327,7 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     # Commits any active CMIT=0 speculative window and disables SPEC_OK for the current window
     # (used before unshadowed r48..r51 loads/MULs and non-speculative AMO/Pattern-A/B/C ops).
     a.label("jit_sched_seal_spec")
-    a.movl(R_TMP, JIT_SCHED_HDR + OFF_SH_SPEC_HAS_LSU)
+    a.movl(R_TMP, JIT_SCHED_HDR + OFF_SH_SPEC_PC)
     a.ld32_cms(R_TMP2, R_TMP)
     a.cmpi(R_TMP2, 0)
     a.br_cc(CC_E, "jsss_clear")
@@ -3202,6 +3339,24 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.label("jsss_clear")
     a.movl(R_TMP, JIT_SCHED_HDR + OFF_SH_SPEC_OK)
     a.st32_cms(R_TMP, 63)
+    a.ret()
+
+    # --- jcg_site_is_nospec (leaf; clobbers J_E0, J_W0, R_TMP) -> J_E0 = 1 if the access at J_PC must not speculate ---
+    a.label("jcg_site_is_nospec")
+    a.add(J_W0, J_PC, J_ILEN)
+    a.ori(J_W0, J_W0, 1)
+    _emit_nospec_slot(a, J_E0, J_W0, R_TMP)
+    a.ld32_cms(R_TMP, J_E0)
+    a.addi(J_E0, J_E0, 4)
+    a.cmp(R_TMP, J_W0)
+    a.br_cc(CC_NE, "jcsn_no")
+    a.ld32_cms(R_TMP, J_E0)
+    a.cmpi(R_TMP, JIT_NOSPEC_THRESH)
+    a.br_cc(CC_L, "jcsn_no")
+    a.addi(J_E0, 63, 1)
+    a.ret()
+    a.label("jcsn_no")
+    a.mov(J_E0, 63)
     a.ret()
 
     # --- jit_sched_ensure_slot(J_W0 = slot_idx) (leaf; preserves J_E0..J_E5, J_S0, J_S1) ---
@@ -3570,12 +3725,12 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
         a.ld32_cms(R_TMP, J_P0)                # c_cmit = MAX_CYC
         a.cmpi(R_TMP, JIT_SCHED_BASE_CYC)
         a.br_cc(CC_B, "jsp_spec_d_mark")
-        # If slots[c_cmit] has SLF_HAS_SPEC_ST (rollback guard), flush cleanly (rare <0.01%)!
+        # If slots[c_cmit] has SLF_HAS_SPEC_ST (rollback guard) or SLF_SOLO_LSU (trapping load), flush cleanly!
         a.addi(R_TMP2, R_TMP, -JIT_SCHED_BASE_CYC)
         a.shli(R_TMP2, R_TMP2, 5)
         a.addl(R_TMP2, R_TMP2, JIT_SCHED_SLOTS + OFF_SL_FLAGS)
         a.ld32_cms(J_P2, R_TMP2)
-        a.testl(J_P2, SLF_HAS_SPEC_ST)
+        a.testl(J_P2, SLF_HAS_SPEC_ST | SLF_SOLO_LSU)
         a.br_cc(CC_NE, "jsp_overflow_flush")
         # Promote slots[c_cmit] to CMIT=1 in place (0 extra bundles!)
         a.andl(J_P2, J_P2, (~SLF_CMIT0) & MASK32)
@@ -3817,6 +3972,14 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
         a.ld32_cms(R_TMP2, R_TMP2)
         a.cmpi(R_TMP2, 0)
         a.br_cc(CC_E, "jsp_solo_nospec")
+        # Rule 15 (real TM5800 silicon): the HW-TLB handlers clobber unshadowed r52..r60, so a trapping LSU
+        # must never land inside (or in the closing bundle of) a live range of one of them: e > SCR_CYC!
+        a.addl(R_TMP2, J_P0, OFF_SH_SCR_CYC)
+        a.ld32_cms(R_TMP2, R_TMP2)
+        a.cmp(R_TMP2, J_E0)
+        a.br_cc(CC_B, "jsp_solo_scr_ok")
+        a.addi(J_E0, R_TMP2, 1)
+        a.label("jsp_solo_scr_ok")
         a.cmpi(J_E1, SKIND_LSU_LD)
         a.br_cc(CC_E, "jsp_search")
         # Closing CMIT=1 store (SKIND_LSU_ST, d=56) for current CMIT=0 sub-window:
@@ -3847,6 +4010,19 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.mov(J_E0, R_TMP)
     a.br("jsp_search")
     a.label("jsp_chk_fl_norm")
+    if enable_hw_tlb:
+        # Rule 15 (other half): a write of r52..r60 never hoists above an already scheduled LSU.
+        a.shri(R_TMP, J_E3, 16)
+        a.andi(R_TMP, R_TMP, 63)
+        a.addi(R_TMP, R_TMP, -52)
+        a.cmpi(R_TMP, 8)
+        a.br_cc(CC_A, "jsp_scr_wr_ok")
+        a.addi(R_TMP, J_P0, OFF_SH_LAST_LSU)
+        a.ld32_cms(R_TMP, R_TMP)
+        a.cmp(R_TMP, J_E0)
+        a.br_cc(CC_BE, "jsp_scr_wr_ok")
+        a.mov(J_E0, R_TMP)
+        a.label("jsp_scr_wr_ok")
     a.testi(J_E2, SAFL_READS_FLAGS | SAFL_WRITES_FLAGS)
     a.br_cc(CC_NE, "jsp_do_flags")
     a.cmpi(J_E1, SKIND_BRU)
@@ -3927,17 +4103,29 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.addi(R_TMP, J_P2, OFF_SL_FLAGS)
     a.ld32_cms(J_P1, R_TMP)                    # fl
     # Non-speculative HW-TLB LSU starts in a fresh empty slot; in CMIT=0 speculative mode it
-    # may co-bundle into compact 64-bit form=1 `{ ALU1 | LSU }` (migrating flex ALU0 -> ALU1)!
+    # may co-bundle into compact 64-bit form=1 `{ ALU1 | LSU }` (migrating flex ALU0 -> ALU1),
+    # EXCEPT never into a slot already marked SLF_FORCE_CMIT1 (e.g. an earlier unshadowed r48..r51 write)!
     a.testl(J_E2, SAFL_SOLO_LSU)
     a.br_cc(CC_E, "jsp_solo_ok")
     if enable_hw_tlb:
         a.addi(R_TMP, J_P0, OFF_SH_SPEC_OK)
         a.ld32_cms(R_TMP, R_TMP)
         a.cmpi(R_TMP, 0)
-        a.br_cc(CC_NE, "jsp_solo_ok")
+        a.br_cc(CC_E, "jsp_solo_need_empty")
+        a.testl(J_P1, SLF_FORCE_CMIT1)
+        a.br_cc(CC_NE, "jsp_next_slot")
+        a.br("jsp_solo_ok")
+        a.label("jsp_solo_need_empty")
     a.testi(J_P1, 0x0F)
     a.br_cc(CC_NE, "jsp_next_slot")
     a.label("jsp_solo_ok")
+    if enable_hw_tlb:
+        # Never co-bundle an unshadowed r48..r51 write (SAFL_SPEC_ST) with a trapping LSU!
+        a.testl(J_E2, SAFL_SPEC_ST)
+        a.br_cc(CC_E, "jsp_spec_st_ok")
+        a.testi(J_P1, SLF_HAS_LSU)
+        a.br_cc(CC_NE, "jsp_next_slot")
+        a.label("jsp_spec_st_ok")
     # Flag-write & patch-br collision check (only needed on non-empty existing slots!)
     a.testi(J_E2, SAFL_WRITES_FLAGS | SAFL_HAS_PATCH_BR)
     a.br_cc(CC_E, "jsp_s_pok")
@@ -4100,7 +4288,38 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.testl(J_E2, SAFL_SOLO_LSU)
     a.br_cc(CC_E, "jsp_p_nosolo")
     a.orl(J_P1, J_P1, SLF_SOLO_LSU)
+    if enable_hw_tlb:
+        a.br("jsp_p_scr_done")
     a.label("jsp_p_nosolo")
+    if enable_hw_tlb:
+        # SCR_CYC = max(SCR_CYC, c) when d, x or y is r52..r60 (SWAR pre-filter: any 6-bit field in 48..61?)
+        a.shli(R_TMP, J_E3, 1)
+        a.and_(R_TMP, R_TMP, J_E3)             # bit5 = b5&b4, bit3 = b3&b2 of each field
+        a.shli(R_TMP2, R_TMP, 2)
+        a.andn(R_TMP2, R_TMP, R_TMP2)          # drop 60..63 candidates ...
+        a.andl(R_TMP2, R_TMP2, 0x202020)
+        a.cmpi(R_TMP2, 0)
+        a.br_cc(CC_NE, "jsp_p_scr_exact")
+        a.shli(R_TMP2, J_E3, 4)                # ... but keep 60/61 (b1 == 0)
+        a.andn(R_TMP, R_TMP, R_TMP2)
+        a.andl(R_TMP, R_TMP, 0x202020)
+        a.cmpi(R_TMP, 0)
+        a.br_cc(CC_E, "jsp_p_scr_done")
+        a.label("jsp_p_scr_exact")
+        for sh in (16, 8, 0):
+            a.shri(R_TMP, J_E3, sh)
+            a.andi(R_TMP, R_TMP, 63)
+            a.addi(R_TMP, R_TMP, -52)
+            a.cmpi(R_TMP, 8)
+            a.br_cc(CC_BE, "jsp_p_scr_mark")
+        a.br("jsp_p_scr_done")
+        a.label("jsp_p_scr_mark")
+        a.addl(R_TMP2, J_P0, OFF_SH_SCR_CYC)
+        a.ld32_cms(R_TMP, R_TMP2)
+        a.cmp(J_E0, R_TMP)
+        a.br_cc(CC_BE, "jsp_p_scr_done")
+        a.st32_cms(R_TMP2, J_E0)
+        a.label("jsp_p_scr_done")
     if enable_hw_tlb:
         # Tag per-slot CMIT=0 vs CMIT=1 sub-window boundary (ZERO flush needed on br / sw / t3..t6!):
         #   - SAFL_SPEC_GUARD: SLF_HAS_SPEC_ST | SLF_CMIT0 (NEVER CMIT=1!)
@@ -4117,9 +4336,7 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
         a.cmpi(J_E1, SKIND_BRU)
         a.br_cc(CC_E, "jsp_p_force_c1")
         a.cmpi(J_E1, SKIND_LSU_ST)
-        a.br_cc(CC_NE, "jsp_p_try_c0")
-        a.testl(J_E2, SAFL_SOLO_LSU)
-        a.br_cc(CC_NE, "jsp_p_force_c1")
+        a.br_cc(CC_E, "jsp_p_force_c1")
         a.label("jsp_p_try_c0")
         a.addi(R_TMP, J_P0, OFF_SH_SPEC_OK)
         a.ld32_cms(R_TMP, R_TMP)
@@ -4412,6 +4629,17 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
     a.br_cc(CC_E, "jsp_done")
     a.addi(R_TMP, J_P0, OFF_SH_ST_CMS)
     a.st32_cms(R_TMP, J_E0)
+    if enable_hw_tlb:
+        # Ungated CMS store (d=12) commits current CMIT=0 sub-window in place (cannot roll back!).
+        a.addi(R_TMP2, J_E0, 1)
+        a.addi(R_TMP, J_P0, OFF_SH_BR_BARRIER)
+        a.st32_cms(R_TMP, R_TMP2)
+        a.addi(R_TMP, J_P0, OFF_SH_BARRIER)
+        a.st32_cms(R_TMP, R_TMP2)
+        a.addi(R_TMP, J_P0, OFF_SH_SPEC_PC)
+        a.st32_cms(R_TMP, 63)
+        a.addi(R_TMP, J_P0, OFF_SH_SPEC_HAS_LSU)
+        a.st32_cms(R_TMP, 63)
     a.ret()
 
     a.label("jsp_st_bru")
@@ -5670,10 +5898,11 @@ def _emit_jit_codegen_helpers(
     a.label("jai_slt")
     # Branchless 100% scheduled TM5800 ASEL* for SLTI (J_OP==2) / SLTIU (J_OP==3)!
     # Zero branches, zero scheduler flushes: addi R_TMP, 63, 1; cmpi/cmpl rs1, imm; ASELL/ASELB dst, R_TMP, 0
-    a.addi(J_E0, 63, R_TMP)
+    a.call("jit_alloc_ea_reg")        # J_E0 = shadowed r38..r40 (HW-TLB handlers clobber R_TMP!)
+    a.mov(J_S1, J_E0)
     a.addi(J_E1, 63, 63)
     a.addi(J_E2, 63, 1)
-    a.movl(J_E3, 0x103)               # addi R_TMP, 0, 1 (packs in parallel with cmp!)
+    a.movl(J_E3, 0x103)               # addi one, 0, 1 (packs in parallel with cmp!)
     a.call("jit_sched_alu_imm")
     a.addi(J_E0, 63, 62)              # d = 62 (flags)
     a.mov(J_E1, J_E4)                 # x = host_rs1
@@ -5691,7 +5920,7 @@ def _emit_jit_codegen_helpers(
     a.call("jit_sched_alu_imm")
     a.label("jai_slt_sel")
     a.mov(J_E0, J_E5)                 # d = host_rd
-    a.addi(J_E1, 63, R_TMP)           # x = 1 (selected when L / B)
+    a.mov(J_E1, J_S1)                 # x = 1 (selected when L / B)
     a.mov(J_E2, 63)                   # imm = 0 (selected when GE / AE)
     a.movl(J_E3, 0x1EB)               # ASELL (signed <)
     a.cmpi(J_OP, 2)
@@ -5794,15 +6023,16 @@ def _emit_jit_codegen_helpers(
     a.addi(J_E2, 63, 0x07)
     a.movl(J_S1, 0x088)
     a.label("jarr_emit_vshift")
-    # Step 1: ALU1 0x07B R_TMP, host_rs2, mode
-    a.addi(J_E0, 63, R_TMP)
+    # Step 1: ALU1 0x07B ctrl, host_rs2, mode
+    a.call("jit_alloc_ea_reg")        # J_E0 = shadowed r38..r40 (HW-TLB handlers clobber R_TMP!)
+    a.push(J_E0)
     a.mov(J_E1, J_E5)
     a.movl(J_E3, 0x07B)
     a.call("jit_sched_alu1_imm")
-    # Step 2: ALU1 (0x090/0x098/0x088) dst, host_rs1, R_TMP
+    # Step 2: ALU1 (0x090/0x098/0x088) dst, host_rs1, ctrl
     a.mov(J_E0, J_S0)
     a.mov(J_E1, J_E4)
-    a.addi(J_E2, 63, R_TMP)
+    a.pop(J_E2)
     a.mov(J_E3, J_S1)
     a.call("jit_sched_alu1_rr")
     a.br("jarr_store")
@@ -5877,22 +6107,9 @@ def _emit_jit_codegen_helpers(
     a.call("jit_sched_flush")
     a.label("jmd_sc_room_ok")
     if enable_hw_tlb:
-        # Unshadowed J_RD >= 28 (r48..r51) must seal CMIT=0 speculation; otherwise latch SPEC_PC!
-        a.cmpi(J_RD, 28)
-        a.br_cc(CC_B, "jmd_sc_spec_latch")
+        # Real TM5800 silicon (T12a): ST.local5 / FIST.local MUST run with CMIT=1 so immediate
+        # FILD.local / LDR.local forwards the stored value instead of reading stale local5[8..9]!
         a.call("jit_sched_seal_spec")
-        a.br("jmd_sc_spec_ok")
-        a.label("jmd_sc_spec_latch")
-        a.movl(R_TMP, JIT_SCHED_HDR + OFF_SH_SPEC_OK)
-        a.ld32_cms(R_TMP, R_TMP)
-        a.cmpi(R_TMP, 0)
-        a.br_cc(CC_E, "jmd_sc_spec_ok")
-        a.movl(R_TMP2, JIT_SCHED_HDR + OFF_SH_SPEC_PC)
-        a.ld32_cms(R_TMP, R_TMP2)
-        a.cmpi(R_TMP, 0)
-        a.br_cc(CC_NE, "jmd_sc_spec_ok")
-        a.st32_cms(R_TMP2, J_PC)
-        a.label("jmd_sc_spec_ok")
 
     # Compute rdy_a = max(wr[rs1]+3, ld[rs1]+3, BR_BARRIER) -> push; rdy_b -> push
     a.movl(J_W0, JIT_SCHED_HDR)
@@ -6636,7 +6853,11 @@ def _emit_jit_codegen_helpers(
         a.cmpi(R_SATP, 0)
         a.br_cc(CC_GE, "jld_spec_preflight_done")
         a.cmpi(J_RD, 28)
-        a.br_cc(CC_B, "jld_spec_chk_room")
+        a.br_cc(CC_AE, "jld_spec_seal")
+        a.call("jcg_site_is_nospec")
+        a.cmpi(J_E0, 0)
+        a.br_cc(CC_E, "jld_spec_chk_room")
+        a.label("jld_spec_seal")
         a.call("jit_sched_seal_spec")
         a.br("jld_spec_preflight_done")
         a.label("jld_spec_chk_room")
@@ -6680,6 +6901,20 @@ def _emit_jit_codegen_helpers(
     a.label("jld_add_imm_done")
     a.pop(J_E4)                       # va_reg = allocated EA reg
     a.label("jld_va_ready")
+    if enable_hw_tlb:
+        # The pre-flight latched SPEC_PC = this load, so jsp_p_try_c0 will not raise the barrier any more: do it
+        # here, or a LATER ALU op could still join the previous store's CMIT=1 bundle and run twice on ROLLBK!
+        # (After the EA calc: re-executing that pure-scratch op is harmless.)
+        a.movl(J_W0, JIT_SCHED_HDR)
+        a.addi(R_TMP, J_W0, OFF_SH_LAST_ST)
+        a.ld32_cms(R_TMP, R_TMP)
+        a.addi(R_TMP2, J_W0, OFF_SH_BR_BARRIER)
+        a.ld32_cms(J_W0, R_TMP2)
+        a.cmp(R_TMP, J_W0)
+        a.br_cc(CC_B, "jld_spec_bar_ok")       # LAST_ST == 0 (none) or already < BR_BARRIER
+        a.addi(R_TMP, R_TMP, 1)
+        a.st32_cms(R_TMP2, R_TMP)
+        a.label("jld_spec_bar_ok")
 
     # 2. Allocate STUB_LOAD entry (ptr saved on stack!)
     a.call("jcg_alloc_stub")          # J_S0 = stub_ptr
@@ -7092,6 +7327,12 @@ def _emit_jit_codegen_helpers(
         # then immediately starts a fresh CMIT=0 sub-window on the very next cycle!
         a.cmpi(R_SATP, 0)
         a.br_cc(CC_GE, "jst_spec_preflight_done")
+        a.call("jcg_site_is_nospec")
+        a.cmpi(J_E0, 0)
+        a.br_cc(CC_E, "jst_spec_chk_room")
+        a.call("jit_sched_seal_spec")
+        a.br("jst_spec_preflight_done")
+        a.label("jst_spec_chk_room")
         a.movl(R_TMP, JIT_SCHED_HDR + OFF_SH_SPEC_OK)
         a.ld32_cms(R_TMP, R_TMP)
         a.cmpi(R_TMP, 0)
@@ -7579,10 +7820,10 @@ def _emit_jit_codegen_helpers(
     a.call("jit_rv_to_host")
     a.mov(J_E2, J_E0)                 # host_rs2
     a.pop(J_E1)                       # host_rd
-    a.addi(J_E0, 63, R_TMP)
-    a.movl(J_E3, 0x100)               # add R_TMP, host_rd, host_rs2
+    a.call("jit_alloc_ea_reg")        # J_E0 = shadowed cand r38..r40
+    a.mov(J_S1, J_E0)
+    a.movl(J_E3, 0x100)               # add cand, host_rd, host_rs2
     a.call("jit_sched_alu_rr")
-    a.addi(J_S1, 63, R_TMP)
     a.br("jbr_ifc_emit_sel")
 
     a.label("jbr_ifc_cli")
@@ -7623,9 +7864,9 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E2, J_E0)
     a.pop(J_E1)
     a.pop(J_E3)
-    a.addi(J_E0, 63, R_TMP)
+    a.call("jit_alloc_ea_reg")        # J_E0 = shadowed cand r38..r40
+    a.mov(J_S1, J_E0)
     a.call("jit_sched_alu_rr")
-    a.addi(J_S1, 63, R_TMP)
     a.br("jbr_ifc_emit_sel")
     a.label("jbr_ifc_cimm")
     a.shri(J_S0, J_E0, 7)
@@ -7649,9 +7890,9 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E1, J_E0)                 # src = host_rd (for c.addi)
     a.pop(J_E2)
     a.label("jbr_ifc_emit_addi")
-    a.addi(J_E0, 63, R_TMP)
+    a.call("jit_alloc_ea_reg")        # J_E0 = shadowed cand r38..r40
+    a.mov(J_S1, J_E0)
     a.call("jit_sched_add_imm")       # handles BOTH addi (-128..127) and addl (full 12-bit imm)!
-    a.addi(J_S1, 63, R_TMP)           # cand = R_TMP
     a.br("jbr_ifc_emit_sel")
 
     a.label("jbr_ifc_32")
@@ -7715,10 +7956,10 @@ def _emit_jit_codegen_helpers(
     a.call("jit_rv_to_host")
     a.mov(J_E2, J_E0)                 # host_rs2_s
     a.pop(J_E3)
-    a.addi(J_E0, 63, R_TMP)
     a.mov(J_E1, J_S1)
-    a.call("jit_sched_alu_rr")        # R_TMP = op(rs1_s, rs2_s)
-    a.addi(J_S1, 63, R_TMP)           # cand = R_TMP
+    a.call("jit_alloc_ea_reg")        # J_E0 = shadowed cand r38..r40
+    a.mov(J_S1, J_E0)
+    a.call("jit_sched_alu_rr")        # cand = op(rs1_s, rs2_s)
 
     a.label("jbr_ifc_emit_sel")
     # Map skipped insn's rd (J_S0) -> host_rd (J_S0); emit cmp host_br_rs1(J_E4), host_br_rs2(J_E5)
@@ -13115,23 +13356,24 @@ def _emit_jit_compiler(
     a.call("jit_emit_br")
     a.br("jfb_stub_next")
 
-    # --- STUB_ROLLBACK (11): arg0=spec_window_start_pc -> ROLLBK (CMIT=0); movl R_PC, arg0 (CMIT=1); br jit_enter_interp ---
+    # --- STUB_ROLLBACK (11): arg0=spec_window_start_pc, arg1=(PC after the access)|1 ---
+    # ROLLBK (CMIT=0); movl R_PC, arg0; movl R_T0, arg1; movl R_T1, J_BLK_START; br jit_spec_rollback
     # Exact stock Sony CMS 4.3.0#7 0x0a0820 encoding: w0=0x44000000 (ROLLBK), w1=0x54800003 (CMIT=0, Form-2)!
-    # Atomically restores shadowed r0..r47 and discards all pending d=40 gated guest stores,
-    # then hands off to jit_enter_interp at cycle +2..+3 (matching stock CMS 0x0a08a0 spacing!).
+    # Atomically restores shadowed r0..r47 and discards all pending d=40 gated guest stores.
     a.label("jfb_rollback_stub")
     a.cmpi(J_OP, STUB_ROLLBACK)
     a.br_cc(CC_NE, "jfb_sstatus_stub")
     a.movl(J_W0, 0x44000000)
     a.movl(J_W1, 0x54800003)
     a.call("jit_emit_pair")
-    a.addi(J_E0, 63, R_PC)
-    a.addi(J_E1, 63, 63)
-    a.mov(J_E2, J_E4)                 # spec_window_start_pc (OFF_SH_SPEC_PC)
-    a.movl(J_E3, 0x183)
-    a.call("jit_emit_alu0_lit")
+    for reg, src in ((R_PC, J_E4), (R_T0, J_E5), (R_T1, J_BLK_START)):
+        a.addi(J_E0, 63, reg)
+        a.addi(J_E1, 63, 63)
+        a.mov(J_E2, src)
+        a.movl(J_E3, 0x183)
+        a.call("jit_emit_alu0_lit")
     a.movl(J_E3, 0x80000000)
-    syms.emit_movl_sym(a, J_E2, "jit_enter_interp")
+    syms.emit_movl_sym(a, J_E2, "jit_spec_rollback" if enable_hw_tlb else "jit_enter_interp")
     a.call("jit_emit_br")
     a.br("jfb_stub_next")
 
@@ -13708,7 +13950,7 @@ def _emit_hw_tlb_runtime(
 
         # IRAM+0x010..0x018 (0x11002..0x11003): Unified CMIT=1 exception vector (`vec1`), patched LAST!
         # Patch 0x11003 (BR hw_tlb_vec1_dispatch) FIRST while 0x11002 is still stock `BR 0x11b0a0`,
-        # then atomically flip 0x11002 to `ST.local [local5+0xC1], R_M0` (ZERO half-patched window!).
+        # then atomically flip 0x11002 to a dummy LD.local (ZERO half-patched window!).
         syms.emit_movl_sym(a, R_M0, "hw_tlb_vec1_dispatch")
         a.shri(R_M0, R_M0, 3)
         a.andl(R_M0, R_M0, 0x7FFFFF)
@@ -13716,8 +13958,10 @@ def _emit_hw_tlb_runtime(
         a.movl(R_M1, 0x74800003)
         _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UNIFIED + 1)
 
+        # First molecule = stock 0x11b0a0's dummy `LD.local r62, [local5+0xA5]`: the first LSU atom of a
+        # vec1 entry is lost when a DMA trap (cause 14) interrupts an MMIO load, so it must never be a save!
         a.movl(R_M0, 0x14800003)
-        a.movl(R_M1, 0x247340C1 | (R_M0 << 8))
+        a.movl(R_M1, 0x243F85A5)
         _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UNIFIED)
 
         # Enforce hardware W=0 and U=0 protection via RMW on local6[0x02]:
@@ -13767,14 +14011,15 @@ def _emit_hw_tlb_runtime(
         # hw_tlb_vec1_dispatch: Unified CMIT=1 IRAM+0x010 Exception Dispatcher (CMIT=0)
         # =====================================================================
         # Entry contract (from patched IRAM+0x010..0x018):
-        #   local5[0xC1] = original R_M0 (r52); ALL other GPRs and CSR 460:1 flags untouched!
+        #   ALL GPRs and CSR 460:1 flags untouched (the IRAM slot only runs a dummy LD.local)!
         # Dispatches HW-TLB causes (3, 4, 5, 6) to our fast Sv32 handlers (setting s49=2 and
         # OFF_JIT_VEC1_FLAG=1 so hw_tlb_epilogue returns via wrs49(0) + BRU_IND_00).
         # Transparently forwards ALL non-TLB causes (e.g., cause == 14 TM5800 PCI Bus-Master DMA,
         # cause == 8, cause == 16) straight to stock Sony CMS `0x11b0a0` with 100% preserved GPRs
         # and flags!
         a.label("hw_tlb_vec1_dispatch")
-        a.st_local5(0xC2, R_M2)               # save r54 (r52 already saved in local5[0xC1])
+        a.st_local5(0xC1, R_M0)               # save r52 (never in the IRAM slot itself, see hw_tlb_init!)
+        a.st_local5(0xC2, R_M2)               # save r54
         a.rdcsr_flags(R_M0)                   # save CSR 460:1 flags in r52
         a.ld_local6(R_M2, 0x22)               # load hardware exception cause
         a.cmpi(R_M2, 3)                       # read main-TLB miss (RV32Asm auto-waits load_delay=2!)
@@ -13788,6 +14033,8 @@ def _emit_hw_tlb_runtime(
         a.cmpi(R_M2, 2)                       # 4 KiB page-crossing access (Quirk 3.5 Probe 4 -> divert to stub!)
         a.br_cc(CC_E, "hw_tlb_v1_prot")
         a.cmpi(R_M2, 7)                       # alternate protection cause (if any)
+        a.br_cc(CC_E, "hw_tlb_v1_prot")
+        a.cmpi(R_M2, 11)                      # 0x0B: Physical Alias Hardware LDP/STAM conflict -> STUB_ROLLBACK!
         a.br_cc(CC_E, "hw_tlb_v1_prot")
         # Non-TLB exception -> restore r54, CSR 460:1 flags, and r52, then BR 0x11b0a0!
         a.ld_local5(R_M2, 0xC2)
@@ -14067,11 +14314,12 @@ def _emit_hw_tlb_runtime(
         a.label("hwtd_found")
         a.addi(R_M5, R_M5, 4)
         a.ld32_cms(R_M5, R_M5)                # R_M5 = stub_native_pc (in [0x00480000, 0x00800000))
-        # Build diverted EPC matching stock CMS 0x11a828 verbatim: 0xFF000000 | ((stub_pc >> 3) & 0x7FFFFF)
-        # (NEVER preserve raw hardware trap-cause bits in [31:24]!)
+        # Build diverted EPC keeping bit 31 = 0 (`0x7F000000 | ((stub_pc >> 3) & 0x7FFFFF)`)!
+        # Per TM5800-REAL-SILICON-QUIRKS Section 3.5, setting bit 31 (`0xFF`) switches out of
+        # vec1 mode into fast-vector mode where CMIT=0 traps route to unpatched IRAM+0x040/+0x050!
         a.shri(R_M5, R_M5, 3)
         a.andl(R_M5, R_M5, 0x7FFFFF)
-        a.orl(R_M2, R_M5, 0xFF000000)
+        a.orl(R_M2, R_M5, 0x7F000000)
         a.wrcsr_epc(R_M2)                     # WRCSR1 4e0:56 + 3 NOPs (exact CMS 0x11a858 spacing!)
 
         # =====================================================================

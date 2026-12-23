@@ -4119,7 +4119,7 @@ class TestRv32JitVliw(unittest.TestCase):
             ram[l0_pa - 0x80000000 : l0_pa - 0x80000000 + 4096] = l0
             struct.pack_into("<I", ram, 0x00011000, 0x12345678)
             cpu = Stage2TestCPU(code, ram, 0x80000000, enforce_silicon=True, unified_vec1=vec1)
-            cpu.run_until_halt(budget=800_000)
+            cpu.run_until_halt(budget=4_000_000)
             rx = cpu.read_rv_xregs()
             self.assertEqual(rx[A0], 0xCAFEBABE, f"vec1={vec1}: RW store/load mismatch")
             self.assertEqual(rx[A1], 0x12345678, f"vec1={vec1}: RO load mismatch")
@@ -4141,7 +4141,7 @@ class TestRv32JitVliw(unittest.TestCase):
         # Must reach stock 0x0011b0a0 with ALL r0..r61 and CSR 460:1 flags 100% preserved!
         ram = bytearray(16 * 1024 * 1024)
         cpu = Stage2TestCPU(code, ram, 0x80000000, enforce_silicon=True, unified_vec1=True)
-        for _ in range(700_000):
+        for _ in range(4_000_000):
             if cpu.pc == labels["jit_dispatch"]:
                 break
             cpu.step()
@@ -4461,6 +4461,21 @@ class TestRv32JitVliw(unittest.TestCase):
         promotes = int.from_bytes(ct.mem.read("ram", s2.STAGE2_STATE_BASE + jit.OFF_JIT_TIER2_PROMOTES, 4), "little")
         self.assertEqual(ct.regs[10], 16384 * 3)
         self.assertGreaterEqual(promotes, 1, f"Expected Tier-2 promotion, got {promotes}")
+
+    def test_25_spec_rollback_directed_and_fuzz(self) -> None:
+        """CMIT=0 speculation under TLB evictions and handler register clobbers (see fuzz_rv32_jit_spec.py).
+
+        Directed: an ALU op after `sw; lw <device>` ran twice, and a repeat-offender access must stop rolling back.
+        Seeds: variable shifts whose control was in r59 when a speculative load took a TLB miss before the shift."""
+        import fuzz_rv32_jit_spec as fz
+
+        ci, cj = fz.boot_pair()
+        seeds = (1047, 5100, 9081)
+        jobs = {f"directed {c}": (lambda c=c: fz.run_directed(ci, cj, c)) for c in range(fz.NDIRECTED)}
+        jobs.update({f"seed {s}": (lambda s=s: fz.one(ci, cj, s)[0]) for s in seeds})
+        for name, msg in zip(jobs, fz.in_children(jobs.values())):
+            with self.subTest(name):
+                self.assertEqual(msg, "")
 
 
 if __name__ == "__main__":
