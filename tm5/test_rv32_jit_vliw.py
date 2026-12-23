@@ -9,7 +9,7 @@ interpreter and the JIT-enabled Stage-2 binary across:
   3. RV32C compressed torture + mixed 16/32-bit 2-byte-aligned hot loops
   4. Sv32 paged execution (L1/L0 page tables, DTLB miss/hit, page crossing, U/S/SUM/MXR)
   5. Self-modifying code (`FENCE.I`) and virtual remap (`SFENCE.VMA`) invalidation
-  6. Mid-block traps (misaligned load, Sv32 page fault) with exact `sepc`/`scause`/`stval`
+  6. Mid-block traps (load access fault, Sv32 page fault) with exact `sepc`/`scause`/`stval`
      + Timer IRQ (`SBI SET_TIMER`) firing mid-loop
   7. Interleaved untranslated instructions (`MUL/DIV/REM`, `CSR`, `AMO`, `SBI PUTCHAR`)
   8. Static `audit_tm5_blob` on BOTH the JIT compiler AND dynamically emitted JIT code cache,
@@ -1285,8 +1285,11 @@ class Stage2TestCPU(tm5.CPU):
                 raise SiliconViolation(f"Real-silicon violation: speculative ld_guest_va (x=32) with CMIT=1 at PC=0x{self.pc:08x}!")
             va = self.read_reg(y)
             width = 1 << (k - 1)
-            if va & (width - 1):
-                raise SiliconViolation(f"Rule 6: unaligned ld{width*8}_guest_va at 0x{va:08x} (PC=0x{self.pc:08x})")
+            # Real TM5800 silicon (QUIRKS 3.5): unaligned inside a page works; crossing one traps with cause 2.
+            if (va & 0xFFF) + width > 0x1000:
+                self.hw_tlb_prots += 1
+                self._enter_hw_tlb_trap(0x04000080, va, is_miss=False, cause22=2)
+                return True
             pte = self._hw_tlb_lookup_main(va & 0xFFFFF000)
             if pte is None:
                 self.hw_tlb_misses += 1
@@ -2066,8 +2069,8 @@ class TestRv32JitVliw(unittest.TestCase):
         p.la(T0, "trap_handler")
         p.csrrw(ZERO, 0x105, T0)          # stvec = trap_handler
 
-        # Part A: Mid-block misaligned load (after 2 ALU instructions in the SAME basic block!)
-        p.li(S0, 0x80010001)              # misaligned!
+        # Part A: Mid-block load from nothing (after 2 ALU instructions in the SAME basic block!)
+        p.li(S0, 0x00001000)              # neither RAM nor a device!
         p.li(A0, 10)
         p.addi(A0, A0, 5)                 # MUST commit before fault (A0 = 15)
         p.label("fault_lw")
@@ -2093,7 +2096,7 @@ class TestRv32JitVliw(unittest.TestCase):
         p.bne(A2, ZERO, "wait_irq_loop")
         p.sbi_shutdown()
 
-        # Trap handler: distinguishes misaligned load (cause=4) vs timer IRQ (0x80000005)
+        # Trap handler: distinguishes load access fault (cause=5) vs timer IRQ (0x80000005)
         p.label("trap_handler")
         p.csrrs(T1, 0x142, ZERO)          # scause
         p.blt(T1, ZERO, "handle_timer_irq")
@@ -2118,8 +2121,8 @@ class TestRv32JitVliw(unittest.TestCase):
         c_i, c_j = run_compare(blob)
         rx = c_j.read_rv_xregs()
         self.assertEqual(rx[S1], p.labels["fault_lw"], "Exact mid-block faulting sepc!")
-        self.assertEqual(rx[S2], s2.CAUSE_LOAD_MISALIGNED)
-        self.assertEqual(rx[S4], 0x80010001)
+        self.assertEqual(rx[S2], s2.CAUSE_LOAD_ACCESS)
+        self.assertEqual(rx[S4], 0x00001000)
         self.assertEqual(rx[S3], 1, "Timer IRQ must fire once during chained loop!")
 
     def test_08_interleaved_mul_div_amo_csr_sbi(self) -> None:
@@ -3248,7 +3251,8 @@ class TestRv32JitVliw(unittest.TestCase):
             ("RV32I compute (1000 iters)", lambda n: (make_compute(n), []), 1000, 15.0),
             ("RV32I memcpy (512 words)", lambda n: (make_memcpy(n), []), 512, 12.0),
             ("RV32C mixed loop (800 iters)", lambda n: (make_rv32c_loop(n), []), 800, 14.0),
-            ("Sv32 paged memcpy (512 words)", make_sv32_memcpy, 512, 10.0),
+            # Software-TLB fallback; since Stage 3B the measured part includes the Tier-2 retranslation (~13k molecules)
+            ("Sv32 paged memcpy (512 words)", make_sv32_memcpy, 512, 9.0),
             ("RV32I high-reg ALU (500 iters)", lambda n: (make_highreg_alu(n), []), 500, 15.0),
             ("RV32I call/ret (400 iters)", lambda n: (make_call_ret(n), []), 400, 15.0),
             ("RV32I poly call/ret (200 iters)", lambda n: (make_poly_call_ret(n), []), 200, 15.0),
@@ -3377,7 +3381,7 @@ class TestRv32JitVliw(unittest.TestCase):
 
     def test_11_hw_tlb_sv32_prot_faults_mmio_and_priv_transitions(self) -> None:
         """Verify HW-TLB IRAM+0x080 warm RO protection faults, D=0 store faults, unmapped rd==rs1
-        load faults, misaligned traps, Sv32-mapped MMIO (UART + Radeon FB), and SUM/MXR/U<->S flushes."""
+        load faults, page-crossing loads, Sv32-mapped MMIO (UART + Radeon FB), and SUM/MXR/U<->S flushes."""
         root_pa, l0_pa, l0_uart_pa, l0_fb_pa = 0x80030000, 0x80031000, 0x80032000, 0x80033000
         l1 = bytearray(4096)
         l0 = bytearray(4096)
@@ -3431,9 +3435,9 @@ class TestRv32JitVliw(unittest.TestCase):
         p.li(S2, 0x80020040)
         p.lw(S2, 0, S2)                   # IRAM+0x090 divert -> CAUSE_LOAD_PAGE_FAULT (13), stval=0x80020040!
 
-        # 4. Misaligned load in Sv32 (caught by inline alignment branch before HW TLB!)
-        p.li(S3, 0x80010002)
-        p.lw(A2, 0, S3)                   # CAUSE_LOAD_MISALIGNED (4)!
+        # 4. Load crossing into a page that is not readable (hardware cause 2 -> divert)
+        p.li(S3, 0x80011FFE)
+        p.lw(A2, 0, S3)                   # CAUSE_LOAD_PAGE_FAULT (13) on the X-only page 0x80012000!
 
         # 5. Sv32-mapped MMIO via HW-TLB divert: UART TX ('H', 'W') + UART LSR rd==rs1 + Radeon FB store/load!
         p.li(T0, 0x10000000)
@@ -3529,9 +3533,9 @@ class TestRv32JitVliw(unittest.TestCase):
         self.assertEqual(rx[A6], 0x99887766)
         self.assertEqual(rx[S8], 0x99887766)
         self.assertEqual(rx[S2], 0x80020040)
-        # 8 traps in exact order: 15 (RO), 15 (D=0), 13 (unmapped), 4 (misaligned), 13 (MXR=0), 13 (SUM=0), 13 (U->S), 8 (ECALL_U)
+        # 8 traps in exact order: 15 (RO), 15 (D=0), 13 (unmapped), 13 (page cross), 13 (MXR=0), 13 (SUM=0), 13 (U->S), 8 (ECALL_U)
         self.assertEqual(rx[S11], 8)
-        self.assertEqual(rx[S10], 0xFFD4DDD8)
+        self.assertEqual(rx[S10], 0xFFDDDDD8)
         self.assertEqual(bytes(c_hw.serial_out), b"HW")
         st = c_hw.read_jit_stats()
         self.assertGreaterEqual(st["hw_tlb_prots"], 3, "Warm RO, D=0, and U->S load must hit hardware protection fault!")
@@ -4461,6 +4465,93 @@ class TestRv32JitVliw(unittest.TestCase):
         promotes = int.from_bytes(ct.mem.read("ram", s2.STAGE2_STATE_BASE + jit.OFF_JIT_TIER2_PROMOTES, 4), "little")
         self.assertEqual(ct.regs[10], 16384 * 3)
         self.assertGreaterEqual(promotes, 1, f"Expected Tier-2 promotion, got {promotes}")
+
+    def test_26_misaligned_accesses(self) -> None:
+        """Misaligned loads and stores complete (natively inside a page, bytewise across pages); atomics still trap."""
+        base = 0x80010000
+        init = bytes((i * 37 + 11) & 0xFF for i in range(0x1010))
+
+        def prog(sv32: bool) -> tuple[bytes, list[tuple[int, bytes]]]:
+            # Sv32: VA 0x80010000 -> PA 0x80014000, VA 0x80011000 -> PA 0x80010000 (not contiguous), 0x80012000 unmapped
+            p = RV32Prog(0x80000000)
+            p.la(T0, "trap_h")
+            p.csrrw(ZERO, 0x105, T0)
+            if sv32:
+                p.li(T0, 0x80000000 | (0x80030000 >> 12))
+                p.csrrw(ZERO, 0x180, T0)
+                p.sfence_vma()
+            p.li(S11, 0)
+            p.li(S10, 0)
+            p.li(S0, base)
+            p.li(S1, base + 0x1000)
+            p.li(T1, 0xA1B2C3D4)
+            p.lw(A0, 1, S0)
+            p.lh(A1, 7, S0)
+            p.lhu(A2, 9, S0)
+            p.lw(A3, -1, S1)              # across the page end
+            p.lhu(A4, -1, S1)
+            p.sw(T1, 0x41, S0)
+            p.lw(A5, 0x40, S0)
+            p.sh(T1, 0x4F, S0)
+            p.lw(A6, 0x4E, S0)
+            p.sw(T1, -3, S1)              # across the page end
+            p.lw(S2, -4, S1)
+            p.lw(S3, 0, S1)
+            p.addi(T2, S0, 2)
+            p.amoadd_w(S4, T1, T2)        # STORE_MISALIGNED
+            p.lr_w(S5, T2)                # LOAD_MISALIGNED
+            if sv32:
+                p.li(S6, base + 0x1FFE)
+                p.sw(T1, 0, S6)           # second page unmapped: STORE_PAGE_FAULT, first page unchanged
+                p.lhu(S7, 0, S6)
+                p.csrrs(S8, 0x143, ZERO)
+            p.sbi_shutdown()
+            p.label("trap_h")
+            p.csrrs(T4, 0x142, ZERO)
+            p.slli(S10, S10, 4)
+            p.or_(S10, S10, T4)
+            p.csrrs(T5, 0x141, ZERO)
+            p.addi(T5, T5, 4)
+            p.csrrw(ZERO, 0x141, T5)
+            p.sret()
+            l1, l0 = bytearray(4096), bytearray(4096)
+            struct.pack_into("<I", l1, 0x200 * 4, ((0x80031000 >> 12) << 10) | 1)
+            for va, pa in ((0x80000000, 0x80000000), (0x80010000, 0x80014000), (0x80011000, 0x80010000)):
+                struct.pack_into("<I", l0, ((va >> 12) & 0x3FF) * 4, ((pa >> 12) << 10) | 0xCF)
+            ram = [(0x80030000, bytes(l1)), (0x80031000, bytes(l0))]
+            if sv32:
+                ram += [(0x80014000, init[:0x1000]), (0x80010000, init[0x1000:]), (0x80010FFE, b"\x5a\xa5")]
+            else:
+                ram += [(0x80010000, init)]
+            return p.finalize(), ram
+
+        def le(off: int, n: int) -> int:
+            return int.from_bytes(init[off : off + n], "little")
+
+        w = bytearray(init)
+        w[0x41:0x45] = w[0xFFD:0x1001] = (0xA1B2C3D4).to_bytes(4, "little")
+        w[0x4F:0x51] = (0xC3D4).to_bytes(2, "little")
+        for sv32 in (False, True):
+            with self.subTest(sv32=sv32):
+                blob, ram = prog(sv32)
+                _, c = run_compare(blob, extra_ram_init=ram, enable_hw_tlb=sv32)
+                rx = c.read_rv_xregs()
+                lh = le(7, 2)
+                self.assertEqual(rx[A0], le(1, 4))
+                self.assertEqual(rx[A1], (lh | (0xFFFF0000 if lh & 0x8000 else 0)))
+                self.assertEqual(rx[A2], le(9, 2))
+                self.assertEqual(rx[A3], le(0xFFF, 4))
+                self.assertEqual(rx[A4], le(0xFFF, 2))
+                self.assertEqual(rx[A5], int.from_bytes(w[0x40:0x44], "little"))
+                self.assertEqual(rx[A6], int.from_bytes(w[0x4E:0x52], "little"))
+                self.assertEqual(rx[S2], int.from_bytes(w[0xFFC:0x1000], "little"))
+                self.assertEqual(rx[S3], int.from_bytes(w[0x1000:0x1004], "little"))
+                if sv32:
+                    self.assertEqual(rx[S10], 0x64F)
+                    self.assertEqual(rx[S7], 0xA55A)
+                    self.assertEqual(rx[S8], base + 0x2001)
+                else:
+                    self.assertEqual(rx[S10], 0x64)
 
     def test_25_spec_rollback_directed_and_fuzz(self) -> None:
         """CMIT=0 speculation under TLB evictions and handler register clobbers (see fuzz_rv32_jit_spec.py).

@@ -2109,7 +2109,7 @@ def _emit_mmio(
 
 
 def _emit_mem_accessors(a: RV32Asm) -> None:
-    """Subroutines `mem_load` and `mem_store` handling alignment, Sv32+DTLB, RAM, and MMIO.
+    """Subroutines `mem_load` and `mem_store` handling misaligned accesses, Sv32+DTLB, RAM, and MMIO.
 
     `mem_load`:
       Inputs: R_A0 = va, R_A1 = width (1, 2, 4)
@@ -2120,14 +2120,37 @@ def _emit_mem_accessors(a: RV32Asm) -> None:
     """
     # --- mem_load ---
     a.label("mem_load")
-    # Alignment check: va & (width - 1) != 0 -> CAUSE_LOAD_MISALIGNED
     a.addi(R_TMP, R_A1, -1)
     a.and_(R_TMP, R_A0, R_TMP)
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, "ml_aligned")
-    a.addi(R_T0, 63, CAUSE_LOAD_MISALIGNED)
-    a.mov(R_T1, R_A0)
-    a.br("take_trap_entry")
+    # Misaligned: one byte load per byte, last byte first (each with its own translation), like the JIT's hardware
+    # path, which does unaligned accesses natively. R_M2/R_M3 are free between the byte loads.
+    a.push_lr(R_LR_SAVE)
+    a.push(R_A0)
+    a.push(R_A1)
+    a.push(63)                         # value so far
+    a.add(R_A0, R_A0, R_A1)
+    a.label("ml_mis_loop")
+    a.addi(R_A0, R_A0, -1)
+    a.addi(R_A1, 63, 1)
+    a.call("mem_load")
+    a.pop(R_M2)
+    a.shli(R_M2, R_M2, 8)
+    a.or_(R_M1, R_M1, R_M2)
+    a.addi(R_TMP, R_SP, 4)
+    a.ld32_cms(R_M3, R_TMP)            # va
+    a.cmp(R_A0, R_M3)
+    a.br_cc(CC_E, "ml_mis_done")
+    a.push(R_M1)
+    a.br("ml_mis_loop")
+    a.label("ml_mis_done")
+    a.pop(R_A1)
+    a.pop(R_A0)
+    a.pop(R_LR_SAVE)
+    a.mtlr(R_LR_SAVE)
+    a.mov(R_M0, 63)
+    a.ret()
 
     a.label("ml_aligned")
     # Bare mode? (R_SATP >= 0)
@@ -2233,9 +2256,34 @@ def _emit_mem_accessors(a: RV32Asm) -> None:
     a.and_(R_TMP, R_A0, R_TMP)
     a.cmpi(R_TMP, 0)
     a.br_cc(CC_E, "ms_aligned")
-    a.addi(R_T0, 63, CAUSE_STORE_MISALIGNED)
-    a.mov(R_T1, R_A0)
-    a.br("take_trap_entry")
+    # Misaligned: one byte store per byte, last byte first, so a fault on the second page changes nothing.
+    a.push_lr(R_LR_SAVE)
+    a.push(R_A0)
+    a.push(R_A1)
+    a.push(R_A2)
+    a.add(R_A0, R_A0, R_A1)
+    a.label("ms_mis_loop")
+    a.addi(R_A0, R_A0, -1)
+    a.addi(R_TMP, R_SP, 8)
+    a.ld32_cms(R_M3, R_TMP)            # va
+    a.ld32_cms(R_M2, R_SP)             # value
+    a.sub(R_TMP, R_A0, R_M3)
+    a.shli(R_TMP, R_TMP, 3)
+    a.srl(R_A2, R_M2, R_TMP)
+    a.andl(R_A2, R_A2, 0xFF)
+    a.addi(R_A1, 63, 1)
+    a.call("mem_store")
+    a.addi(R_TMP, R_SP, 8)
+    a.ld32_cms(R_M3, R_TMP)
+    a.cmp(R_A0, R_M3)
+    a.br_cc(CC_NE, "ms_mis_loop")
+    a.pop(R_A2)
+    a.pop(R_A1)
+    a.pop(R_A0)
+    a.pop(R_LR_SAVE)
+    a.mtlr(R_LR_SAVE)
+    a.mov(R_M0, 63)
+    a.ret()
 
     a.label("ms_aligned")
     a.cmpi(R_SATP, 0)
@@ -4313,6 +4361,17 @@ def _emit_main_loop(
     a.andi(R_T2, R_T2, 31)
     a.ld_xreg(R_RS2, R_T2)             # src
     a.shri(R_T3, R_INSN, 27)           # funct5
+    # Atomics stay naturally aligned: LR.W -> load misaligned, SC.W/AMO -> store misaligned
+    a.testi(R_RS1, 3)
+    a.br_cc(CC_E, "amo_aligned")
+    a.addi(R_T0, 63, CAUSE_STORE_MISALIGNED)
+    a.cmpi(R_T3, 0x02)
+    a.br_cc(CC_NE, "amo_mis_trap")
+    a.addi(R_T0, 63, CAUSE_LOAD_MISALIGNED)
+    a.label("amo_mis_trap")
+    a.mov(R_T1, R_RS1)
+    a.br("take_trap_entry")
+    a.label("amo_aligned")
 
     # LR.W (0x02)
     a.cmpi(R_T3, 0x02)

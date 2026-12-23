@@ -126,7 +126,7 @@ def directed(case, iters=60):
     p.li(26,iters); p.label("loop")
     B={0:lambda:(p.sw(12,0,S0),p.lw(13,0,S1),p.addi(14,14,1),p.addi(15,15,3)),
        1:lambda:(p.addi(18,18,1),p.sw(12,0,S0),p.lw(13,4,S1),p.addi(14,14,1)),
-       2:lambda:(p.sw(12,0,S0),p.lw(13,1,S0),p.addi(14,14,1),p.add(15,15,14)),
+       2:lambda:(p.sw(12,0,S0),p.lw(13,-1,S1),p.addi(14,14,1),p.add(15,15,14)),
        3:lambda:(p.sw(12,0,S0),p.sw(13,0,S1),p.addi(14,14,1),p.addi(18,18,5)),
        4:lambda:(p.sw(12,4,2),p.lbu(13,3,S1),p.addi(2,2,-16),p.addi(2,2,16),p.addi(14,14,1)),
        5:lambda:(p.lw(19,0,S0),p.sw(12,0,S0),p.lw(20,8,S0),p.lw(13,0,S1),p.addi(14,14,1),p.addi(15,15,1))}
