@@ -477,6 +477,7 @@ def build_multiboot_elf(
     fb_shadow: bool = True,
     bootargs_extra: str = "",
     enable_hw_tlb: bool = False,
+    enable_hw_probe: bool = False,
     hw_tsc_time: bool = False,
 ) -> dict[str, object]:
     mode_id = {"probe": 0, "vliw-hello": 1, "rv32": 2, "stage1-install": 5, "rv32-wrmsr": 6}[mode]
@@ -581,6 +582,7 @@ def build_multiboot_elf(
             hw_reboot=enable_fb or enable_pci,
             enable_jit=enable_jit,
             enable_hw_tlb=enable_hw_tlb,
+            enable_hw_probe=enable_hw_probe,
             ram_guest_base=ram_guest_base,
             ram_size=ram_size,
             fb_shadow=fb_shadow,
@@ -732,6 +734,7 @@ def main() -> int:
     parser.add_argument("--wdt-min", type=int, default=0, help="ALi M7101 safety watchdog timeout in minutes (1..63; 0=60s default)")
     parser.add_argument("--jit", action="store_true", help="Enable Phase 2 native RV32->TM5800 VLIW JIT")
     parser.add_argument("--hw-tlb", action="store_true", help="Enable Track D TM5800 hardware Shadow-TLB for Sv32 loads/stores")
+    parser.add_argument("--hw-probe", action="store_true", help="Run Stage 1B TM5800 silicon hardware probe at Stage-2 boot")
     parser.add_argument("--hw-tsc", action="store_true", help="Drive RISC-V rdtime & timer IRQs from real TM5800 860.05MHz TSC>>6 (13.438MHz)")
     parser.add_argument("--pci", action="store_true", help="Enable Bus-0 PCI ECAM + #86a MMIO + PCI IRQ 9 -> PLIC 11")
     parser.add_argument("--ram-mb", type=int, default=64, help="RV32 RAM size in MiB (64 default; 106 with FB shadow; 109 direct)")
@@ -752,6 +755,7 @@ def main() -> int:
         wdt_min=args.wdt_min,
         enable_jit=args.jit,
         enable_hw_tlb=args.hw_tlb,
+        enable_hw_probe=args.hw_probe,
         hw_tsc_time=args.hw_tsc,
         debug_vga=args.debug_vga,
         enable_pci=args.pci,

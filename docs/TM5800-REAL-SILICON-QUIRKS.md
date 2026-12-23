@@ -251,3 +251,34 @@ The page checks results, not exception flags of the host FPU or timing below the
 ### 4.6 Stage-2 Package Placement; Blank Panel and Self-Reset After ~25 s = Stage-1 Refused the Descriptor
 - **Rule:** `vaio_warm_loader.c` copies the Stage-2 descriptor + code to guest PA `STAGE2_PKG_GUEST_PA` and passes that address to Stage-1 in `EAX` (`WRMSR 0x8086C0DF`). The address used to be fixed at `0x00020000`; a package longer than `0x7FFC0` bytes then reached the legacy VGA window at `0xA0000`, its tail never reached RAM and Stage-1's checksum failed. Builders now keep `0x20000` whenever the package ends below `0xA0000` (so existing images load the same bytes) and otherwise pick a builder-specific place above 1 MiB (Quadra: `0x00E00000`, below guest RAM; Mac Plus: `0x01800000`; RV32 has none and refuses larger packages). `cms_mod_loader.check_stage2_pkg_placement` runs in every builder: the package must be where Stage-1 accepts it (`gpa < 0x06F00000`, `gpa + 0x40 + len <= 0x07000000`) and outside the hole, the loader's own low regions (`0x1F000..0x1FFFF`, PCI snapshot `0x40000..0x5FFFF`, audio ring `0x60000`), the payload slots and the loader's ELF (`.bss` included). The emulator harness uses the same placement.
 - **Symptom when Stage-1 refuses a descriptor** (bad checksum, length, destination, ...): `WRMSR` returns with `EAX = 0xBAD0000x`, and the loader prints that on VGA text row 2 and arms the ALi watchdog for **25 s** (`regCC = 0x59`) before halting. In framebuffer mode the panel is already in 1280x600 graphics, so the message is invisible: the panel stays at its plain background, nothing from Stage-2 ever appears, and the machine resets **about 25 s after the loader**, well before a 60 s session watchdog. Seen on 3a (`a8240a3`, 524 KiB image) on 2026-12-20. A Stage-2 hang instead runs until the session watchdog.
+
+---
+
+## 5. Empirically Verified TM5800 ISA, Speculation, Rollback & Physical Alias Hardware (VAIO Probe, 2026-12-22)
+
+Verified live on physical Sony VAIO PCG-C1MSX (`TM5800`, CMS `4.3.0#7`) via `tm5/vaio_tm5800_hw_probe.py` (`--hw-probe`, MMIO `0x10002100..0x1000217C`):
+
+### 5.1 `EXT8` (ALU0 `0x0C8`) vs `SEXT` (ALU1 `0x0C8`) Split-Slot Rule
+- **Rule:** Opcode `0x0C8` has **distinct hardware decoding in ALU0 vs ALU1** on physical TM5800 silicon (confirmed both by scanning all 96,727 bundles of stock Sony CMS 4.3.0#7 and live on VAIO):
+  - **ALU0 (`EXT8`, 582 stock CMS sites):** supports **`zext8` (`x=63, y=src, k=3`: 413 sites)** and **`sext8` (`x=src, y=src, k=3`: 169 sites)**. Never emit `sext16` (`y=0`) in ALU0 (0 sites).
+  - **ALU1 (`SEXT`, 130 stock CMS sites):** supports **`sext16` (`x=src, y=0, k=3`: 77 sites)** and **`sext8` (`x=src, y=0, k=2`: 46 sites)**. **NEVER emit `zext8` (`x=63`) in ALU1** (0/130 sites in stock CMS; returns `0` on real silicon and hangs RV32 Linux on its first `LBU`!).
+- **Probe result (`T1`):** `res[1] = 0x00000007` (3/3 PASS with `zext8`/`sext8` in ALU0 and `sext16` in ALU1).
+
+### 5.2 Branchless `ASEL*` (`0x198..0x1FB`, ALU1) & `TRIADD` (`0x009`/`0x00F`)
+- **Probe result (`T2`):** `res[2] = 0x000003FF` — all 10/10 reg-reg and immediate `ASEL*` variants (`ASELE` `0x1A8/0x1AB`, `ASELB` `0x198/0x19B`, `ASELBE` `0x1B8/0x1BB`, `ASELL` `0x1E8/0x1EB`, `ASELLE` `0x1F8/0x1FB`) verified bit-exact in ALU1 on real silicon.
+- **Probe result (`T3`):** `res[3] = 0x00000003` — `TRIADD` (`0x009` `x+y+4`, `0x00F` `x+y-4`) verified 2/2 on real silicon.
+
+### 5.3 Speculative `CMIT=0`, `check.eq` / `limit.geu`, `ROLLBK` (`0x44000000`) & Stock `0x11a920` Exit
+- **Probe results (`T4`, `T5a`, `T5b`, `T6`):**
+  - `T4`: `CMIT=0` speculative register writes + gated CMS stores commit cleanly on `CMIT=1` (`r10=0x22222222`, `scratch=0xBBBBBBBB`, `vc=0`).
+  - `T5a`: `check.eq` (`0x020, d=31`) PASS under `CMIT=0` executes without trapping (`res[7]=1`).
+  - `T5b`: `check.eq` (`0x020, d=31`) FAIL under `CMIT=0` in native (`0x7F` EPC top-byte) mode traps to **`IRAM+0x010` (`vec1`) with `local6[0x22] = 7`** (`res[8]=0x00010007`).
+  - `T6`: After diverting with `0xFF` EPC top byte ("translated/speculative mode"), `limit.geu` (`0x030, d=31`) FAIL under `CMIT=0` traps directly to **`IRAM+0x050` with `CSR 4e0:3 = 0x1D (29)`** (`res[11]=0x0005001D`, matching stock CMS `0x119e30: cmp r48, 0x1d`!).
+- **Rollback Vector Exit Rule (`IRAM+0x030/+0x040/+0x050`):** Unlike fast MMU vectors (`+0x080..+0x0B0`, which resume via `BRU_IND_04` `rfe()`), sync speculative rollback vectors (`+0x040/+0x050` -> stock `0x11a8a0`) execute **`ROLLBK` (`0x44000000`, `CMIT=0`)** and **exit directly via a 16B-aligned Form-0 `CMIT=1` bundle `{ RET (%link) | NOP | WRCSRI_1 4e0:49, 0 | CMIT=1 }`** (exact twin of stock CMS `0x11a920` / `0x11ab10`). Calling `BRU_IND_04` (`rfe()`) from `+0x040/+0x050` hangs on real silicon.
+
+### 5.4 Physical Alias Hardware (`LDP` `0x100..0x138`, `STAM` `0x144`) Verified Live on Real Silicon
+- **Probe results (`T7`, `T11a`, `T11b`):**
+  - `T7` & `T11a` (Non-aliasing): `LDP` slots `0..3` (`op=0x100, 0x108, 0x110, 0x118`, `x=0`) at `VA_A+0..+12` followed by `STAM` (`op=0x144, d=0x0F`) at `VA_B` completes with **zero traps** (`vc=0`) and commits `[VA_B] = 0xBEEF1111`.
+  - `T11b` (Aliasing): Identical 4-slot `LDP` sequence (`VA_A+0..+12`) followed by `STAM` (`op=0x144, d=0x0F`) at **`VA_A+12`** triggers a **real-silicon hardware alias conflict trap (`IRAM+0x010`, `local6[0x22] = 0x0B = 11`, matching stock CMS `0x11ace0: cmp cause, 0x0b`)** and **hardware discards the aliasing store (`[VA_A+12]` remains `0x00000000`, NOT `0xDEAD7777`)!**
+  - Note: `op=0x147` (`op[1:0] != 0`) is NOT a valid `STAM` alias mask extension on real silicon (it hangs); keep `STAM` at `op=0x144` with `d` in `0..63`.
+

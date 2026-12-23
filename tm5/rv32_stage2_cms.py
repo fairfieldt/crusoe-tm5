@@ -696,21 +696,21 @@ class RV32Asm(TM5Asm):
 
     # --- High-level state & register-file macros ---
 
-    def ld_state(self, d: int, off: int, tmp: int = R_TMP) -> None:
+    def ld_state(self, d: int, off: int, tmp: int = R_TMP, *, commit: bool | None = None) -> None:
         if -128 <= off <= 127:
-            self.addi(tmp, R_STATE, off)
+            self.addi(tmp, R_STATE, off, commit=commit)
         else:
-            self.addl(tmp, R_STATE, off)
-        self.ld32_cms(d, tmp)
+            self.addl(tmp, R_STATE, off, commit=commit)
+        self.ld32_cms(d, tmp, commit=commit)
 
     def st_state(self, off: int, val_reg: int, tmp: int = R_TMP, *, commit: bool | None = None) -> None:
         if tmp == val_reg:
             tmp = R_TMP2
         assert tmp != val_reg
         if -128 <= off <= 127:
-            self.addi(tmp, R_STATE, off)
+            self.addi(tmp, R_STATE, off, commit=commit)
         else:
-            self.addl(tmp, R_STATE, off)
+            self.addl(tmp, R_STATE, off, commit=commit)
         self.st32_cms(tmp, val_reg, commit=commit)
 
     def ld_xreg(self, d: int, idx_reg: int, tmp: int = R_TMP) -> None:
@@ -1448,7 +1448,7 @@ def _emit_mmio(
         #                    +0x34=HW_TLB_DIVERTS, +0x38=HW_TLB_FLUSHES, +0x3C=live HW TSC>>6 lo
         a.label("mmio_r_pci_mmio")
         a.addl(R_M2, R_A0, (-ACPI_IO_BASE) & MASK32)
-        a.cmpl(R_M2, 0x60)
+        a.cmpl(R_M2, 0x180)
         a.br_cc(CC_AE, "mmio_r_pci_mmio_real")
         a.mov(R_M0, 63)
         a.mov(R_M1, 63)
@@ -1549,6 +1549,17 @@ def _emit_mmio(
         a.mov(R_T2, R_M4)
         a.ret()
         a.label(nxt_tsc)
+        # Stage 1B TM5800 Silicon Hardware Probe results (0x10002100..0x1000217F -> STAGE2_STATE_BASE + 0x9100)
+        nxt_prb = a.uid("acpiprb")
+        a.cmpl(R_M2, 0x100)
+        a.br_cc(CC_B, nxt_prb)
+        a.cmpl(R_M2, 0x180)
+        a.br_cc(CC_AE, nxt_prb)
+        a.addl(R_M3, R_M2, STAGE2_STATE_BASE + 0x9000)
+        a.ld32_cms(R_M1, R_M3)
+        a.mov(R_T2, R_M4)
+        a.ret()
+        a.label(nxt_prb)
         a.mov(R_T2, R_M4)
         a.ret()
 
@@ -3642,6 +3653,7 @@ def _emit_main_loop(
     wfi_fast_forward: bool = True,
     enable_jit: bool = False,
     enable_hw_tlb: bool = False,
+    enable_hw_probe: bool = False,
     ram_guest_base: int = RV_GUEST_BASE,
     ram_size: int = RV_RAM_SIZE,
 ) -> None:
@@ -3714,6 +3726,8 @@ def _emit_main_loop(
     # =========================================================================
     if enable_jit:
         a.call("jit_init")
+        if enable_hw_probe:
+            a.call("vaio_run_hw_probe")
     a.label("main_loop")
     if enable_jit:
         a.br("jit_main_entry")
@@ -4631,6 +4645,7 @@ def build_rv32_stage2(
     hw_reboot: bool = False,
     enable_jit: bool = False,
     enable_hw_tlb: bool = False,
+    enable_hw_probe: bool = False,
     ram_guest_base: int = RV_GUEST_BASE,
     ram_size: int = RV_RAM_SIZE,
     fb_shadow: bool = True,
@@ -4662,6 +4677,7 @@ def build_rv32_stage2(
         wfi_fast_forward=wfi_fast_forward and not hw_tsc_time,
         enable_jit=enable_jit,
         enable_hw_tlb=enable_hw_tlb,
+        enable_hw_probe=enable_hw_probe,
         ram_guest_base=ram_guest_base,
         ram_size=ram_size,
     )
@@ -4710,6 +4726,10 @@ def build_rv32_stage2(
             enable_hw_tlb=enable_hw_tlb,
             hw_tsc_time=hw_tsc_time,
         )
+        if enable_hw_probe:
+            from vaio_tm5800_hw_probe import emit_tm5800_hw_probe
+
+            emit_tm5800_hw_probe(a, syms)
     code, labels = a.finalize(dest_addr)
     if syms is not None:
         buf = bytearray(code)

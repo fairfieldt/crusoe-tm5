@@ -81,6 +81,7 @@ from cms_mod_loader import (  # noqa: E402
 )
 import rv32_stage2_cms as s2  # noqa: E402
 from rv32_stage2_cms import (  # noqa: E402
+    CC_G,
     CC_GE,
     CC_L,
     CC_LE,
@@ -356,6 +357,7 @@ SAFL_IS_ST_CMS = 0x08
 SAFL_IS_BLOCK_EXIT = 0x10
 SAFL_HOIST_EA = 0x10           # ALU-only (kind < SKIND_LSU_LD): hoist EA calc over HW-TLB LSU barrier (respects BR_BARRIER!)
 SAFL_HAS_PAIRED_ALU = 0x20
+SAFL_ALU0_ONLY = 0x20          # ALU-only (SKIND_ALU_FLEX): pin strictly to ALU0 (e.g. EXT8 0x0C8 zext8/sext8!)
 SAFL_HAS_PATCH_BR = 0x40
 SAFL_SOLO_LSU = 0x80
 
@@ -3571,6 +3573,17 @@ def _emit_jit_vliw_scheduler(a: RV32Asm) -> None:
     # Dispatch on kind (J_E1); J_W0=atom, J_W1=lit_or_paired ALREADY in registers!
     a.cmpi(J_E1, SKIND_ALU_FLEX)
     a.br_cc(CC_NE, "jsp_not_flex")
+    # ALU0-only ops (e.g. EXT8 0x0C8 zext8/sext8) MUST stay in ALU0 and never migrate to ALU1!
+    a.testi(J_E2, SAFL_ALU0_ONLY)
+    a.br_cc(CC_E, "jsp_flex_norm")
+    a.testl(J_P1, SLF_SOLO_LSU)
+    a.br_cc(CC_NE, "jsp_next_slot")
+    a.testi(J_P1, SLF_HAS_ALU0)
+    a.br_cc(CC_NE, "jsp_next_slot")
+    a.st32_cms(J_P2, J_W0)                     # +0x00 alu0 (fixed, no SLF_ALU0_IS_FLEX!)
+    a.ori(J_P1, J_P1, SLF_HAS_ALU0)
+    a.br("jsp_placed")
+    a.label("jsp_flex_norm")
     # If slot has SLF_SOLO_LSU, ONLY ALU1 is allowed (so molecule stays 64-bit form=1 `(alu1, lsu)`!)
     a.testl(J_P1, SLF_SOLO_LSU)
     a.br_cc(CC_NE, "jsp_flex_try1")
@@ -3852,11 +3865,22 @@ def _emit_jit_vliw_scheduler(a: RV32Asm) -> None:
     a.br_cc(CC_AE, "jsp_st_special")
     a.testi(J_E2, SAFL_WRITES_FLAGS)
     a.br_cc(CC_NE, "jsp_upd_flw_only")
+    a.testi(J_E2, SAFL_READS_FLAGS)
+    a.br_cc(CC_NE, "jsp_upd_flr_only")
     a.ret()                                    # ZERO-SPILL LEAF FAST RETURN!
 
     a.label("jsp_upd_flw_only")
     a.addi(R_TMP, J_P0, OFF_SH_FLAGS_WR)
     a.st32_cms(R_TMP, J_E0)
+    a.ret()
+
+    a.label("jsp_upd_flr_only")
+    a.addi(R_TMP, J_P0, OFF_SH_FLAGS_RD)
+    a.ld32_cms(R_TMP2, R_TMP)
+    a.cmp(J_E0, R_TMP2)
+    a.br_cc(CC_BE, "jsp_upd_flr_ret")
+    a.st32_cms(R_TMP, J_E0)
+    a.label("jsp_upd_flr_ret")
     a.ret()
 
     # Special header stores ONLY for LSU (3, 4) and BRU (5)
@@ -4329,6 +4353,25 @@ def _emit_jit_vliw_scheduler(a: RV32Asm) -> None:
     a.mov(J_E1, 63)                            # J_E1 = SKIND_ALU_FLEX (0)
     a.br("jit_sched_place")
 
+    # --- jit_sched_alu0_only_rr(J_E3=op, J_E0=d, J_E1=x, J_E2=y) ---
+    # Strictly pins ALU0-only ops (e.g. TM5800 EXT8 0x0C8 zext8/sext8) to ALU0!
+    a.label("jit_sched_alu0_only_rr")
+    a.shli(J_W0, J_E3, 20)
+    a.shli(R_TMP, J_E0, 14)
+    a.or_(J_W0, J_W0, R_TMP)
+    a.shli(R_TMP, J_E1, 8)
+    a.or_(J_W0, J_W0, R_TMP)
+    a.shli(R_TMP, J_E2, 2)
+    a.or_(J_W0, J_W0, R_TMP)
+    a.ori(J_W0, J_W0, 3)                       # k=3 (32-bit)
+    a.shli(J_E3, J_E0, 16)
+    a.shli(R_TMP, J_E1, 8)
+    a.or_(J_E3, J_E3, R_TMP)
+    a.or_(J_E3, J_E3, J_E2)                    # J_E3 = regs
+    a.addi(J_E2, 63, SAFL_ALU0_ONLY)           # J_E2 = SAFL_ALU0_ONLY
+    a.mov(J_E1, 63)                            # J_E1 = SKIND_ALU_FLEX (0)
+    a.br("jit_sched_place")
+
     # --- jit_sched_alu_imm(J_E3=op, J_E0=d, J_E1=x, J_E2=imm8) ---
     a.label("jit_sched_alu_imm")
     a.shli(J_W0, J_E3, 20)
@@ -4388,11 +4431,16 @@ def _emit_jit_vliw_scheduler(a: RV32Asm) -> None:
     a.shli(R_TMP, J_E2, 2)
     a.or_(J_W0, J_W0, R_TMP)
     a.ori(J_W0, J_W0, 3)
-    a.shli(J_E3, J_E0, 16)
+    a.shli(R_TMP2, J_E0, 16)
     a.shli(R_TMP, J_E1, 8)
-    a.or_(J_E3, J_E3, R_TMP)
-    a.or_(J_E3, J_E3, J_E2)                    # J_E3 = regs
+    a.or_(R_TMP2, R_TMP2, R_TMP)
+    a.or_(R_TMP2, R_TMP2, J_E2)                # R_TMP2 = regs
     a.mov(J_E2, 63)                            # J_E2 = aflags (0)
+    a.cmpl(J_E3, 0x188)                        # ASEL* (0x188..0x1F8) reads native flags!
+    a.br_cc(CC_B, "jsa1r_go")
+    a.addi(J_E2, 63, SAFL_READS_FLAGS)
+    a.label("jsa1r_go")
+    a.mov(J_E3, R_TMP2)                        # J_E3 = regs
     a.addi(J_E1, 63, SKIND_ALU1_ONLY)          # J_E1 = SKIND_ALU1_ONLY (2)
     a.br("jit_sched_place")
 
@@ -4405,11 +4453,16 @@ def _emit_jit_vliw_scheduler(a: RV32Asm) -> None:
     a.or_(J_W0, J_W0, R_TMP)
     a.andl(R_TMP, J_E2, 0xFF)
     a.or_(J_W0, J_W0, R_TMP)
-    a.shli(J_E3, J_E0, 16)
+    a.shli(R_TMP2, J_E0, 16)
     a.shli(R_TMP, J_E1, 8)
-    a.or_(J_E3, J_E3, R_TMP)
-    a.ori(J_E3, J_E3, 63)                      # J_E3 = regs
+    a.or_(R_TMP2, R_TMP2, R_TMP)
+    a.ori(R_TMP2, R_TMP2, 63)                  # R_TMP2 = regs
     a.mov(J_E2, 63)                            # J_E2 = aflags (0)
+    a.cmpl(J_E3, 0x188)                        # ASEL* imm (0x19B/0x1AB/0x1BB/0x1EB/0x1FB) reads native flags!
+    a.br_cc(CC_B, "jsa1i_go")
+    a.addi(J_E2, 63, SAFL_READS_FLAGS)
+    a.label("jsa1i_go")
+    a.mov(J_E3, R_TMP2)                        # J_E3 = regs
     a.addi(J_E1, 63, SKIND_ALU1_ONLY)          # J_E1 = SKIND_ALU1_ONLY (2)
     a.br("jit_sched_place")
 
@@ -4734,7 +4787,13 @@ def _emit_jit_codegen_helpers(
     a.br("jai_store")
 
     a.label("jai_slt")
-    # SLTI (J_OP==2, skip on CC_GE) / SLTIU (J_OP==3, skip on CC_AE)
+    # Branchless 100% scheduled TM5800 ASEL* for SLTI (J_OP==2) / SLTIU (J_OP==3)!
+    # Zero branches, zero scheduler flushes: addi R_TMP, 63, 1; cmpi/cmpl rs1, imm; ASELL/ASELB dst, R_TMP, 0
+    a.addi(J_E0, 63, R_TMP)
+    a.addi(J_E1, 63, 63)
+    a.addi(J_E2, 63, 1)
+    a.movl(J_E3, 0x103)               # addi R_TMP, 0, 1 (packs in parallel with cmp!)
+    a.call("jit_sched_alu_imm")
     a.addi(J_E0, 63, 62)              # d = 62 (flags)
     a.mov(J_E1, J_E4)                 # x = host_rs1
     a.mov(J_E2, J_IMM)
@@ -4745,36 +4804,20 @@ def _emit_jit_codegen_helpers(
     a.label("jai_cmpl")
     a.movl(J_E3, 0x1F3)               # cmpl
     a.call("jit_sched_alu0_lit")
-    a.br("jai_slt_set")
+    a.br("jai_slt_sel")
     a.label("jai_cmpi")
     a.movl(J_E3, 0x173)               # cmpi
     a.call("jit_sched_alu_imm")
-    a.label("jai_slt_set")
-    # mov dst, 63 (does not clobber flags!)
-    a.mov(J_E0, J_E5)
-    a.addi(J_E1, 63, 63)
-    a.addi(J_E2, 63, 63)
-    a.movl(J_E3, 0x138)
-    a.call("jit_sched_alu_rr")
-    # Flush scheduler (draining load_delay) so J_CUR + 16 is exact!
-    a.addi(J_E0, 63, 1)
-    a.call("jit_sched_flush")
-    # br_cc (CC_GE if f3==2 else CC_AE), J_CUR + 16
-    a.movl(J_E3, (5 << 29) | (CC_GE << 25))
+    a.label("jai_slt_sel")
+    a.mov(J_E0, J_E5)                 # d = host_rd
+    a.addi(J_E1, 63, R_TMP)           # x = 1 (selected when L / B)
+    a.mov(J_E2, 63)                   # imm = 0 (selected when GE / AE)
+    a.movl(J_E3, 0x1EB)               # ASELL (signed <)
     a.cmpi(J_OP, 2)
-    a.br_cc(CC_E, "jai_slt_br")
-    a.movl(J_E3, (5 << 29) | (CC_AE << 25))
-    a.label("jai_slt_br")
-    a.addi(J_E2, J_CUR, 16)
-    a.call("jit_emit_br")
-    # addi dst, 63, 1
-    a.mov(J_E0, J_E5)
-    a.addi(J_E1, 63, 63)
-    a.addi(J_E2, 63, 1)
-    a.movl(J_E3, 0x103)
-    a.call("jit_emit_alu0_imm")
-    a.mov(J_E0, J_E5)
-    a.call("jit_sched_record_ext_wr")
+    a.br_cc(CC_E, "jai_slt_do")
+    a.movl(J_E3, 0x19B)               # ASELB (unsigned <)
+    a.label("jai_slt_do")
+    a.call("jit_sched_alu1_imm")      # ALU1 ASEL*, SAFL_READS_FLAGS!
 
     a.label("jai_store")
     a.pop(J_LR)
@@ -4884,33 +4927,22 @@ def _emit_jit_codegen_helpers(
     a.br("jarr_store")
 
     a.label("jarr_slt")
-    # SLT (J_OP==2, CC_GE) / SLTU (J_OP==3, CC_AE)
+    # Branchless 2-atom TM5800 ASEL* for SLT (J_OP==2) / SLTU (J_OP==3)!
+    # cmp 62, rs2, rs1; ASELLE/ASELBE dst, r63, 1 -> (0 if rs2 <= rs1 else 1) == (1 if rs1 < rs2 else 0)!
     a.addi(J_E0, 63, 62)
-    a.mov(J_E1, J_E4)
-    a.mov(J_E2, J_E5)
-    a.movl(J_E3, 0x170)               # cmp
+    a.mov(J_E1, J_E5)                 # x = host_rs2
+    a.mov(J_E2, J_E4)                 # y = host_rs1
+    a.movl(J_E3, 0x170)               # cmp rs2, rs1
     a.call("jit_sched_alu_rr")
-    a.mov(J_E0, J_S0)
-    a.addi(J_E1, 63, 63)
-    a.addi(J_E2, 63, 63)
-    a.movl(J_E3, 0x138)               # mov dst, 63
-    a.call("jit_sched_alu_rr")
-    a.addi(J_E0, 63, 1)
-    a.call("jit_sched_flush")
-    a.movl(J_E3, (5 << 29) | (CC_GE << 25))
+    a.mov(J_E0, J_S0)                 # d = host_rd
+    a.addi(J_E1, 63, 63)              # x = r63 (0 when rs2 <= rs1)
+    a.addi(J_E2, 63, 1)               # imm = 1 (when rs2 > rs1, i.e. rs1 < rs2)
+    a.movl(J_E3, 0x1FB)               # ASELLE (signed <=)
     a.cmpi(J_OP, 2)
-    a.br_cc(CC_E, "jarr_slt_br")
-    a.movl(J_E3, (5 << 29) | (CC_AE << 25))
-    a.label("jarr_slt_br")
-    a.addi(J_E2, J_CUR, 16)
-    a.call("jit_emit_br")
-    a.mov(J_E0, J_S0)
-    a.addi(J_E1, 63, 63)
-    a.addi(J_E2, 63, 1)
-    a.movl(J_E3, 0x103)
-    a.call("jit_emit_alu0_imm")
-    a.mov(J_E0, J_S0)
-    a.call("jit_sched_record_ext_wr")
+    a.br_cc(CC_E, "jarr_slt_do")
+    a.movl(J_E3, 0x1BB)               # ASELBE (unsigned <=)
+    a.label("jarr_slt_do")
+    a.call("jit_sched_alu1_imm")      # ALU1 ASEL*, SAFL_READS_FLAGS!
 
     a.label("jarr_store")
     a.pop(J_LR)
@@ -4960,7 +4992,7 @@ def _emit_jit_codegen_helpers(
     a.ld32_cms(R_TMP, J_W0)                    # MAX_CYC
     a.cmpi(R_TMP, JIT_SCHED_BASE_CYC + JIT_SCHED_SOFT_LIMIT - 20)
     a.br_cc(CC_B, "jmd_sc_room_ok")
-    a.addi(J_E0, 63, 1)
+    a.addi(J_E0, 63, 2)                        # drain_mode=2: drain lsu_delay=2 before ST.local!
     a.call("jit_sched_flush")
     a.label("jmd_sc_room_ok")
 
@@ -6008,13 +6040,13 @@ def _emit_jit_codegen_helpers(
     a.br_cc(CC_E, "jld_finish")
     a.cmpi(J_OP, 2)                   # LW: already 32-bit! (next insn fills load_delay shadow!)
     a.br_cc(CC_E, "jld_store_spilled")
-    a.cmpi(J_OP, 4)                   # LBU: andl 0xFF
+    a.cmpi(J_OP, 4)                   # LBU: native 1-cycle TM5800 EXT8 zext8 (0x0C8, x=63, y=dst, ALU0 ONLY!)
     a.br_cc(CC_NE, "jld_not_lbu")
     a.mov(J_E0, J_E5)
-    a.mov(J_E1, J_E5)
-    a.movl(J_E2, 0xFF)
-    a.movl(J_E3, 0x1A3)
-    a.call("jit_sched_alu0_lit")
+    a.addi(J_E1, 63, 63)
+    a.mov(J_E2, J_E5)
+    a.movl(J_E3, 0x0C8)               # EXT8 zext8 in ALU0 (413 stock CMS 4.3.0#7 sites!)
+    a.call("jit_sched_alu0_only_rr")
     a.br("jld_store_spilled")
     a.label("jld_not_lbu")
     a.cmpi(J_OP, 5)                   # LHU: andl 0xFFFF
@@ -6026,22 +6058,20 @@ def _emit_jit_codegen_helpers(
     a.call("jit_sched_alu0_lit")
     a.br("jld_store_spilled")
     a.label("jld_signed")
-    # LB (f3=0 -> shift 24) / LH (f3=1 -> shift 16) in ALU1!
-    a.addi(J_E2, 63, 24)
+    # LB (f3=0) -> native 1-cycle ALU0 EXT8 sext8 (0x0C8, x=dst, y=dst; 169 stock CMS sites!)
+    # LH (f3=1) -> native 1-cycle ALU1 SEXT sext16 (0x0C8, x=dst, y=0; 77 stock CMS sites!)
+    a.mov(J_E0, J_E5)
+    a.mov(J_E1, J_E5)
+    a.movl(J_E3, 0x0C8)
     a.cmpi(J_OP, 0)
-    a.br_cc(CC_E, "jld_sext_do")
-    a.addi(J_E2, 63, 16)
-    a.label("jld_sext_do")
-    a.push(J_E2)
-    a.mov(J_E0, J_E5)
-    a.mov(J_E1, J_E5)
-    a.movl(J_E3, 0x093)               # shli (ALU1!)
-    a.call("jit_sched_alu1_imm")
-    a.pop(J_E2)
-    a.mov(J_E0, J_E5)
-    a.mov(J_E1, J_E5)
-    a.movl(J_E3, 0x08B)               # srai (ALU1!)
-    a.call("jit_sched_alu1_imm")
+    a.br_cc(CC_NE, "jld_sext16")
+    a.mov(J_E2, J_E5)                 # sext8: y = x (ALU0 EXT8!)
+    a.call("jit_sched_alu0_only_rr")
+    a.br("jld_store_spilled")
+    a.label("jld_sext16")
+    a.mov(J_E2, 63)
+    a.xor(J_E2, J_E2, J_E2)           # sext16: y = 0 (ALU1 SEXT!)
+    a.call("jit_sched_alu1_rr")
 
     a.label("jld_store_spilled")
     a.label("jld_finish")
@@ -6426,6 +6456,9 @@ def _emit_jit_codegen_helpers(
     # =========================================================================
 
     # --- jcg_branch: J_OP=tm5_cc, J_RS1, J_RS2, J_IMM=offset ---
+    # 0. General TM5800 ASEL* short-diamond if-conversion: if a forward conditional branch
+    #    skips a single pure 16/32-bit ALU/mov/li instruction (and no pending forward fixups
+    #    target it), emit branchless `cand -> cmp -> ASEL*` and keep the superblock open!
     # 1. If taken_pc == block_start_pc (R_PC): emit direct 1-bundle native loop backedge!
     # 2. Else if superblock budget/page allows and taken_pc not already in pc_map:
     #    record pending forward fixup (resolved intra-block if reached, else STUB_CHAIN)
@@ -6441,6 +6474,193 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E0, J_RS2)
     a.call("jit_rv_to_host")
     a.mov(J_E5, J_E0)
+
+    # --- Step 0: General 1-instruction TM5800 ASEL* if-conversion ---
+    a.ld_state(R_TMP, OFF_JIT_FWD_ACTIVE)
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "jbr_no_ifconv")
+    a.cmpi(J_INSNS, JIT_MAX_BLOCK_INSNS - 1)
+    a.br_cc(CC_AE, "jbr_no_ifconv")
+    a.sub(R_TMP, J_IMM, J_ILEN)       # skip_len
+    a.cmpi(R_TMP, 2)
+    a.br_cc(CC_E, "jbr_ifc_lenok")
+    a.cmpi(R_TMP, 4)
+    a.br_cc(CC_NE, "jbr_no_ifconv")
+    a.label("jbr_ifc_lenok")
+    a.add(R_TMP2, J_PC, J_IMM)        # taken_pc
+    a.cmp(R_TMP2, J_PAGE_END)
+    a.br_cc(CC_A, "jbr_no_ifconv")
+    a.add(J_E0, J_PC, J_ILEN)         # skipped insn PC
+    a.call("jit_peek_insn")           # J_E0 = word, J_E1 = ilen; preserves J_E4/J_E5/J_OP/J_IMM/J_ILEN
+    a.sub(R_TMP, J_IMM, J_ILEN)
+    a.cmp(J_E1, R_TMP)
+    a.br_cc(CC_NE, "jbr_no_ifconv")
+    # Check 16-bit vs 32-bit pure register-update insns!
+    a.cmpi(J_E1, 2)
+    a.br_cc(CC_NE, "jbr_ifc_32")
+    # 16-bit: c.mv (0x8002, rs2!=0), c.li (0x4001), c.addi (0x0001)
+    a.andl(R_TMP, J_E0, 0xF003)
+    a.cmpl(R_TMP, 0x8002)             # c.mv rd, rs2?
+    a.br_cc(CC_NE, "jbr_ifc_cli")
+    a.shri(J_S0, J_E0, 7)
+    a.andi(J_S0, J_S0, 31)            # rd
+    a.cmpi(J_S0, 0)
+    a.br_cc(CC_E, "jbr_no_ifconv")
+    a.shri(J_S1, J_E0, 2)
+    a.andi(J_S1, J_S1, 31)            # rs2
+    a.cmpi(J_S1, 0)
+    a.br_cc(CC_E, "jbr_no_ifconv")    # c.jr (rs2==0) -> NOT c.mv!
+    a.mov(J_E0, J_S1)
+    a.call("jit_rv_to_host")
+    a.mov(J_S1, J_E0)                 # cand = host_rs2 directly (zero extra op!)
+    a.br("jbr_ifc_emit_sel")
+
+    a.label("jbr_ifc_cli")
+    a.andl(R_TMP, J_E0, 0xE003)
+    a.cmpl(R_TMP, 0x4001)             # c.li rd, imm6?
+    a.br_cc(CC_E, "jbr_ifc_cimm")
+    a.cmpl(R_TMP, 0x0001)             # c.addi rd, nzimm6?
+    a.br_cc(CC_NE, "jbr_no_ifconv")
+    a.label("jbr_ifc_cimm")
+    a.shri(J_S0, J_E0, 7)
+    a.andi(J_S0, J_S0, 31)            # rd
+    a.cmpi(J_S0, 0)
+    a.br_cc(CC_E, "jbr_no_ifconv")
+    # Decode sext6(imm): bit12 -> bit5, bits6:2 -> bits4:0
+    a.shri(R_TMP2, J_E0, 2)
+    a.andi(R_TMP2, R_TMP2, 31)
+    a.shri(J_E2, J_E0, 7)
+    a.andi(J_E2, J_E2, 32)
+    a.or_(J_E2, J_E2, R_TMP2)
+    a.shli(J_E2, J_E2, 26)
+    a.srai(J_E2, J_E2, 26)            # sext6(imm) in -32..31
+    a.addi(J_E1, 63, 63)              # src = r63 (for c.li)
+    a.cmpl(R_TMP, 0x4001)
+    a.br_cc(CC_E, "jbr_ifc_emit_addi")
+    a.push(J_E2)
+    a.mov(J_E0, J_S0)
+    a.call("jit_rv_to_host")
+    a.mov(J_E1, J_E0)                 # src = host_rd (for c.addi)
+    a.pop(J_E2)
+    a.label("jbr_ifc_emit_addi")
+    a.addi(J_E0, 63, R_TMP)
+    a.movl(J_E3, 0x103)               # addi R_TMP, src, imm
+    a.call("jit_sched_alu_imm")
+    a.addi(J_S1, 63, R_TMP)           # cand = R_TMP
+    a.br("jbr_ifc_emit_sel")
+
+    a.label("jbr_ifc_32")
+    # 32-bit: addi rd, rs1, s8 (-128..127) OR add/sub/and/or/xor rd, rs1, rs2
+    a.shri(J_S0, J_E0, 7)
+    a.andi(J_S0, J_S0, 31)            # rd
+    a.cmpi(J_S0, 0)
+    a.br_cc(CC_E, "jbr_no_ifconv")
+    a.andl(R_TMP, J_E0, 0x707F)
+    a.cmpl(R_TMP, 0x0013)             # addi?
+    a.br_cc(CC_NE, "jbr_ifc_32_rr")
+    a.srai(J_E2, J_E0, 20)            # sext12(imm)
+    a.cmpi(J_E2, -128)
+    a.br_cc(CC_L, "jbr_no_ifconv")
+    a.cmpi(J_E2, 127)
+    a.br_cc(CC_G, "jbr_no_ifconv")
+    a.push(J_E2)
+    a.shri(J_E0, J_E0, 15)
+    a.andi(J_E0, J_E0, 31)
+    a.call("jit_rv_to_host")
+    a.mov(J_E1, J_E0)
+    a.pop(J_E2)
+    a.br("jbr_ifc_emit_addi")
+
+    a.label("jbr_ifc_32_rr")
+    a.andi(R_TMP, J_E0, 0x7F)
+    a.cmpi(R_TMP, 0x33)               # OP reg-reg?
+    a.br_cc(CC_NE, "jbr_no_ifconv")
+    a.shri(R_TMP, J_E0, 25)           # funct7
+    a.shri(R_TMP2, J_E0, 12)
+    a.andi(R_TMP2, R_TMP2, 7)         # funct3
+    a.movl(J_E3, 0x100)               # add
+    a.cmpi(R_TMP, 0)
+    a.br_cc(CC_NE, "jbr_ifc_chk_sub")
+    a.cmpi(R_TMP2, 0)
+    a.br_cc(CC_E, "jbr_ifc_do_rr")
+    a.movl(J_E3, 0x118)               # xor
+    a.cmpi(R_TMP2, 4)
+    a.br_cc(CC_E, "jbr_ifc_do_rr")
+    a.movl(J_E3, 0x138)               # or
+    a.cmpi(R_TMP2, 6)
+    a.br_cc(CC_E, "jbr_ifc_do_rr")
+    a.movl(J_E3, 0x120)               # and
+    a.cmpi(R_TMP2, 7)
+    a.br_cc(CC_E, "jbr_ifc_do_rr")
+    a.br("jbr_no_ifconv")
+    a.label("jbr_ifc_chk_sub")
+    a.cmpi(R_TMP, 0x20)
+    a.br_cc(CC_NE, "jbr_no_ifconv")
+    a.cmpi(R_TMP2, 0)
+    a.br_cc(CC_NE, "jbr_no_ifconv")
+    a.movl(J_E3, 0x130)               # sub
+    a.label("jbr_ifc_do_rr")
+    a.push(J_E0)                      # raw insn
+    a.push(J_E3)                      # tm5 op
+    a.shri(J_E0, J_E0, 15)
+    a.andi(J_E0, J_E0, 31)
+    a.call("jit_rv_to_host")
+    a.mov(J_S1, J_E0)                 # host_rs1_s
+    a.pop(J_E3)
+    a.pop(J_E0)
+    a.push(J_E3)
+    a.shri(J_E0, J_E0, 20)
+    a.andi(J_E0, J_E0, 31)
+    a.call("jit_rv_to_host")
+    a.mov(J_E2, J_E0)                 # host_rs2_s
+    a.pop(J_E3)
+    a.addi(J_E0, 63, R_TMP)
+    a.mov(J_E1, J_S1)
+    a.call("jit_sched_alu_rr")        # R_TMP = op(rs1_s, rs2_s)
+    a.addi(J_S1, 63, R_TMP)           # cand = R_TMP
+
+    a.label("jbr_ifc_emit_sel")
+    # Map skipped insn's rd (J_S0) -> host_rd (J_S0); emit cmp host_br_rs1(J_E4), host_br_rs2(J_E5)
+    a.mov(J_E0, J_S0)
+    a.call("jit_rv_to_host")
+    a.mov(J_S0, J_E0)                 # J_S0 = host_rd, J_S1 = cand
+    a.addi(J_E0, 63, 62)
+    a.mov(J_E1, J_E4)
+    a.mov(J_E2, J_E5)
+    a.movl(J_E3, 0x170)               # cmp host_br_rs1, host_br_rs2
+    a.call("jit_sched_alu_rr")
+    # Map J_OP (CC_E/NE/L/GE/B/AE) -> (ASELE/ASELL/ASELB, x=taken_val, y=fall_val)!
+    # If branch taken (cond true) -> keep host_rd (J_S0); else -> take cand (J_S1).
+    # For negated CCs (NE/GE/AE), swap (x, y) to use the exact positive ASEL* opcode!
+    a.mov(J_E0, J_S0)                 # d = host_rd
+    a.mov(J_E1, J_S0)                 # x = host_rd (default: positive CC)
+    a.mov(J_E2, J_S1)                 # y = cand
+    a.movl(J_E3, 0x1A8)               # ASELE
+    a.cmpi(J_OP, CC_E)
+    a.br_cc(CC_E, "jbr_ifc_do_sel")
+    a.cmpi(J_OP, CC_NE)
+    a.br_cc(CC_E, "jbr_ifc_swap_sel")
+    a.movl(J_E3, 0x1E8)               # ASELL
+    a.cmpi(J_OP, CC_L)
+    a.br_cc(CC_E, "jbr_ifc_do_sel")
+    a.cmpi(J_OP, CC_GE)
+    a.br_cc(CC_E, "jbr_ifc_swap_sel")
+    a.movl(J_E3, 0x198)               # ASELB
+    a.cmpi(J_OP, CC_B)
+    a.br_cc(CC_E, "jbr_ifc_do_sel")
+    a.label("jbr_ifc_swap_sel")
+    a.mov(J_E1, J_S1)                 # swapped: x = cand, y = host_rd
+    a.mov(J_E2, J_S0)
+    a.label("jbr_ifc_do_sel")
+    a.call("jit_sched_alu1_rr")       # ALU1 ASEL*, SAFL_READS_FLAGS!
+    a.mov(J_E0, J_S0)
+    a.mov(J_E1, 63)
+    a.call("jit_align_set_host")
+    a.call("jit_inc_insns")           # count the if-converted insn too!
+    a.add(J_PC, J_PC, J_IMM)          # advance past BOTH branch and skipped insn!
+    a.br("jcb_loop")                  # ZERO branches, superblock continues!
+
+    a.label("jbr_no_ifconv")
     # Peephole: for BEQ/BNE against x0 (r63), fuse preceding `addi rs1, x, -k` into `subi.c`!
     a.cmpi(J_E5, 63)
     a.br_cc(CC_NE, "jbr_emit_cmp")

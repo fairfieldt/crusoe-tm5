@@ -291,6 +291,13 @@ def audit_tm5_blob(
             f"{name}+0x{off:x}: FPU op 0x{op0:03x} emitted in ALU0 slot (w1=0x{w1:08x}); "
             "real TM5800 FPU exists strictly in ALU1 (w0/w2)"
         )
+        if op0 == 0x0C8:
+            # Real TM5800 silicon: ALU0 EXT8 (0x0C8) supports zext8 (x=63) and sext8 (x==y), NEVER sext16 (y==0)!
+            x0, y0 = (atom0 >> 8) & 63, (atom0 >> 2) & 63
+            assert x0 == 63 or x0 == y0, (
+                f"{name}+0x{off:x}: ALU0 EXT8 0x0C8 with x={x0} y={y0} (0 sites in stock CMS 4.3.0#7; "
+                "use ALU0 for zext8 x=63 / sext8 x==y, and ALU1 SEXT for sext16 y=0)"
+            )
 
     def _audit_alu1(off: int, alu1_word: int, alu0_word: int | None = None, *, is_form0: bool = False) -> None:
         if alu1_word != tm5.NOP:
@@ -314,6 +321,14 @@ def audit_tm5_blob(
             elif (alu1_word >> 20) == 0x068:
                 assert not is_form0, (
                     f"{name}+0x{off:x}: SHLD divide-step forbidden in 128-bit form=0 (0/552 in stock CMS 4.3.0#7)"
+                )
+            elif op1 == 0x0C8:
+                # Real TM5800 silicon: ALU1 SEXT (0x0C8) does NOT support zext8 (x=63)!
+                # 0/130 sites in stock CMS 4.3.0#7; zext8 MUST use ALU0 EXT8 (413 sites)!
+                x1, y1 = (alu1_word >> 8) & 63, (alu1_word >> 2) & 63
+                assert x1 != 63, (
+                    f"{name}+0x{off:x}: ALU1 SEXT 0x0C8 with x=63 (zext8) forbidden on real TM5800 silicon "
+                    "(0/130 in stock CMS 4.3.0#7; emit EXT8 in ALU0 instead!)"
                 )
         if alu0_word is not None:
             op0 = (alu0_word >> 20) & 0x1FF
