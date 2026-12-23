@@ -4363,6 +4363,102 @@ class TestRv32JitVliw(unittest.TestCase):
         self.assertGreater(c_hw.jit_cmit0_bundles, 20, f"Expected real CMIT=0 bundles, got {c_hw.jit_cmit0_bundles}")
         self.assertGreaterEqual(c_hw.hw_rollbacks, 1, f"Expected real ROLLBK execution on RO fault, got {c_hw.hw_rollbacks}")
 
+    def test_24_stage3_fpu_sched_xpage_spcache_tier2(self) -> None:
+        """Verify Stage 3A (unified FPU+ALU VLIW scheduling + compacted Dekker FMA) and Stage 3B
+        (cross-page nested call/ret with 4-deep RA stack, SP-cache store-to-load forwarding,
+        and live STUB_IRQ-triggered Tier-1 -> Tier-2 hot-block promotion)."""
+        import struct
+
+        # 1. Unified FPU+ALU scheduling + compacted Dekker FMA on exact GCC Mandelbrot loop
+        def enc_fp_r(funct7: int, rs2: int, rs1: int, rm: int, rd: int, op: int = 0x53) -> int:
+            return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (rm << 12) | (rd << 7) | op
+
+        def enc_fma(rs3: int, fmt: int, rs2: int, rs1: int, rm: int, rd: int, op: int = 0x43) -> int:
+            return (rs3 << 27) | (fmt << 25) | (rs2 << 20) | (rs1 << 15) | (rm << 12) | (rd << 7) | op
+
+        pm = RV32Prog()
+        pm.lui(5, 0x2000)
+        pm.csrrs(0, 0x100, 5)
+        pm.lui(10, 0x80002000)
+        pm.w32((0 << 20) | (10 << 15) | (3 << 12) | (5 << 7) | 0x07)
+        pm.w32((8 << 20) | (10 << 15) | (3 << 12) | (3 << 7) | 0x07)
+        pm.w32((16 << 20) | (10 << 15) | (3 << 12) | (11 << 7) | 0x07)
+        pm.w32((24 << 20) | (10 << 15) | (3 << 12) | (1 << 7) | 0x07)
+        pm.w32((32 << 20) | (10 << 15) | (3 << 12) | (4 << 7) | 0x07)
+        pm.addi(9, 0, 0)
+        pm.label("mandel")
+        pm.w32(enc_fp_r(0x09, 5, 5, 7, 6))
+        pm.w32(enc_fp_r(0x09, 3, 3, 7, 7))
+        pm.w32(enc_fp_r(0x01, 6, 7, 7, 16))
+        pm.w32(enc_fp_r(0x51, 16, 11, 1, 12))
+        pm.bne(12, 0, "done")
+        pm.w32(enc_fp_r(0x01, 5, 5, 7, 5))
+        pm.w32(enc_fma(1, 1, 3, 5, 7, 3, 0x43))
+        pm.w32(enc_fp_r(0x05, 7, 6, 7, 5))
+        pm.addi(9, 9, 1)
+        pm.addi(12, 0, 64)
+        pm.w32(enc_fp_r(0x01, 5, 4, 7, 5))
+        pm.bne(9, 12, "mandel")
+        pm.label("done")
+        pm.sbi_shutdown()
+        data = struct.pack("<5d", 0.1, 0.2, 4.0, 0.05, -0.5)
+        _, cm = run_compare(pm.finalize(), extra_ram_init=[(0x80002000, data)])
+        self.assertLess(cm.jit_bundles / 64.0, 80.0, f"Mandelbrot cycles/iter regressed: {cm.jit_bundles / 64.0:.2f}")
+
+        # 2. 3-page nested cross-page call/ret + SP-cache forwarding (sw ra/s0/a0 -> lw ra/s0/a1)
+        p0 = RV32Prog(base=0x80000000)
+        p0.lui(2, 0x80008000)
+        p0.addi(10, 0, 0)
+        p0.addi(8, 0, 42)
+        p0.addi(18, 0, 50)
+        p0.label("loop")
+        p0.auipc(1, 0x1000)
+        p0.jalr(1, 1, -0x10)
+        p0.addi(18, 18, -1)
+        p0.bne(18, 0, "loop")
+        p0.sbi_shutdown()
+
+        p1 = RV32Prog(base=0x80001000)
+        p1.addi(2, 2, -16)
+        p1.sw(1, 12, 2)
+        p1.sw(8, 8, 2)
+        p1.sw(10, 4, 2)
+        p1.lw(11, 4, 2)      # forwards as mov a1, a0
+        p1.auipc(1, 0x1000)  # +0x14 -> 0x80002014
+        p1.jalr(1, 1, -0x14) # -> 0x80002000 (page 2!)
+        p1.addi(10, 11, 5)
+        p1.add(10, 10, 12)   # +7 from page 2 leaf
+        p1.lw(8, 8, 2)       # SP-cache exact 0-bundle hit!
+        p1.lw(1, 12, 2)      # reloaded after inner call overwrote ra -> SPEC_RA fold!
+        p1.addi(2, 2, 16)
+        p1.jalr(0, 1, 0)
+
+        p2 = RV32Prog(base=0x80002000)
+        p2.addi(12, 0, 7)
+        p2.jalr(0, 1, 0)
+
+        _, cx = run_compare(
+            p0.finalize(),
+            extra_ram_init=[(0x80001000, p1.finalize()), (0x80002000, p2.finalize())],
+        )
+        self.assertEqual(cx.regs[10], 50 * 12)
+        self.assertEqual(cx.regs[8], 42)
+        self.assertLessEqual(cx.read_jit_stats()["blocks"], 4)
+
+        # 3. Live STUB_IRQ-triggered Tier-1 -> Tier-2 hot-block promotion (> 8,192 guest insns)
+        pt = RV32Prog(base=0x80000000)
+        pt.addi(10, 0, 0)
+        pt.lui(18, 0x4000)  # 16,384 iters * 3 insns = 49,152 guest insns -> hits STUB_IRQ >= 2x!
+        pt.label("hot")
+        pt.addi(10, 10, 3)
+        pt.addi(18, 18, -1)
+        pt.bne(18, 0, "hot")
+        pt.sbi_shutdown()
+        _, ct = run_compare(pt.finalize(), budget=5_000_000)
+        promotes = int.from_bytes(ct.mem.read("ram", s2.STAGE2_STATE_BASE + jit.OFF_JIT_TIER2_PROMOTES, 4), "little")
+        self.assertEqual(ct.regs[10], 16384 * 3)
+        self.assertGreaterEqual(promotes, 1, f"Expected Tier-2 promotion, got {promotes}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
