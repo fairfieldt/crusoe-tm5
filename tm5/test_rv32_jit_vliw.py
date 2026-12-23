@@ -528,7 +528,9 @@ class Stage2TestCPU(tm5.CPU):
     ) -> None:
         mem = tm5.Memory()
         mem.map(tm5.CODE, s2.STAGE2_CODE_BASE, stage2_code)
-        mem.map(tm5.RAM, 0, bytes(0x00F00000))  # 15 MiB CMS private RAM (physical TM5800 has 16 MiB, OEM @ 0xEFF000)
+        cms_ram = bytearray(0x00F00000)  # 15 MiB CMS private RAM (physical TM5800 has 16 MiB, OEM @ 0xEFF000)
+        cms_ram[s2.STAGE2_CODE_BASE : s2.STAGE2_CODE_BASE + len(stage2_code)] = stage2_code
+        mem.map(tm5.RAM, 0, cms_ram)  # Unified CMS RAM (Stage-2 code is readable via ld*_cms!)
         super().__init__(
             mem,
             s2.STAGE2_CODE_BASE,

@@ -600,10 +600,13 @@ def build_multiboot_elf(
         entry_shim = build_rv32_entry_shim(entry_pc=entry_pc, fdt_pa=fdt_pa, stage2_len=len(stage2_bin))
 
     # Place Stage-2 package at 0x20000 when it fits below PCI snapshot (0x40000),
-    # otherwise relocate to 0x60000 (256 KiB free RAM strictly below the 0xA0000 VGA hole).
+    # 0x60000 when it fits below the 0xA0000 VGA hole (<= 256 KiB), or 0x800000
+    # (contiguous free RAM above 1 MiB, supporting the full 1 MiB Stage-1 ceiling!).
     stage2_pkg_pa = 0x00020000
     if stage2_pkg and enable_pci and (0x00020000 + len(stage2_pkg) > LOADER_PCI_SNAPSHOT[0]):
         stage2_pkg_pa = 0x00060000
+    if stage2_pkg and (stage2_pkg_pa + len(stage2_pkg) > 0x000A0000):
+        stage2_pkg_pa = 0x00800000 if not use_low_ram else (ram_guest_base + ram_size)
 
     header_src = "\n".join([
         f"#define DEFAULT_MODE {mode_id}",
