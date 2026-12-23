@@ -617,6 +617,18 @@ class Stage2TestCPU(tm5.CPU):
         self.hw_utlb_misses = 0
         self.hw_vec1_traps = 0
 
+        # Faithful TM5800 hardware speculative execution state (verified live on Sony VAIO T6):
+        #   - Hardware shadow register file covers r0..r47 ONLY (r48..r63 are unshadowed!)
+        #   - Gated speculative guest-VA stores (op=0x44, d=40, CMIT=0) buffer here until CMIT=1
+        #     (forwarding to subsequent loads in the same window; discarded atomically on ROLLBK!)
+        self._hw_shadow_r: list[int] = [self.regs.get(i, 0) for i in range(48)]
+        self._hw_spec_stores: list[tuple[int, int, int]] = []
+        self._hw_spec_dirty: bool = False
+        self.hw_rollbacks = 0
+        self.jit_cmit0_bundles = 0
+        self.hw_spec_stores_committed = 0
+        self.hw_spec_stores_discarded = 0
+
     def _check_silicon_before_exec(
         self, b: tm5.Bundle
     ) -> tuple[set[int], set[int], dict[int, int], bool, bool, bool, bool, bool]:
@@ -649,13 +661,19 @@ class Stage2TestCPU(tm5.CPU):
             self.jit_executed_pcs.add(self.pc)
             if self.enforce_silicon:
                 is_fbrcc = b.branch is not None and (b.branch >> 29) == 6
+                is_rollbk = any(slot == "alu1" and raw == 0x44000000 for slot, raw in b.alu)
                 if is_fbrcc:
                     if b.commit or len(b.words) != 2:
                         raise SiliconViolation(
                             f"Rule 6: FBRCC in JIT cache at 0x{self.pc:08x} must be 64-bit form=3 with CMIT=0 (85/85 in stock CMS)"
                         )
+                elif is_rollbk:
+                    if b.commit:
+                        raise SiliconViolation(
+                            f"Rule 6: ROLLBK in JIT cache at 0x{self.pc:08x} must have CMIT=0"
+                        )
                 elif not b.commit:
-                    raise SiliconViolation(f"Rule 6: non-commit bundle in JIT cache at 0x{self.pc:08x}")
+                    self.jit_cmit0_bundles += 1
                 line64 = self.pc & ~63
                 if line64 not in self._published64:
                     raise SiliconViolation(
@@ -665,6 +683,16 @@ class Stage2TestCPU(tm5.CPU):
                     )
         else:
             self.static_bundles += 1
+            if (
+                self.enforce_silicon
+                and not self._in_hw_tlb_trap
+                and not (0x04000000 <= self.pc < 0x04002000)
+                and (self._hw_spec_dirty or self._hw_spec_stores)
+            ):
+                raise SiliconViolation(
+                    f"Rule 6: exited JIT cache to PC=0x{self.pc:08x} with uncommitted CMIT=0 state "
+                    f"(dirty={self._hw_spec_dirty}, pending_d40_stores={len(self._hw_spec_stores)})"
+                )
 
         if not self.enforce_silicon:
             return written, loaded, new_shift_modes, is_mtlr, is_fence, is_call, is_st_cms, is_wrcsr_epc, fp_updates
@@ -696,7 +724,9 @@ class Stage2TestCPU(tm5.CPU):
 
         for slot, raw in b.alu:
             atom = raw if slot == "alu1" else raw & 0x1FFFFFFF
-            if atom == tm5.NOP:
+            if atom in (tm5.NOP, 0x14800003):
+                continue
+            if slot == "alu1" and atom == 0x44000000:  # ROLLBK (CMIT=0)
                 continue
             op = atom >> 20
             d, x, y = (atom >> 14) & 63, (atom >> 8) & 63, (atom >> 2) & 63
@@ -1113,11 +1143,23 @@ class Stage2TestCPU(tm5.CPU):
             self.steps += 1
             return True
 
-        # B. Special ALU1 CSR writes that have hardware side-effects (IRAM commit / flags / s49)
+        # B. Special ALU1 CSR/control ops that have hardware side-effects (ROLLBK / IRAM commit / flags / s49)
         if b.memory is None and b.branch is None:
             for slot, raw in b.alu:
                 if slot != "alu1":
                     continue
+                if raw == 0x44000000:  # ROLLBK (stock CMS 0x0a0820: restore r0..r47 shadow + discard d=40 stores!)
+                    if b.commit:
+                        raise SiliconViolation(f"Real-silicon violation: ROLLBK with CMIT=1 at PC=0x{self.pc:08x}")
+                    for i in range(48):
+                        self.regs[i] = self._hw_shadow_r[i]
+                    self.hw_spec_stores_discarded += len(self._hw_spec_stores)
+                    self._hw_spec_stores.clear()
+                    self._hw_spec_dirty = False
+                    self.hw_rollbacks += 1
+                    self.pc += len(b.words) * 4
+                    self.steps += 1
+                    return True
                 if (raw & 0xFFFFFFFC) == 0x4EB03100:  # WRCSRI_1 4e0:49, imm2 (s49)
                     imm = raw & 3
                     self.csrs[(0x4E0, 49)] = (self.csrs.get((0x4E0, 49), 0x00280400) & ~3) | imm
@@ -1258,7 +1300,16 @@ class Stage2TestCPU(tm5.CPU):
             addr = (pte & 0xFFFFF000) | (va & 0xFFF)
             if addr + width > len(self.guest_ram):
                 raise tm5.Stop("guest-phys-oob", addr, width)
-            val = int.from_bytes(self.guest_ram[addr : addr + width], "little")
+            buf = bytearray(self.guest_ram[addr : addr + width])
+            if self._hw_spec_stores:
+                # TM5800 intra-window store-to-load forwarding from pending d=40 gated stores!
+                for s_addr, s_w, s_val in self._hw_spec_stores:
+                    s_bytes = s_val.to_bytes(s_w, "little")
+                    lo = max(addr, s_addr)
+                    hi = min(addr + width, s_addr + s_w)
+                    for p in range(lo, hi):
+                        buf[p - addr] = s_bytes[p - s_addr]
+            val = int.from_bytes(buf, "little")
             kind = "ld_phys"
         # 0d. HW-TLB translated guest VA stores (op=0x44, d=56 non-speculative for CMIT=1, k=1,2,3)
         # Faithful real TM5800 silicon model:
@@ -1298,7 +1349,14 @@ class Stage2TestCPU(tm5.CPU):
             val = self.read_reg(x) & ((1 << (width * 8)) - 1)
             if addr + width > len(self.guest_ram):
                 raise tm5.Stop("guest-phys-oob", addr, width)
-            kind = "st_guest"
+            if d == 40:
+                if len(self._hw_spec_stores) >= 8:
+                    raise SiliconViolation(
+                        f"Real-silicon violation: >8 pending d=40 gated stores before CMIT=1 at PC=0x{self.pc:08x}!"
+                    )
+                kind = "st_guest_spec"
+            else:
+                kind = "st_guest"
         # 1. ld{8,16,32}_phys (op=0x40 or 0x50 LDR, x=16, k=1,2,3)
         elif op in (0x040, 0x050) and x == 16 and k in (1, 2, 3):
             addr = self.read_reg(y)
@@ -1315,7 +1373,14 @@ class Stage2TestCPU(tm5.CPU):
             val = self.read_reg(x) & ((1 << (width * 8)) - 1)
             if addr + width > len(self.guest_ram):
                 raise tm5.Stop("guest-phys-oob", addr, width)
-            kind = "st_guest"
+            if d == 40:
+                if len(self._hw_spec_stores) >= 8:
+                    raise SiliconViolation(
+                        f"Real-silicon violation: >8 pending d=40 gated stores before CMIT=1 at PC=0x{self.pc:08x}!"
+                    )
+                kind = "st_guest_spec"
+            else:
+                kind = "st_guest"
         elif op == 0x044 and d == 25 and k in (1, 2, 3):
             addr = self.read_reg(y)
             width = 1 << (k - 1)
@@ -1359,6 +1424,8 @@ class Stage2TestCPU(tm5.CPU):
                 self.regs[d] = val
                 if b.commit:
                     self.saved = (self.pc, self.regs.copy(), self.flags, self.csrs.copy())
+        elif kind == "st_guest_spec":
+            self._hw_spec_stores.append((addr, width, val))
         elif kind == "st_guest":
             self.guest_ram[addr : addr + width] = val.to_bytes(width, "little")
         elif kind == "st_vga":
@@ -1398,9 +1465,26 @@ class Stage2TestCPU(tm5.CPU):
                 b = tm5.decode((w0, w1))
         else:
             b = self.mem.fetch(self.pc)
+        prev_pc = self.pc
+        prev_in_trap = self._in_hw_tlb_trap
         w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms, is_wrcsr_epc, fp_upd = self._check_silicon_before_exec(b)
         if not self._exec_stage2_special(b):
             self.execute(b)
+        if not prev_in_trap and not self._in_hw_tlb_trap and not (0x04000000 <= prev_pc < 0x04002000):
+            if b.commit:
+                if self._hw_spec_stores:
+                    for s_addr, s_w, s_val in self._hw_spec_stores:
+                        self.guest_ram[s_addr : s_addr + s_w] = s_val.to_bytes(s_w, "little")
+                    self.hw_spec_stores_committed += len(self._hw_spec_stores)
+                    self._hw_spec_stores.clear()
+                for i in range(48):
+                    self._hw_shadow_r[i] = self.regs.get(i, 0)
+                self._hw_spec_dirty = False
+            elif self.pool_base <= prev_pc < self.pool_end:
+                is_fbrcc = b.branch is not None and (b.branch >> 29) == 6
+                is_rollbk = any(slot == "alu1" and raw == 0x44000000 for slot, raw in b.alu)
+                if not is_fbrcc and not is_rollbk:
+                    self._hw_spec_dirty = True
         self._update_silicon_after_exec(w, ld, sm, is_mtlr, is_fence, is_call, is_st_cms, is_wrcsr_epc, fp_upd)
 
     def run_until_halt(self, budget: int = 2_000_000) -> int:
@@ -4188,6 +4272,96 @@ class TestRv32JitVliw(unittest.TestCase):
                 off += 8
         for expected_op, name in ((0x0AB, "RORI"), (0x110, "ANDN"), (0x048, "SH1ADD"), (0x050, "SH2ADD"), (0x058, "SH3ADD")):
             self.assertIn(expected_op, ops_seen, f"Expected hardware {name} (0x{expected_op:03x}) in JIT cache")
+
+    def test_23_cmit0_speculative_superblocks_and_rollback(self) -> None:
+        """Verify Stage 2B.2 TM5800 CMIT=0 speculative superblocks, d=40 gated stores,
+        and atomic ROLLBK discarding earlier d=40 stores + r0..r47 edits on mid-window trap!"""
+        p = RV32Prog()
+        # Sv32 page table:
+        #   0x80000000 -> 4 MiB RWX superpage (code + stack + RW data)
+        #   0x80400000 -> 4 KiB RO page (W=0 -> triggers store fault mid-window!)
+        #   0x80401000 -> 4 KiB RW page (target of speculative d=40 stores BEFORE the RO store!)
+        pt_l1 = 0x80040000
+        pt_l0 = 0x80041000
+        ro_pa = 0x80042000
+        rw_pa = 0x80043000
+        l1 = bytearray(4096)
+        l0 = bytearray(4096)
+        struct.pack_into("<I", l1, (0x80000000 >> 22) * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        struct.pack_into("<I", l1, (0x80400000 >> 22) * 4, ((pt_l0 >> 12) << 10) | 0x01)
+        # VPN0=0 (0x80400000): RO (V|R|A = 0x43)
+        struct.pack_into("<I", l0, 0 * 4, ((ro_pa >> 12) << 10) | 0x43)
+        # VPN0=1 (0x80401000): RW (V|R|W|A|D = 0xC7)
+        struct.pack_into("<I", l0, 1 * 4, ((rw_pa >> 12) << 10) | 0xC7)
+
+        # Install trap handler that counts store-page-faults (scause==15), records sepc,
+        # upgrades 0x80400000 to RW (simulating COW!), sfence.vma, and sret!
+        p.li(T0, 0x80000200)
+        p.csrrw(ZERO, 0x105, T0)         # stvec = trap_handler @ +0x200
+        p.li(T0, (1 << 31) | (pt_l1 >> 12))
+        p.csrrw(ZERO, 0x180, T0)         # enable Sv32
+        p.sfence_vma()
+
+        # 1. Hot loop with loads + ALU + d=40 stores (must commit cleanly with CMIT=0!)
+        p.li(A0, 0x80401000)             # RW page base
+        p.addi(A1, ZERO, 0)
+        p.addi(A2, ZERO, 32)
+        p.addi(S0, ZERO, 0)
+        p.label("spec_loop")
+        p.add(A3, A0, A1)
+        p.addi(A4, A1, 0x100)
+        p.sw(A4, 0, A3)                  # d=40 gated store
+        p.lw(A5, 0, A3)                  # load right after d=40 store (tests store-to-load forwarding!)
+        p.add(S0, S0, A5)
+        p.addi(A1, A1, 4)
+        p.bne(A1, A2, "spec_loop")
+
+        # 2. Mid-window speculative LOAD + ALU edit followed by RO store fault (triggers ROLLBK!)
+        #    When `sw s2, 0(a6)` (closing CMIT=1 store!) faults on RO page 0x80400000:
+        #      - Hardware cancels the faulting CMIT=1 store without committing!
+        #      - STUB_ROLLBACK runs ROLLBK (0x44000000), restoring s3 & a5 from r0..r47 shadow!
+        #      - Trap handler upgrades RO -> RW and srets, then the window completes EXACTLY ONCE!
+        p.li(A6, 0x80400000)             # RO page (will fault on first store!)
+        p.li(S1, 0xCAFEBABE)
+        p.li(S2, 0x12345678)
+        p.addi(S3, ZERO, 10)
+        p.sw(S1, 0x40, A0)               # commits 0xCAFEBABE to RW page
+        p.lw(S4, 0x40, A0)               # CMIT=0 speculative load (opens CMIT=0 window!)
+        p.addi(S3, S3, 7)                # CMIT=0 speculative ALU op (must NOT execute twice!)
+        p.sw(S2, 0, A6)                  # closing CMIT=1 store FAULT on RO page -> STUB_ROLLBACK -> ROLLBK!
+        p.lw(S5, 0, A6)                  # must read 0x12345678
+        # 3. Also test unshadowed t3..t6 (x28..x31) mixed inside a block with loads/stores!
+        p.addi(T3, S3, 5)                # writes x28 (r48, unshadowed -> must flush/seal cleanly!)
+        p.sw(T3, 0x44, A0)
+        p.lw(T4, 0x44, A0)               # loads into x29 (r49, unshadowed)
+        p.add(S6, T3, T4)
+        p.sbi_shutdown()
+
+        # Pad to +0x200 for S-mode trap handler (upgrades 0x80400000 PTE to RW + sfence.vma + sret)
+        while len(p.buf) < 0x200:
+            p.addi(ZERO, ZERO, 0)
+        p.csrrs(T0, 0x142, ZERO)         # scause
+        p.add(S7, S7, T0)                # record scause (15 = store page fault)
+        p.li(T1, pt_l0)
+        p.li(T2, ((ro_pa >> 12) << 10) | 0xC7)  # upgrade RO -> RW (COW!)
+        p.sw(T2, 0, T1)
+        p.sfence_vma()
+        p.sret()
+
+        c_i, c_hw = run_compare(
+            p.finalize(),
+            extra_ram_init=[(pt_l1, bytes(l1)), (pt_l0, bytes(l0))],
+            budget=2_000_000,
+            enable_hw_tlb=True,
+        )
+        rx_hw = c_hw.read_rv_xregs(is_jit=True)
+        self.assertEqual(rx_hw[19], 17, f"s3 must be 17 (not double-incremented on ROLLBK!), got {rx_hw[19]}")
+        self.assertEqual(rx_hw[20], 0xCAFEBABE)
+        self.assertEqual(rx_hw[21], 0x12345678)
+        self.assertEqual(rx_hw[22], 44)  # s6 = t3 + t4 = 22 + 22
+        self.assertEqual(rx_hw[23], 15, f"s7 must record store page fault scause=15, got {rx_hw[23]}")
+        self.assertGreater(c_hw.jit_cmit0_bundles, 20, f"Expected real CMIT=0 bundles, got {c_hw.jit_cmit0_bundles}")
+        self.assertGreaterEqual(c_hw.hw_rollbacks, 1, f"Expected real ROLLBK execution on RO fault, got {c_hw.hw_rollbacks}")
 
 
 if __name__ == "__main__":

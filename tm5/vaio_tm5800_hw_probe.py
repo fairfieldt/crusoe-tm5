@@ -466,87 +466,148 @@ def emit_tm5800_hw_probe(a: RV32Asm, syms) -> None:
         _store_res(res_mem_idx, 11)
 
     a.vga_mark(38, "7")
-    # T8_0F: LDP slot=0 (0x100, x=0) + STAM d=0x0F (0x144) on VA_A -> [18]=vc, [19]=r10, [20]=[VA_A]
-    _run_alias_test("t8_0f", 0x100, 10, 0, 0x144, 0x0F, 14, 0x55555555, 18, 19, 20)
+    # =========================================================================
+    # T12a: CMIT=0 d=40 gated store -> dist=1 ld32 x=48 same VA -> CMIT=1!
+    #   [18]=r10 (forwarded val?), [19]=readback [VA_A], [20]=(vec<<16)|cause
+    # =========================================================================
+    def _t12a_body():
+        a.movl(14, 0x11111111)
+        a.nop(); a.nop()
+        _raw_f1(a, TM5_NOP, _lsu_word(0x044, 56, 14, 12, 3), commit=True)
+        a.movl(10, 0x99999999)
+        a.movl(14, 0x22222222)
+        a.nop(); a.nop()
+        a.fence()
+        _raw_f1(a, TM5_NOP, _lsu_word(0x044, 40, 14, 12, 3), commit=False)  # d=40 store
+        _raw_f1(a, TM5_NOP, _lsu_word(0x040, 10, 48, 12, 3), commit=False)  # dist=1 ld32 x=48 same VA!
+        a.nop(commit=False); a.nop(commit=False)
+        a.nop(commit=True)
+    _run_trapped("t12a", _t12a_body)
+    _store_res(18, 10)
+    _raw_f1(a, TM5_NOP, _lsu_word(0x040, 11, 48, 12, 3), commit=True)
+    a.nop(); a.nop()
+    _store_res(19, 11)
+    a.shli(R_T1, R_M0, 16); a.or_(R_T1, R_T1, R_M2)
+    _store_res(20, R_T1)
     a.vga_mark(39, "8")
-    # Exact 4-slot x 6-bit (d = 1,2,4,8,16,32) silicon STAM alias-mask truth table -> [21..24]!
-    for sl in range(4):
-        a.mov(15, 63)
-        for bit_i in range(6):
-            d_mask = 1 << bit_i
-            def _sw_body(sl=sl, d_mask=d_mask):
-                a.movl(14, 0x12345678)
-                a.nop(); a.nop()
-                _raw_f1(a, TM5_NOP, _lsu_word(0x044, 56, 14, 12, 3), commit=True)
-                a.movl(14, 0x66666666)
-                a.nop(); a.nop()
-                a.fence()
-                _raw_f1(a, TM5_NOP, _lsu_word(0x100 | (sl << 3), 10, 0, 12, 3), commit=False)
-                a.nop(commit=False); a.nop(commit=False)
-                _raw_f1(a, TM5_NOP, _lsu_word(0x144, d_mask, 14, 12, 3), commit=False)
-                a.nop(commit=False); a.nop(commit=False)
-                a.nop(commit=True)
-            _run_trapped(f"sw_{sl}_{bit_i}", _sw_body)
-            a.cmpi(R_M2, 0x0B)
-            a.br_cc(CC_NE, f"prb_sw_{sl}_{bit_i}_no")
-            a.ori(15, 15, d_mask)
-            a.label(f"prb_sw_{sl}_{bit_i}_no")
-        _store_res(21 + sl, 15)
+
+    # =========================================================================
+    # T12b: Normal-code ROLLBK (0x44000000, 0x54800003) after CMIT=0 r10 + d=40 store!
+    #   [21]=r10 (0x11111111?), [22]=readback [VA_A] (0x33333333?), [23]=(vec<<16)|cause
+    # =========================================================================
+    def _t12b_body():
+        a.movl(14, 0x33333333)
+        a.movl(10, 0x11111111)
+        a.nop(); a.nop()
+        _raw_f1(a, TM5_NOP, _lsu_word(0x044, 56, 14, 12, 3), commit=True)
+        a.movl(14, 0xDEAD4444)
+        a.nop(); a.nop()
+        a.fence()
+        a.movl(10, 0xAAAA4444, commit=False)
+        _raw_f1(a, TM5_NOP, _lsu_word(0x044, 40, 14, 12, 3), commit=False)
+        a.nop(commit=False)
+        _raw_f2(a, 0x44000000, 0x14800003, commit=False)                    # exact CMS ROLLBK!
+        a.nop(commit=False)
+        a.nop(commit=True)
+    _run_trapped("t12b", _t12b_body)
+    _store_res(21, 10)
+    _raw_f1(a, TM5_NOP, _lsu_word(0x040, 11, 48, 12, 3), commit=True)
+    a.nop(); a.nop()
+    _store_res(22, 11)
+    a.shli(R_T1, R_M0, 16); a.or_(R_T1, R_T1, R_M2)
+    _store_res(23, R_T1)
+    a.vga_mark(40, "9")
+
+    # =========================================================================
+    # T12c: Cold main-TLB miss on CMIT=0 d=40 store & CMIT=0 x=48 load (in current mode!)
+    #   [24]=(vec<<16)|cause for d=40 cold miss, [25]=(vec<<16)|cause for x=48 cold miss
+    # =========================================================================
+    def _t12c_st_body():
+        a.movl(14, 0x20004000)           # unmapped VA_C
+        a.movl(15, 0x55555555)
+        a.nop(); a.nop()
+        a.fence()
+        _raw_f1(a, TM5_NOP, _lsu_word(0x044, 40, 15, 14, 3), commit=False)
+        a.nop(commit=False); a.nop(commit=True)
+    _run_trapped("t12c_st", _t12c_st_body)
+    a.shli(R_T1, R_M0, 16); a.or_(R_T1, R_T1, R_M2)
+    _store_res(24, R_T1)
+
+    def _t12c_ld_body():
+        a.movl(14, 0x20004000)           # unmapped VA_C
+        a.nop(); a.nop()
+        a.fence()
+        _raw_f1(a, TM5_NOP, _lsu_word(0x040, 10, 48, 14, 3), commit=False)
+        a.nop(commit=False); a.nop(commit=True)
+    _run_trapped("t12c_ld", _t12c_ld_body)
+    a.shli(R_T1, R_M0, 16); a.or_(R_T1, R_T1, R_M2)
+    _store_res(25, R_T1)
+    a.vga_mark(41, "A")
+
+    # =========================================================================
+    # T12d: Cold uTLB miss (main TLB HIT, uTLB invalidated!) on CMIT=0 d=40 store!
+    #   [26]=(vec<<16)|cause
+    # =========================================================================
+    def _t12d_body():
+        # Invalidate uTLB entry for VA_A (leaves main TLB hot!)
+        a.st_local6(0x48, 12)
+        a.st_local6(0x40, 63)
+        a.nop(); a.nop()
+        a.movl(15, 0x66666666)
+        a.nop(); a.nop()
+        a.fence()
+        _raw_f1(a, TM5_NOP, _lsu_word(0x044, 40, 15, 12, 3), commit=False)
+        a.nop(commit=False); a.nop(commit=True)
+    _run_trapped("t12d", _t12d_body)
+    a.shli(R_T1, R_M0, 16); a.or_(R_T1, R_T1, R_M2)
+    _store_res(26, R_T1)
+    # Re-warm VA_A uTLB with d=56 before T12e!
+    a.movl(R_M4, 0x5741524D)
+    a.movl(15, 0x12345678)
+    a.nop(); a.nop()
+    _raw_f1(a, TM5_NOP, _lsu_word(0x044, 56, 15, 12, 3), commit=True)
+    a.mov(R_M4, 63)
+    a.fence()
     a.vga_mark(42, "B")
 
     # =========================================================================
-    # T11a & T11b: 4 Simultaneous Physical Alias Hardware Slots (0..3) with op=0x144, d=0x0F!
+    # T12e: Single-slot LDP (0x100, x=0) + STAM (0x144, d=0x0F) on VA_A at dist=3 vs dist=1,
+    #       plus normal-code ROLLBK followed IMMEDIATELY by CMIT=1 on cycle +1!
+    #   [27]=LDP+STAM dist=3 vc, [28]=LDP+STAM dist=1 vc, [29]=ROLLBK+CMIT1 r10, [30]=ROLLBK+CMIT1 vc
     # =========================================================================
-    def _t11a_body():
-        a.mov(14, 12)                    # VA_A
-        a.movl(15, 0xBEEF1111)
+    def _t12e_d3_body():
+        a.movl(14, 0x77777777)
         a.nop(); a.nop()
         a.fence()
-        for sl in range(4):
-            _raw_f1(a, TM5_NOP, _lsu_word(0x100 | (sl << 3), 10, 0, 14, 3), commit=False)
-            a.addi(14, 14, 4, commit=False)
-            a.nop(commit=False); a.nop(commit=False)
-        # STAM amask=0x0F (op=0x144, d=0x0F) to VA_B (NON-aliasing with all 4 slots!)
-        _raw_f1(a, TM5_NOP, _lsu_word(0x144, 0x0F, 15, 13, 3), commit=False)
+        _raw_f1(a, TM5_NOP, _lsu_word(0x100, 10, 0, 12, 3), commit=False)
         a.nop(commit=False); a.nop(commit=False)
-        a.nop(commit=True)
-    _run_trapped("t11a", _t11a_body)
-    a.shli(R_T1, R_M0, 16); a.or_(R_T1, R_T1, R_M2)
-    _store_res(25, R_T1)
-    _raw_f1(a, TM5_NOP, _lsu_word(0x040, 11, 48, 13, 3), commit=True)
-    a.nop(); a.nop()
-    _store_res(26, 11)
-    a.vga_mark(43, "C")
-
-    def _t11b_body():
-        a.mov(14, 12)                    # VA_A
-        a.movl(15, 0xDEAD7777)
-        a.nop(); a.nop()
-        a.fence()
-        for sl in range(4):
-            _raw_f1(a, TM5_NOP, _lsu_word(0x100 | (sl << 3), 10, 0, 14, 3), commit=False)
-            a.addi(14, 14, 4, commit=False)
-            a.nop(commit=False); a.nop(commit=False)
-        a.addi(14, 12, 12, commit=False) # VA_A + 12 = slot 3 address!
-        a.nop(commit=False); a.nop(commit=False)
-        # STAM amask=0x0F (op=0x144, d=0x0F) to VA_A+12 -> MUST HIT SLOT 3 & TRAP (cause 24)!
-        _raw_f1(a, TM5_NOP, _lsu_word(0x144, 0x0F, 15, 14, 3), commit=False)
-        a.nop(commit=False); a.nop(commit=False)
-        a.nop(commit=True)
-    _run_trapped("t11b", _t11b_body)
+        _raw_f1(a, TM5_NOP, _lsu_word(0x144, 0x0F, 14, 12, 3), commit=False)
+        a.nop(commit=False); a.nop(commit=True)
+    _run_trapped("t12e_d3", _t12e_d3_body)
     a.shli(R_T1, R_M0, 16); a.or_(R_T1, R_T1, R_M2)
     _store_res(27, R_T1)
-    a.addi(14, 12, 12)
-    a.nop(); a.nop()
-    _raw_f1(a, TM5_NOP, _lsu_word(0x040, 11, 48, 14, 3), commit=True)
-    a.nop(); a.nop()
-    _store_res(28, 11)
-    a.vga_mark(44, "K")
 
-    # T12 skipped here (non-silicon 0x050 x=48 flagged by audit_tm5_blob); record sentinel 0x00000012
-    a.movl(R_T0, 0x00000012)
-    _store_res(29, R_T0)
-    _store_res(30, 63)
+    def _t12e_d1_body():
+        a.movl(14, 0x88888888)
+        a.nop(); a.nop()
+        a.fence()
+        _raw_f1(a, TM5_NOP, _lsu_word(0x100, 10, 0, 12, 3), commit=False)
+        _raw_f1(a, TM5_NOP, _lsu_word(0x144, 0x0F, 14, 12, 3), commit=False)
+        a.nop(commit=False); a.nop(commit=True)
+    _run_trapped("t12e_d1", _t12e_d1_body)
+    a.shli(R_T1, R_M0, 16); a.or_(R_T1, R_T1, R_M2)
+    _store_res(28, R_T1)
+
+    def _t12e_rb1_body():
+        a.movl(10, 0x11111111)
+        a.fence()
+        a.movl(10, 0xBBBBBBBB, commit=False)
+        _raw_f2(a, 0x44000000, 0x14800003, commit=False)                    # ROLLBK
+        a.movl(11, 0x22222222, commit=True)                                 # CMIT=1 on cycle +1!
+    _run_trapped("t12e_rb1", _t12e_rb1_body)
+    _store_res(29, 10)
+    a.shli(R_T1, R_M0, 16); a.or_(R_T1, R_T1, R_M2)
+    _store_res(30, R_T1)
     a.vga_mark(45, "U")
 
     # =========================================================================

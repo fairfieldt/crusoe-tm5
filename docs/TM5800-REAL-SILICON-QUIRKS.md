@@ -283,3 +283,10 @@ Verified live on physical Sony VAIO PCG-C1MSX (`TM5800`, CMS `4.3.0#7`) via `tm5
   - `T11b` (Aliasing): Identical 4-slot `LDP` sequence (`VA_A+0..+12`) followed by `STAM` (`op=0x144, d=0x0F`) at **`VA_A+12`** triggers a **real-silicon hardware alias conflict trap (`IRAM+0x010`, `local6[0x22] = 0x0B = 11`, matching stock CMS `0x11ace0: cmp cause, 0x0b`)** and **hardware discards the aliasing store (`[VA_A+12]` remains `0x00000000`, NOT `0xDEAD7777`)!**
   - Note: `op=0x147` (`op[1:0] != 0`) is NOT a valid `STAM` alias mask extension on real silicon (it hangs); keep `STAM` at `op=0x144` with `d` in `0..63`.
 
+### 5.5 Normal-Code `ROLLBK` & `d=40` vs `d=56` Store-to-Load Visibility (`T12a`–`T12e`, 2026-12-22)
+- **`ROLLBK` (`0x44000000, 0x54800003`, `CMIT=0`) in Normal Code (`T12b`, `T12e_rb1`):** Works cleanly in normal `s49=0` code with zero traps (`vc=0`) and restores shadowed `r0..r47` even when immediately followed by a `CMIT=1` bundle on cycle +1 (`res[21]=0x11111111`, `res[29]=0x11111111`, `res[30]=0`).
+- **`d=40` (`0x044, d=40, CMIT=0`) vs `x=48` (`0x040, x=48`) Hazard (`T12a`, `T12b`):**
+  - `T12a`: `st32_guest_va (d=40, CMIT=0)` writing `0x22222222` followed 1 cycle later by `ld32_guest_va (x=48, CMIT=0)` to the same VA returns the **stale pre-store value `0x11111111`** (`res[18]=0x11111111`), even though `CMIT=1` commits `0x22222222` to RAM (`res[19]=0x22222222`)! (`x=48` `#nm` bypasses the gated store buffer!)
+  - `T12b`: In `0x7F` native mode, `st32_guest_va (d=40, CMIT=0)` followed by normal-code `ROLLBK` did **not** discard the guest RAM write (`res[22]=0xDEAD4444`).
+  - **Architectural rule for Stage 2B.2:** Use **Commit-on-Store (`d=56`, `CMIT=1`) + `CMIT=0` Load/ALU Speculation**: execute all ALU ops and `ld*_guest_va (x=48)` loads speculatively with `CMIT=0` (full hoisting, Form-1 `{ ALU1 | ld }` packing, and atomic `ROLLBK` on fault), and commit the speculative window atomically on either the closing branch (`CMIT=1`) or the closing `st*_guest_va (d=56, CMIT=1)` store (which forwards cleanly at `dist=1` to `x=48` and atomically cancels without committing if the store itself traps!).
+
