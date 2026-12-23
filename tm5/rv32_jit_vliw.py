@@ -1770,12 +1770,14 @@ def _emit_jit_runtime(
     a.st_state(OFF_JIT_RB_CNT, 63)
     a.st_state(OFF_JIT_ROLLBACKS, 63)
     a.st_state(OFF_JIT_RB_RETRANS, 63)
-    a.movl(R_M0, JIT_NOSPEC_BASE)
-    a.movl(R_M1, JIT_NOSPEC_BASE + JIT_NOSPEC_ENTRIES * 8)
+    for k, r in enumerate((R_M0, R_M1, R_M2, R_M3)):
+        a.movl(r, JIT_NOSPEC_BASE + 8 * k)     # tags only: a zero tag never matches (keys are odd)
+    a.movl(R_M4, JIT_NOSPEC_BASE + JIT_NOSPEC_ENTRIES * 8)
     a.label("jit_init_nospec_loop")
-    a.st32_cms(R_M0, 63)
-    a.addi(R_M0, R_M0, 4)
-    a.cmp(R_M0, R_M1)
+    for r in (R_M0, R_M1, R_M2, R_M3):
+        a.st32_cms(r, 63)
+        a.addi(r, r, 32)
+    a.cmp(R_M0, R_M4)
     a.br_cc(CC_B, "jit_init_nospec_loop")
     a.call("jit_align_clear_all")
     a.st_state(OFF_JIT_SUPERBLOCKS, 63)
@@ -3717,6 +3719,10 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
         a.ld32_cms(R_TMP2, R_TMP)
         a.cmpi(R_TMP2, 0)
         a.br_cc(CC_E, "jsp_spec_d_ok")
+        # A guest load into r48..r51 is itself the commit point of the open window, like a d=56 store: if it
+        # traps, nothing of its bundle happens and ROLLBK undoes the rest of the window.
+        a.testl(J_E2, SAFL_SOLO_LSU)
+        a.br_cc(CC_NE, "jsp_spec_d_mark")
         # Commit any prior CMIT=0 ops (SPEC_PC != 0) before this unshadowed r48..r51 write!
         a.addi(R_TMP2, J_P0, OFF_SH_SPEC_PC)
         a.ld32_cms(J_P2, R_TMP2)
@@ -3981,8 +3987,11 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
         a.addi(J_E0, R_TMP2, 1)
         a.label("jsp_solo_scr_ok")
         a.cmpi(J_E1, SKIND_LSU_LD)
+        a.br_cc(CC_NE, "jsp_solo_close")
+        a.testl(J_E2, SAFL_SPEC_ST)
         a.br_cc(CC_E, "jsp_search")
-        # Closing CMIT=1 store (SKIND_LSU_ST, d=56) for current CMIT=0 sub-window:
+        a.label("jsp_solo_close")
+        # Closing CMIT=1 store (SKIND_LSU_ST, d=56) or load into r48..r51 for current CMIT=0 sub-window:
         a.ld32_cms(R_TMP, J_P0)                # MAX_CYC
         a.cmp(R_TMP, J_E0)
         a.br_cc(CC_BE, "jsp_search")
@@ -4613,6 +4622,8 @@ def _emit_jit_vliw_scheduler(a: RV32Asm, *, enable_hw_tlb: bool = False) -> None
         a.st32_cms(R_TMP, 63)
         a.br("jsp_st_lsu_nobar")
         a.label("jsp_st_lsu_spec_ld")
+        a.testl(J_E2, SAFL_SPEC_ST)                # load into r48..r51: window already closed above
+        a.br_cc(CC_NE, "jsp_st_lsu_nobar")
         a.addi(R_TMP, J_P0, OFF_SH_SPEC_HAS_LSU)
         a.addi(R_TMP2, 63, 1)
         a.st32_cms(R_TMP, R_TMP2)
@@ -6852,12 +6863,9 @@ def _emit_jit_codegen_helpers(
         # flush if window near full (so stub's SPEC_PC can NEVER go stale), and latch SPEC_PC!
         a.cmpi(R_SATP, 0)
         a.br_cc(CC_GE, "jld_spec_preflight_done")
-        a.cmpi(J_RD, 28)
-        a.br_cc(CC_AE, "jld_spec_seal")
         a.call("jcg_site_is_nospec")
         a.cmpi(J_E0, 0)
         a.br_cc(CC_E, "jld_spec_chk_room")
-        a.label("jld_spec_seal")
         a.call("jit_sched_seal_spec")
         a.br("jld_spec_preflight_done")
         a.label("jld_spec_chk_room")

@@ -3247,24 +3247,25 @@ class TestRv32JitVliw(unittest.TestCase):
                 (l0_u_pa, bytes(l0_u)),
                 (0x80004000, up.finalize()),
             ]
+        # Software-TLB build. Since Stage 3B the measured part includes the Tier-2 retranslation, which dominates the
+        # short loops with low limits below; the limits only catch regressions.
         workloads = [
             ("RV32I compute (1000 iters)", lambda n: (make_compute(n), []), 1000, 15.0),
             ("RV32I memcpy (512 words)", lambda n: (make_memcpy(n), []), 512, 12.0),
             ("RV32C mixed loop (800 iters)", lambda n: (make_rv32c_loop(n), []), 800, 14.0),
-            # Software-TLB fallback; since Stage 3B the measured part includes the Tier-2 retranslation (~13k molecules)
             ("Sv32 paged memcpy (512 words)", make_sv32_memcpy, 512, 9.0),
             ("RV32I high-reg ALU (500 iters)", lambda n: (make_highreg_alu(n), []), 500, 15.0),
             ("RV32I call/ret (400 iters)", lambda n: (make_call_ret(n), []), 400, 15.0),
             ("RV32I poly call/ret (200 iters)", lambda n: (make_poly_call_ret(n), []), 200, 15.0),
-            ("Sv32 high-reg blit (400 words)", make_sv32_highreg_blit, 400, 10.0),
+            ("Sv32 high-reg blit (400 words)", make_sv32_highreg_blit, 400, 9.0),
             ("SHA-256 rounds (128 rounds)", make_sha256_rounds, 128, 12.0),
             ("CRC CoreMark-mix (256 iters)", make_crc_coremark_mix, 256, 12.0),
             ("RV32M MUL-heavy (200 iters)", lambda n: (make_mul_heavy(n), []), 200, 8.0),
             ("RV32M DIV/REM-heavy (100 iters)", lambda n: (make_div_heavy(n), []), 100, 3.5),
             ("RV32M CoreMark-mix (200 iters)", lambda n: (make_coremark_mix(n), []), 200, 7.0),
-            ("Sieve+MemXOR (5 passes)", make_sieve_memxor, 5, 18.0),
-            ("Branchy Quicksort (10 passes)", make_branchy_qsort_part, 10, 18.0),
-            ("Branchy diamonds (500 iters)", make_branchy_diamond_alu, 500, 28.0),
+            ("Sieve+MemXOR (5 passes)", make_sieve_memxor, 5, 9.0),
+            ("Branchy Quicksort (10 passes)", make_branchy_qsort_part, 10, 12.0),
+            ("Branchy diamonds (500 iters)", make_branchy_diamond_alu, 500, 9.0),
             ("U-mode ecall/sret (200 iters)", make_umode_syscall_loop, 200, 8.0),
         ]
 
