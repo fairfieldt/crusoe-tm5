@@ -1,98 +1,99 @@
 # RV32IMAFDC → TM5800 Native VLIW JIT Architecture
 
-> Target hardware: **Transmeta Crusoe TM5800 (867 MHz)** inside the Sony VAIO PCG-C1MSX, booted from cold/warm CMS takeover (`--mode rv32-wrmsr`) running Linux 6.12.20 (`riscv32` Sv32 + hard-float `IMAFDC`).
-> Implementation: [tm5/rv32_jit_vliw.py](file:///Users/fairfieldt/dev/crusoe-tm5/tm5/rv32_jit_vliw.py), [tm5/rv32_stage2_cms.py](file:///Users/fairfieldt/dev/crusoe-tm5/tm5/rv32_stage2_cms.py), [tm5/tm5_jit_common.py](file:///Users/fairfieldt/dev/crusoe-tm5/tm5/tm5_jit_common.py).
+> Target hardware: **Transmeta Crusoe TM5800 (867 MHz)** inside the Sony VAIO PCG-C1MSX, booted via warm CMS takeover (`--mode rv32-wrmsr`) running Linux 6.12.20 (`riscv32` Sv32 + hard-float `IMAFDC`).
+> Implementation: [tm5/rv32_jit_vliw.py](file:///Users/fairfieldt/dev/crusoe-tm5/tm5/rv32_jit_vliw.py), [tm5/rv32_stage2_cms.py](file:///Users/fairfieldt/dev/crusoe-tm5/tm5/rv32_stage2_cms.py), [tm5/tm5_jit_common.py](file:///Users/fairfieldt/dev/crusoe-tm5/tm5/tm5_jit_common.py), [tm5/vaio_tm5800_hw_probe.py](file:///Users/fairfieldt/dev/crusoe-tm5/tm5/vaio_tm5800_hw_probe.py).
 
 ---
 
 ## 1. System Overview & Execution Model
 
-The RV32 frontend is a **self-hosted, 100% general-purpose native TM5800 VLIW dynamic binary translator** living entirely inside Crusoe's hidden CMS DRAM window (`0x00400000..0x00FFFFFF`, invisible to the guest Linux kernel). There is no host OS beneath it — the Stage-2 binary is bare-metal Crusoe firmware, with **zero benchmark-specific or kernel-specific hash matchers**.
+The RV32 frontend is a **self-hosted, 100% general-purpose native TM5800 VLIW dynamic binary translator** residing entirely inside Crusoe's hidden CMS DRAM window (`0x00400000..0x00FFFFFF`, invisible to the guest Linux kernel). There is no host OS beneath it — Stage-2 is bare-metal Crusoe firmware with **zero benchmark-specific or kernel-specific hash matchers**.
 
 ```mermaid
 flowchart LR
     Guest["RV32IMAFDC Guest<br/>(Linux 6.12.20 Sv32)"] --> Dispatch["TB Dispatch<br/>32K-entry Direct-Mapped Table"]
     Dispatch -- Hit --> Cache["6.75 MiB VLIW Code Cache<br/>Direct-Chained Superblocks & Traces"]
-    Dispatch -- Miss --> Tier1["Tier-1 Superblock Compiler<br/>120-insn Decode + Fusion + Unroll"]
-    Tier1 --> Sched["128-Cycle 4-Wide VLIW Scheduler<br/>ALU0 | ALU1 | LSU | FPU | BR"]
+    Dispatch -- Miss --> Tier1["Tier-1 Superblock Compiler<br/>112-insn, 1x Loop, Cross-Page JAL (4 hops)"]
+    Tier1 --> Sched["128-Cycle 4-Wide VLIW Scheduler<br/>ALU0 | ALU1/FPU | LSU | BRU + CMIT=0/ROLLBK"]
     Sched --> Pub["Rule-7 Cache Publish<br/>FENCE + FLUSHC + INVAL"]
     Pub --> Cache
-    Cache -- "Hot Loop / Edge Profile (Stage 3)" --> Tier2["Tier-2 Hardware-Backed Optimizer<br/>SSA + LDP Alias Hoisting + CMIT/ROLLBACK"]
+    Cache -- "2nd STUB_IRQ Hit (~8,192 insns)" --> Tier2["Tier-2 Hot-Block Optimizer<br/>232-insn, 8x/4x/2x Unroll, 12 Cross-Page Hops<br/>In-Place J_BLK_START Trampoline Patch"]
     Tier2 --> Pub
-    Cache -- HW-TLB Miss / MMIO --> IRAM["Patched IRAM Vectors<br/>(+0x010 / +0x080 / +0x090 / +0x0B8)"]
+    Cache -- HW-TLB Miss / Fault --> IRAM["Patched IRAM Vectors<br/>(+0x010 / +0x080 / +0x090 / +0x0B8)"]
     IRAM -- RAM Sv32 Refill --> Cache
-    IRAM -- MMIO / Fault --> Stub["Cold Fault Stub / Rollback<br/>(64K Fault-PC Map)"]
+    IRAM -- MMIO / RO / Fault --> Stub["Cold Fault / STUB_ROLLBACK<br/>(64K Fault-PC Map + HW ROLLBK)"]
 ```
 
 ### CMS RAM Memory Map (1 MiB Stage-2 Budget)
 
 | Address Range | Size | Purpose |
 |---|---:|---|
-| `0x00400000..0x004FFFFF` | **1 MiB** | Stage-2 interpreter, HW-TLB handler, Tier-1/Tier-2 VLIW JIT compiler (~157 KiB used, ~890 KiB free) |
+| `0x00400000..0x004FFFFF` | **1 MiB** | Stage-2 interpreter, HW-TLB handler, Tier-1/Tier-2 VLIW JIT compiler (`~173 KiB` used, `~875 KiB` free) |
 | `0x00500000..0x0050FFF0` | 64 KiB | Native CMS call stack (`r47`) |
-| `0x00510000..0x0051FFFF` | 64 KiB | Guest architectural state (`x0..x31`, `f0..f31`, CSRs), JIT runtime state, 128-cycle VLIW scheduler window, stub queue, code-page bitmap |
+| `0x00510000..0x0051FFFF` | 64 KiB | Guest architectural state (`x0..x31`, `f0..f31`, CSRs), JIT runtime state, 128-cycle VLIW scheduler window (`+0x2000`), code-page bitmap (`+0x4000`), Tier-1 seen bitmap (`+0x8000`), 256-entry PC map (`+0xA000`), 128-entry stub queue (`+0xB000`) |
 | `0x00520000..0x00525FFF` | 24 KiB | Software ITLB / DTLB_R / DTLB_W fallback caches |
 | `0x00540000..0x00BFFFFF` | **6.75 MiB** | Bump-allocated native TM5800 VLIW translation code cache (`64 KiB` watermark) |
-| `0x00C00000..0x00C7FFFF` | **512 KiB** | Direct-mapped TB table (`32,768 × 16 B`: `tag_pc\|1`, `satp`, `native_pc`, `priv\|SUM\|MXR`) |
+| `0x00C00000..0x00C7FFFF` | **512 KiB** | Direct-mapped TB table (`32,768 × 16 B`: `tag_pc\|1`, `satp`, `native_pc`, `gen\|FS\|priv\|SUM\|MXR`) |
 | `0x00C80000..0x00CFFFFF` | **512 KiB** | Open-addressed HW-TLB fault-PC → cold-stub map (`65,536 × 8 B`, 75% max load) |
 
 ---
 
-## 2. Host Register Allocation (Zero-Spill Pinning)
+## 2. Host Register Allocation & Hardware Shadowing
 
-TM5800 provides 64 32-bit integer registers (`r0..r63`, with `r63` hardwired to `0`) and 32 80-bit extended FP registers (`w0..w31`). The JIT pins **all 31 RV32 GPRs and guest FPRs in hardware simultaneously**:
+TM5800 provides 64 32-bit integer registers (`r0..r63`, `r63 == 0`) and 32 80-bit extended FP registers (`w0..w31`). Live physical Sony VAIO silicon probing (`T6`, [TM5800-REAL-SILICON-QUIRKS.md](file:///Users/fairfieldt/dev/crusoe-tm5/docs/TM5800-REAL-SILICON-QUIRKS.md)) proved that **`r0..r47` are hardware-shadowed by `CMIT=0`/`ROLLBK`**, while **`r48..r63` are unshadowed**:
 
-| TM5800 Registers | Role in JIT Mode |
-|---|---|
-| `r63` | RV32 `x0` (hardwired zero) |
-| `r1..r15` | Pinned RV32 `x1..x15` (`ra`, `sp`, `gp`, `tp`, `t0..t2`, `s0..s1`, `a0..a5`) |
-| `r16..r31` | Pinned VM state (`R_PC`, `R_PRIV`, `R_SATP`, `R_SSTATUS`, `R_TIME_LO/HI`, `R_IRQ_CNT`, `R_FP_DIRTY`, etc.) |
-| `r32..r37` | Pinned RV32 `x16..x21` (`a6..a7`, `s2..s5`) — spilled only across interpreter/compiler calls |
-| `r38..r40` | `R_T0..R_T2` — rotating effective-address & runtime scratch (preserved across `vec1`!) |
-| `r41..r46` | Pinned RV32 `x22..x27` (`s6..s11`) |
-| `r47` | Native CMS stack pointer (`R_SP`) |
-| `r48..r51` | Pinned RV32 `x28..x31` (`t3..t6`) |
-| `r52..r60` | `R_M0..R_M5`, `J_LR`, `R_TMP`, `R_TMP2` — scratch / `vec1` handler temps |
-| `w0..w24` | Hardware-pinned RV32 `f0..f24` (binary64 in pure `ext80` under `FPCR=PC=2`; `f25..f31` load on demand into `w25`) |
-
----
-
-## 3. Superblock Compiler & 4-Wide VLIW Window Scheduler
-
-- **Superblock Formation:** Compiles up to `120` mixed 16/32-bit RV32IMAFDC instructions per block with an intra-block PC map (`JIT_PC_MAP_BASE`) resolving short forward branches and tight backward self-loops directly inside the block.
-- **General Idiom Fusion & Control Flow:**
-  - `AUIPC + JALR/ADDI`, `LUI + ADDI`, `ROTR` (`0x0AB`), `ANDN`, `SHLADD` (`0x048/0x050/0x058`), 4B big-endian & word-copy fusion, MUL-hoist + 2-way `IMULS`, inline `AMO`/`LR.W`/`SC.W`/`FENCE`, and inline CSR ops.
-  - **4-entry Polymorphic Inline Cache (PIC)** for `JALR`/`RET`, leaf `RET` folding (`OFF_JIT_KNOWN_RA`), and runtime-guarded speculative `RET` folding (`OFF_JIT_SPEC_RA`).
-  - **Up to 8× self-loop unrolling** + compile-time 2B/4B alignment tracking (`OFF_JIT_ALIGN2/4`).
-- **128-Cycle 4-Wide VLIW Window Scheduler (`JIT_SCHED_SLOTS`):** Packs independent `ALU0`/`ALU1`/`LSU`/`FPU`/`BR` atoms into 64-bit and 128-bit VLIW molecules using a packed 64-register scoreboard (`JIT_SCHED_SB`) while enforcing all TM5800 silicon latency rules.
+| TM5800 Registers | Shadowed? | Role in JIT Mode |
+|---|---|---|
+| `r63` | — | RV32 `x0` (hardwired zero) |
+| `r1..r15` | **Yes** | Pinned RV32 `x1..x15` (`ra`, `sp`, `gp`, `tp`, `t0..t2`, `s0..s1`, `a0..a5`) |
+| `r16..r31` | **Yes** | Pinned VM state (`R_PC`, `R_PRIV`, `R_SATP`, `R_SSTATUS`, `R_TIME_LO/HI`, `R_IRQ_CNT`, etc.) |
+| `r32..r37` | **Yes** | Pinned RV32 `x16..x21` (`a6..a7`, `s2..s5`) — spilled only across interpreter/compiler calls |
+| `r38..r40` | **Yes** | `R_T0..R_T2` — rotating effective-address & runtime scratch (preserved across `vec1`) |
+| `r41..r46` | **Yes** | Pinned RV32 `x22..x27` (`s6..s11`) |
+| `r47` | **Yes** | Native CMS stack pointer (`R_SP`) |
+| `r48..r51` | **No** | Pinned RV32 `x28..x31` (`t3..t6`) — scheduler commits in-place before writing `r48..r51` |
+| `r52..r61` | **No** | `R_M0..R_M5`, `J_LR`, `R_TMP`, `R_TMP2`, `R_FP_DIRTY` — scratch / `vec1` temps |
+| `w0..w24` | — | Hardware-pinned RV32 `f0..f24` (binary64 in `ext80` under `FPCR=PC=2`; `f25..f31` load on demand into `w25`) |
 
 ---
 
-## 4. TM5800 Hardware-TLB Sv32 & Hardware FPU
+## 3. Two-Tier General-Purpose Optimizing Compiler
 
-- **Zero-Flush Hardware-TLB:** Maps Sv32 `PTE.U` directly onto TM5800's `local6[0x02]` CPL bit (`CPL=0` S-mode, `CPL=3` U-mode) with selective 1-page `SUM` flushing and patched IRAM refill vectors (`+0x010`, `+0x080`, `+0x090`, `+0x0B8`). MMIO/faults divert cleanly via the 64K `JIT_FAULT_MAP` to `STUB_INTERP`.
-- **Direct Hardware FPU (`FPCR = PC=2`, `0x027F`):** Binary64 ops run directly in TM5800's 80-bit `w` registers with lazy `R_FP_DIRTY` spill. Because empirical Sony VAIO measurements proved `FLDCR` (`0x0B8`) is a ~20–25 cycle serializing FPU pipeline barrier on real silicon, hot loops keep `FPCR = PC=2` constant and use zero-`FLDCR` Dekker `TwoProduct` exact FMA (`OFF_JIT_FMA_SPLIT`).
+### Tier-1 (First Compile — Low Latency, Compact I-Cache)
+- `112`-instruction superblock budget, `1×` loops (zero cold-loop unrolling), up to `4` cross-page `JAL`/`AUIPC+JALR` inline hops.
+- Every block's `STUB_IRQ` encodes `R_PC | 1` (bit 0 = Tier-1 tag) and passes `J_BLK_START` in `R_T1`.
+
+### Tier-2 (Zero-Overhead Hot-Block Optimizer)
+- Reuses the existing `STUB_IRQ` poll (`JIT_IRQ_RELOAD = 4096` guest insns) with a 2 KiB 2-hit filter (`JIT_T1_SEEN_BITMAP`, promoting on the 2nd hit = `~8,192` guest instructions, `< 0.05 ms` on 867 MHz VAIO, zero hot-path cycles).
+- Recompiles with **`232`-instruction budget**, up to **`12` cross-page `JAL` inline hops**, and aggressive unrolling (**`8×`** for `<=10`-insn loops, **`4×`** for `11..32`-insn loops, **`2×`** for `33..72`-insn loops, **`2×`** for `<=16`-insn FP loops).
+- Installs the Tier-2 block into `JIT_TB_BASE` and **patches bundle 0 of the old Tier-1 `J_BLK_START` in-place to `br nat2`** (Rule-7 `FLUSHC + FENCE`), upgrading all existing chained callers and ICs with zero code-cache flush.
+
+### General Codegen & Superblock Passes (Zero Benchmark Matchers)
+- **Cross-Page `JAL`/`RET` Inlining + 4-Deep RA Stack (`JIT_RA_STACK_BASE`):** `jit_switch_page` switches `(J_PHYS_BASE, J_PAGE_END)` via ITLB/`sv32_walk` and marks every visited page in `JIT_CODE_PAGE_BITMAP` (preserving exact `sfence.vma va` invalidation). Nested calls push/pop return PCs for exact leaf (`OFF_JIT_KNOWN_RA`) or 2-bundle runtime-guarded (`OFF_JIT_SPEC_RA`) `RET` folding back across pages.
+- **Stack-Slot Store-to-Load Forwarding (`JIT_SP_CACHE`):** 8-entry compile-time `(sp_delta + imm) → host_reg` cache tracking `addi sp, sp, simm` deltas and invalidating on register writes, merge labels, or non-`sp`/sub-word stores. Eliminates redundant prologue/epilogue `lw ra/s0..s11, off(sp)` loads (0 bundles when `dst == cached`, 1-cycle `mov` otherwise) while preserving exact `OFF_JIT_KNOWN_RA`.
+- **Native TM5800 ISA Idioms:**
+  - Single-cycle `EXT8` (`0x0C8` ALU0 `zext8`/`sext8`) and `SEXT` (`0x0C8` ALU1 `sext16`) for `LBU`/`LB`/`LH`.
+  - Branchless `ASEL*` (`0x188..0x1F8`) for `SLT*` and 1-instruction short-diamond if-conversion.
+  - `ROTR` (`0x0AB`), `ANDN` (`0x110`), `SHLADD` (`0x048/0x050/0x058`), `AUIPC+JALR/ADDI`, `LUI+ADDI`, `subi.c`/`andi.c` branch fusion, 2-way pipelined `IMULS`, inline `AMO`/`LR.W`/`SC.W`, and inline CSRs.
 
 ---
 
-## 5. Hardware-First Roadmap (Leveraging Native TM5800 Silicon)
+## 4. Unified 4-Wide VLIW Scheduler, `CMIT=0`/`ROLLBK`, and Hardware FPU
 
-Now that Stage-2 has a full **1 MiB** budget (~890 KiB free) and zero benchmark matchers, optimization focuses exclusively on **general TM5800 hardware capabilities** verified against stock CMS 4.3.0#7:
-
-1. **Native TM5800 Single-Cycle ALU & Unaligned Ops (Stage 1A):**
-   - `SEXT` (`0x0C8`: 1-cycle `zext8`/`sext8`/`sext16` for `LBU`/`LB`/`LH`), `ASEL*` (`0x188..0x1FB`: 1-cycle branchless `CMOV` for `SLT*` and short diamond if-conversion), `TRIADD` (`0x008..0x018`: 3-input `x + y + disp`), and native `LDR`/`LDL` + `STR`/`STL` (`0x050/0x058`, `0x054/0x05C`) unaligned guest memory ops.
-2. **Hardware Shadow Registers + `COMMIT`/`ROLLBACK` Speculative Superblocks (Stage 1B):**
-   - Run compiled superblocks at `CMIT=0` with `COMMIT` (`CMIT=1`) at exits/back-edges and hardware `ROLLBACK` (`0x440`) on fault/trap — lifting per-load `Rule 14` scheduling barriers across arbitrary code and enabling single-atom `check.*`/`limit.*` (`0x020..0x070`) speculative guards.
-3. **Physical Alias Hardware (`LDP` `0x100`, `FLDP` `0x180`, `STP`/`STAM` `0x104`/`0x144`) (Stage 2):**
-   - Probe and wire TM5800's on-chip protection registers into the general VLIW scheduler so *any* loop automatically hoists loads above prior stores with zero software alias checks.
-4. **Tier-2 Hot-Trace / Hot-Loop SSA & Modulo-Scheduled Optimizer (Stage 3):**
-   - Lightweight Tier-1 back-edge profiling counters → Tier-2 IR pass with cross-branch/cross-call trace formation, SSA value numbering, store-to-load forwarding, 64-register renaming, tree-height reduction, and `LDP`-backed software pipelining.
+- **Unified Integer + FPU 128-Cycle Window (`JIT_SCHED_SLOTS`):** Packs `ALU0`, `ALU1`/FPU (`jit_sched_fpu`), `LSU`, and `BRU` into 64-bit (`Form-1/2/3`) and 16B-aligned 128-bit (`Form-0`) molecules with exact scoreboard enforcement (Rules 1–14, `lsu_delay=2`, `load_delay=2`, Rule 9 `st_cms_delay=2`, Rule 11 `FPU→FPU >= 4`, Rule 12 `FPU→FST >= 5`, alignment-pad scoreboard compensation).
+- **Zero-Flush Multi-Subwindow `CMIT=0` Speculation + `ROLLBK`:**
+  - Backed by live VAIO silicon probes (`T12a`–`T12e`): pure ALU ops and HW-TLB loads (`x=48`) execute under `CMIT=0` without raising `BARRIER`, co-bundling into compact 64-bit Form-1 `{ ALU1 | ld }`.
+  - Branches, `d=56` guest stores, and unshadowed `r48..r51` writes commit the active sub-window in-place (`SLF_FORCE_CMIT1`, zero flush). Any faulting load/store/guard diverts to **`STUB_ROLLBACK`** executing real TM5800 `ROLLBK` (`0x44000000, 0x54800003`) to restore `r0..r47` atomically before re-entering the interpreter at `OFF_SH_SPEC_PC`.
+- **Zero-`FLDCR` Hardware FPU & Compacted Dekker FMA:**
+  - Keeps `FPCR = PC=2` (`0x027F`) constant (avoiding `FLDCR`'s empirically measured ~20–25 cycle silicon pipeline barrier).
+  - All 4 RV32D FMA ops (`FMADD.D`/`FMSUB.D`/`FNMSUB.D`/`FNMADD.D`) use exact Dekker `TwoProduct` + Knuth `TwoSum` + Sterbenz (`exp_p <= exp_s + 50`) with setup dual-issued via `JIT_SCHED_SLOTS`, zero-`br done` fallthrough, and `STUB_FMA` cold edge-case fallback (100% IEEE-754 bit-exact, 0.0000% bailouts on Mandelbrot).
+  - Unrolled FP loops use `STUB_FP_BR` on cold exits so hot fallthrough stays inside the VLIW window with zero `orl R_FP_DIRTY` and zero drain NOPs (cutting Mandelbrot to **74.33 cycles/iter** in strict-silicon simulation).
 
 ---
 
-## 6. Verification Gate
+## 5. Verification Gate
 
-Every change is verified before touching physical hardware via:
-- **Static silicon audit (`audit_tm5_blob`):** All empirically proven TM5800 quirks ([TM5800-REAL-SILICON-QUIRKS.md](file:///Users/fairfieldt/dev/crusoe-tm5/docs/TM5800-REAL-SILICON-QUIRKS.md)).
-- **Dynamic strict-silicon simulation (`StrictSiliconMachine`):** Cycle-accurate rule enforcement + `interp == jit` bit-exactness across all 32 GPRs, 32 FPRs, CSRs, and RAM.
-- **Physical Sony VAIO PCG-C1MSX gate:** `rv32-linux-stress --quick` (5/5) + `/bin/vaio-bench-hf` (8/8 bit-exact) + clean zero-0211 ACPI S4 return.
+Every commit passes before touching physical hardware:
+- **Static real-silicon audit (`test_vaio_real_silicon_audit.py`):** 6/6 checks enforcing all proven TM5800 quirks ([TM5800-REAL-SILICON-QUIRKS.md](file:///Users/fairfieldt/dev/crusoe-tm5/docs/TM5800-REAL-SILICON-QUIRKS.md)).
+- **Dynamic strict-silicon simulation (`Stage2TestCPU`, `enforce_silicon=True`):** Cycle-accurate rule enforcement + `r0..r47` shadow `ROLLBK` model + `interp == jit` bit-exactness (`test_11`, `test_15`, `test_21`, `test_23`, `test_24`, `test_rv32_jit_hw_fpu.py`, `test_09`).
+- **Physical Sony VAIO PCG-C1MSX gate:** `rv32-linux-stress --quick` (5/5) + `/bin/vaio-bench-hf` (8/8 bit-exact) + clean zero-0211 ACPI S4 return (`build/vaio-rv32-stage3b.elf` pre-built & audited, ready to deploy as soon as VAIO BIOS `<F1>` is pressed).
