@@ -50,7 +50,8 @@ _LOADS_STORES = {0x08, 0x24, 0x2C, 0x40, 0x43, 0x44, 0x47, 0x50, 0x53, 0x54, 0x5
                                                                              # 0x08: VA->PA probe (stock 0x11ae70)
 # Molecules copied verbatim from stock CMS 4.3.0#7 into the hardware TLB handlers (m68k040_hwtlb, CMIT=0):
 # the vec1 return bundle (BRU_IND_00, stock 0x11b220) and the IRAM slot's branch to stock 0x11b0a0.
-STOCK_MOLECULES = {(0x00800000, 0x94800003, 0x14800003, 0x03B00600), (0x80023614, 0x74800003)}
+STOCK_MOLECULES = {(0x00800000, 0x94800003, 0x14800003, 0x03B00600), (0x80023614, 0x74800003),
+                   (0x44000000, 0x54800003)}       # (ROLLBK)
 # ALU0 operations in the ALU1 slot: only those the RV32 JIT's translations of the benchmark kernels run there,
 # i.e. that the VAIO has executed with correct checksums (results/vaio-rv32-hwtlb-bench-20261218.log; OR
 # immediate, 0x13B, in its soft-TLB probe: results/vaio-rv32-perf-s4-bench-20261218.log).

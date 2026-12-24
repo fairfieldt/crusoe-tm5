@@ -15,6 +15,7 @@ import os
 
 from m68k040_stage2 import build_m68k040_binary
 from m68k_stage2_bus import R_V0, R_V1
+from quadra_stage2_crash import emit_crash
 from quadra_stage2_sys import HUD_LABELS, IO_LABELS, emit_quadra_sys
 
 
@@ -50,22 +51,26 @@ def emit_io_stubs(a) -> list[str]:
 
 
 def emit_quadra_platform(a, *, with_io: bool = True, addr32: bool = False,
-                         panel8: bool = False) -> list[str]:
+                         panel8: bool = False, s4_deadline_s: int = 0) -> list[str]:
     a.PANEL8 = panel8 and with_io
+    a.S4_DEADLINE = s4_deadline_s
     emit_quadra_sys(a, addr32=addr32)
     if with_io:
         _emit_io(a)
+    emit_crash(a, panel8="p8_to32" in a._labels)
     return emit_io_stubs(a)
 
 
 def build_quadra_stage2_binary(*, with_io: bool = True, addr32: bool = False,
-                               panel8: bool = False) -> tuple[bytes, dict[str, int]]:
+                               panel8: bool = False, s4_deadline_s: int = 0) -> tuple[bytes, dict[str, int]]:
     """`addr32`: boot with PRAM preset to 32-bit addressing (quadra_stage2_common.PRAM_ADDR32).
+    `s4_deadline_s`: power-cycle the VAIO after this time (quadra_stage2_crash.py; 0 = never).
     `panel8`: 8 bpp host frame buffer while the Mac is at 8 bpp or below (quadra_stage2_panel8)."""
     info: dict[str, list[str]] = {}
 
     def plat(a) -> None:
-        info["stubs"] = emit_quadra_platform(a, with_io=with_io, addr32=addr32, panel8=panel8)
+        info["stubs"] = emit_quadra_platform(a, with_io=with_io, addr32=addr32, panel8=panel8,
+                                             s4_deadline_s=s4_deadline_s)
 
     raw, syms = build_m68k040_binary(platform_emit=plat)
     syms["__io_stubs"] = len(info.get("stubs", ()))

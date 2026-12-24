@@ -65,13 +65,16 @@ Deliberate simplifications / known differences (vs. quadra.py)
 from __future__ import annotations
 
 import struct
+import sys
 
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE
 from m68k040_stage2 import OFF4_ACCESS_FAULTS, OFF4_DUMP_ADDR, OFF4_DUMP_LEN, OFF4_POLL_EVERY
 from m68k_stage2_bus import (
+    CFG_FLAG_QUIET_COM1,
     HW_TSC_TICKS_PER_PS2,
     MAC_CONFIG_GUEST_ADDR,
     OFF_A0,
+    OFF_CFG_FLAGS,
     OFF_D0,
     OFF_HALTED,
     OFF_MAX_INSNS,
@@ -110,6 +113,7 @@ from m68k_stage2_bus import (
     R_V4,
     R_V5,
 )
+from quadra_stage2_crash import KIND_SWITCH, emit_deadline_init, emit_deadline_poll, emit_stop_hook
 from quadra_stage2_common import (
     GLUE_IN_ASC,
     GLUE_IN_SONIC,
@@ -219,6 +223,8 @@ def _build_layout() -> dict[str, int]:
         ("PS2_TSC_LAST", 1), ("HUD_PS2P", 1), ("HUD_OBF", 1), ("HUD_KBD", 1), ("HUD_AUX", 1),
         ("HUD_PKT", 1), ("HUD_RAW", 1), ("HUD_KT", 1), ("HUD_KTD", 1), ("HUD_MT", 1),
         ("HUD_MTD", 1), ("HUD_APF", 1),
+        # programmer's switch: bit 0 Ctrl held, bit 1 Alt held; level 7 wanted
+        ("KBD_CHORD", 1), ("NMI_REQ", 1),
     ]
     out: dict[str, int] = {}
     off = 0
@@ -2813,9 +2819,48 @@ PS2_E0_TO_ADB = {0x48: 0x3E, 0x50: 0x3D, 0x4B: 0x3B, 0x4D: 0x3C, 0x1C: 0x4C, 0x3
                  0x5C: 0x37, 0x1D: 0x3A, 0x53: 0x75}
 
 
+SC_CTRL, SC_ALT, SC_F11, SC_F12 = 0x1D, 0x38, 0x57, 0x58
+
+
+def _emit_switch(a) -> None:
+    """The programmer's switch on the keyboard.  Ctrl+Alt+F11: interrupt (one level 7 autovector, as from the switch:
+    MacsBug or the ROM's debugger).  Ctrl+Alt+F12: reset (on the VAIO the crash report and a power cycle).  Both work
+    as long as the core still polls, also when the Mac has all interrupts masked.  Keeps V1 (set-1 code) and M5 (0x80:
+    released); clobbers V0, V2, TMP*."""
+    done = a.uid("sw_done")
+    ldv(a, R_V0, "KBD_CHORD")
+    for sc, bit in ((SC_CTRL, 1), (SC_ALT, 2)):
+        nx, put = a.uid("sw_nx"), a.uid("sw_put")
+        a.cmpi(R_V1, sc)
+        a.br_cc(CC_NE, nx)
+        a.andl(R_V0, R_V0, ~bit & 0xFFFFFFFF)
+        a.cmpi(R_M5, 0)
+        a.br_cc(CC_NE, put)
+        a.ori(R_V0, R_V0, bit)
+        a.label(put)
+        stv(a, "KBD_CHORD", R_V0)
+        a.br(done)
+        a.label(nx)
+    a.cmpi(R_V0, 3)
+    a.br_cc(CC_NE, done)
+    a.cmpi(R_M5, 0)
+    a.br_cc(CC_NE, done)
+    f12 = a.uid("sw_f12")
+    a.cmpi(R_V1, SC_F11)
+    a.br_cc(CC_NE, f12)
+    stvi(a, "NMI_REQ", 1)
+    a.br("pa_lp")
+    a.label(f12)
+    a.cmpi(R_V1, SC_F12)
+    a.br_cc(CC_NE, done)
+    emit_stop_hook(a, sys.modules["m68k040_stage2"], KIND_SWITCH)
+    a.label(done)
+
+
 def _emit_ps2(a) -> None:
     a.label("ps2_poll_adb")
     a.push_lr(R_LR)
+    emit_deadline_poll(a)
     inc(a, "HUD_PS2P")
     a.addi(R_M2, 63, 16)
     a.label("pa_lp")
@@ -2855,6 +2900,7 @@ def _emit_ps2(a) -> None:
     a.br_cc(CC_AE, "pa_lp")
     a.andl(R_M5, R_M4, 0x80)           # break bit
     a.andi(R_V1, R_M4, 0x7F)
+    _emit_switch(a)
     ldv(a, R_V0, "PS2_E0")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "pa_knorm")
@@ -2970,6 +3016,8 @@ def _emit_poll(a) -> None:
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "pp_run")
     ldv(a, R_V1, "GLUE_LVL")
+    ldv(a, R_V2, "NMI_REQ")
+    a.or_(R_V1, R_V1, R_V2)
     a.cmpi(R_V1, 0)
     a.br_cc(CC_E, "pp_idle")
     a.addi(R_V0, 63, 0)                # m68k_cpu_has_work: any pending level wakes STOP
@@ -2998,6 +3046,9 @@ def _emit_poll(a) -> None:
     a.emit_com1_lit_str("Q:HALTED-FOREVER\r\n")
     a.br("flat_stop_report")
     a.label("pp_shutdown")
+    a.ld_st(R_V0, OFF_CFG_FLAGS)       # the VAIO: power cycle back to the loader
+    a.testi(R_V0, CFG_FLAG_QUIET_COM1)
+    a.br_cc(CC_NE, "crash_shutdown")
     a.emit_com1_lit_str("Q:SHUTDOWN\r\n")
     a.br("done_report")
 
@@ -3093,6 +3144,13 @@ def _emit_poll(a) -> None:
     a.label("pp_set")
     a.mov(R_TICK, R_M2)
     a.label("pp_ret")
+    ldv(a, R_V0, "NMI_REQ")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "pp_lvl")
+    stv(a, "NMI_REQ", 63)
+    a.addi(R_V0, 63, 7)
+    _ctx_restore_ret(a)
+    a.label("pp_lvl")
     ldv(a, R_V0, "GLUE_LVL")
     _ctx_restore_ret(a)
     a.label("pp_ret_tick")
@@ -3118,6 +3176,7 @@ def _emit_init(a, *, addr32: bool = False) -> None:
     a.movl(QR_RAM, Q_GUEST_RAM_PA)
     a.movl(QR_ROM, Q_GUEST_ROM_PA)
     a.movl(QR_SHARED, Q_SHARED)
+    emit_deadline_init(a, getattr(a, "S4_DEADLINE", 0))
     # zero SYS state + shared block
     for base, size in ((Q_SYS_STATE, SYS_STATE_SIZE), (Q_SHARED, 0x1000)):
         lp = a.uid("pi_z")

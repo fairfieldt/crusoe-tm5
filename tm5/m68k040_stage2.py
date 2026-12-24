@@ -108,6 +108,7 @@ from m68k_stage2_bus import (
     R_V5,
     M68kStage2Asm,
 )
+from quadra_stage2_crash import KIND_DOUBLE_FAULT, KIND_STOP, emit_stop_hook
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE, CC_NS, CC_S
 
 # --- 68040 CMS RAM memory map ---
@@ -1257,6 +1258,7 @@ def emit_040_exceptions(a: M68k040Asm) -> None:
 
     a.label("double_fault")
     a.movl(R_SP, M040_STACK_TOP)
+    emit_stop_hook(a, sys.modules[__name__], KIND_DOUBLE_FAULT)
     a.addi(R_V0, 63, 1)
     a.st_st(OFF4_DOUBLE_FAULT, R_V0)
     a.emit_com1_lit_str("M68K:DOUBLEFAULT FA=")
@@ -1793,6 +1795,7 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.label("done_report")
     a.emit_com1_lit_str("M68K:DONE PC=")
     a.label("report_common")
+    emit_stop_hook(a, sys.modules[__name__], KIND_STOP)
     a.mov(R_A0, R_PC)
     a.call("com1_hex32")
     a.emit_com1_lit_str(" SR=")
@@ -1873,6 +1876,8 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
 
 
 def emit_040_flat_platform(a: M68k040Asm) -> None:
+    a.label("hw_trap_report")          # (quadra_stage2_crash.py is part of the Quadra platform)
+    a.br("qemu_halt_spin")
     # Optional second config block at MAC_CONFIG_GUEST_ADDR + 0x40:
     #   +0 magic "M040", +4 ram_size, +8 dump_addr, +0xC dump_len, +0x10 timer level, +0x14 timer period
     a.label("platform_init")

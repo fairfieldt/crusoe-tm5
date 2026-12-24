@@ -200,6 +200,22 @@ native results bit-for-bit (FPSR status bits excepted where noted below).
 - Not modeled: FP arithmetic exception delivery other than BSUN (and therefore the E3/exceptional
   operand paths of the BUSY frame), CACR cache behaviour, ATC size limits.
 
+### Programmer's switch, crash report, end of a run on the VAIO
+
+| Keys | Effect |
+|---|---|
+| Ctrl+Alt+F11 | interrupt: one level 7 autovector, also with all interrupts masked or in STOP (MacsBug or the ROM's debugger) |
+| Ctrl+Alt+F12 | the report below, then a power cycle back to the network loader |
+
+Both need the core to poll (every 25000 instructions), so they do not work if the native core itself hangs.
+
+`tm5/quadra_stage2_crash.py` ends a run that cannot go on: a trap nobody owns, a 68040 double fault or an unexpected
+stop puts eight rows of registers on the panel for 40 seconds (its docstring has the layout), then the S4 power cycle of
+`rv32_stage2_s4.py` returns to the loader without the BIOS's F1 prompt. Before, each of these was an endless loop behind
+the last picture. Shut Down takes the same way out, 2.5 seconds later so that the disk can write its cache. Runs with a
+watchdog end 20 seconds before it in the same way; `--no-wdt` runs have no such limit.
+
+
 ## 8. Public CPU test suites (SingleStepTests/m68000, Musashi)
 
 Neither suite is vendored. Clone each into its own empty directory (shallow), point the

@@ -25,7 +25,7 @@ CMIT=0, no sr8 polling (3.2); IRAM patching in one 64-byte line that the L2 has 
 slot+1 before slot+0, vec1 last (3.3, 3.8);
 local6[0x02] CPL=3/WP=1 so that W=0 holds (3.4); traps arrive through vec1 with exception PC 0x7F......,
 a divert keeps that top byte (3.5); flush stride 0x4000 with bit 0 set (3.6); PTE attributes 0x5F / 0x1D
-(3.7); cause 14 (bus-master DMA) forwarded to stock CMS (3.8).  The fast vectors were not seen on the VAIO
+(3.7); causes 14 and 16 (bus-master DMA) and 8 forwarded to stock CMS (3.8).  The fast vectors were not seen on the VAIO
 (3a-G); they are patched (an unpatched one hangs, 3.1) and handled the same way, returning with BRU_IND_04.
 
 The handlers keep every register: R_TMP and R_TMP2 go to local5[0xC1], [0xC2] (the slots stock CMS uses
@@ -39,7 +39,8 @@ import struct
 
 from cms_mod_loader import CC_E, CC_NE
 from rv32_stage2_cms import CC_GE
-from m68k_stage2_bus import R_A0, R_LR, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
+from m68k_stage2_bus import CFG_FLAG_QUIET_COM1, OFF_CFG_FLAGS, R_A0, R_LR, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
+from quadra_stage2_crash import emit_trap_fatal
 from tm5_jit_common import (
     IRAM_BR_W1,
     IRAM_NOP_W0,
@@ -134,6 +135,8 @@ def emit_hwtlb(a, J) -> None:
     a.call("com1_hex32")
     a.emit_com1_lit_str("\r\n")
     a.br("done_report")
+    a.label("hwt_report")                   # (its address: `hw_trap_report` is emitted after the core)
+    a.br("hw_trap_report")
 
     a.commit_default = False
     # ================================================================= handlers (CMIT=0)
@@ -150,11 +153,12 @@ def emit_hwtlb(a, J) -> None:
     a.br_cc(CC_E, "hwt_prot")
     a.cmpi(R_V0, 6)
     a.br_cc(CC_E, "hwt_utlb")
-    a.cmpi(R_V0, 14)                        # bus-master DMA: stock CMS
-    a.br_cc(CC_E, "hwt_fwd")
+    for cause in (14, 16, 8):               # bus-master DMA (and 8): stock CMS
+        a.cmpi(R_V0, cause)
+        a.br_cc(CC_E, "hwt_fwd")
     a.br("hwt_other")                       # another cause (2: page crossing): ours if the molecule has a stub
 
-    # anything not ours goes to stock CMS with every register as it came
+    # with every register as it came
     a.label("hwt_fwd")
     a.wrcsr_flags(R_V3)
     restore()
@@ -278,9 +282,10 @@ def emit_hwtlb(a, J) -> None:
     flush(utlb=False)                       # (in a handler local6[0x40] installs a micro-TLB entry, stock 0x11ae70)
     a.br("hwt_divert")
 
-    # another cause through vec1: a molecule of ours diverts to its stub, anything else goes to stock CMS
+    # another cause through vec1: a molecule of ours diverts to its stub.  Anything else would end in stock CMS's x86
+    # rollback, a dead machine: report it (quadra_stage2_crash.py)
     a.label("hwt_other")
-    lookup("hwto_ours", "hwt_fwd")
+    lookup("hwto_ours", "hwt_fatal")
     a.label("hwto_ours")
     a.wrs49(2)
     a.br("hwtd_go")
@@ -312,6 +317,9 @@ def emit_hwtlb(a, J) -> None:
 
     # no stub: return into hwt_lost with V0 = raw exception PC, V1 = VA, V2 = local6[0x22] (in registers)
     a.label("hwtd_lost")
+    a.ld_st(R_V0, OFF_CFG_FLAGS)
+    a.testi(R_V0, CFG_FLAG_QUIET_COM1)      # the VAIO: a report on the panel
+    a.br_cc(CC_NE, "hwt_lost_fatal")
     a.rdcsr_epc(R_V0)
     a.andl(R_V4, R_V0, 0xFF000000)
     a.movl(R_V2, (abs_of("hwt_lost") >> 3) & 0x7FFFFF)
@@ -330,6 +338,8 @@ def emit_hwtlb(a, J) -> None:
     a.wrcsr_flags(R_V3)
     restore_tmp()
     a.rfe()
+
+    emit_trap_fatal(a, J, abs_of)
 
     # hwt_flush (callable; clobbers V0..V2): stock 0x127d00..0x127dc8
     a.label("hwt_flush")

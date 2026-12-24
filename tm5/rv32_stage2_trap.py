@@ -21,6 +21,7 @@ import struct
 REC = 0x9100  # state offset; the hardware probe's result area
 FONT = REC + 0x80
 WORDS = 20
+SHOWN = REC + 31 * 4  # a report has been started: a trap while it draws goes straight to the power cycle
 FB = 0xF0000000
 RADEON_CRTC_OFFSET = 0x40110224
 
@@ -71,8 +72,10 @@ FONT_4X7 = {c: rows for c, rows in zip("0123456789ABCDEF", (
     (15, 8, 8, 14, 8, 8, 15), (15, 8, 8, 14, 8, 8, 8)))}
 
 
-def emit_trap_report(a) -> None:
-    """`hw_trap_report` (CMIT=1 code): show the record for 12 s, then the S4 power cycle."""
+def emit_trap_report(a, *, words: int = WORDS, shown: int = SHOWN, show_s: int = 12, before_draw=None) -> None:
+    """`hw_trap_report` (CMIT=1 code): show the record for `show_s` seconds, then the S4 power cycle.  `before_draw`: emits code that
+    makes the panel 32 bpp."""
+    assert REC + 4 * words <= FONT
     import rv32_stage2_cms as s2
     from rv32_stage2_cms import CC_B, CC_E, CC_NE
 
@@ -85,11 +88,14 @@ def emit_trap_report(a) -> None:
     a.fence()
     a.movl(s2.R_STATE, s2.STAGE2_STATE_BASE)
     a.movl(s2.R_SP, s2.STAGE2_STACK_TOP)
-    a.ld_state(1, REC + 31 * 4)
+    a.ld_state(1, shown)
     a.cmpi(1, 0)
     a.br_cc(CC_NE, "vaio_s4_cycle")
     a.addi(1, 63, 1)
-    a.st_state(REC + 31 * 4, 1)
+    a.st_state(shown, 1)
+    if before_draw:
+        before_draw()
+        a.movl(s2.R_STATE, s2.STAGE2_STATE_BASE)
     a.movl(s2.R_A0, RADEON_CRTC_OFFSET)  # Radeon CRTC_OFFSET = 0
     a.addi(s2.R_A1, 63, 4)
     a.mov(s2.R_A2, 63)
@@ -171,10 +177,10 @@ def emit_trap_report(a) -> None:
     a.cmpi(3, 8)
     a.br_cc(CC_B, "htr_digit")
     a.addi(1, 1, 1)
-    a.cmpi(1, WORDS)
+    a.cmpi(1, words)
     a.br_cc(CC_B, "htr_word")
     a.fence()
-    for _ in range(3):  # 12 s for a picture
+    for _ in range(show_s // 4):  # time for a picture
         a.movl(s2.R_A2, 0xCCCCCCCC)
         a.call("s4_delay")
     a.br("vaio_s4_cycle")

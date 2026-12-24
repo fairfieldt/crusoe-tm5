@@ -800,6 +800,33 @@ main:
     bra.w   done
 """
 
+PROG_SWITCH = r"""
+| The programmer's switch: a level 7 interrupt in a loop with all interrupts masked, then one out of STOP.
+irq_hook:
+    move.l  #0x1F000000,%d6
+    or.l    %d7,%d6
+    move.l  %d6,(%a4)+
+    addq.l  #1,%d4
+    rte
+main:
+    move.b  #0x7F,IER(%a2)
+    move.b  #0x7F,IER(%a3)
+    moveq   #0,%d4
+    move.w  #0x2700,%sr
+1:  tst.l   %d4
+    beq.s   1b
+    MARK    0x11111111
+    stop    #0x2700
+    MARK    0x22222222
+    move.l  %d4,(%a4)+
+    MARK    0x99999999
+    move.b  #0xFF,DDRB(%a3)
+    move.b  ORB(%a3),%d0
+    andi.b  #0xFB,%d0
+    move.b  %d0,ORB(%a3)
+    bra.w   done
+"""
+
 
 def _have_tools() -> bool:
     try:
@@ -887,6 +914,51 @@ class TestQuadraStage2Sys(unittest.TestCase):
         self.assertEqual([w >> 8 for w in kbd], [0x00, 0x80, 0x3E, 0xBE], [hex(w) for w in events])
         # motion (dx=+5, PS/2 dy=+3 -> ADB dy=-3, no buttons), then left button down
         self.assertEqual(mouse, [0x3FD85, 0x30080], [hex(w) for w in events])
+
+    def test_programmers_switch(self) -> None:
+        """Ctrl+Alt+F11 is one level 7 interrupt each time, also with interrupts masked and in STOP; F11 alone is not."""
+        import struct
+
+        from quadra_stage2_common import QCFG_F_PS2, QCFG_F_QEMU_EXIT, QCFG_F_TSC_CLOCK
+        from quadra_stage2_harness import make_test_rom, qmp_send, run_quadra_native
+
+        def key(q: str, down: bool) -> dict[str, object]:
+            return {"execute": "input-send-event", "arguments": {"events": [
+                {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": q}}}]}}
+
+        def cb(sock) -> None:
+            tap = [key("f11", True), key("f11", False)]
+            qmp_send(sock, [*tap, key("ctrl", True), *tap, key("alt", True), *tap, key("alt", False), *tap, key("alt", True),
+                            tap[0]], delay_s=0.2)
+
+        img = build_program(PROG_SWITCH)
+        nat = run_quadra_native(ram_init=img, rom=make_test_rom(ORG, STACK), max_insns=2_000_000_000, dump=(RESULTS, 0x20),
+                                qflags=QCFG_F_PS2 | QCFG_F_QEMU_EXIT | QCFG_F_TSC_CLOCK, with_io=self.with_io,
+                                timeout_s=60.0, qmp_callback=cb)
+        self.assertIsNotNone(nat["report"], nat["serial"])
+        words = list(struct.unpack_from(">6I", nat["report"]["mem"]))
+        self.assertEqual(words, [0x1F000007, 0x11111111, 0x1F000007, 0x22222222, 2, 0x99999999], [hex(w) for w in words])
+
+
+class TestQuadraStage2Crash(unittest.TestCase):
+    def test_every_way_out_reaches_the_power_cycle(self) -> None:
+        """`crash_s4` jumps over the subroutines of the S4 sequence (falling into them returned with a broken stack)."""
+        import struct
+
+        from m68k040_stage2 import M040_CODE_BASE
+        from quadra_stage2_platform import build_quadra_stage2_binary
+
+        for deadline in (0, 40):
+            with self.subTest(deadline=deadline):
+                code, labels = build_quadra_stage2_binary(panel8=True, s4_deadline_s=deadline)
+
+                def branches(name: str, molecules: int) -> list[int]:
+                    off = labels[name] - M040_CODE_BASE
+                    words = struct.unpack_from(f"<{2 * molecules}I", code, off)
+                    return [(w & 0x7FFFFF) << 3 for w in words[::2] if w & 0x7F800000 == 0 and w >> 31]
+
+                self.assertEqual(branches("crash_s4", 6)[:1], [labels["vaio_s4_cycle"]])
+                self.assertLess(labels["crash_shutdown"], labels["crash_s4"])
 
 
 @unittest.skipUnless(_have_tools() and os.environ.get("QUADRA_ROM_TEST"), "set QUADRA_ROM_TEST=1 (slow)")

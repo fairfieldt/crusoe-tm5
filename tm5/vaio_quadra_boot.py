@@ -90,6 +90,7 @@ from vaio_m68k_boot import (  # noqa: E402
     VAIO_RADEON_WIDTH,
     _audit_stage2_blob,
 )
+from rv32_stage2_s4 import WDT_MARGIN_S  # noqa: E402
 from vaio_warm_boot import (  # noqa: E402
     LINKER_SCRIPT_TMPL,
     WARM_HI_LADDER_VA,
@@ -214,7 +215,11 @@ def build_vaio_quadra_elf(
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=4)
     stage1_install_p1, stage1_install_hi, stage1_install_s4 = build_stage1_install_payload()
 
-    stage2_bin, syms = build_quadra_stage2_binary(addr32=addr32, panel8=panel8)
+    wdt_regcc = 0 if no_wdt else wdt_regcc_for_seconds(wdt_sec)
+    # end the run with an S4 power cycle before the watchdog, whose reset stops at the BIOS F1 prompt
+    wdt_real = (wdt_regcc & 63) * (60 if wdt_regcc & 0x80 else 1)
+    stage2_bin, syms = build_quadra_stage2_binary(addr32=addr32, panel8=panel8,
+                                                  s4_deadline_s=max(wdt_real - WDT_MARGIN_S, 0))
     if len(stage2_bin) & 7:
         stage2_bin += bytes(8 - (len(stage2_bin) & 7))
     audit_stats = _audit_stage2_blob("quadra-040", stage2_bin)
@@ -239,7 +244,6 @@ def build_vaio_quadra_elf(
     ram_bss = Q_GUEST_RAM_MAX - len(ram_blob)
     pkg_pa = quadra_stage2_pkg_pa(len(stage2_pkg), len(cfg_blob), len(rom_blob))
 
-    wdt_regcc = 0 if no_wdt else wdt_regcc_for_seconds(wdt_sec)
     safe_rel = d_drive_file.replace("\\", "/").strip("/")
 
     header_lines = [
