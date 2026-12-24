@@ -23,6 +23,9 @@
 
 /* Where the Stage-2 descriptor + payload go before WRMSR 0x8086C0DF.  Builders define it only when the
  * package does not fit below the legacy VGA hole at 0xA0000 (cms_mod_loader.stage2_pkg_guest_pa). */
+#ifndef RV32_S4_NOTE
+#define RV32_S4_NOTE ""  /* RV32 images name their Stage-2 S4 deadline here (vaio_warm_boot.py) */
+#endif
 #ifndef STAGE2_PKG_GUEST_PA
 #define STAGE2_PKG_GUEST_PA 0x00020000U
 #endif
@@ -980,6 +983,7 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             /* Arm ALi M7101 safety watchdog (default 60s = 0x7C; minutes mode = 0x80|N) unless --no-wdt */
             if (!RV32_NO_WATCHDOG) {
                 arm_ali_m7101_watchdog((uint8_t)RV32_WDT_REGCC);
+                puts_both("  " RV32_S4_NOTE "\n");
             }
             if (RV32_FB_WIDTH > 0) {
                 /* Native 1280x600x32 Radeon M6 linear framebuffer at 0xF0000000 + RV32_FB_OFFSET */

@@ -522,6 +522,8 @@ def build_multiboot_elf(
         fb_shad_size = FB_SIZE if fb_shadow else 0
         elf_link_addr = 0x00100000
 
+    s4_deadline_s = 0 if no_wdt else (min(wdt_min, 63) * 60 if wdt_min > 0 else 60) - WDT_MARGIN_S
+    stage2_labels: dict[str, int] = {}
     if mode in ("rv32", "rv32-wrmsr") or (mode == "stage1-install" and kernel_path is not None):
         if kernel_path is None or not kernel_path.exists():
             raise FileNotFoundError(f"RV32 kernel not found: {kernel_path}")
@@ -572,7 +574,7 @@ def build_multiboot_elf(
                 f"loader link address 0x{elf_link_addr:x}"
             )
 
-        stage2_bin, _ = build_rv32_stage2(
+        stage2_bin, stage2_labels = build_rv32_stage2(
             STAGE2_CODE_BASE,
             emit_com1=False,
             vga_wait_sr8=True,
@@ -591,7 +593,7 @@ def build_multiboot_elf(
             fb_shadow_size=fb_shad_size,
             pci_passthru=enable_pci,
             hw_tsc_time=hw_tsc_time,
-            s4_deadline_s=0 if no_wdt else (min(wdt_min, 63) * 60 if wdt_min > 0 else 60) - WDT_MARGIN_S,
+            s4_deadline_s=s4_deadline_s,
         )
         stage2_pkg = build_stage2_descriptor(
             stage2_bin,
@@ -602,6 +604,9 @@ def build_multiboot_elf(
             arg1=fdt_pa,
         )
         entry_shim = build_rv32_entry_shim(entry_pc=entry_pc, fdt_pa=fdt_pa, stage2_len=len(stage2_bin))
+
+    # Printed by the loader; tools/vaio_desktop_check.py refuses images without it
+    s4_note = f"s4-deadline={s4_deadline_s} s" if s4_deadline_s and "vaio_s4_cycle" in stage2_labels else ""
 
     # Place Stage-2 package at 0x20000 when it fits below PCI snapshot (0x40000),
     # 0x60000 when it fits below the 0xA0000 VGA hole (<= 256 KiB), or 0x800000
@@ -640,6 +645,7 @@ def build_multiboot_elf(
         f"#define RV32_FB_SHADOW_BASE 0x{fb_shad_base:08X}U",
         f"#define RV32_PCI_PASSTHRU {1 if enable_pci else 0}U",
         f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",
+        f'#define RV32_S4_NOTE "{s4_note}"',
         f"#define RV32_WDT_REGCC 0x{(0x80 | min(max(wdt_min, 1), 63)) if wdt_min > 0 else 0x7C:02X}U",
         "",
         _c_array("vliw_hello_p1_bin", vliw_hello_p1),
