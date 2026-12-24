@@ -25,9 +25,13 @@ Every entry below was **forgiven by `qemu-system-tm5` and/or `tm5.py`** but caus
 - **Stock CMS 4.3.0#7 evidence:** Across **2,944** direct calls to **732** distinct in-image targets, **0** begin with `MFLR`; minimum observed distance is 1 bundle.
 - **Fix:** `push_lr` emits `ADDI R_SP, R_SP, -4` as bundle 0, then `MFLR lr` as bundle 1 (size-neutral, hides the hazard).
 
-### 1.4 `MTLR` → `RET` / `CALL_LINK` / `INVAL` Delay (`3 NOPs + FENCE`)
-- **Rule:** Writing `%link` via `MTLR` (`WRCSR 460:58, y`) requires **3 intervening molecules + `FENCE`** before `RET` (`0x00000000`), `CALL_LINK`, or `INVAL` (matching Bank-0 Stage-4 `0x052658..0x052680`).
-- **Stock CMS 4.3.0#7 evidence:** Stock CMS also relaxes short epilogues through shared IRAM `%link` delay slides (`IRAM+0x3e0..0x400` and `IRAM+0x410..0x430`, where `local_dist + iram_nops == 4` in `224/226` sites).
+### 1.4 `MTLR` → `RET` / `CALL_LINK` Delay (5 molecules), `MTLR` → `INVAL` (`3 NOPs + FENCE`)
+- **Rule:** after `MTLR` (`WRCSR 460:58, y`), keep **5 molecules** before `RET` (`0x00000000`) or `CALL_LINK`. They may do other work.
+- **VAIO probe (2026-12-23):** 8 jumps at all 8 positions in a 64-byte line, targets alternating every pass, 4,096 passes. With 5, 6, 7, 8, 9, 10 or 12 molecules in between every jump landed right, also with loads, stores or a DRAM miss right before or anywhere inside the gap. With 3 or 4, thousands went to an old target: `RET` reads `%link` early, and how early depends on its position in the line. A test with one alignment does not show it.
+- **`FENCE` instead of the gap** (`3 NOPs + FENCE`, Bank-0 Stage-4 `0x052658..0x052680`, or `FENCE` alone) is also right, but costs 9 cycles more. Without it, `MTLR` + gap + `RET` costs exactly its molecules.
+- **Stock CMS 4.3.0#7 evidence:** stock keeps a distance too instead of a `FENCE`: short epilogues go through shared IRAM `%link` delay slides (`IRAM+0x3e0..0x400` and `IRAM+0x410..0x430`), where `local_dist + iram_nops == 4` in `224/226` sites (plus the branch into the slide).
+- **`INVAL`** keeps `3 NOPs + FENCE`; a shorter form was not tested.
+- **Not tested:** a `CALL` within 5 molecules after `MTLR` (whose link write wins?). `mtlr_settle()` keeps them apart.
 
 ### 1.5 Store → Load Turnaround (`dist >= 3` after a `d=12` CMS-RAM store)
 - **Rule:** after a `d=12` CMS-RAM store (`st32_cms`, and `FST`/`FIST`/`FSTSR` to CMS RAM), at least **2 intervening molecules** (`dist >= 3`) or a `FENCE` before any CMS-RAM load (`ld32_cms`, `FLD`/`FILD`/`FLDSR`/`FLDCR`).
@@ -311,7 +315,11 @@ Verified live on physical Sony VAIO PCG-C1MSX (`TM5800`, CMS `4.3.0#7`) via `tm5
 
 ### 5.7 Measured Costs, Warm Code (VAIO, TSC, 2026-12-23)
 - **One molecule is one cycle.** 16-molecule bodies (4,096 passes) of NOPs, `{ALU1|ALU0}`, `{ALU1|LD}`, `x=48`/`x=16` loads, byte loads, `d=56` stores to one address or a run, store then load (same or different address), load then store, `CMIT=0` with a commit every 2 or 8 molecules, and untaken `br.cc` all took 20.06–20.11 cycles for 20 molecules. `d=56` stores and `x=48` loads therefore need no gap after each other; the turnaround in 1.5 is for `d=12` CMS stores.
-- **An access that crosses a 32-byte line costs 8 more cycles** (load and store). An unaligned access inside the line costs nothing.
+- **An access that crosses an 8-byte boundary costs 8 more cycles** (load and store, also inside a 32-byte line). Unaligned accesses that stay inside 8 bytes cost nothing: `sw`/`lw` at offsets 1-4 and `sh` at 1-6 are free, `sw`/`lw` at 5-7 and `sh` at 7 are not. An earlier version of this note said 32 bytes.
+- **`FENCE` costs 9-11 cycles** (4 molecules `FENCE` + 3 NOPs take 13 cycles; 15 when a store comes first).
+- **Free (exactly their molecules):** `LDP`, `STAM`, a commit every other molecule, stores to 64 different lines, a store and a load 4 KiB apart, a word load over just-stored bytes and the reverse, the multiply sequence, 128-bit molecules, straight-line code from L1I.
+- **Branches:** taken and untaken branches are free when 2-3 molecules lie between them; back-to-back ones cost up to 1 cycle each. A mispredicted `br.cc` costs about 4 cycles (random direction: 2.05 on average; one odd pass in 4, 8 or 16: 4 per odd pass; strict alternation is predicted). An indirect `RET` with two alternating targets is free.
+- **Check of the simulator against the VAIO:** the Dhrystone translation taken out of the VAIO's code cache is 447 molecules per iteration in the simulator and took 579-590 cycles on the VAIO. 12 accesses across an 8-byte boundary (96 cycles) and about 6 mispredicted branches explain the difference. They come from the unaligned string copies of the guest. The CoreMark matrix kernel, which has none, took 73,200-74,400 cycles per iteration for 70,936 molecules.
 - **Load latency by footprint** (64-byte stride, over the L1-hit time): L2 about 9 cycles, DRAM about 58.
 - **The core clock is 1:1 with the TSC under Linux** (81,920 molecules in 82,067 cycles), so a kernel that runs slower than its molecule count is losing cycles to something else, not to LongRun.
 - **An ISA port read (`IN AL, DX` from `0x64` or `0xA0`) costs about 2,000 cycles**, derived from the drop below. The simulator counts it as one. The IRQ poll read port `0xA0` every 4th time and `0x64` every 8th, one poll per 4,096 guest instructions, and that added about 0.2 cycles to every guest instruction (SHA-256: 13.4 → 16.7 MiB/s without it). Busy guests now poll by TSC (`PCI_POLL_CYCLES`, `PS2_POLL_CYCLES`).

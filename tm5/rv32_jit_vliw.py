@@ -16,7 +16,7 @@ itself AND every dynamically emitted VLIW molecule:
      address, store-data, or FLUSHC operand.
   4. load_delay=2: >= 2 bundles between any load and any consumer, including
      across branches (every emitted instruction drains its own load latency).
-  5. MTLR hazard: MTLR is always followed by 3 NOPs + FENCE before RET/CALL_LINK
+  5. MTLR hazard: 5 molecules between MTLR and RET/CALL_LINK (INVAL: 3 NOPs + FENCE)
      or INVAL; hot loops use direct BR/BR_CC block chaining to avoid MTLR.
   6. Alignment & commit: ld32_phys is always 4-byte aligned (compiler fetches
      mixed 16/32-bit guest streams via naturally aligned ld16_phys; runtime
@@ -647,7 +647,7 @@ class _PackedAsm(RV32Asm):
       - Rule 2: 0x07B -> variable shift RAW/WAR ordering preserved.
       - Rule 3: lsu_delay=2 (>= 2 intervening molecules from reg write to LSU use).
       - Rule 4: load_delay=2 (>= 2 intervening molecules from load to any use/overwrite/branch).
-      - Rule 5: MTLR -> 3 NOPs + FENCE before RET/CALL_LINK/INVAL.
+      - Rule 5: MTLR -> 5 molecules before RET/CALL_LINK; 3 NOPs + FENCE before INVAL.
       - Rule 6: commit=True, 16-byte alignment for every 128-bit `form=0` molecule
                 (using 1-bundle lookahead 0-cycle promotion!), w3[30:29]==00.
       - Rule 7: FLUSHC/FENCE/INVAL/IO ordering barriers preserved.
@@ -682,6 +682,8 @@ class _PackedAsm(RV32Asm):
         self._after_label: bool = True
         self._last_label: str = ""
         self._after_uncond_br: bool = False
+        self._mols: int = 0                       # molecules emitted by _emit_slot_* so far
+        self._mtlr_mol: int = -100                # index of the last MTLR on that count
 
     def uid(self, prefix: str = "L") -> str:
         return self._base.uid(prefix)
@@ -726,6 +728,7 @@ class _PackedAsm(RV32Asm):
 
     def _emit_slot_64(self, s: _PackSlot) -> int:
         off = len(self.code)
+        self._mols += 1
         if not (s.has_alu0 or s.has_alu1 or s.has_lsu or s.has_bru):
             self.code.extend(struct.pack("<II", TM5_NOP, W1_ALU0_NOP))
         elif s.has_bru:
@@ -742,6 +745,7 @@ class _PackedAsm(RV32Asm):
 
     def _emit_slot_128(self, s: _PackSlot) -> int:
         off = len(self.code)
+        self._mols += 1
         assert (off & 15) == 0, f"_PackedAsm internal error: 128-bit emit at unaligned 0x{off:x}"
         # CMS 4.3.0#7 100k-bundle audit: IMULS/IMULUS, SHLD/CATNE20, FBARR, FBRCC are NEVER in form=0!
         if s.has_alu1:
@@ -1030,7 +1034,18 @@ class _PackedAsm(RV32Asm):
             self._place_alu1_only(w, (), (), barrier=True)
 
     def mtlr(self, y: int, *, commit: bool | None = None) -> None:
-        # Rule 5: MTLR followed by exactly 3 NOPs + FENCE!
+        # Rule 5: `_br_raw` keeps RET/CALL_LINK MTLR_RET_GAP molecules away; other work may fill them.
+        c = self._place_alu1_only(0x46803A03 | ((y & 63) << 2), (y,), (), min_cyc=max(self._last_lsu_cyc, 0))
+        self._mtlr_mol = self._mols + c
+
+    def mtlr_settle(self) -> None:
+        # For a path that may CALL soon after an early MTLR: that the CALL's own link write then wins is not proven.
+        self._flush_slots(carry_fallthrough=True)
+        for _ in range(s2.MTLR_RET_GAP):
+            self.code.extend(struct.pack("<II", TM5_NOP, W1_ALU0_NOP))
+
+    def mtlr_inval(self, y: int, *, commit: bool | None = None) -> None:
+        # Rule 5/7: MTLR followed by exactly 3 NOPs + FENCE before INVAL.
         self._place_alu1_only(0x46803A03 | ((y & 63) << 2), (y,), (), barrier=True)
         self._flush_slots(carry_fallthrough=False)
         for _ in range(3):
@@ -1172,6 +1187,11 @@ class _PackedAsm(RV32Asm):
                 e = self._st_cms_cyc + 2
             if self._after_label and e < 2:
                 e = 2
+        # Rule 5: RET/CALL_LINK, and any unconditional branch (a RET may follow at its target)
+        if word in (0, 0x02000000):
+            e = max(e, self._mtlr_mol - self._mols + s2.MTLR_RET_GAP + 1)
+        elif not is_cond:
+            e = max(e, self._mtlr_mol - self._mols + s2.MTLR_RET_GAP)
         c = e
         while True:
             s = self._ensure_slot(c)
@@ -1940,16 +1960,17 @@ def _emit_jit_runtime(
     a.ld32_cms(R_M4, R_M2)            # +8: native_pc
     a.ld32_cms(R_M3, R_M3)            # +12: tag_flags (3 after ld R_M0 -> R_M0 ready!)
     a.cmp(R_M0, R_T1)
+    a.mtlr(R_M4)                      # early: the tag checks fill the gap before RET (Rule 5)
     a.br_cc(CC_NE, "jit_dispatch_miss")
     a.cmp(R_M1, R_TMP2)
     a.br_cc(CC_NE, "jit_dispatch_miss")
     a.cmp(R_M3, R_T2)
     a.br_cc(CC_NE, "jit_dispatch_miss")
     # TB HIT! Jump directly to native_pc in R_M4 (ALL 31 RV32 regs untouched)!
-    a.mtlr(R_M4)
     a.ret()
 
     a.label("jit_dispatch_miss")
+    a.mtlr_settle()
     # Save x16..x31 before compiler uses r32..r37, r41..r46, r48..r51 as scratch!
     a.call("jit_sync_hi_to_mem")
     a.call("jit_compile_block")       # returns native_pc in J_E0 (or 0 if must interpret)
@@ -2490,6 +2511,10 @@ def _emit_jit_runtime(
     a.ld32_cms(R_M1, R_M1)            # cached_pc
     a.ld32_cms(R_M2, R_M2)            # cached_satp (eff_satp!)
     a.ld32_cms(R_M4, R_M4)            # cached_fl
+    if enable_hw_tlb:
+        a.ld_state(R_M3, OFF_JIT_L6_02_S)
+        a.st_local6(0x02, R_M3)       # HW CPL 0 (3 molecules before the first guest access: MTLR comes no earlier)
+    a.mtlr(R_M5)                      # early: the checks fill the gap before RET (Rule 5)
     a.cmpi(R_M5, 0)
     a.br_cc(CC_E, "jec_miss")
     a.cmp(R_M1, R_PC)
@@ -2498,28 +2523,10 @@ def _emit_jit_runtime(
     a.br_cc(CC_NE, "jec_miss")
     a.cmp(R_M4, R_T0)
     a.br_cc(CC_NE, "jec_miss")
-    # 1-entry ECALL cache HIT! Overlap MTLR with local6[0x02] + 3 NOPs (ZERO extra MTLR NOPs)!
-    a.mtlr(R_M5)
-    if enable_hw_tlb:
-        a.ld_state(R_M3, OFF_JIT_L6_02_S)
-        a.st_local6(0x02, R_M3)
-        a.nop()
-        a.nop()
-        a.nop()
-    else:
-        a.nop()
-        a.nop()
-        a.nop()
-    a.fence()
+    # 1-entry ECALL cache HIT!
     a.ret()
 
     a.label("jec_miss")
-    if enable_hw_tlb:
-        a.ld_state(R_M3, OFF_JIT_L6_02_S)
-        a.st_local6(0x02, R_M3)
-        a.nop()
-        a.nop()
-        a.nop()
     # Probe JIT_TB_BASE once to populate ECALL cache if stvec is already compiled!
     a.ld_state(R_M5, OFF_JIT_GEN)
     a.shli(R_M5, R_M5, 4)
@@ -2554,10 +2561,6 @@ def _emit_jit_runtime(
     a.st_state(OFF_JIT_ECALL_FL, R_T0)
     a.st_state(OFF_JIT_ECALL_NAT, R_M2)
     a.mtlr(R_M2)
-    a.nop()
-    a.nop()
-    a.nop()
-    a.fence()
     a.ret()
 
     # --- jit_ecall_s_fast: S-mode ECALL fast path for SBI SET_TIMER (0x54494D45) ---
@@ -2677,6 +2680,7 @@ def _emit_jit_runtime(
         a.ld32_cms(R_M1, R_M1)        # cached_pc
         a.ld32_cms(R_M2, R_M2)        # cached_satp (eff_satp!)
         a.ld32_cms(R_M4, R_M4)        # cached_fl
+        a.mtlr(R_M5)                  # early: the checks fill the gap before RET (Rule 5)
         a.cmpi(R_M5, 0)
         a.br_cc(CC_E, "jsr_miss")
         a.cmp(R_M1, R_PC)
@@ -2685,11 +2689,6 @@ def _emit_jit_runtime(
         a.br_cc(CC_NE, "jsr_miss")
         a.cmp(R_M4, R_T0)
         a.br_cc(CC_NE, "jsr_miss")
-        a.mtlr(R_M5)
-        a.nop()
-        a.nop()
-        a.nop()
-        a.fence()
         a.ret()
         a.label("jsr_miss")
         a.ld_state(R_M5, OFF_JIT_GEN)
@@ -2724,10 +2723,6 @@ def _emit_jit_runtime(
         a.st_state(OFF_JIT_SRET_FL, R_T0)
         a.st_state(OFF_JIT_SRET_NAT, R_M2)
         a.mtlr(R_M2)
-        a.nop()
-        a.nop()
-        a.nop()
-        a.fence()
         a.ret()
     # Fall through directly into jit_recheck_irq_loaded!
 

@@ -58,8 +58,8 @@ def emit_rule7_publish_loop(
 
     Performs per 64-byte line:
       FENCE -> FLUSHC(line) -> FLUSHC(line+32) -> FENCE -> MTLR(line) -> INVAL -> FENCE
-    Note: `a.mtlr()` on RV32Asm / M68kStage2Asm / M68k040Asm automatically emits the
-    required MTLR + 3 NOPs + FENCE spacing before `a.inval()`.
+    Note: `INVAL` needs MTLR + 3 NOPs + FENCE. `RV32Asm.mtlr_inval()` emits that; `a.mtlr()` of the
+    m68k assemblers always does.
     """
     lp = f"{label_prefix}_lp"
     done = f"{label_prefix}_done"
@@ -74,7 +74,7 @@ def emit_rule7_publish_loop(
     a.addi(r_tmp, r_cur, 32)
     a.flushc(r_tmp)
     a.fence()
-    a.mtlr(r_cur)
+    getattr(a, "mtlr_inval", a.mtlr)(r_cur)
     a.inval()
     a.fence()
     if per_line_hook is not None:

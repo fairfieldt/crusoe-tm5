@@ -999,9 +999,9 @@ class Stage2TestCPU(tm5.CPU):
             if w == 0x02000000 or (w & 0xFE000000) == 0x82000000:
                 is_call = True
             if w in (0, 0x02000000):  # RET or CALL_LINK
-                if self._steps_since_mtlr < 4 or not self._fence_since_mtlr:
+                if self._steps_since_mtlr < (4 if self._fence_since_mtlr else 5):
                     raise SiliconViolation(
-                        f"Rule 5: RET/CALL_LINK at PC=0x{self.pc:08x} without MTLR + 3 NOPs + FENCE "
+                        f"Rule 5: RET/CALL_LINK at PC=0x{self.pc:08x} without MTLR + 5 molecules (or 3 + FENCE) "
                         f"(steps={self._steps_since_mtlr}, fence={self._fence_since_mtlr})"
                     )
 
@@ -3807,7 +3807,20 @@ class TestRv32JitVliw(unittest.TestCase):
         jit_only_res = audit.audit_tm5_blob(
             "jit-only-128", jit_bin[jit_off:], allow_vga_sel=(25,), base=s2.STAGE2_CODE_BASE + jit_off
         )
-        self.assertGreater(jit_only_res["atoms"] / jit_only_res["molecules"], 0.85)
+        # The empty molecules that MTLR -> RET needs (Rule 5) are not the packer's: leave them out.
+        gap = left = 0
+        i = jit_off
+        while i + 8 <= len(jit_bin):
+            w0, w1 = struct.unpack_from("<2I", jit_bin, i)
+            big = (w1 >> 29) & 3 == 0
+            if left:
+                left -= 1
+                gap += not big and w0 == w1 & 0x1FFFFFFF == 0x14B00000
+            alu1 = struct.unpack_from("<I", jit_bin, i + 8)[0] if big and i + 16 <= len(jit_bin) else w0
+            if (alu1 & 0xFFFFFF03) == 0x46803A03:
+                left = s2.MTLR_RET_GAP
+            i += 16 if big else 8
+        self.assertGreater(jit_only_res["atoms"] / (jit_only_res["molecules"] - gap), 0.855)
 
         # 2. Mid-block scheduler overflow stress (>104 cycles in ONE basic block via 22 sequential loads/stores/ALU)
         p = RV32Prog(0x80000000)

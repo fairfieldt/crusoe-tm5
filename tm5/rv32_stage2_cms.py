@@ -226,6 +226,9 @@ CAUSE_STORE_PAGE_FAULT = 15
 CAUSE_IRQ_BIT = 0x80000000
 
 
+MTLR_RET_GAP = 5                                  # molecules between MTLR and RET/CALL_LINK (QUIRKS 1.4)
+
+
 class RV32Asm(TM5Asm):
     """Extended TM5 VLIW assembler with full integer/shift/guest-mem macros."""
 
@@ -260,8 +263,14 @@ class RV32Asm(TM5Asm):
             self._recent_loads[-1] = None if d in (62, 63) else d
 
     def mtlr(self, y: int, *, commit: bool | None = None) -> None:
-        # Real TM5800 silicon requires Bank-0 Stage-4 0x052658..0x052680 spacing
-        # (3 NOPs + FENCE) between MTLR and RET/CALL_LINK.
+        # RET/CALL_LINK read %link early: 5 molecules after MTLR it is right at every alignment, also with cache
+        # misses around it, 3 or 4 after it is not (QUIRKS 1.4). A FENCE works too, but costs 9 cycles more.
+        super().mtlr(y, commit=commit)
+        for _ in range(MTLR_RET_GAP):
+            self.nop(commit=commit)
+
+    def mtlr_inval(self, y: int, *, commit: bool | None = None) -> None:
+        # MTLR for INVAL: 3 NOPs + FENCE (Bank-0 Stage-4 0x052658..0x052680).
         super().mtlr(y, commit=commit)
         self.nop(commit=commit)
         self.nop(commit=commit)
