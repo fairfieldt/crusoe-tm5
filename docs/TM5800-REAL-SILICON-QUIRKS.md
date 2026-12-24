@@ -301,6 +301,8 @@ Verified live on physical Sony VAIO PCG-C1MSX (`TM5800`, CMS `4.3.0#7`) via `tm5
   - Any commit empties the slots, **but one molecule late**: a store (16 of 16 trials) or an ordinary load (15 of 16) in the molecule right after the commit still traps on them, also after a taken branch. Keep guest accesses out of that molecule.
   - Slots survive TLB and micro-TLB refills and everything the handlers do under `CMIT=0` (CMS, `local5`, `local6` and physical accesses, CSR reads and writes, branches). The saved PC is exact for causes 1, 10 and 11. The `x` field of `LDP` is ignored, and load-use distance and byte merging equal those of `x=48`.
 
+- **Not safe in the RV32 JIT yet:** with `LDP`/`STAM` windows (7d7a83c) Linux froze on the VAIO soon after X started, although USB traffic, the stress test and all benchmarks were fine. The Radeon is the extra bus master then. Untested suspects: the stock DMA handler reads with a plain `LD.ram` (`IRAM+0x10E0`), which would trap with cause 10 inside the handler if it hits a live slot; and several DMA writes in one window on top of the gated stores could fill the 31-entry store buffer (cause 12).
+
 ### 5.5 Normal-Code `ROLLBK` & `d=40` vs `d=56` Store-to-Load Visibility (`T12a`–`T12e`, 2026-12-22)
 - **`ROLLBK` (`0x44000000, 0x54800003`, `CMIT=0`) in Normal Code (`T12b`, `T12e_rb1`):** Works cleanly in normal `s49=0` code with zero traps (`vc=0`) and restores shadowed `r0..r47` even when immediately followed by a `CMIT=1` bundle on cycle +1 (`res[21]=0x11111111`, `res[29]=0x11111111`, `res[30]=0`).
 - **`d=40` (`0x044, d=40, CMIT=0`) vs `x=48` (`0x040, x=48`) Hazard (`T12a`, `T12b`):**
