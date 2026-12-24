@@ -245,6 +245,7 @@ The page checks results, not exception flags of the host FPU or timing below the
 - **Required sequence before writing `PM1_CNT (0x8004)`:**
   1. Via real hardware PCI config (`local6[0x0B/0x13/0x1B]` to `00:11.0` ALi M7101): `reg 0x8A (GP14) &= 0xFC` (physically cuts USB1 VBUS), `reg 0xBF |= 0x80`, `reg 0x83 |= 0x0B`.
   2. Via i8042 ports `0x64`/`0x60`: `0x64 <- 0xB1` (pause KBC), `0x64 <- 0xBE`, `0x60 <- 0x90`, `0x60 <- 0x04` (H8S EC S4 notify) + read ACK.
+- **Two implementations:** `tools/vaio_s4_reboot.c` (`/sbin/vaio-s4-reboot 8` inside the guest) and `tm5/rv32_stage2_s4.py` (Stage-2). The Stage-2 one also runs when the guest cannot: on SBI SRST (`reboot`), and 20 s before the watchdog of a run would fire, unless the guest has disarmed the watchdog. It depends on the emulated 8042 being polled, so a hang inside Stage-2 itself still ends in the watchdog reset, and after USB use that one usually stops at `0211`.
 
 ### 4.4 Hardware TSC (`CSR 4e0:62/63`) Runs at 860.05 MHz
 - **Rule:** Stock CMS `0x0a5d08..0x0a5d20` reads `RDCSR1 4e0:63` (`hi_before`), `RDCSR1 4e0:62` (`lo`), `RDCSR1 4e0:63` (`hi_after`), selecting `hi_before` if `(int32_t)lo < 0` else `hi_after` for tear-free 64-bit wall-clock time.

@@ -48,6 +48,7 @@ from cms_mod_loader import (
     _imm,
     _rr,
 )
+from rv32_stage2_s4 import emit_s4_cycle, emit_s4_init, emit_s4_poll
 
 # Signed & sign-bit branch condition codes (execute.c:901-928)
 CC_S = 8    # negative (S=1)
@@ -1066,6 +1067,7 @@ def _emit_mmio(
     vga_text_mirror: bool = True,
     debug_vga: bool = False,
     i8042_fifo: bool = False,
+    s4_cycle: bool = False,
     fb_shadow: bool = True,
     fb_shadow_base: int = FB_SHADOW_BASE,
     fb_shadow_size: int = FB_SIZE,
@@ -1304,7 +1306,10 @@ def _emit_mmio(
         a.br("ps2_dh_loop")
         a.label("ps2_dh_done")
         a.mov(R_T2, R_M5)                  # restore R_T2 (r40)
-        a.ret()
+        if s4_cycle:
+            emit_s4_poll(a)
+        else:
+            a.ret()
 
     # Check PLIC [0x0C000000, 0x0C600000)
     a.label("mmio_r_plic_real")
@@ -2405,6 +2410,7 @@ def _emit_traps_irqs_sbi(
     emit_com1: bool = True,
     debug_vga: bool = False,
     i8042_fifo: bool = False,
+    s4_cycle: bool = False,
     hw_reboot: bool = False,
     pci_passthru: bool = False,
     enable_jit: bool = False,
@@ -2672,9 +2678,12 @@ def _emit_traps_irqs_sbi(
         # Write 0 to isa-debug-exit port 0xF4 (exits QEMU with rc=1), then spin on real HW
         a.movl(R_TMP, 0x00F4)
         a.out8(R_TMP, 63, commit=True)
+    if s4_cycle:
+        # Reboot through S4 with the USB power cut: a plain reset usually ends in the BIOS stop "0211, press F1".
+        a.br("vaio_s4_cycle")
     if hw_reboot:
         # Real VAIO hardware reset via FADT keyboard-controller pulse (port 0x64 <- 0xFE),
-        # proven never to trigger the BIOS 0211 F1 keyboard error, with 0xCF9 fallback.
+        # with 0xCF9 fallback. After the guest has used USB, the BIOS usually stops at 0211 (F1).
         a.label("sbi_hw_rst_sr8_1")
         a.alu1(0x46000803 | (R_TMP2 << 14), commit=True)
         a.testi(R_TMP2, 8, commit=True)
@@ -3781,6 +3790,7 @@ def _emit_main_loop(
     enable_hw_probe: bool = False,
     ram_guest_base: int = RV_GUEST_BASE,
     ram_size: int = RV_RAM_SIZE,
+    s4_deadline_s: int | None = None,
 ) -> None:
     """Entry initialization, instruction fetch, 32-bit decode/execute, and retire loop."""
     ram_off = (RV_RAM_BASE - ram_guest_base) & MASK32
@@ -3815,6 +3825,8 @@ def _emit_main_loop(
     a.st_state(OFF_PS2_POLL, 63, commit=True)
     a.st_state(OFF_PCI_POLL, 63, commit=True)
     a.st_state(OFF_PLIC_PRIO_I8042, 63, commit=True)
+    if s4_deadline_s is not None:
+        emit_s4_init(a, s4_deadline_s)
     # Initialize TM5800 hardware FPU control word (0x027F = 53-bit double, RNE, all exceptions masked)
     a.mov(R_FP_DIRTY, 63)
     a.movl(R_TMP, 0x027F)
@@ -4789,6 +4801,7 @@ def build_rv32_stage2(
     fb_shadow_size: int = FB_SIZE,
     pci_passthru: bool = False,
     hw_tsc_time: bool = False,
+    s4_deadline_s: int = 0,
 ) -> tuple[bytes, dict[str, int]]:
     """Assemble the complete native TM5 VLIW Stage-2 RV32GC + Sv32 CMS frontend.
 
@@ -4802,10 +4815,13 @@ def build_rv32_stage2(
     When `pci_passthru=True`, exposes Bus-0 PCI ECAM (0x30000000), uncached #86a
     PCI MMIO (0xE8000000..0xE8300000, 0x000C0000..0x000E1000, 0xF0000000..0xF8000000),
     and bridges hardware PCI IRQ 9 (Slave 8259A IRR bit 1) to PLIC IRQ 11.
+    On the VAIO (hw_reboot, pci_passthru, i8042_fifo and hw_tsc_time) a guest reboot becomes an S4 power cycle, and
+    `s4_deadline_s` > 0 starts one after that many seconds unless the watchdog is disarmed (rv32_stage2_s4.py).
     """
     if enable_hw_tlb and not enable_jit:
         raise ValueError("enable_hw_tlb=True requires enable_jit=True")
     a = RV32Asm()
+    s4_cycle = hw_reboot and pci_passthru and i8042_fifo and hw_tsc_time
     _emit_main_loop(
         a,
         vga_sel=vga_sel,
@@ -4816,6 +4832,7 @@ def build_rv32_stage2(
         enable_hw_probe=enable_hw_probe,
         ram_guest_base=ram_guest_base,
         ram_size=ram_size,
+        s4_deadline_s=s4_deadline_s if s4_cycle else None,
     )
     _emit_compressed(a)
     _emit_tlb_flush(a, enable_jit=enable_jit, enable_hw_tlb=enable_hw_tlb)
@@ -4828,6 +4845,7 @@ def build_rv32_stage2(
         vga_text_mirror=vga_text_mirror,
         debug_vga=debug_vga,
         i8042_fifo=i8042_fifo,
+        s4_cycle=s4_cycle,
         fb_shadow=fb_shadow,
         fb_shadow_base=fb_shadow_base,
         fb_shadow_size=fb_shadow_size,
@@ -4840,12 +4858,15 @@ def build_rv32_stage2(
         emit_com1=emit_com1,
         debug_vga=debug_vga,
         i8042_fifo=i8042_fifo,
+        s4_cycle=s4_cycle,
         hw_reboot=hw_reboot,
         pci_passthru=pci_passthru,
         enable_jit=enable_jit,
         enable_hw_tlb=enable_hw_tlb,
         hw_tsc_time=hw_tsc_time,
     )
+    if s4_cycle:
+        emit_s4_cycle(a, fallback="sbi_hw_rst_sr8_1")
     _emit_muldiv(a)
     _emit_fp(a)
     _emit_csr(a, enable_jit=enable_jit, enable_hw_tlb=enable_hw_tlb, hw_tsc_time=hw_tsc_time)

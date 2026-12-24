@@ -50,6 +50,7 @@ from rv32_stage2_cms import (  # noqa: E402
     STAGE2_CODE_BASE,
     build_rv32_stage2,
 )
+from rv32_stage2_s4 import WDT_MARGIN_S  # noqa: E402
 from test_rv32_stage2_cms import _flatten_elf32  # noqa: E402
 
 WARM_RESUME_PAD_VA = 0x00057070
@@ -590,6 +591,7 @@ def build_multiboot_elf(
             fb_shadow_size=fb_shad_size,
             pci_passthru=enable_pci,
             hw_tsc_time=hw_tsc_time,
+            s4_deadline_s=0 if no_wdt else (min(wdt_min, 63) * 60 if wdt_min > 0 else 60) - WDT_MARGIN_S,
         )
         stage2_pkg = build_stage2_descriptor(
             stage2_bin,
