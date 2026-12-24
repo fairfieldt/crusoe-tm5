@@ -209,6 +209,7 @@ native results bit-for-bit (FPSR status bits excepted where noted below).
 | camera capture button, pressed and released | as Ctrl+Alt+F11 |
 | camera capture button, held for 3 seconds | as Ctrl+Alt+F12 |
 
+Both button actions were confirmed on the VAIO on 2026-12-24.
 The keys also work on a USB keyboard. All of them need the core to poll (every 25000 instructions), so they do not work if the
 native core itself hangs.
 
