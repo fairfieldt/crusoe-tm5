@@ -216,6 +216,12 @@ stop puts eight rows of registers on the panel for 40 seconds (its docstring has
 the last picture. Shut Down takes the same way out, 2.5 seconds later so that the disk can write its cache. Runs with a
 watchdog end 20 seconds before it in the same way; `--no-wdt` runs have no such limit.
 
+**Known crash of the Mac software, not of the core:** Shufflepuck Cafe with Apple Menu Options (the control panel of the
+System 7.5.3 disk): start a match, press Esc, then press the mouse button on a menu title. The Mac jumps into the middle of
+other code and ends in a double fault with A7 near 0 at interrupt level 2 (report kind 3). `qemu-system-m68k -M q800` does
+the same with the same disk ("DOUBLE MMU FAULT", PC 25AF8; our core 25B08), and with Apple Menu Options moved out of the
+Control Panels folder it does not. Compare with q800 first when a report shows kind 3.
+
 
 ## 8. Public CPU test suites (SingleStepTests/m68000, Musashi)
 
