@@ -746,6 +746,31 @@ class QuadraIODifferential(unittest.TestCase):
         self.assertEqual(audit_code(raw, M040_CODE_BASE, skip=stored)[1], [])
         self.assertEqual(audit_widths(raw, M040_CODE_BASE), [])
 
+    def test_disk_that_never_answers(self) -> None:
+        """The core gives up on the drive (crash report on the VAIO) instead of waiting for ever."""
+        import quadra_stage2_harness as harness
+        from quadra_stage2_common import QDISK_IDE_SLAVE
+        from unittest import mock
+
+        real = harness.build_quadra_boot_config
+
+        def no_slave(**kw):
+            return real(**{**kw, "disk_mode": QDISK_IDE_SLAVE, "disk_blocks": 64})
+
+        code, entry = compile_prog(SCSI_LIB + r"""
+int main(void) {
+    static const u8 tur[6] = {0x00, 0, 0, 0, 0, 0};
+    static const u8 rd6[6] = {0x08, 0, 0, 7, 1, 0};
+    sel(0, tur, 6, 0x42);
+    sel(0, rd6, 6, 0x42);
+    dma_in(512, 2);
+    return 0x1BA6;
+}
+""")
+        with mock.patch.object(harness, "build_quadra_boot_config", no_slave):
+            nat = run_native(make_ram(code), entry, max_insns=2_000_000, disk=None, timeout_s=120.0)
+        self.assertIn("Q:DISK HUNG", nat["serial"] if isinstance(nat["serial"], str) else nat["serial"].decode("latin-1"))
+
     def test_esp_scsi_disk(self) -> None:
         disk = make_disk(4096)
         nat, py, diffs = differential(PROG_SCSI, max_insns=400_000, disk=disk)

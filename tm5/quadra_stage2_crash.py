@@ -17,7 +17,8 @@ The panel shows eight rows of four words (rv32_stage2_trap.emit_trap_report draw
     7  the molecule before the trapping one    the trapping one
 
 kind: 1 trap without an owner, 2 memory trap without a stub, 3 double fault, 4 the core stopped (report_common),
-5 the reset key of the programmer's switch (Ctrl+Alt+F12).
+5 the reset key of the programmer's switch (Ctrl+Alt+F12),
+6 the disk did not answer for 16 s (row 0: IDE status, sector, write?).
 Native PC = (exception PC & 0x7FFFFF) << 3. In translated code rows 2 and 4 are those of the last block exit.
 
 The S4 deadline (`OFF_S4_DEADLINE`, runs with a watchdog) is the one of rv32_stage2_s4.py, polled with the keyboard.
@@ -37,7 +38,7 @@ from rv32_stage2_s4 import (
 )
 from rv32_stage2_trap import REC, emit_trap_report
 
-KIND_TRAP, KIND_LOST, KIND_DOUBLE_FAULT, KIND_STOP, KIND_SWITCH = 1, 2, 3, 4, 5
+KIND_TRAP, KIND_LOST, KIND_DOUBLE_FAULT, KIND_STOP, KIND_SWITCH, KIND_DISK = 1, 2, 3, 4, 5, 6
 WORDS = 32
 SHOWN = REC + 0xC0
 OFF_PCI_ADDR = OFF_S4_DEADLINE + 4
@@ -97,19 +98,27 @@ def emit_trap_fatal(a, J, abs_of) -> None:
     a.br("hwt_ret")
 
 
-def emit_stop_hook(a, J, kind: int) -> None:
+def emit_stop_hook(a, J, kind: int, regs: tuple[int, ...] = ()) -> None:
     """At `double_fault` / `report_common`: on the VAIO (no COM1, no QEMU) the report instead of an endless loop."""
     skip = a.uid("no_crash")
     a.ld_st(R_V0, OFF_CFG_FLAGS)
     a.testi(R_V0, CFG_FLAG_QUIET_COM1)
     a.br_cc(CC_E, skip)
-    for q in range(1, 7):
-        a.st_st(REC + 4 * q, 63)
+    for q, r in enumerate((*regs, *(63,) * 6)[:6], 1):
+        a.st_st(REC + 4 * q, r)
     for q in range(28, 32):
         a.st_st(REC + 4 * q, 63)
     emit_record(a, J, kind)
     a.br("hw_trap_report")
     a.label(skip)
+
+
+def emit_disk_hung(a, J) -> None:
+    """`crash_disk` (from ide_wait_*: r0 = IDE status, M0 = sector, M1 = write)."""
+    a.label("crash_disk")
+    emit_stop_hook(a, J, KIND_DISK, (0, s2.R_M0, s2.R_M1))
+    a.emit_com1_lit_str("Q:DISK HUNG\r\n")
+    a.br("done_report")
 
 
 def emit_deadline_init(a, deadline_s: int) -> None:

@@ -108,7 +108,7 @@ from m68k_stage2_bus import (
     R_V5,
     M68kStage2Asm,
 )
-from quadra_stage2_crash import KIND_DOUBLE_FAULT, KIND_STOP, emit_stop_hook
+from quadra_stage2_crash import KIND_DOUBLE_FAULT, KIND_STOP, emit_disk_hung, emit_stop_hook
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE, CC_NS, CC_S
 
 # --- 68040 CMS RAM memory map ---
@@ -3239,7 +3239,9 @@ def build_m68k040_binary(
     emit_040_memory(a)
     emit_040_mmu(a)
     emit_040_exceptions(a)
+    a.IDE_HUNG = "crash_disk"
     emit_io_helpers(a)
+    emit_disk_hung(a, sys.modules[__name__])
     if a.JIT:
         from m68k040_jit import emit_jit
 

@@ -576,14 +576,27 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.ret()
 
     # --- ide_wait_not_bsy() — waits for IDE 0x3F6 alt-status BSY (bit 7) == 0; clobbers r0, R_A2 ---
+    # Builds with `a.IDE_HUNG` (a label) go there with the status in r0 after 2^24 reads (more than 16 s on the ISA
+    # bus, a disk that spins up needs less); both then clobber R_TMP2 too.
+    hung = getattr(a, "IDE_HUNG", None)
+
+    def count_down() -> None:
+        if hung:
+            a.addi(R_TMP2, R_TMP2, -1)
+            a.cmpi(R_TMP2, 0)
+            a.br_cc(CC_E, hung)
+
     a.label("ide_wait_not_bsy")
     a.movl(R_A2, 0x03F6)
+    if hung:
+        a.movl(R_TMP2, 1 << 24)
     a.label("iwnb_loop")
     a.mov(0, 63)
     a.in8_r0_r40()
     a.nop()
     a.nop()
     a.andl(0, 0, 0xFF)
+    count_down()
     a.testl(0, 0x80)
     a.br_cc(CC_NE, "iwnb_loop")
     a.ret()
@@ -591,12 +604,15 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     # --- ide_wait_drq() — waits for BSY==0 and DRQ (bit 3)==1 via 0x3F6; clobbers r0, R_A2 ---
     a.label("ide_wait_drq")
     a.movl(R_A2, 0x03F6)
+    if hung:
+        a.movl(R_TMP2, 1 << 24)
     a.label("iwd_loop")
     a.mov(0, 63)
     a.in8_r0_r40()
     a.nop()
     a.nop()
     a.andl(0, 0, 0xFF)
+    count_down()
     a.testl(0, 0x80)
     a.br_cc(CC_NE, "iwd_loop")
     a.testi(0, 0x21)                   # ERR (0x01) or DF (0x20): stop spinning on drive error
