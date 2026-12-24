@@ -240,7 +240,7 @@ keep running under Stage-2, where `tm5/quadra_stage2_usb.py` turns finished repo
 - qemu-tm5 has no USB; `tm5/test_vaio_usb_hid.py` runs the loader's part in `qemu-system-i386`, and `TestQuadraStage2Usb`
   runs Stage-2's part on prepared memory.
 
-A Raspberry Pi Zero 2 W on the VAIO's hub (`~/dev/pi-usb-wifi-bridge`, branch `vaio-hid`) is such a keyboard and mouse next to
+A Raspberry Pi Zero 2 W on the VAIO's hub (`~/dev/pi-usb-wifi-bridge`) is such a keyboard and mouse next to
 its network function, so that a test can be driven from the Mac: `vaio-input text:mac key:win+o` (win is Command),
 `vaio-input move:20,0 click`, `vaio-input key:ctrl+alt+f12`. It is powered by the VAIO and restarts with each power cycle.
 
