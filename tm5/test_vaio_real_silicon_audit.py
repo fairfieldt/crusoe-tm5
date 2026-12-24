@@ -322,6 +322,10 @@ def audit_tm5_blob(
                 assert not is_form0, (
                     f"{name}+0x{off:x}: SHLD divide-step forbidden in 128-bit form=0 (0/552 in stock CMS 4.3.0#7)"
                 )
+            elif op1 & ~4 in (0x350, 0x360) and not alu1_word & 3:
+                # FMOVF/FCHS take the magnitude from x and the sign from y (x=0 made FNMSUB.D return 0 on the VAIO).
+                x1, y1 = (alu1_word >> 8) & 63, (alu1_word >> 2) & 63
+                assert x1 == y1, f"{name}+0x{off:x}: FMOVF/FCHS 0x{op1:03x} with x={x1} != y={y1}"
             elif op1 == 0x0C8:
                 # Real TM5800 silicon: ALU1 SEXT (0x0C8) does NOT support zext8 (x=63)!
                 # 0/130 sites in stock CMS 4.3.0#7; zext8 MUST use ALU0 EXT8 (413 sites)!

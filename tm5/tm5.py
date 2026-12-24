@@ -796,11 +796,15 @@ class CPU:
                             raise Stop("wide-input", y)
                         vy = self.csrs[WIDE, y]
                         exc = 0
+                        if base_fp in (0x360, 0x350):  # the magnitude comes from x, only the sign from y
+                            if (WIDE, x) not in self.csrs:
+                                raise Stop("wide-input", x)
+                            vx = self.csrs[WIDE, x]
                         if base_fp == 0x360:  # FCHS
-                            csr_writes[WIDE, d] = vy ^ tm5_fpu.EXT_SIGN_BIT
+                            csr_writes[WIDE, d] = (vx & ~tm5_fpu.EXT_SIGN_BIT) | (~vy & tm5_fpu.EXT_SIGN_BIT)
                             ops.append("fchs")
                         elif base_fp == 0x350:  # FMOVF
-                            csr_writes[WIDE, d] = vy
+                            csr_writes[WIDE, d] = (vx & ~tm5_fpu.EXT_SIGN_BIT) | (vy & tm5_fpu.EXT_SIGN_BIT)
                             ops.append("fmovf")
                         elif base_fp == 0x3E8:  # FSQRT
                             csr_writes[WIDE, d], exc = tm5_fpu.fsqrt_ext80_ex(vy, fpcr)
