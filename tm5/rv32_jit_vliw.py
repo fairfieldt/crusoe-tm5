@@ -1284,21 +1284,26 @@ def _emit_tag_flags_fs(a: RV32Asm, dst: int, eff_satp_reg: int, tmp: int) -> Non
     a.label(skip)
 
 
+def _emit_br_if_sv32_kernel(a: RV32Asm, target: str) -> None:
+    """Branch if the block being compiled is Sv32 S-mode kernel code, which never gets inline FP."""
+    no = a.uid("not_krn")
+    a.cmpi(R_SATP, 0)
+    a.br_cc(CC_GE, no)
+    a.cmpi(R_PRIV, 0)
+    a.br_cc(CC_E, no)
+    a.movl(R_TMP, 0xC0000000)
+    a.cmp(R_PC, R_TMP)
+    a.br_cc(CC_AE, target)
+    a.label(no)
+
+
 def _emit_fp_fs_guard(a: RV32Asm, fail_label: str = "jcb_end_interp") -> None:
     """Guard inline HW FP compilation: require `sstatus.FS == Dirty (0x6000)` AND NOT Sv32 S-mode
     kernel (`R_SATP < 0 && R_PRIV != 0 && R_PC >= 0xC0000000`, matching `_emit_tag_flags_fs`)."""
     a.andl(R_TMP, R_SSTATUS, SSTATUS_FS)
     a.cmpl(R_TMP, SSTATUS_FS)
     a.br_cc(CC_NE, fail_label)
-    ok = a.uid("fp_ok")
-    a.cmpi(R_SATP, 0)
-    a.br_cc(CC_GE, ok)
-    a.cmpi(R_PRIV, 0)
-    a.br_cc(CC_E, ok)
-    a.movl(R_TMP, 0xC0000000)
-    a.cmp(R_PC, R_TMP)
-    a.br_cc(CC_AE, fail_label)
-    a.label(ok)
+    _emit_br_if_sv32_kernel(a, fail_label)
 
 
 def _emit_jit_runtime(
@@ -10356,6 +10361,11 @@ def _emit_jit_codegen_helpers(
     a.br("jcss_ret_inline")
 
     a.label("jcss_general")
+    for r in (J_OP, J_RD, J_RS1):
+        a.push(r)
+    a.call("jit_fp_flush_and_drain")  # the guard below may leave the block: FP registers written so far count as dirty
+    for r in (J_RS1, J_RD, J_OP):
+        a.pop(r)
     a.addi(J_E0, 63, 2)               # drain VLIW window before raw inline sstatus emit!
     a.call("jit_sched_flush")
     a.andi(J_S1, J_OP, 3)             # op2: 1=RW, 2=RS, 3=RC
@@ -10489,7 +10499,7 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E4, 63)
     a.br("jcss_ret_e4")
     # Inline cold-guarded CSRRC (J_OP==3, e.g. handle_exception) & CSRRW (J_OP==1, e.g. ret_from_exception):
-    # Stays in the superblock whenever SUM/MXR aren't cleared 1->0 (and SIE isn't set for CSRRW)!
+    # Stays in the superblock whenever SUM/MXR/FS bits aren't cleared 1->0 (and SIE isn't set for CSRRW)!
     a.label("jcss_chk_inline_guard")
     a.cmpi(J_E4, 0)
     a.br_cc(CC_E, "jcss_ret_e4")
@@ -10498,7 +10508,8 @@ def _emit_jit_codegen_helpers(
     a.cmpi(J_OP, 1)                   # CSRRW
     a.br_cc(CC_NE, "jcss_ret_e4")
     a.label("jcss_emit_guard")
-    # R_TMP = (R_T0 & ~R_SSTATUS) & (SUM | MXR)
+    # R_TMP = (R_T0 & ~R_SSTATUS) & (SUM | MXR | FS).  FS: the FP code after this write was compiled for FS = Dirty and
+    # must trap, or set Dirty again.  Not in the kernel, which has no inline FP and clears FS on every trap entry.
     a.addi(J_E0, 63, R_TMP)
     a.addi(J_E1, 63, R_T0)
     a.addi(J_E2, 63, R_SSTATUS)
@@ -10507,7 +10518,10 @@ def _emit_jit_codegen_helpers(
     a.addi(J_E0, 63, R_TMP)
     a.addi(J_E1, 63, R_TMP)
     a.movl(J_E2, s2.SSTATUS_SUM | s2.SSTATUS_MXR)
-    a.movl(J_E3, 0x1A3)               # andl R_TMP, R_TMP, SUM|MXR
+    _emit_br_if_sv32_kernel(a, "jcss_guard_mask")
+    a.movl(J_E2, s2.SSTATUS_SUM | s2.SSTATUS_MXR | s2.SSTATUS_FS)
+    a.label("jcss_guard_mask")
+    a.movl(J_E3, 0x1A3)               # andl R_TMP, R_TMP, SUM|MXR(|FS)
     a.call("jit_emit_alu0_lit")
     a.cmpi(J_OP, 1)                   # CSRRW also checks new SIE == 1
     a.br_cc(CC_NE, "jcss_guard_cmp")
