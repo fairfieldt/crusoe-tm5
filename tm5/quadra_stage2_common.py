@@ -58,6 +58,7 @@ def quadra_payload_regions(cfg_len: int, rom_len: int = Q_GUEST_ROM_SIZE) -> dic
         "guest RAM": (Q_GUEST_RAM_PA, Q_GUEST_RAM_PA + Q_GUEST_RAM_MAX),
         "Quadra ROM": (Q_GUEST_ROM_PA, Q_GUEST_ROM_PA + rom_len),
         "VRAM": (Q_GUEST_VRAM_PA, Q_GUEST_VRAM_PA + Q_GUEST_VRAM_SIZE),
+        "USB transfers": (0x03900000, 0x03902000),      # quadra_stage2_usb.USB_HID_PA, after Q_IO_FB_SHADOW_PA's 4 MiB
     }
 
 # ---------------------------------------------------------------------------

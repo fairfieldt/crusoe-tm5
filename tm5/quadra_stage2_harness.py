@@ -124,6 +124,7 @@ def build_quadra_disk(
     rom_bytes: bytes = b"",
     vbe: tuple[int, int] | None = None,
     zero_fill: bool = True,
+    extra: tuple[tuple[int, bytes], ...] = (),
 ) -> bytes:
     """`zero_fill=False` skips the loader's (slow, ~1 s/MiB under TCG) zeroing of guest RAM beyond
     `ram_init` and of VRAM: in the emulator that memory is still zero from power-on."""
@@ -165,6 +166,8 @@ def build_quadra_disk(
         used = len(rom_bytes.rstrip(b"\0")) or 1
         used = (used + 511) & ~511
         add(rom_bytes[:used], Q_GUEST_ROM_PA, len(rom_bytes) - used)
+    for pa, data in extra:
+        add(data, pa)
     if zero_fill:
         add(b"", Q_GUEST_VRAM_PA, Q_GUEST_VRAM_SIZE)
     assert len(entries) <= 31
@@ -204,9 +207,12 @@ def run_quadra_native(
     mac_screen: tuple[int, int] = (640, 480),
     addr32: bool = False,
     panel8: bool = False,
+    extra: tuple[tuple[int, bytes], ...] = (),
+    qemu_args: tuple[str, ...] = (),
 ) -> dict[str, object]:
     """`mac_screen` is QCFG mac_width x mac_height; a native panel size (quadra_panel) needs the
     patched ROM (quadra.patch_quadra_rom) and gets a VBE framebuffer of the same size (full-bleed).
+    `extra`: more memory contents (physical address, bytes), as the VAIO's loader leaves them.
     `addr32`: PRAM preset to 32-bit addressing, as vaio_quadra_boot builds it.  `panel8`: quadra_stage2_panel8."""
     import quadra_panel
 
@@ -221,7 +227,7 @@ def run_quadra_native(
                                    # keep the emulator alive after the report so QMP can screendump
                                    mac_flags=CFG_FLAG_NO_QEMU_EXIT if screendump_png else 0)
     disk = build_quadra_disk(stage2_code=code, config_bytes=cfg, ram_init=ram_init, rom_bytes=rom, vbe=fb,
-                             zero_fill=zero_fill)
+                             zero_fill=zero_fill, extra=extra)
     from m68k_stage2_cms import build_m68k_stage2_binary
 
     snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
@@ -229,7 +235,7 @@ def run_quadra_native(
         ppm = Path(td) / "screen.ppm" if screendump_png else None
         mem = Path(td) / "code.bin" if "code-dump" in qemu_machine_options(DEFAULT_QEMU) else None
         res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=snap, slave_disk_path=hda, stop_marker=b"M68K:END",
-                              screendump_ppm=ppm, timeout_s=timeout_s, stream_serial=stream, code_dump=mem,
+                              screendump_ppm=ppm, timeout_s=timeout_s, stream_serial=stream, code_dump=mem, qemu_args=qemu_args,
                               qmp_callback=qmp_callback, qmp_on_marker=qmp_on_marker if qmp_callback else None)
         if ppm is not None and res.get("screendump_ok") and ppm.exists():
             ppm_to_png(ppm, screendump_png)

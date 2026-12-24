@@ -420,6 +420,10 @@ static void x86_i8042_flush(void) {
     }
 }
 
+#ifdef USB_HID_GUEST_PA
+#include "vaio_usb_hid.h"
+#endif
+
 static uint32_t x86_i8042_prepare(void) {
     uint8_t st0 = inb(0x64);
     x86_i8042_flush();
@@ -969,6 +973,21 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             longrun_boost_max(&mhz_before, &mhz_after);
             uint16_t hce_before = 0, hce_after = 0;
             ohci_bios_handoff(&hce_before, &hce_after);
+#ifdef USB_HID_GUEST_PA
+            puts_both("  USB keyboards and mice: ");
+            put_hex16((uint16_t)usb_hid_setup(USB_HID_GUEST_PA));
+            puts_both(" of devices: ");
+            put_hex16((uint16_t)usb_hid_devices);
+            puts_both("\n");
+            for (uint32_t i = 0; i < usb_notes; i++) {
+                puts_both("  USB request failed:");
+                for (uint32_t j = 0; j < 3U; j++) {
+                    puts_both(" ");
+                    put_hex32(usb_note[i][j]);
+                }
+                puts_both("\n");
+            }
+#endif
             uint32_t i8042_x86_diag = x86_i8042_prepare();
             if (RV32_PCI_PASSTHRU) {
                 pci_snapshot_bus0();

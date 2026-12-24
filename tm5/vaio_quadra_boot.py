@@ -90,6 +90,7 @@ from vaio_m68k_boot import (  # noqa: E402
     VAIO_RADEON_WIDTH,
     _audit_stage2_blob,
 )
+from quadra_stage2_usb import USB_HID_PA  # noqa: E402
 from rv32_stage2_s4 import WDT_MARGIN_S  # noqa: E402
 from vaio_warm_boot import (  # noqa: E402
     LINKER_SCRIPT_TMPL,
@@ -276,6 +277,7 @@ def build_vaio_quadra_elf(
         f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",
         f"#define RV32_WDT_REGCC 0x{wdt_regcc:02X}U",
         f'#define M68K_D_DRIVE_FILE "{safe_rel}"',
+        f"#define USB_HID_GUEST_PA 0x{USB_HID_PA:08X}U",
         "",
         _c_array("vliw_hello_p1_bin", vliw_hello_p1),
         _c_array("vliw_hello_hi_bin", vliw_hello_hi),
@@ -302,7 +304,7 @@ def build_vaio_quadra_elf(
         ld_path.write_text(LINKER_SCRIPT_TMPL.format(link_addr=ELF_LINK_ADDR), encoding="utf-8")
         cmd = [
             zig, "cc", "-target", "x86-freestanding-none", "-mcpu=i586", "-O2", "-ffreestanding",
-            "-fno-pic", "-fno-pie", "-nostdlib", "-Wall", "-Wextra", f"-I{td_path}",
+            "-fno-pic", "-fno-pie", "-nostdlib", "-Wall", "-Wextra", f"-I{td_path}", f"-I{HERE}",
             f"-Wl,-T,{ld_path}", "-Wl,--build-id=none", str(HERE / "vaio_warm_loader.c"),
             "-o", str(out_path),
         ]

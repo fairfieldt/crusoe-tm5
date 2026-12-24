@@ -144,6 +144,7 @@ from quadra_stage2_common import (
     SH_POLLS,
     SH_VIA2_IN,
 )
+from quadra_stage2_usb import USB_FIELDS, emit_usb, emit_usb_init
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE
 
 R_QRAMSZ = QR_SPARE0           # r23 = guest RAM size
@@ -225,6 +226,7 @@ def _build_layout() -> dict[str, int]:
         ("HUD_MTD", 1), ("HUD_APF", 1),
         # programmer's switch: bit 0 Ctrl held, bit 1 Alt held; level 7 wanted
         ("KBD_CHORD", 1), ("NMI_REQ", 1),
+        *USB_FIELDS,
     ]
     out: dict[str, int] = {}
     off = 0
@@ -2822,6 +2824,10 @@ PS2_E0_TO_ADB = {0x48: 0x3E, 0x50: 0x3D, 0x4B: 0x3B, 0x4D: 0x3C, 0x1C: 0x4C, 0x3
 SC_CTRL, SC_ALT, SC_F11, SC_F12 = 0x1D, 0x38, 0x57, 0x58
 
 
+def emit_switch_reset(a) -> None:
+    emit_stop_hook(a, sys.modules["m68k040_stage2"], KIND_SWITCH)
+
+
 def _emit_switch(a) -> None:
     """The programmer's switch on the keyboard.  Ctrl+Alt+F11: interrupt (one level 7 autovector, as from the switch:
     MacsBug or the ROM's debugger).  Ctrl+Alt+F12: reset (on the VAIO the crash report and a power cycle).  Both work
@@ -2853,7 +2859,7 @@ def _emit_switch(a) -> None:
     a.label(f12)
     a.cmpi(R_V1, SC_F12)
     a.br_cc(CC_NE, done)
-    emit_stop_hook(a, sys.modules["m68k040_stage2"], KIND_SWITCH)
+    emit_switch_reset(a)
     a.label(done)
 
 
@@ -2867,6 +2873,18 @@ def _emit_ps2(a) -> None:
     a.cmpi(R_M2, 0)
     a.br_cc(CC_E, "pa_done")
     a.addi(R_M2, R_M2, -1)
+    ldv(a, R_V0, "USB_QR")             # what a USB device sent goes first, so that nothing splits it
+    ldv(a, R_V1, "USB_QW")
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_E, "pa_i8042")
+    ldx(a, R_M4, "USB_Q", R_V0)
+    a.addi(R_V0, R_V0, 1)
+    stv(a, "USB_QR", R_V0)
+    a.shri(R_M3, R_M4, 3)
+    a.andi(R_M3, R_M3, 0x20)           # the mouse: as the i8042's status bit 5
+    a.andl(R_M4, R_M4, 0xFF)
+    a.br("pa_byte")
+    a.label("pa_i8042")
     a.movl(R_A2, 0x64)
     a.mov(0, 63)                       # clear r0 first, like the proven IDE status polls
     a.in8_r0_r40()
@@ -2874,13 +2892,14 @@ def _emit_ps2(a) -> None:
     a.nop()
     a.andl(R_M3, 0, 0xFF)
     a.testi(R_M3, 1)
-    a.br_cc(CC_E, "pa_done")
+    a.br_cc(CC_E, "pa_usb")
     a.movl(R_A2, 0x60)
     a.mov(0, 63)
     a.in8_r0_r40()
     a.nop()
     a.nop()
     a.andl(R_M4, 0, 0xFF)
+    a.label("pa_byte")
     # HUD counters: OBF status reads, per-port byte counts, last 4 raw bytes
     inc(a, "HUD_OBF")
     ldv(a, R_V0, "HUD_RAW")
@@ -2970,8 +2989,19 @@ def _emit_ps2(a) -> None:
     a.sub(R_V4, R_V4, R_V3)            # PS/2 +y = up, ADB +y = down
     stv(a, "MS_DY", R_V4)
     a.br("pa_lp")
+    a.label("pa_usb")                  # the i8042 is empty: USB and the capture button, unless a sequence is half read
+    ldv(a, R_V0, "PS2_E0")
+    ldv(a, R_V1, "PS2_IDX")
+    a.or_(R_V0, R_V0, R_V1)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "pa_done")
+    a.call("usb_poll")
+    ldv(a, R_V0, "USB_QW")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "pa_lp")
     a.label("pa_done")
     a.pop_lr_ret()
+    emit_usb(a, sys.modules[__name__])
 
 
 # ===========================================================================
@@ -3316,6 +3346,7 @@ def _emit_init(a, *, addr32: bool = False) -> None:
         if w:
             a.movl(R_V0, w)
             stv(a, "KMAP", R_V0, i)
+    emit_usb_init(a, sys.modules[__name__])
     # timers: all disarmed
     a.addi(R_V0, 63, -1)
     for i in range(2 * N_TIMERS):

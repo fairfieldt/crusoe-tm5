@@ -356,6 +356,9 @@ BARs are whatever the BIOS assigned and differ between siblings: read them from 
 5. **SPIC, type 2** (`drivers/char/sonypi.c`). Set up through the EC: register 0x9d = port high byte, 0x9c = low
    byte, 0x9b = IRQ select (0x80 = IRQ 11). Ports tried are 1080, 10a0, 10c0, 10e0; the second port is base + 4 and
    its bit 1 is "busy". Events: data = `inb(base)`, type = `inb(base + 0x12)`. Bluetooth power is call 0x96.
+   Measured (2026-12-24): the event registers keep the last event until the next one, so polling without the interrupt
+   loses nothing; bit 0 of the type means "not read yet". Capture button: type 6x, data 05 half pressed, 07 pressed, 01
+   half released, 00 released, unchanged while held. Jog dial: type 1x, data 40 pressed, 00 released, 01 and 1f turned.
    Brightness is EC register 0x96, the battery EC 0xa0-0xb2.
 6. **Memory Stick reader** needs UFI over control/bulk and single LUN.
 7. **Camera.** Early work [S3] traced the camera, decoder and MB86393 over I2C and GPIO. On this machine Dross stage 2c measured a SAA7115 (`1f7115d0e` at 0x42) and 40/40 mailbox replies; that is control-path evidence, not a picture. The

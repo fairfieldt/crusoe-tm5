@@ -206,8 +206,11 @@ native results bit-for-bit (FPSR status bits excepted where noted below).
 |---|---|
 | Ctrl+Alt+F11 | interrupt: one level 7 autovector, also with all interrupts masked or in STOP (MacsBug or the ROM's debugger) |
 | Ctrl+Alt+F12 | the report below, then a power cycle back to the network loader |
+| camera capture button, pressed and released | as Ctrl+Alt+F11 |
+| camera capture button, held for 3 seconds | as Ctrl+Alt+F12 |
 
-Both need the core to poll (every 25000 instructions), so they do not work if the native core itself hangs.
+The keys also work on a USB keyboard. All of them need the core to poll (every 25000 instructions), so they do not work if the
+native core itself hangs.
 
 `tm5/quadra_stage2_crash.py` ends a run that cannot go on: a trap nobody owns, a 68040 double fault, a disk that has not
 answered for 16 seconds (the IDE waits had no limit) or an unexpected
@@ -221,6 +224,24 @@ System 7.5.3 disk): start a match, press Esc, then press the mouse button on a m
 other code and ends in a double fault with A7 near 0 at interrupt level 2 (report kind 3). `qemu-system-m68k -M q800` does
 the same with the same disk ("DOUBLE MMU FAULT", PC 25AF8; our core 25B08), and with Apple Menu Options moved out of the
 Control Panels folder it does not. Compare with q800 first when a report shows kind 3.
+
+### USB keyboards and mice on the VAIO
+
+The Mac sees only the ADB keyboard and mouse. The x86 loader (`tm5/vaio_usb_hid.h`) starts both OHCI controllers, walks the
+hubs, puts boot-protocol keyboards and mice (at most four) in boot mode and queues their interrupt transfers. The controllers
+keep running under Stage-2, where `tm5/quadra_stage2_usb.py` turns finished reports into the bytes a PS/2 device would send.
+
+- A device plugged in, or still booting, after the loader's scan is not seen until the next start.
+- Each endpoint has frames of its own in the interrupt table. Chained in one list, the VAIO's M5237 polled only the first one.
+- Linux gadgets end a full-size report with an empty packet. It has to be skipped: as a report it would release every key.
+- The loader prints the number of keyboards and mice and the first failed USB requests on its blue screen, and starts a
+  controller again (three times at most) if a device was there but did not answer.
+- qemu-tm5 has no USB; `tm5/test_vaio_usb_hid.py` runs the loader's part in `qemu-system-i386`, and `TestQuadraStage2Usb`
+  runs Stage-2's part on prepared memory.
+
+A Raspberry Pi Zero 2 W on the VAIO's hub (`~/dev/pi-usb-wifi-bridge`, branch `vaio-hid`) is such a keyboard and mouse next to
+its network function, so that a test can be driven from the Mac: `vaio-input text:mac key:win+o` (win is Command),
+`vaio-input move:20,0 click`, `vaio-input key:ctrl+alt+f12`. It is powered by the VAIO and restarts with each power cycle.
 
 
 ## 8. Public CPU test suites (SingleStepTests/m68000, Musashi)

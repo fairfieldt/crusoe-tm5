@@ -940,6 +940,74 @@ class TestQuadraStage2Sys(unittest.TestCase):
         self.assertEqual(words, [0x1F000007, 0x11111111, 0x1F000007, 0x22222222, 2, 0x99999999], [hex(w) for w in words])
 
 
+def usb_memory(reports: list[bytes], *, mouse: list[bytes] = [], spic: int = 0) -> bytes:
+    """The memory of vaio_usb_hid.h after the controller finished these reports (at most 7 each) and found no more."""
+    import struct
+
+    from quadra_stage2_usb import (USB_HID_BUF, USB_HID_HEADER, USB_HID_KBD, USB_HID_MAGIC, USB_HID_MOUSE, USB_HID_PA,
+                                   USB_HID_SIZE, USB_HID_TDS)
+
+    m = bytearray(USB_HID_SIZE)
+    struct.pack_into("<3I", m, USB_HID_HEADER, USB_HID_MAGIC, 2, spic)
+    for k, (kind, size, done) in enumerate(((USB_HID_KBD, 8, reports), (USB_HID_MOUSE, 4, mouse))):
+        assert len(done) < USB_HID_TDS
+        ed, td, buf = 0x340 + 0x20 * k, 0x800 + 16 * USB_HID_TDS * k, 0x1000 + USB_HID_BUF * USB_HID_TDS * k
+        struct.pack_into("<4I", m, USB_HID_HEADER + 0x10 + 16 * k, kind, *(USB_HID_PA + x for x in (ed, td, buf)))
+        struct.pack_into("<4I", m, ed, size << 16 | 0x1080, USB_HID_PA + td + 16 * (USB_HID_TDS - 1),
+                         USB_HID_PA + td + 16 * len(done) | 2, 0)
+        for i, r in enumerate(done):
+            m[buf + USB_HID_BUF * i:buf + USB_HID_BUF * i + len(r)] = r
+            at = USB_HID_PA + buf + USB_HID_BUF * i
+            struct.pack_into("<I", m, td + 16 * i + 4, 0 if len(r) == size else at + len(r))
+    return bytes(m)
+
+
+class TestQuadraStage2Usb(unittest.TestCase):
+    def test_tables(self) -> None:
+        """A key gives the same Mac key over USB as on the built-in keyboard."""
+        from m68k_stage2_bus import PS2_SET1_TO_MAC_RAW
+        from quadra_stage2_sys import PS2_E0_TO_ADB
+        from quadra_stage2_usb import E0, HID_MODIFIERS, HID_TO_SET1
+
+        self.assertEqual({sc for sc in PS2_SET1_TO_MAC_RAW if sc < 0x80} - {*HID_TO_SET1.values(), *HID_MODIFIERS}, set())
+        self.assertEqual({E0 | sc for sc in PS2_E0_TO_ADB} - {*HID_TO_SET1.values(), *HID_MODIFIERS}, set())
+        for usage, sc in ((0x04, 0x1E), (0x1D, 0x2C), (0x1E, 0x02), (0x27, 0x0B), (0x28, 0x1C), (0x44, 0x57), (0x45, 0x58)):
+            self.assertEqual(HID_TO_SET1[usage], sc)
+        self.assertEqual(len(HID_TO_SET1), len({k for k in HID_TO_SET1 if k < 0x80}))
+
+    def test_keyboard_and_capture_button(self) -> None:
+        """Ctrl+Alt+F11 from a USB keyboard, then the capture button (two serial ports' scratch registers stand in for
+        the SPIC's): half pressed is nothing, pressed and released is one level 7 interrupt."""
+        import struct
+
+        from quadra_stage2_common import QCFG_F_PS2, QCFG_F_QEMU_EXIT, QCFG_F_TSC_CLOCK
+        from quadra_stage2_harness import make_test_rom, qmp_send, run_quadra_native
+        from quadra_stage2_usb import USB_HID_PA
+
+        def out(port: int, v: int) -> dict[str, object]:
+            return {"execute": "human-monitor-command", "arguments": {"command-line": f"o /b {port:#x} {v:#x}"}}
+
+        half = [out(0x2EF, 0x05), out(0x301, 0x60), out(0x2EF, 0x01), out(0x2EF, 0x00)]
+
+        def cb(sock) -> None:
+            qmp_send(sock, half if want == 0 else [*half, out(0x2EF, 0x07), out(0x2EF, 0x01)], delay_s=0.2)
+
+        # a Linux gadget sends an empty packet after each report: not "everything released"
+        rep = [b"\1\0" + bytes(6), b"", b"\5\0" + bytes(6), b"", b"\5\0\x44" + bytes(5), b"", bytes(8)]
+        for reports, want in ((rep, 2), ([bytes(8), b"\1\0\x44" + bytes(5), bytes(8)], 0)):
+            with self.subTest(want=want):
+                img = build_program(PROG_SWITCH)
+                nat = run_quadra_native(
+                    ram_init=img, rom=make_test_rom(ORG, STACK), max_insns=2_000_000_000 if want == 2 else 120_000_000,
+                    dump=(RESULTS, 0x20), qflags=QCFG_F_PS2 | QCFG_F_QEMU_EXIT | QCFG_F_TSC_CLOCK, timeout_s=60.0,
+                    qmp_callback=cb, extra=((USB_HID_PA, usb_memory(reports, spic=0x2EF)),),
+                    qemu_args=("-device", "isa-serial,iobase=0x2e8,irq=5", "-device", "isa-serial,iobase=0x2fa,irq=7"))
+                self.assertIsNotNone(nat["report"], nat["serial"])
+                words = list(struct.unpack_from(">6I", nat["report"]["mem"]))
+                full = [0x1F000007, 0x11111111, 0x1F000007, 0x22222222, 2, 0x99999999]
+                self.assertEqual(words, full if want == 2 else [0] * 6, [hex(w) for w in words])
+
+
 class TestQuadraStage2Crash(unittest.TestCase):
     def test_every_way_out_reaches_the_power_cycle(self) -> None:
         """`crash_s4` jumps over the subroutines of the S4 sequence (falling into them returned with a broken stack)."""
