@@ -351,7 +351,7 @@ SLF_ALU0_IS_FLEX = 0x040
 SLF_HAS_PATCH_BR = 0x080
 SLF_HAS_PATCH_RET = 0x100
 SLF_SOLO_LSU = 0x200
-SLF_NO_128 = 0x400             # Slot holds IMULS/IMULUS (forbidden in 128-bit form=0 per real silicon!)
+SLF_NO_128 = 0x400             # Slot holds IMULS/IMULUS/FDIV/FSQRT: kept in 64-bit form=2 (IMULS by choice, not a silicon limit: QUIRKS 1.6)
 SLF_HAS_SPEC_ST = 0x800        # Slot holds CMIT=0 rollback guard (NEVER CMIT=1!)
 SLF_CMIT0 = 0x1000             # Slot belongs to an active CMIT=0 speculative sub-window
 SLF_FORCE_CMIT1 = 0x2000       # Slot is a closing CMIT=1 commit boundary (branch, d=56 store, or r48..r51 write)

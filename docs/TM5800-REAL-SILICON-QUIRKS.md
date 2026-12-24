@@ -51,6 +51,10 @@ Every entry below was **forgiven by `qemu-system-tm5` and/or `tm5.py`** but caus
 ### 1.6 `IMULS` / `IMULUS` → `FIST.local.64` Latency (`dist >= 5`)
 - **Rule:** At least **5 molecules** must separate an MMX `IMULS`/`IMULUS` write to `wD` (and FPU ALU1 / `FLD` writes) from `FIST.local.64` / `FST` / `FSTSR`.
 - **Stock CMS 4.3.0#7 evidence:** `77/77` `IMULS -> FIST` pairs have distance `>= 5`.
+- **VAIO, 2026-12-23:** distance 5 gave 4096/4096 right products, distance 4 gave 1/4096 and distance 3 gave 0/4096.
+- **`IMULS` works in every molecule form.** Stock CMS only uses it in 64-bit form=2, but 4096/4096 products were right with it in form=1 next to an LSU atom, and in form=0 with ALU0 and LSU busy plus a literal, an untaken branch, a taken branch or a mispredicted branch. The RV32 JIT still keeps it in form=2: letting loads and stores join it saved 0.6 % of CoreMark's molecules, which is below the run-to-run noise, and letting the next multiply's own atoms join it made a MUL-only loop 4 % longer.
+- **`FILD.local` `0x08A` loads 32 bits, into the upper half of `wD`; the lower half reads as 0.** `IMULS` with `k=3` multiplies the upper halves. It is not a 64-bit load of two neighbouring slots.
+- **MMX `PUNPCKL`/`PUNPCKH` (`0x900`/`0x908`) take 4 molecules and have no interlock.** At distance 1 to 3 the consumer silently gets the **old** value of the register. A stall or a mispredicted branch adds cycles, so the same code then gets the new value. When testing a sequence, put a wrong value in the target register first: a leftover right value hid this in the first probe.
 
 ### 1.7 `WRCSR 4e0:56` (EPC) → `RFE` & `WRCSR 460:1` (Flags) → `RFE`
 - **Rule:** After writing `CSR 4e0:56` (`WRCSR1 4e0:56, y`), insert **3 intervening molecules** before `WRCSR 460:1` + `RFE` (5 cycles total, matching stock `0x11a858..0x11a880`). Stock `0x11aec0..0x11aed0` also places **1 NOP** between `WRCSR 460:1` and `RFE`.
