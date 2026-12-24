@@ -207,7 +207,8 @@ def audit_tm5_blob(
             if x == 5 and imm8 in (0xC1, 0xC2):
                 stats["local_ld"] += 1  # stock CMS 4.3.0#7 vec1 scratchpad (0x11b0c8..0x11b0d0)
             else:
-                assert x == 6 and imm8 in (0x02, 0x08, 0x1B, 0x22, 0x59), (
+                # 0x49 = DMA request, 0x8C = live LDP slots (QUIRKS 3.8)
+                assert x == 6 and imm8 in (0x02, 0x08, 0x1B, 0x22, 0x49, 0x59, 0x8C), (
                     f"{name}+0x{off:x}: unexpected local load op=0x043 x={x} imm=0x{imm8:02x} (lsu=0x{lsu_word:08x})"
                 )
                 stats["ld_local6"] += 1
@@ -597,7 +598,7 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
             base=rv32_stage2_cms.STAGE2_CODE_BASE,
         )
         self.assertEqual(st2ph["ld_mmio"], 3)
-        self.assertEqual(st2ph["st_vga"], 5, "fb_shadow=False omits 3 shadow-mirror sites, leaving 2 VGA + 3 direct PCI MMIO")
+        self.assertEqual(st2ph["st_vga"], 6, "fb_shadow=False omits 3 shadow-mirror sites, leaving 2 VGA + 3 direct PCI MMIO + the trap report")
         self.assertGreater(st2ph["st_local6"], 0)
         self.assertGreaterEqual(st2p["in8"], 6, "Stage-2 PCI passthru must include Slave 8259A IRR in8 polls")
 

@@ -49,6 +49,7 @@ from cms_mod_loader import (
     _rr,
 )
 from rv32_stage2_s4 import emit_s4_cycle, emit_s4_init, emit_s4_poll
+from rv32_stage2_trap import emit_trap_report
 
 # Signed & sign-bit branch condition codes (execute.c:901-928)
 CC_S = 8    # negative (S=1)
@@ -4867,6 +4868,7 @@ def build_rv32_stage2(
     )
     if s4_cycle:
         emit_s4_cycle(a, fallback="sbi_hw_rst_sr8_1")
+        emit_trap_report(a)
     _emit_muldiv(a)
     _emit_fp(a)
     _emit_csr(a, enable_jit=enable_jit, enable_hw_tlb=enable_hw_tlb, hw_tsc_time=hw_tsc_time)

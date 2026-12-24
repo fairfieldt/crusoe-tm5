@@ -226,6 +226,8 @@ The page checks results, not exception flags of the host FPU or timing below the
   2. Patch `IRAM+0x0C0` (`0x11018`) and `IRAM+0x0D0` (`0x1101A`) with stock `BR 0x11b0a0` (`0x80023614 0x74800003`), which saves/restores all of `r48..r57` and CSRs in `local5[0xBD..0xCB]`, runs `0x11acb0 -> IRAM+0x1C00 -> IRAM+0x1B40 -> IRAM+0xEE0`, and resumes cleanly via `0x11b1a0..0x11b230` (`BRU_IND_00`).
   3. Keep our `vec1` entry flag in CMS RAM (`OFF_JIT_VEC1_FLAG`, NOT `local5[0xC0]`, which `0x11b0c0` uses for `r51`), and in `IRAM+0x010` (`hw_tlb_vec1_dispatch`) transparently forward all non-TLB causes (`local6[0x22] not in {3, 4, 5, 6}`) to stock `BR 0x11b0a0` with `r0..r61` and `CSR 460:1` 100% preserved.
   4. **Atomic IRAM patching order:** always patch `slot+1` (`BR`) *before* `slot+0` for every 2-bundle vector, patch `IRAM+0x010` (`0x11003` → `0x11002`) *last*, and never overwrite unused stock IRAM vectors (`0, 2..7, 14, 15`).
+- **Stock's DMA handler halts the processor if an `LDP` slot is live.** `local6[0x8C]` is the bit mask of the live slots (slots 3 and 7: `0x88`). `IRAM+0x1B40` asserts that it is 0 (`CATNE r31`; read from the code, the halt itself was not provoked). The trap does arrive with a slot live: 40 of 40 trials with an uncached load in the window. `ROLLBK` clears it at once; after a `CMIT=1` molecule it still reads as set 2 molecules later, and as clear after 3. Gated stores do not show in it, and a `CMIT=0` `FLUSHB` does not clear it.
+- **Cause 14 is raised by uncached loads only** (measured with an OHCI controller that writes and reads memory every 1 ms: about 3 traps per frame while polling a device register, none in 76 ms of NOPs, cached loads or L2 misses). With a write pending to a line the CPU has cached, the device then waits until the next uncached load. So no uncached load may run in a window with `LDP`s; the JIT rolls back before every device access.
 
 ---
 
@@ -301,8 +303,6 @@ Verified live on physical Sony VAIO PCG-C1MSX (`TM5800`, CMS `4.3.0#7`) via `tm5
   - Any commit empties the slots, **but one molecule late**: a store (16 of 16 trials) or an ordinary load (15 of 16) in the molecule right after the commit still traps on them, also after a taken branch. Keep guest accesses out of that molecule.
   - Slots survive TLB and micro-TLB refills and everything the handlers do under `CMIT=0` (CMS, `local5`, `local6` and physical accesses, CSR reads and writes, branches). The saved PC is exact for causes 1, 10 and 11. The `x` field of `LDP` is ignored, and load-use distance and byte merging equal those of `x=48`.
 
-- **Not safe in the RV32 JIT yet:** with `LDP`/`STAM` windows (7d7a83c) Linux froze on the VAIO soon after X started, although USB traffic, the stress test and all benchmarks were fine. The Radeon is the extra bus master then. Untested suspects: the stock DMA handler reads with a plain `LD.ram` (`IRAM+0x10E0`), which would trap with cause 10 inside the handler if it hits a live slot; and several DMA writes in one window on top of the gated stores could fill the 31-entry store buffer (cause 12).
-
 ### 5.5 Normal-Code `ROLLBK` & `d=40` vs `d=56` Store-to-Load Visibility (`T12a`–`T12e`, 2026-12-22)
 - **`ROLLBK` (`0x44000000, 0x54800003`, `CMIT=0`) in Normal Code (`T12b`, `T12e_rb1`):** Works cleanly in normal `s49=0` code with zero traps (`vc=0`) and restores shadowed `r0..r47` even when immediately followed by a `CMIT=1` bundle on cycle +1 (`res[21]=0x11111111`, `res[29]=0x11111111`, `res[30]=0`).
 - **`d=40` (`0x044, d=40, CMIT=0`) vs `x=48` (`0x040, x=48`) Hazard (`T12a`, `T12b`):**
@@ -310,7 +310,8 @@ Verified live on physical Sony VAIO PCG-C1MSX (`TM5800`, CMS `4.3.0#7`) via `tm5
   - `T12b`: In `0x7F` native mode, `st32_guest_va (d=40, CMIT=0)` followed by normal-code `ROLLBK` did **not** discard the guest RAM write (`res[22]=0xDEAD4444`).
   - These two results hold for `d=40` only (an earlier version of this section drew the rule "commit on every store" from them).
 - **Gated guest stores: `STAM` or `d=56` with `CMIT=0` (16 trials per case, 2026-12-23):** `ROLLBK` undoes them completely. `x=48` and `LDP` loads see them from the next molecule on, including byte merging, overlapping stores (the last one wins), line-crossing stores and a second VA of the page. They survive TLB refills, and the next `CMIT=1` molecule of any kind commits them.
-  - The buffer holds **31 guest stores**, however many lines they touch; the 32nd traps with cause 12. CMS (`d=12`), `local5` and `local6` stores do not count towards it, and `d=12` stores are not undone by `ROLLBK`.
+  - The buffer holds **31 entries**; the 32nd store under `CMIT=0` traps with cause 12, however few lines the stores touch. A guest store takes one entry, and so do **`ST.local` with `d=29` and `FIST.local.64`**: an MMX multiply sequence takes 3 (10 multiplies plus one store fit, 10 plus two trap). `ST.local` with `d=13`, CMS (`d=12`) and `local6` stores take none, and `d=12` stores are not undone by `ROLLBK`.
+  - The multiplies are what froze Linux when X started (7d7a83c): a run of them without a branch filled the buffer, and cause 12 went to stock CMS's x86 rollback, which never comes back.
 - **The multiply sequence works under `CMIT=0`:** `ST.local5` -> `FILD.local` -> `IMULS` -> `FIST.local` -> `LDR.local` gives the right product, also with a TLB refill in the middle, with two overlapped multiplies, and when redone after a `ROLLBK`.
 
 ### 5.6 Speculation Across TLB Traps on Real Silicon (`T13` probe + Linux A/B, VAIO, 2026-12-23)

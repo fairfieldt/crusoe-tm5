@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import struct
 import sys
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rv32_stage2_cms as s2  # noqa: E402
 import rv32_stage2_s4 as s4  # noqa: E402
+import rv32_stage2_trap as trap  # noqa: E402
 import tm5  # noqa: E402
 from test_rv32_jit_vliw import A2, RV32Prog, Stage2TestCPU, ZERO  # noqa: E402
 from vaio_warm_boot import WDT_MARGIN_S  # noqa: E402
@@ -228,6 +230,36 @@ class Stage2S4Tests(unittest.TestCase):
         self.assertEqual(how, "steps")
         self.assertGreater(t, 2)
         self.assertEqual(dev.log, [])
+
+    def test_unexpected_trap_is_reported(self) -> None:
+        """A trap that has no handler: the record is drawn on the panel, then the S4 power cycle starts."""
+        code, labels = stage2(0)
+        c = Stage2TestCPU(code, bytearray(s2.RV_GUEST_BASE + 0x30000), s2.RV_RAM_BASE)
+        for r in range(63):
+            c.regs[r] = 0
+        pc = 0x00480100
+        c.regs[s2.R_STATE], c.regs[s2.R_PC], c.regs[s2.R_M3] = s2.STAGE2_STATE_BASE, 0xC0123456, pc
+        c.csrs.update({(0x4E0, 56): 0x7F000000 | pc >> 3, (0x4E0, 57): 0x57, (0x460, 58): 0x58, (0x4E0, 48): 0x48,
+                       (0x4E0, 49): 0x49, (0x460, 8): 8})
+        c.pc = labels["hw_trap_fatal"]
+        lit: set[int] = set()
+        while c.pc != labels["vaio_s4_cycle"]:
+            self.assertLess(c.steps, 2_000_000)
+            if c.pc == labels["htr_wait"] and c.regs[10] == 0xFFFFFF:
+                lit.add((c.regs[4] - trap.FB) // 4)
+            if c.pc in (labels["mmio_write"], labels["s4_delay"]):
+                c.pc = c.read_link()
+            c.step()
+        words = struct.unpack("<20I", c.mem.read("ram", s2.STAGE2_STATE_BASE + trap.REC, 80))
+        self.assertEqual((words[4], words[8], words[9]), (0x7F000000 | pc >> 3, 0xC0123456, pc))
+        shown = []  # read the panel back
+        for w in range(trap.WORDS):
+            x0, y0, text = 60 + w % 4 * 288, 60 + w // 4 * 70, ""
+            for d in range(8):
+                rows = tuple(sum(((y0 + 5 * r) * 1280 + x0 + 28 * d + 5 * b in lit) << 3 - b for b in range(4)) for r in range(7))
+                text += next(k for k, v in trap.FONT_4X7.items() if v == rows)
+            shown.append(int(text, 16))
+        self.assertEqual(tuple(shown), words)
 
 
 if __name__ == "__main__":

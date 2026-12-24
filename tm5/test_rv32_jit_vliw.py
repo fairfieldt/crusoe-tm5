@@ -145,6 +145,9 @@ class RV32Prog:
     def slli(self, rd: int, rs1: int, sh: int) -> None:
         self.w32(_i_type(sh & 31, rs1, 1, rd, 0x13))
 
+    def fence_rw(self) -> None:
+        self.w32(0x0330000F)
+
     def srli(self, rd: int, rs1: int, sh: int) -> None:
         self.w32(_i_type(sh & 31, rs1, 5, rd, 0x13))
 
@@ -623,11 +626,27 @@ class Stage2TestCPU(tm5.CPU):
         #     (forwarding to subsequent loads in the same window; discarded atomically on ROLLBK!)
         self._hw_shadow_r: list[int] = [self.regs.get(i, 0) for i in range(48)]
         self._hw_spec_stores: list[tuple[int, int, int]] = []
+        self._hw_spec_locals = 0  # ST.local d=29 and FIST.local in the window: they use the store buffer too (QUIRKS 5.5)
         self._hw_spec_dirty: bool = False
         self.hw_rollbacks = 0
+        # Physical alias hardware (QUIRKS 5.4): slot -> (PA, width) of LDPs since the last commit
+        self._hw_ldp: dict[int, tuple[int, int]] = {}
+        self._hw_ldp_dying = False  # the previous molecule committed armed slots, which this one still sees
+        self._hw_after_commit = True
+        self.hw_ldps = 0
+        self.hw_alias_traps = 0
         self.jit_cmit0_bundles = 0
         self.hw_spec_stores_committed = 0
         self.hw_spec_stores_discarded = 0
+
+    def _check_store_buffer(self) -> None:
+        if len(self._hw_spec_stores) + self._hw_spec_locals >= 31:
+            raise SiliconViolation(f"More than 31 uncommitted store buffer entries (cause 12) at PC=0x{self.pc:08x}")
+
+    def _count_spec_local(self, b) -> None:
+        if not b.commit:
+            self._check_store_buffer()
+            self._hw_spec_locals += 1
 
     def _check_silicon_before_exec(
         self, b: tm5.Bundle
@@ -911,9 +930,9 @@ class Stage2TestCPU(tm5.CPU):
                     )
                 if d in (12, 28):
                     is_st_cms = True
-            elif op in (0x040, 0x050):  # Load
+            elif op in (0x040, 0x050) or (0x100 <= op < 0x140 and (op & 7) == 0):  # Load
                 chk_lsu(y, f"LD op=0x{op:03x} addr")
-                if op == 0x040 and x == 48 and (load_haz & set(range(52, 61))):
+                if (op >= 0x100 or op == 0x040 and x == 48) and (load_haz & set(range(52, 61))):
                     raise SiliconViolation(
                         f"Rule 14 (trapping HW-TLB LD with in-flight vec1-scratch load): PC=0x{self.pc:08x} "
                         f"ld*_guest_va executed while {sorted(load_haz)} still in load_delay pipeline"
@@ -939,6 +958,7 @@ class Stage2TestCPU(tm5.CPU):
                 imm8 = atom & 0xFF
                 if d == 29 and imm8 in (8, 9):
                     chk_lsu(x, "ST.local val")
+                    self._count_spec_local(b)
                 elif d == 13:
                     chk_lsu(x, f"ST local5[0x{imm8:02x}] val")
                 elif d == 14:
@@ -962,10 +982,11 @@ class Stage2TestCPU(tm5.CPU):
                         f"MMX IMUL->FIST hazard: PC=0x{self.pc:08x} stores w{x} only "
                         f"{self.steps - self._wreg_imul_step[x]} bundle(s) after IMUL (stock CMS 117/117 requires >=5)"
                     )
-            elif op in (0x044, 0x054, 0x05C):  # Store
+                self._count_spec_local(b)
+            elif op in (0x044, 0x054, 0x05C, 0x144):  # Store
                 chk_lsu(x, f"ST op=0x{op:03x} val")
                 chk_lsu(y, f"ST op=0x{op:03x} addr")
-                if op == 0x044 and d == 56 and (load_haz & set(range(52, 61))):
+                if (op == 0x144 or op == 0x044 and d == 56) and (load_haz & set(range(52, 61))):
                     raise SiliconViolation(
                         f"Rule 14 (trapping HW-TLB ST with in-flight vec1-scratch load): PC=0x{self.pc:08x} "
                         f"st*_guest_va executed while {sorted(load_haz)} still in load_delay pipeline"
@@ -1078,7 +1099,7 @@ class Stage2TestCPU(tm5.CPU):
         return None
 
     def _enter_hw_tlb_trap(self, iram_pc: int, va: int, *, is_miss: bool, cause22: int = 0) -> None:
-        if self.unified_vec1:
+        if self.unified_vec1 or cause22 in (1, 10, 11):
             iram_pc = 0x04000010
             self._in_hw_tlb_vec1 = True
             self.hw_vec1_traps += 1
@@ -1155,6 +1176,7 @@ class Stage2TestCPU(tm5.CPU):
                         self.regs[i] = self._hw_shadow_r[i]
                     self.hw_spec_stores_discarded += len(self._hw_spec_stores)
                     self._hw_spec_stores.clear()
+                    self._hw_spec_locals = 0
                     self._hw_spec_dirty = False
                     self.hw_rollbacks += 1
                     self.pc += len(b.words) * 4
@@ -1279,8 +1301,15 @@ class Stage2TestCPU(tm5.CPU):
         kind: str | None = None
         addr = val = width = 0
 
-        # 0c. HW-TLB translated guest VA loads (op=0x40, x=48 non-speculative for CMIT=1, k=1,2,3)
-        if op == 0x040 and x in (32, 48) and k in (1, 2, 3):
+        # 0c. HW-TLB translated guest VA loads (op=0x40, x=48 non-speculative for CMIT=1, k=1,2,3) and LDP
+        ldp = 0x100 <= op < 0x140 and (op & 7) == 0
+        if ldp and (x != 0 or k == 0 or b.commit or self._hw_after_commit):
+            # The first molecule after a commit is not recorded on real silicon: a later alias would go unnoticed.
+            raise SiliconViolation(f"QUIRKS 5.4: LDP not armed (or malformed) at PC=0x{self.pc:08x}")
+        if self._hw_ldp_dying and (ldp or (op == 0x040 and x == 48) or op == 0x144 or (op == 0x044 and d == 56)):
+            # The old slots are still live there.
+            raise SiliconViolation(f"QUIRKS 5.4: guest access right after the commit of a window with LDPs at PC=0x{self.pc:08x}")
+        if ldp or (op == 0x040 and x in (32, 48) and k in (1, 2, 3)):
             if x == 32 and b.commit:
                 raise SiliconViolation(f"Real-silicon violation: speculative ld_guest_va (x=32) with CMIT=1 at PC=0x{self.pc:08x}!")
             va = self.read_reg(y)
@@ -1299,10 +1328,20 @@ class Stage2TestCPU(tm5.CPU):
                 self.hw_tlb_prots += 1
                 self._enter_hw_tlb_trap(0x04000080, va, is_miss=False, cause22=4)
                 return True
-            self.hw_tlb_hits += 1
+            if ldp and (va & 31) + width > 32:
+                self._enter_hw_tlb_trap(0x04000010, va, is_miss=False, cause22=1)
+                return True
             addr = (pte & 0xFFFFF000) | (va & 0xFFF)
+            if not ldp and any(addr < la + lw and la < addr + width for la, lw in self._hw_ldp.values()):
+                self.hw_alias_traps += 1
+                self._enter_hw_tlb_trap(0x04000010, va, is_miss=False, cause22=10)
+                return True
+            self.hw_tlb_hits += 1
             if addr + width > len(self.guest_ram):
                 raise tm5.Stop("guest-phys-oob", addr, width)
+            if ldp:
+                self._hw_ldp[(op >> 3) & 7] = (addr, width)
+                self.hw_ldps += 1
             buf = bytearray(self.guest_ram[addr : addr + width])
             if self._hw_spec_stores:
                 # TM5800 intra-window store-to-load forwarding from pending d=40 gated stores!
@@ -1319,8 +1358,9 @@ class Stage2TestCPU(tm5.CPU):
         #   - main TLB miss -> IRAM+0x0A0 with local6[0x22] = 0
         #   - W=0 fault (enforced ONLY when local6[0x02] & 0x09 != 0!) -> IRAM+0x0A0 with local6[0x22] = 4
         #   - uTLB (SMC cache) miss on main-TLB hit -> IRAM+0x0B0
-        elif op == 0x044 and d in (40, 56) and k in (1, 2, 3):
-            if d == 40 and b.commit:
+        # and STAM (op=0x144): the same store, checking only the alias slots in its mask d
+        elif (op == 0x144 or op == 0x044 and d in (40, 56)) and k in (1, 2, 3):
+            if op == 0x044 and d == 40 and b.commit:
                 raise SiliconViolation(f"Real-silicon violation: speculative st_guest_va (d=40) with CMIT=1 at PC=0x{self.pc:08x}!")
             va = self.read_reg(y)
             width = 1 << (k - 1)
@@ -1347,16 +1387,23 @@ class Stage2TestCPU(tm5.CPU):
                 self.hw_utlb_misses += 1
                 self._enter_hw_tlb_trap(0x040000B0, va, is_miss=False, cause22=6)
                 return True
-            self.hw_tlb_hits += 1
             addr = (pte & 0xFFFFF000) | (va & 0xFFF)
+            amask = d if op == 0x144 else 0xFF
+            if any((amask >> i) & 1 and addr < la + lw and la < addr + width for i, (la, lw) in self._hw_ldp.items()):
+                self.hw_alias_traps += 1
+                self._enter_hw_tlb_trap(0x04000010, va, is_miss=False, cause22=11)
+                return True
+            self.hw_tlb_hits += 1
             val = self.read_reg(x) & ((1 << (width * 8)) - 1)
             if addr + width > len(self.guest_ram):
                 raise tm5.Stop("guest-phys-oob", addr, width)
-            if d == 40:
-                if len(self._hw_spec_stores) >= 8:
-                    raise SiliconViolation(
-                        f"Real-silicon violation: >8 pending d=40 gated stores before CMIT=1 at PC=0x{self.pc:08x}!"
-                    )
+            if op == 0x044 and d == 40 and len(self._hw_spec_stores) >= 8:
+                raise SiliconViolation(
+                    f"Real-silicon violation: >8 pending d=40 gated stores before CMIT=1 at PC=0x{self.pc:08x}!"
+                )
+            if self._hw_spec_stores or not b.commit:
+                # Every CMIT=0 guest store waits for the commit (QUIRKS 5.5); the 32nd one traps with cause 12.
+                self._check_store_buffer()
                 kind = "st_guest_spec"
             else:
                 kind = "st_guest"
@@ -1474,7 +1521,11 @@ class Stage2TestCPU(tm5.CPU):
         if not self._exec_stage2_special(b):
             self.execute(b)
         if not prev_in_trap and not self._in_hw_tlb_trap and not (0x04000000 <= prev_pc < 0x04002000):
+            self._hw_after_commit = bool(b.commit)
+            self._hw_ldp_dying = bool(b.commit and self._hw_ldp)
             if b.commit:
+                self._hw_ldp.clear()
+                self._hw_spec_locals = 0
                 if self._hw_spec_stores:
                     for s_addr, s_w, s_val in self._hw_spec_stores:
                         self.guest_ram[s_addr : s_addr + s_w] = s_val.to_bytes(s_w, "little")
@@ -1526,6 +1577,8 @@ class Stage2TestCPU(tm5.CPU):
             "hw_tlb_diverts_sw": rd(jit.OFF_JIT_HW_TLB_DIVERTS),
             "hw_tlb_flushes_sw": rd(jit.OFF_JIT_HW_TLB_FLUSHES),
             "hw_tlb_hits": self.hw_tlb_hits,
+            "hw_ldps": self.hw_ldps,
+            "hw_alias_traps": self.hw_alias_traps,
             "hw_tlb_misses": self.hw_tlb_misses,
             "hw_tlb_prots": self.hw_tlb_prots,
             "hw_tlb_evictions": self.hw_tlb_evictions,
@@ -3426,12 +3479,14 @@ class TestRv32JitVliw(unittest.TestCase):
         p.li(S0, 0x80010000)
         p.lw(A0, 0, S0)                   # hits RAM (0x12345678), installs W=0 in HW TLB!
         p.sw(A0, 0, S0)                   # WARM HIT W=0 -> IRAM+0x080 -> CAUSE_STORE_PAGE_FAULT (15)!
+        p.fence_rw()                      # keeps the faulting loads below from moving above the store and rolling back first
 
         # 2. Clean writable (W=1, D=0) page: load installs W=0, then store triggers IRAM+0x080!
         p.li(S1, 0x80011000)
         p.lw(A1, 0, S1)                   # hits RAM (0xAABBCCDD), installs W=0 in HW TLB!
         p.sw(A1, 0, S1)                   # WARM HIT W=0 -> IRAM+0x080 -> CAUSE_STORE_PAGE_FAULT (15)!
 
+        p.fence_rw()
         # 3. Unmapped load with rd == rs1 (must preserve rs1 for exact stval!)
         p.li(S2, 0x80020040)
         p.lw(S2, 0, S2)                   # IRAM+0x090 divert -> CAUSE_LOAD_PAGE_FAULT (13), stval=0x80020040!
@@ -4571,13 +4626,16 @@ class TestRv32JitVliw(unittest.TestCase):
         """CMIT=0 speculation under TLB evictions and handler register clobbers (see fuzz_rv32_jit_spec.py).
 
         Directed: an ALU op after `sw; lw <device>` ran twice, and a repeat-offender access must stop rolling back.
-        Seeds: variable shifts whose control was in r59 when a speculative load took a TLB miss before the shift."""
+        Seeds: variable shifts whose control was in r59 when a speculative load took a TLB miss before the shift;
+        400116: a MUL right after a block merge read an operand 2 molecules after its write (needs 3)."""
         import fuzz_rv32_jit_spec as fz
 
         ci, cj = fz.boot_pair()
-        seeds = (1047, 5100, 9081)
+        seeds = (1047, 5100, 9081)  # generated without merged byte accesses
         jobs = {f"directed {c}": (lambda c=c: fz.run_directed(ci, cj, c)) for c in range(fz.NDIRECTED)}
-        jobs.update({f"seed {s}": (lambda s=s: fz.one(ci, cj, s)[0]) for s in seeds})
+        jobs.update({f"seed {s}": (lambda s=s: fz.one(ci, cj, s, merge=0)[0]) for s in seeds})
+        jobs["seed 400116"] = lambda: fz.one(ci, cj, 400116)[0]
+        jobs.update({f"alias loop {s}": (lambda s=s: fz.one_alias(ci, cj, s)) for s in range(6)})
         for name, msg in zip(jobs, fz.in_children(jobs.values())):
             with self.subTest(name):
                 self.assertEqual(msg, "")
@@ -4711,6 +4769,115 @@ class TestRv32JitVliw(unittest.TestCase):
             return c.steps
 
         self.assertLess((steps(2400) - steps(2000)) / (400 * 16), 1.5)
+
+
+    def _hot_loop(self, body, n: int, **init) -> tuple[Stage2TestCPU, bytearray]:
+        """Run `body` n times under Sv32 (A1 = 0x80010000, A3 = 0x80011000, A2 = n down to 1, A4 = 0)."""
+        _, code = _get_stage2_binaries(enable_hw_tlb=True)
+        p = RV32Prog()
+        p.li(T0, 0x80000000 | (0x80030000 >> 12))
+        p.csrrw(ZERO, 0x180, T0)
+        p.li(A1, 0x80010000)
+        p.li(A3, 0x80011000)
+        p.li(A2, n)
+        p.li(A4, 0)
+        p.label("hot")
+        body(p)
+        p.addi(A2, A2, -1)
+        p.bne(A2, ZERO, "hot")
+        p.addi(A7, ZERO, 8)
+        p.ecall()
+        blob = p.finalize()
+        ram = bytearray(s2.RV_GUEST_BASE + 0x40000)
+        ram[s2.RV_GUEST_BASE : s2.RV_GUEST_BASE + len(blob)] = blob
+        struct.pack_into("<I", ram, s2.RV_GUEST_BASE + 0x30000 + 0x200 * 4, ((0x80000000 >> 12) << 10) | 0xCF)
+        c = Stage2TestCPU(code, ram, s2.RV_RAM_BASE)
+        while not c.halted and c.steps < 3_000_000:
+            c.step()
+        self.assertTrue(c.halted)
+        return c, ram
+
+    def test_30_loads_move_above_gated_stores(self) -> None:
+        """Loads move above uncommitted stores of other addresses (LDP), and results stay exact when they do alias.
+        An access that keeps trapping on alias slots (causes 10 and 11, QUIRKS 5.4) stops doing so for good."""
+        def stores(p):
+            for i in range(3):
+                p.sw(A2, 64 + 4 * i, A1)
+
+        def no_alias(p):
+            stores(p)
+            p.lw(T1, 0, A3)
+            p.add(A4, A4, T1)
+
+        def store_hits(p):         # the load that moved up reads what the store before it wrote (cause 11)
+            p.addi(S0, A1, 0)
+            for i in range(4):
+                p.sw(A2, 4 * i, A1)
+                p.sw(A2, 64 + 4 * i, A1)
+                p.lw(T1, 4 * i, S0)
+                p.add(A4, A4, T1)
+
+        def reload(p):             # a second load of a word whose first load moved up (cause 10)
+            p.addi(S0, A3, 0)
+            stores(p)
+            p.lw(T1, 0, A3)
+            p.lw(T2, 0, S0)
+            p.add(A4, T1, T2)
+
+        def reload_store(p):       # ... and a store of it, in the next window
+            reload(p)
+            p.addi(T1, T1, 1)
+            p.sw(T1, 0, S0)
+
+        n = 1500
+        for body, a4, alias in ((no_alias, 0, False), (store_hits, 4 * (n * (n + 1) // 2) & 0xFFFFFFFF, True), (reload, 0, True), (reload_store, 2 * (n - 1), True)):
+            with self.subTest(body.__name__):
+                c, _ = self._hot_loop(body, n)
+                self.assertEqual(c.read_rv_xregs(is_jit=True)[A4], a4)
+                self.assertGreater(c.hw_ldps, 0)
+                self.assertEqual(c.hw_alias_traps > 0, alias)
+                self.assertLess(c.hw_rollbacks, 20, "an access keeps rolling back")
+
+    def test_31_mul_and_fused_accesses_stay_speculative(self) -> None:
+        """MUL and the merged byte loads/stores do not end a CMIT=0 window: the stores around them commit with the loop
+        branch, not one by one."""
+        def body(p):
+            p.sw(A2, 0, A1)
+            p.mul(T1, A2, A2)
+            p.sw(T1, 4, A1)
+            p.sb(T1, 8, A1)
+            p.sb(T1, 0, A3)
+            for sh, o in ((24, 3), (16, 2), (8, 1)):
+                p.srli(T2, T1, sh)
+                p.sb(T2, o, A3)
+            p.sw(T2, 12, A1)
+
+        commits = {}
+        for n in (1500, 1900):
+            c, ram = self._hot_loop(body, n)
+            commits[n] = c.hw_spec_stores_committed
+            self.assertEqual(struct.unpack_from("<2I", ram, s2.RV_GUEST_BASE + 0x10000), (1, 1))
+            self.assertEqual(struct.unpack_from("<I", ram, s2.RV_GUEST_BASE + 0x11000), (1,))
+        self.assertEqual(commits[1900] - commits[1500], 400 * 5)
+
+    def test_32_multiplies_fit_the_store_buffer(self) -> None:
+        """A multiply takes 3 of the 31 store buffer entries. X's pixel blending is long runs of them without a branch;
+        a window that held them all trapped with cause 12 and froze the VAIO."""
+        def muls(p):
+            for i in range(12):
+                p.mul(T1, A2, A2)
+
+        def stores_and_muls(p):
+            for i in range(12):
+                p.sw(A2, 64 + 4 * i, A1)
+            for i in range(6):
+                for r in (T1, T2, A4, A5):
+                    p.mul(r, A2, A2)
+
+        for f in (muls, stores_and_muls):
+            with self.subTest(f.__name__):
+                c, _ = self._hot_loop(f, 700)      # Stage2TestCPU raises on the 32nd entry
+                self.assertEqual(c.read_rv_xregs(is_jit=True)[T1], 1)
 
 
 if __name__ == "__main__":
