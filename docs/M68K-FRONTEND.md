@@ -215,9 +215,29 @@ Taken over from the RV32 work on 2026-12-26 (the rules are in `TM5800-REAL-SILIC
 Encodings, constants and `audit_link_gap` (checks `MTLR` on every path of an image) are in `tm5_jit_common.py`; TSC reads and
 port access come from `RV32Asm`.
 
-Not taken over: gated stores with rollback and load forwarding past them (947e02d7). `ROLLBK` restores `r0..r47` only, and
-the 68040 JIT keeps D6, D7 and A0-A7 in `r48..r57`. It would need another register map, a way back to the start of a window
-for every fault, and its own test campaign on the VAIO. The 68000 JIT has no scheduler that could use any of this.
+Loads in front of stores work differently here. RV32 lets a load pass a store whose address it does not know, with gated
+stores and `ROLLBK` behind it (947e02d7). `ROLLBK` restores `r0..r47` only, and the 68040 JIT keeps D6, D7 and A0-A7 in
+`r48..r57`. The 68k optimisers therefore prove at translation time that the bytes differ, and need no rollback:
+
+| | 68040 (`m68k040_jit_opt.py`) | 68000 (`m68k_jit_pack.py`, new) |
+|---|---|---|
+| copies, constants | yes | copies |
+| load of what was just stored or loaded | yes, if base and displacement are the same | no |
+| load in front of a store | same base and other bytes | no: accesses stay in order |
+| results and flags nobody reads | dropped; the exits' stubs make what they need | scratch results dropped; flags by the translator, if the next instruction sets them all |
+| scheduling | over the whole block, also past side exits | from branch to branch |
+| loop unrolling | up to 8 copies, 48 instructions | no |
+| following calls and jumps | yes, code of up to 3 other pages in a block | no |
+
+**Blocks with code of other pages (68040).** Where a block enters another page, a guard compares the key of the current
+mapping. After any change (PFLUSH, supervisor/user, a store into translated code) `jx_xpg` checks the pages once and renews the
+guards, or drops the block. `test_random_code_page_changes` changes mappings and code under such blocks.
+
+**Early events (68040).** A block runs only if the countdown to the next event covers all its instructions. Longer blocks left
+more of the countdown to the interpreter, which cost more than they gained. If the platform keeps time by the TSC, the
+event now comes early instead (`OFF4_EARLY`). With the deterministic clock nothing changed.
+
+Results on the VAIO: `results/vaio-m68k-jit-bench-20261226.md`.
 
 ### Programmer's switch, crash report, end of a run on the VAIO
 
@@ -238,6 +258,15 @@ stop puts eight rows of registers on the panel for 40 seconds (its docstring has
 `rv32_stage2_s4.py` returns to the loader without the BIOS's F1 prompt. Before, each of these was an endless loop behind
 the last picture. Shut Down takes the same way out, 2.5 seconds later so that the disk can write its cache. Runs with a
 watchdog end 20 seconds before it in the same way; `--no-wdt` runs have no such limit.
+
+The 68000 images (`vaio_m68k_boot.py`) end in the same S4 cycle: 15 seconds after the program has stopped, or 20 seconds before
+the watchdog. The deadline is polled when the program reads the timer and at each VBL, so a program that does neither is
+still ended by the watchdog.
+
+**Open: 0211 after 68040 runs.** Filmed on 2026-12-26: after a 68040 benchmark the S4 cycle works, but the BIOS then stops at
+"0211: Keyboard error", with old and new builds. The watchdog, still running, restarts the machine 20 seconds after
+the cycle began, and that start goes through. So do not build a 68040 image with `--no-wdt` for an unattended run. The 68000
+images, whose loader starts no USB devices, do not stop there.
 
 **Known crash of the Mac software, not of the core:** Shufflepuck Cafe with Apple Menu Options (the control panel of the
 System 7.5.3 disk): start a match, press Esc, then press the mouse button on a menu title. The Mac jumps into the middle of
@@ -276,6 +305,7 @@ export M68K_SST_DIR=/tmp/cpu-suites/singlesteptests M68K_MUSASHI_DIR=/tmp/cpu-su
 export PYTHONPATH=tm5 QEMU_TM5=/path/to/qemu-system-tm5   # native runs only
 python3 tm5/m68k_singlestep.py --cpu 68000|68040 [-j 8] [--only ABCD,CHK] [-v]  # M68K_SST_STRICT=1: no categories
 python3 tm5/m68k_singlestep_native.py --cpu 68000|68040 --per-file 60 --batch 900
+# through the JIT (both native suites): M68K_JIT=1 for the 68000, M68K040_JIT_THRESH=1 for the 68040
 python3 tm5/m68k_musashi.py --cpu 68000|68040 --mode python|batch|native
 python3 -m unittest test_m68k_cpu_suites          # from tm5/; M68K_SST_LIMIT=0 runs all 2500/file
 ```
