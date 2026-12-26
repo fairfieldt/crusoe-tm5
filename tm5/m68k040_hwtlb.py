@@ -29,7 +29,8 @@ a divert keeps that top byte (3.5); flush stride 0x4000 with bit 0 set (3.6); PT
 (3a-G); they are patched (an unpatched one hangs, 3.1) and handled the same way, returning with BRU_IND_04.
 
 The handlers keep every register: R_TMP and R_TMP2 go to local5[0xC1], [0xC2] (the slots stock CMS uses
-there), V0..V4 to a save area in CMS RAM that the same entry reads back (3a-G: right on every entry).  When
+there) as the first thing in the handler.  The IRAM slot itself only does stock's dummy load: a DMA trap that
+interrupts the entry can lose the slot's LSU atom, so a save there could be lost.  V0..V4 go to a save area in CMS RAM that the same entry reads back (3a-G: right on every entry).  When
 the retried access traps again, the first entry's CMS-RAM stores are discarded (3.2); the second entry saves
 the same register values again."""
 
@@ -43,6 +44,7 @@ from m68k_stage2_bus import CFG_FLAG_QUIET_COM1, OFF_CFG_FLAGS, R_A0, R_LR, R_TM
 from quadra_stage2_crash import emit_trap_fatal
 from tm5_jit_common import (
     IRAM_BR_W1,
+    IRAM_DUMMY_W1,
     IRAM_NOP_W0,
     IRAM_SLOT_DMA0 as SLOT_DMA0,
     IRAM_SLOT_DMA1 as SLOT_DMA1,
@@ -66,7 +68,7 @@ HWT_END = 0x00AF8040
 L2_SWEEP = (0x00600000, 0x00E00000)
 L2_LINE = 64
 
-SAVE = (R_V0, R_V1, R_V2, R_V3, R_V4)  # at HWT_SAVE; R_TMP in local5[0xC1] (the IRAM slot), R_TMP2 in local5[0xC2]
+SAVE = (R_V0, R_V1, R_V2, R_V3, R_V4)  # at HWT_SAVE; R_TMP in local5[0xC1], R_TMP2 in local5[0xC2]
 S_MODE = 4 * len(SAVE)                  # HWT_SAVE + S_MODE: 0 = entered through vec1, 1 = through a fast vector
 
 
@@ -80,6 +82,7 @@ def emit_hwtlb(a, J) -> None:
         return base + a._labels[label]
 
     def save(mode: int) -> None:
+        a.st_local5(0xC1, R_TMP)            # (never in the IRAM slot: IRAM_DUMMY_W1)
         a.st_local5(0xC2, R_TMP2)
         a.movl(R_TMP, HWT_SAVE)
         a.st32_cms(R_TMP, R_V0)
@@ -140,7 +143,7 @@ def emit_hwtlb(a, J) -> None:
 
     a.commit_default = False
     # ================================================================= handlers (CMIT=0)
-    # vec1 (IRAM+0x010): {ST local5[0xC1], R_TMP} then here.  Cause in local6[0x22].
+    # vec1 (IRAM+0x010): a dummy load, then here with every register as it was.  Cause in local6[0x22].
     a.label("hwt_vec1")
     save(0)
     a.rdcsr_flags(R_V3)
@@ -459,17 +462,16 @@ def emit_hwtlb(a, J) -> None:
         a.movl(R_V3, slot)
         a.call("hwt_patch_slot")
 
-    st_l5_c1 = 0x247340C1 | (R_TMP << 8)
     for slot, entry in ((SLOT_PROT, "hwt_v080"), (SLOT_RMISS, "hwt_v090"), (SLOT_WMISS, "hwt_v0a0"),
                         (SLOT_UTLB, "hwt_v0b0")):
         patch(slot + 1, 0, br=entry)
-        patch(slot, IRAM_NOP_W0, st_l5_c1)
+        patch(slot, IRAM_NOP_W0, IRAM_DUMMY_W1)
     for slot in (SLOT_DMA0, SLOT_DMA1):
         patch(slot, *STOCK_BR_11B0A0)
     for slot in (SLOT_DMA0, SLOT_DMA1):
         patch(slot + 1, IRAM_NOP_W0, 0x54800003)
     patch(SLOT_VEC1 + 1, 0, br="hwt_vec1")
-    patch(SLOT_VEC1, IRAM_NOP_W0, st_l5_c1)
+    patch(SLOT_VEC1, IRAM_NOP_W0, IRAM_DUMMY_W1)
     a.ld_local6(R_V0, 0x02)
     a.ori(R_V0, R_V0, 0x09)
     a.andl(R_V0, R_V0, 0xFFFFFFFB)

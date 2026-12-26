@@ -41,6 +41,9 @@ IRAM_SLOT_DMA1 = 0x1101A   # IRAM+0x0D0 (PCI bus-master DMA vector 1)
 STOCK_BR_11B0A0 = (0x80023614, 0x74800003)  # BR 0x11b0a0 (stock unified dispatcher)
 IRAM_NOP_W0 = 0x14800003
 IRAM_BR_W1 = 0x74800003
+# Second word of the first molecule of a patched vector: stock 0x11b0a0's dummy `LD.local r62, [local5+0xA5]`. The first
+# LSU atom of an entry is lost when a DMA trap (cause 14) interrupts it, so it must never be a save (quirk 3.8).
+IRAM_DUMMY_W1 = 0x243F85A5
 
 
 def emit_rule7_publish_loop(

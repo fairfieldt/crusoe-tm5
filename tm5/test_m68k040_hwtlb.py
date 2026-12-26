@@ -12,6 +12,7 @@ from unittest import mock
 
 import m68k040_hwtlb
 from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
+from m68k_stage2_bus import R_TMP, R_TMP2
 from m68k_stage2_cms import build_m68k_stage2_binary, build_mac_config
 from test_m68k_stage2_cms import (
     DEFAULT_QEMU,
@@ -21,6 +22,7 @@ from test_m68k_stage2_cms import (
     qemu_has_hwtlb_model,
     run_m68k_on_tm5,
 )
+from tm5_jit_common import IRAM_DUMMY_W1
 
 STOP_PROGRAM = struct.pack(">II", 0x8000, 0x400).ljust(0x400, b"\0") + bytes.fromhex("4e722700")   # stop #$2700
 
@@ -57,6 +59,19 @@ class HwTlbBuild(unittest.TestCase):
             bad = raw[:off] + new + raw[off + 4:]
             with self.subTest(what), self.assertRaises(ValueError):
                 m68k040_hwtlb.check_icache_off(bad, syms, M040_CODE_BASE)
+
+    def test_no_register_is_saved_in_an_iram_slot(self) -> None:
+        """A DMA trap that interrupts an entry can lose the slot's own LSU atom (quirk 3.8): every slot that leads to our
+        handlers does stock's dummy load, and the handlers begin with both saves."""
+        raw, syms = build_m68k040_binary(jit=True)
+        lo, hi = (syms[k] - M040_CODE_BASE for k in ("hwt_init", "hwti_end"))
+        init = struct.unpack(f"<{(hi - lo) // 4}I", raw[lo:hi])
+        self.assertEqual(init.count(IRAM_DUMMY_W1), 5)
+        self.assertEqual([hex(w) for w in init if w & 0xFFFFC0FF == 0x247340C1], [])
+        for name in ("hwt_vec1", "hwt_v080", "hwt_v090", "hwt_v0a0", "hwt_v0b0"):
+            at = syms[name] - M040_CODE_BASE
+            first = [w1 & 0x1FFFFFFF for _w0, w1 in struct.iter_unpack("<II", raw[at:at + 16])]
+            self.assertEqual(first, [0x47 << 20 | 13 << 14 | R_TMP << 8 | 0xC1, 0x47 << 20 | 13 << 14 | R_TMP2 << 8 | 0xC2], name)
 
     def run_flat(self, raw: bytes) -> tuple[str, str]:
         cfg = build_mac_config(mode=0, flags=0, max_insns=1000, vbl_every=1000, init_pc=0, init_sp=0)
