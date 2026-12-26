@@ -38,7 +38,6 @@ from rv32_stage2_cms import (
     CC_L,
     CC_LE,
     CC_NS,
-    CC_S,
     MTLR_RET_GAP,
     RV32Asm,
 )

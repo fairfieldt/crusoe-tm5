@@ -265,6 +265,8 @@ JIT_FAULT_MAP_WATERMARK = 98304                     # 75% max load factor (~28,0
 #     0x25 ^ 0x38 = 0x1D (RO+A, W=0, WB cacheable RAM, bit 5 SMC = 0)
 #   IRAM slot = 0x11000 + offset // 8 (IRAM+0x010=0x11002 vec1, +0x080=0x11010 prot, +0x090=0x11012 miss)
 from tm5_jit_common import (
+    EXT8_OP,
+    IRAM_DUMMY_W1,
     IRAM_SLOT_DMA0 as IRAM_SLOT_VEC12,
     IRAM_SLOT_DMA1 as IRAM_SLOT_VEC13,
     IRAM_SLOT_PROT as IRAM_SLOT_TLB_PROT,
@@ -7589,7 +7591,7 @@ def _emit_jit_codegen_helpers(
     a.mov(J_E0, J_E5)
     a.addi(J_E1, 63, 63)
     a.mov(J_E2, J_E5)
-    a.movl(J_E3, 0x0C8)               # EXT8 zext8 in ALU0 (413 stock CMS 4.3.0#7 sites!)
+    a.movl(J_E3, EXT8_OP)             # EXT8 zext8 in ALU0 (413 stock CMS 4.3.0#7 sites!)
     a.call("jit_sched_alu0_only_rr")
     a.br("jld_store_spilled")
     a.label("jld_not_lbu")
@@ -7606,7 +7608,7 @@ def _emit_jit_codegen_helpers(
     # LH (f3=1) -> native 1-cycle ALU1 SEXT sext16 (0x0C8, x=dst, y=0; 77 stock CMS sites!)
     a.mov(J_E0, J_E5)
     a.mov(J_E1, J_E5)
-    a.movl(J_E3, 0x0C8)
+    a.movl(J_E3, EXT8_OP)
     a.cmpi(J_OP, 0)
     a.br_cc(CC_NE, "jld_sext16")
     a.mov(J_E2, J_E5)                 # sext8: y = x (ALU0 EXT8!)
@@ -14143,7 +14145,7 @@ def _emit_hw_tlb_runtime(
                 a.movl(R_M1, 0x74800003)
                 _emit_patch_iram_slot(R_M0, R_M1, slot + 1)
                 a.movl(R_M0, 0x14800003)
-                a.movl(R_M1, 0x243F85A5)
+                a.movl(R_M1, IRAM_DUMMY_W1)
                 _emit_patch_iram_slot(R_M0, R_M1, slot)
         else:
             a.movl(R_M0, 0x80023614)
@@ -14168,7 +14170,7 @@ def _emit_hw_tlb_runtime(
         # First molecule = stock 0x11b0a0's dummy `LD.local r62, [local5+0xA5]`: the first LSU atom of a
         # vec1 entry is lost when a DMA trap (cause 14) interrupts an MMIO load, so it must never be a save!
         a.movl(R_M0, 0x14800003)
-        a.movl(R_M1, 0x243F85A5)
+        a.movl(R_M1, IRAM_DUMMY_W1)
         _emit_patch_iram_slot(R_M0, R_M1, IRAM_SLOT_UNIFIED)
 
         # Enforce hardware W=0 and U=0 protection via RMW on local6[0x02]:
