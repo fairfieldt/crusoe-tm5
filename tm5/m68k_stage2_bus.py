@@ -310,20 +310,6 @@ class M68kStage2Asm(RV32Asm):
         assert 0 <= sh <= 31
         self.alu1(_imm(0x0A3, d, x, sh), commit=commit)
 
-    def st8_vga(self, addr_reg: int, val_reg: int, *, vga_sel: int = 25, commit: bool | None = None) -> None:
-        # Uncached 8-bit physical store (#86a, d=25, k=1) — bypasses L1/L2 cache directly to SDRAM for PCI DMA!
-        self.lsu((0x44 << 20) | ((vga_sel & 63) << 14) | ((val_reg & 63) << 8) | ((addr_reg & 63) << 2) | 1, commit=commit)
-
-    def in32_r0(self, port_reg: int, port4_reg: int, *, commit: bool | None = None) -> None:
-        # Exact Sony CMS 4.3.0#7 IN EAX, DX pair (0x0990c0..0x0990c8):
-        # FENCE; op=0x50 d=r0 x=18 y=port k=3; op=0x58 d=r0 x=18 y=port+4 k=3
-        self.mov(0, 63, commit=commit)
-        self.fence(commit=commit)
-        self.lsu((0x50 << 20) | (0 << 14) | (18 << 8) | ((port_reg & 63) << 2) | 3, commit=commit)
-        self.lsu((0x58 << 20) | (0 << 14) | (18 << 8) | ((port4_reg & 63) << 2) | 3, commit=commit)
-        self.nop(commit=commit)
-        self.nop(commit=commit)
-
     def ld8_phys(self, d: int, addr_reg: int, *, commit: bool | None = None) -> None:
         # Real TM5800 silicon LD.B (op=0x40, k=1) leaves upper 24 bits unzeroed!
         super().ld8_phys(d, addr_reg, commit=commit)
@@ -333,29 +319,6 @@ class M68kStage2Asm(RV32Asm):
         # Real TM5800 silicon LD.H (op=0x40, k=2) leaves upper 16 bits unzeroed!
         super().ld16_phys(d, addr_reg, commit=commit)
         self.andl(d, d, 0xFFFF, commit=commit)
-
-    def rdcsr1_tsc_lo(self, d: int, *, commit: bool | None = None) -> None:
-        # RDCSR1 d, 4e0:62 (exact CMS 4.3.0#7 0x0a5d10 TM5800 64-bit hardware TSC low 32 bits)
-        self.alu1(0x4E003E03 | ((d & 63) << 14), commit=commit)
-
-    def rdcsr1_tsc_hi(self, d: int, *, commit: bool | None = None) -> None:
-        # RDCSR1 d, 4e0:63 (exact CMS 4.3.0#7 0x0a5d08/0x0a5d18 TM5800 64-bit hardware TSC high 32 bits)
-        self.alu1(0x4E003F03 | ((d & 63) << 14), commit=commit)
-
-    def emit_rd_hw_time(self, lo_reg: int, hi_reg: int, tmp_reg: int) -> None:
-        """Tear-free TM5800 64-bit hardware TSC (860.05 MHz) >> 6 = 13,438,281 Hz (0 ISA I/O!)."""
-        self.rdcsr1_tsc_hi(hi_reg)
-        self.rdcsr1_tsc_lo(lo_reg)
-        self.rdcsr1_tsc_hi(tmp_reg)
-        self.cmpi(lo_reg, 0)
-        lbl_neg = self.uid("hwtsc_neg")
-        self.br_cc(CC_S, lbl_neg)
-        self.mov(hi_reg, tmp_reg)
-        self.label(lbl_neg)
-        self.shri(lo_reg, lo_reg, 6)
-        self.shli(tmp_reg, hi_reg, 26)
-        self.or_(lo_reg, lo_reg, tmp_reg)
-        self.shri(hi_reg, hi_reg, 6)
 
     def xori(self, d: int, x: int, imm8: int, *, commit: bool | None = None) -> None:
         assert x != R_TMP and -128 <= imm8 <= 127
