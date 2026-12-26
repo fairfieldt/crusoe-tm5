@@ -260,7 +260,8 @@ def audit_stage2_blob(
     check_widths: bool = True,
     check_subword: bool = True,
 ) -> tuple[list[str], list[str]]:
-    """Run shared TM5800 full-width ALU and quirk-2.1 subword-load audits on a Stage-2 blob."""
-    w_bad = audit_widths(code, base, only=only) if check_widths else []
+    """Run shared TM5800 full-width ALU and quirk-2.1 subword-load audits on a Stage-2 blob, except the ranges in `skip`
+    (stored templates: data here, with audits of their own)."""
+    w_bad = audit_widths(code, base, only=only, data=skip) if check_widths else []
     s_bad = audit_code(code, base, skip=skip)[1] if check_subword else []
     return w_bad, s_bad

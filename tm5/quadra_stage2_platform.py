@@ -89,8 +89,9 @@ if __name__ == "__main__":
     if len(raw) & 7:
         raw += bytes(8 - (len(raw) & 7))
     stats = audit_tm5_blob("quadra-stage2", raw)
-    stale = audit_code(raw, M040_CODE_BASE, skip=[(t.addr, t.addr + len(t.code)) for t in TEMPLATES.values()])[1]
-    stale += audit_widths(raw, M040_CODE_BASE)
+    stored = [(t.addr, t.addr + len(t.code)) for t in TEMPLATES.values()]
+    stale = audit_code(raw, M040_CODE_BASE, skip=stored)[1]
+    stale += audit_widths(raw, M040_CODE_BASE, data=stored)
     assert not stale, "\n".join(stale)
     print(
         f"quadra_stage2: {len(raw):,} bytes (core {syms['__core_bytes']:,}), "

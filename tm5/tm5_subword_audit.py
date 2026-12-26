@@ -336,6 +336,15 @@ def audit_code(code: bytes, base: int, *, skip: Iterable[tuple[int, int]] = (),
     return len(sites), [v for pc in sites for v in follow(read, pc, edge=edge)]
 
 
+def _swap_as_extension(m: tuple[int, ...] | None) -> tuple[int, ...] | None:
+    """The byte swap operations of m68k040_jit_opt (it replaces them before anything runs): the swap of a halfword
+    reads what a zero extension reads, and OP_BSW16's undefined upper half may only be stored as a halfword."""
+    if m is None or (m[1] >> 20) & 0x1FF not in (0x1C1, 0x1C2):
+        return m
+    x, d = (m[1] >> 8) & 63, (m[1] >> 14) & 63
+    return (0x0C8 << 20 | d << 14 | x << 8 | 3, (m[1] & 0xE0000000) | NOP << 20, *m[2:])     # zext16 d,x
+
+
 def audit_templates(templates: dict) -> tuple[int, list[str]]:
     """Stored templates: a stale register may not leave one through its end or any branch."""
     bad, count = [], 0
@@ -349,7 +358,7 @@ def audit_templates(templates: dict) -> tuple[int, list[str]]:
                  if getattr(t, "raw", False) and (m := read(pc)) is not None}
 
         def rd(pc: int, read=read, ext=ext, traps=traps) -> tuple[int, ...] | None:
-            m = read(pc)
+            m = _swap_as_extension(read(pc))
             if m is not None and pc in traps and pc in ext:
                 return (NOP << 20, 0xC0000000 | (NOP << 20))
             if m is not None and pc in ext:          # leaves the template: send it past the end

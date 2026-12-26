@@ -22,6 +22,7 @@ import re
 import struct
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.setdefault("M68K040_JIT_STATS", "1")       # (some checks count side exits; 0 = the normal build)
@@ -1277,18 +1278,54 @@ vectors:
 """
 
 
-def prog_sched_faults(seed: int, n_blocks: int = 24) -> str:
+def prog_sched_faults(seed: int, n_blocks: int = 24, overlap: bool = False) -> str:
     """Randomised multi-instruction blocks with mixed ALU, flags, shifts, branches and 5-6 memory accesses
     (loads/stores of .b/.w/.l at aligned, 2 mod 4 and odd offsets across distinct pages).  Each block is
     run once with all pages mapped (so it compiles at threshold 1), then once with each memory access's
     page unmapped (and, for stores, write-protected).  The access-fault handler hashes SR, PC, SSW, fault
-    address, all registers and all test-page bytes before mapping the page RW and restarting via RTE."""
+    address, all registers and all test-page bytes before mapping the page RW and restarting via RTE.
+    `overlap`: loops of ten passes instead, whose pointers are a few bytes apart, move and cross pages, with calls."""
     r = random.Random(seed)
     pte = lambda pg: 0x30400 + 4 * (0x40 + pg)                      # noqa: E731
     dregs = [f"%d{i}" for i in range(8)]
     blocks = []
     calls = []
-    for b in range(n_blocks):
+    for b in range(n_blocks if overlap else 0):
+        insns = []
+        ptrs = ["%a0", "%a1"] + (["%a2"] if r.random() < 0.5 else ["%a3", "%a4"] if r.random() < 0.5 else [])
+        for _ in range(r.randint(4, 9)):
+            p, q, z = r.choice(ptrs), r.choice(ptrs), r.choice("bwlll")
+            d1, d2 = r.sample(dregs, 2)
+            ea = r.choice([f"({p})+", f"{r.randrange(8) if z == 'b' else r.choice([0, 0, 2, 4, 4, 1, 3])}({p})", f"({p})"])
+            insns += r.choice([
+                [f"move.{z} {d1},{ea}"], [f"move.{z} {d1},{ea}"], [f"move.{z} {ea},{d1}"], [f"move.{z} {ea},{d1}"],
+                [f"add.{z} {ea},{d1}"], [f"add.{z} {d1},{ea}"], [f"cmp.{z} {ea},{d1}", f"scs {d2}"], [f"clr.{z} {ea}"],
+                [f"move.{z} {ea},{r.choice([0, 2, 4])}({q})"], [f"move.l {d1},({p})", f"move.w 2({p}),{d2}", f"move.b ({p}),{d1}"],
+                [f"addq.l #{r.choice([1, 2, 4])},{p}"], [f"lea {r.choice([-2, 2, 4])}({p}),{p}"],
+                [f"move.l {d1},-(%sp)", f"add.l {d2},{d1}", f"add.l (%sp)+,{d2}"], [f"bsr leaf_{b}"], [f"bsr leaf_{b}"],
+                [f"eor.l {d1},{d2}"], [f"rol.l #3,{d1}", f"addx.l {d1},{d2}"], [f"swap {d1}"]])
+        insns += ["subq.l #1,%a5", f"cmpa.l #{0x45110 - 10:#x},%a5", f"bne blk_{b}", "rts", f"leaf_{b}:"]
+        d1, d2 = r.sample(dregs, 2)
+        insns += r.choice([[f"add.l {d1},{d2}"], [f"move.l {d1},-(%sp)", f"move.l {d2},{d1}", f"move.l (%sp)+,{d2}"],
+                           [f"move.l {d1},(%a0)", f"add.l (%a1),{d2}"], [f"addq.l #3,{d1}", f"move.b 3(%sp),{d2}"]]) + ["rts"]
+        blocks.append(f"blk_{b}:\n" + "\n".join("    " * (":" not in x) + x for x in insns))
+        for pg, kind in [(-1, 0), (-1, 0)] + [(pg, kind) for pg in range(6) for kind in (1, 2)]:
+            calls.append(f"    moveq #{pg},%d0\n    moveq #{kind},%d1\n    lea blk_{b},%a5\n    bsr run_one")
+    wins, usp = ((0, 0xFC0), 0x1C) if overlap else ((0x100,), 0x11C)
+    ptr = [0x40FF0, 0x40FF0 + r.choice([1, 2, 4, 6]), 0x42010, 0x43FF4, 0x43FF8] if overlap else [0x40110 + 0x1000 * i for i in range(5)]
+    init_ptrs = "\n".join(f"    lea {v:#x},%a{i}" for i, v in enumerate(ptr))
+    init_wins = "\n".join(f"""    lea {w:#x}(%a0),%a1
+    moveq #15,%d4
+2:  move.l %d2,(%a1)+
+    add.l #0x01020305,%d2
+    rol.l #3,%d2
+    dbra %d4,2b""" for w in wins)
+    mix_wins = "\n".join(f"""    lea {w:#x}(%a0),%a1
+    moveq #15,%d2
+    exg %a0,%a1
+    bsr mix_mem
+    exg %a0,%a1""" for w in wins)
+    for b in range(0 if overlap else n_blocks):
         insns: list[str] = []
         pages: list[tuple[int, bool]] = []      # (page_idx, is_store)
         pg_order = list(range(5))
@@ -1405,12 +1442,8 @@ run_one:                                | d0 = page (-1: none), d1 = kind (1=unm
     lea 0x40000,%a0                     | init 64 bytes at start+0x100 of each of the 6 pages
     move.l #0x13579BDF,%d2
     moveq #5,%d3
-1:  lea 0x100(%a0),%a1
-    moveq #15,%d4
-2:  move.l %d2,(%a1)+
-    add.l #0x01020305,%d2
-    rol.l #3,%d2
-    dbra %d4,2b
+1:
+{init_wins}
     adda.l #0x1000,%a0
     dbra %d3,1b
     movem.l (%sp),%d0-%d1/%a5
@@ -1426,8 +1459,8 @@ run_one:                                | d0 = page (-1: none), d1 = kind (1=unm
 4:  move.l %a5,TARGET
     | run block in user mode so WP faults trigger; return via rts to user_ret -> trap #5
     lea user_ret,%a0
-    move.l %a0,0x5511C                  | write through physical alias (page 5 may be unmapped/WP)
-    lea 0x4511C,%a0
+    move.l %a0,{0x55000 + usp:#x}                  | write through physical alias (page 5 may be unmapped/WP)
+    lea {0x45000 + usp:#x},%a0
     move.l %a0,%usp
     move.w #0,-(%sp)                    | format 0 frame -> rte into user mode at TARGET
     move.l TARGET,-(%sp)
@@ -1440,11 +1473,7 @@ run_one:                                | d0 = page (-1: none), d1 = kind (1=unm
     move.l #0x55AA55AA,%d5
     move.l #0xDEADBEEF,%d6
     move.l #0x01234567,%d7
-    lea 0x40110,%a0
-    lea 0x41110,%a1
-    lea 0x42110,%a2
-    lea 0x43110,%a3
-    lea 0x44110,%a4
+{init_ptrs}
     lea 0x45110,%a5
     lea 0x20000,%a6
     rte
@@ -1510,11 +1539,8 @@ mix_all:
     bsr mix
     lea 0x50000,%a0                     | physical frames 0..5 (always mapped at 0x50000..0x55000)
     moveq #5,%d3
-1:  lea 0x100(%a0),%a1
-    moveq #15,%d2
-    exg %a0,%a1
-    bsr mix_mem
-    exg %a0,%a1
+1:
+{mix_wins}
     adda.l #0x1000,%a0
     dbra %d3,1b
     rts
@@ -1537,6 +1563,132 @@ vectors:
     .space 29*4
     .long 0,0,0,0,0,h_done_user
 {chr(10).join(blocks)}
+"""
+
+
+def prog_code_pages(seed: int, rounds: int = 72) -> str:
+    """A hot loop that calls routines on two other pages, one of which calls the other; between rounds these pages (and
+    the data page) go to other frames with other code, are unmapped, supervisor-only or rewritten through another
+    address, then PFLUSH, PFLUSHA or 260 times PFLUSHA (the soft TLB's generation wraps).  Routines change their
+    return address, too.  The access-fault handler puts the page back."""
+    r = random.Random(seed)
+    pte = lambda pg: 0x30400 + 4 * (0x48 + pg)                      # noqa: E731
+    imm = lambda: f"{r.getrandbits(32):#x}"                          # noqa: E731
+    # frame of each variant of a page: hot loop, routine 1, routine 2, data
+    frames = [[0x60], [0x61, 0x65], [0x62, 0x66], [0x63, 0x67]]
+    src = []
+    skip = ["btst #0,%d3", "beq.s 1f", "addq.l #2,(%sp)", "1:"]
+    for v in range(2):
+        body1 = [f"addi.l #{imm()},%d7", "jsr 0x4A000:l", "add.l 0x4B000:l,%d7", f"rol.l #{v + 1},%d7", "rts"]
+        if r.random() < 0.5:
+            body1[1:2] = ["move.l %d7,-(%sp)", "jsr 0x4A000:l", "add.l (%sp)+,%d7"]
+        body1b = [f"eori.l #{imm()},%d6"] + skip + ["add.l %d6,%d7", r.choice(["rts", "move.l (%sp)+,%a0\n    jmp (%a0)"])]
+        body2 = [f"subi.l #{imm()},%d7", "move.l %d7,0x4B004:l", f"addq.l #{v + 1},0x4B000:l", "rts"]
+        src.append((body1, body1b, body2))
+    hot = ["moveq #11,%d3", "1:", "add.l %d7,%d6", "jsr 0x49000:l", "eor.l %d5,%d6", "jsr 0x49080:l", "addq.l #5,%d6",
+           "add.l %d6,%d5", "dbra %d3,1b", "rts"]
+    code = lambda x: "\n".join("    " * (":" != y[-1]) + y for y in x)  # noqa: E731
+    texts = [("hot0", 0x60000, code(hot))]
+    for v in range(2):
+        texts += [(f"r1_{v}", frames[1][v] << 12, code(src[v][0])), (f"r1b_{v}", (frames[1][v] << 12) + 0x80, code(src[v][1])),
+                  (f"r2_{v}", frames[2][v] << 12, code(src[v][2]))]
+    copies = "\n".join(f"    lea {n},%a0\n    lea {to:#x},%a1\n    moveq #15,%d0\n1:  move.l (%a0)+,(%a1)+\n    dbra %d0,1b"
+                       for n, to, _ in texts)
+    body: list[str] = []
+    for i in range(rounds):
+        user = (i >> 3) & 1
+        body += (["move.w #0x0700,%sr"] if user else []) + ["jsr 0x48000:l"] + (["trap #5"] if user else [])
+        body += ["move.l %d7,(%a6)+", "move.l %d5,(%a6)+"]
+        for _ in range(r.choice([0, 1, 1, 1, 2])):
+            pg = r.randrange(1, 4)
+            kind = r.choice(["remap", "remap", "remap", "unmap", "super", "smc", "smc"])
+            if kind == "smc":
+                at = (r.choice(frames[r.choice([1, 2])]) << 12) + 2
+                body += [f"addi.l #{r.getrandbits(16):#x},{at:#x}:l"]
+                continue
+            if kind == "remap":
+                body += [f"move.l #{r.choice(frames[pg]) << 12 | 1:#x},%d0", f"move.l %d0,{pte(pg):#x}", f"move.l %d0,ptes+{4 * pg}"]
+            else:
+                body += [f"clr.l {pte(pg):#x}" if kind == "unmap" else f"ori.l #0x80,{pte(pg):#x}"]
+            body += r.choice([["pflusha"], [f"lea {0x48000 + (pg << 12):#x}:l,%a1", "pflush (%a1)"],
+                              [f"lea {0x48000 + (pg << 12):#x}:l,%a1", "pflush (%a1)"], ["move.w #259,%d0", "8: pflusha", "dbra %d0,8b"]])
+    nl = "\n"
+    return f"""    .text
+    .globl _start
+    .equ ROOT, 0x30000
+    .equ PG0,  0x30400
+_start:
+    lea 0x8000,%sp
+    lea 0x7000,%a0
+    move.l %a0,%usp
+    lea vectors,%a0
+    movec %a0,%vbr
+    lea 0x20000,%a6
+    move.l #0x30202,ROOT
+    move.l #0x30402,0x30200
+    move.l #0x30502,0x30204
+    lea PG0,%a0
+    moveq #1,%d0
+    move.w #127,%d1
+1:  move.l %d0,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,1b
+    lea ptes,%a0
+    lea {pte(0):#x},%a1
+    moveq #3,%d1
+1:  move.l (%a0)+,(%a1)+
+    dbra %d1,1b
+{copies}
+    clr.l 0x63000
+    move.l #0x12345678,0x67000
+    move.l #ROOT,%d0
+    movec %d0,%srp
+    movec %d0,%urp
+    pflusha
+    move.l #0x8000,%d0
+    movec %d0,%tc
+    moveq #1,%d5
+    moveq #2,%d6
+    moveq #3,%d7
+{nl.join("    " + x for x in body)}
+    move.l FSUM,(%a6)+
+    move.l 0x63000,(%a6)+
+    move.l 0x67000,(%a6)+
+    stop #0x2700
+h_access:
+    movem.l %d0-%d1/%a0-%a1,-(%sp)
+    move.l 16+0x14(%sp),%d0             | fault address
+    move.l FSUM,%d1
+    rol.l #5,%d1
+    add.l %d0,%d1
+    add.l 16+2(%sp),%d1                 | PC
+    move.l %d1,FSUM
+    move.l %d0,%a1
+    subi.l #0x48000,%d0
+    cmpi.l #0x4000,%d0
+    bcc.s 9f
+    moveq #12,%d1
+    lsr.l %d1,%d0
+    lea ptes,%a0
+    move.l (%a0,%d0.l*4),%d1
+    lea {pte(0):#x},%a0
+    move.l %d1,(%a0,%d0.l*4)
+    pflush (%a1)
+    movem.l (%sp)+,%d0-%d1/%a0-%a1
+    rte
+9:  move.l #0xBAD0BAD0,0x20000
+    stop #0x2700
+h_super:
+    ori.w #0x2000,(%sp)
+    rte
+    .align 4
+FSUM: .long 0
+ptes: .long 0x60001,0x61001,0x62001,0x63001
+vectors:
+    .long 0,0,h_access
+    .space 29*4
+    .long 0,0,0,0,0,h_super
+{nl.join(f"    .align 4{nl}{n}:{nl}{t}{nl}    .space 64" for n, _, t in texts)}
 """
 
 
@@ -1766,14 +1918,19 @@ class TestM68k040Jit(unittest.TestCase):
               thresholds: tuple[int, ...] = (1, 0), min_blocks: int = 1, **kw: object) -> dict[str, int]:
         """Interpreter vs JIT (each threshold): identical reports; optionally vs the reference.
         `min_blocks` translations are required with threshold 1."""
-        base, s0 = run_flat(img, jit=False, dump=dump, **kw)  # type: ignore[arg-type]
+        for jit in (False, True):
+            stage2_bin(jit)                    # (built once, before the runs share it)
+        with ThreadPoolExecutor(1 + len(thresholds)) as ex:
+            runs = [ex.submit(run_flat, img, jit=False, dump=dump, **kw)]  # type: ignore[arg-type]
+            runs += [ex.submit(run_flat, img, jit=True, thresh=th, dump=dump, **kw) for th in thresholds]  # type: ignore[arg-type]
+        base, s0 = runs[0].result()
         self.assertIsNotNone(base, f"{name}: interpreter gave no report\n{s0[-3000:]}")
         assert base is not None
         self.assertEqual(base["kind"], "STOP", f"{name}: interpreter did not STOP\n{s0[-3000:]}")
         base.pop("tlbm", None)                 # soft-TLB miss count is not architectural
         stats: dict[str, int] = {}
-        for th in thresholds:
-            got, s1 = run_flat(img, jit=True, thresh=th, dump=dump, **kw)  # type: ignore[arg-type]
+        for th, run in zip(thresholds, runs[1:]):
+            got, s1 = run.result()
             self.assertIsNotNone(got, f"{name}/th{th}: JIT gave no report\n{s1[-3000:]}")
             assert got is not None
             got.pop("tlbm", None)
@@ -1840,12 +1997,18 @@ class TestM68k040Jit(unittest.TestCase):
         hot loops."""
         self.check("exc_mid", make_image(assemble(PROG_JIT_EXC)))
 
-    def test_faults_in_memory_instructions(self) -> None:
-        """Every memory access form at every kind of address: a fault finds the state before the instruction."""
-        n = 4 * len(FAULT_FORMS) * len(FAULT_ADDRS)
-        st = self.check("faults", make_image(assemble(prog_faults())), dump=(0x20000, n), ref=False)
+    def check_faults(self, name: str, forms: tuple[str, ...]) -> None:
+        st = self.check(name, make_image(assemble(prog_faults(forms))), ref=False,
+                        dump=(0x20000, 4 * len(forms) * len(FAULT_ADDRS)))
         if JIT_STATS:
-            self.assertGreater(st["XI"], 1000, "the faults were not taken in translated code")
+            self.assertGreater(st["XI"], 12 * len(forms), "the faults were not taken in translated code")
+
+    # Every memory access form at every kind of address: a fault finds the state before the instruction.
+    def test_faults_in_memory_instructions_1(self) -> None:
+        self.check_faults("faults1", FAULT_FORMS[:len(FAULT_FORMS) // 2])
+
+    def test_faults_in_memory_instructions_2(self) -> None:
+        self.check_faults("faults2", FAULT_FORMS[len(FAULT_FORMS) // 2:])
 
     def test_random_scheduled_faults(self) -> None:
         """Randomised scheduled blocks: force a page fault (unmapped / write-protected) at every memory
@@ -1855,6 +2018,28 @@ class TestM68k040Jit(unittest.TestCase):
                             dump=(0x20000, 0x1000), ref=False)
             self.assertGreater(st.get("BLK", 0), 20)
 
+    def check_overlaps(self, seed: int) -> None:
+        st = self.check(f"overlap{seed}", make_image(assemble(prog_sched_faults(seed, 16, overlap=True))),
+                        dump=(0x20000, 0x1000), ref=False)
+        self.assertGreater(st.get("BLK", 0), 16)
+
+    # Loops (several passes per block) with stores and loads of overlapping bytes and calls, and a fault anywhere.
+    def test_overlapping_accesses_1(self) -> None:
+        self.check_overlaps(100)
+
+    def test_overlapping_accesses_2(self) -> None:
+        self.check_overlaps(101)
+
+    def test_overlapping_accesses_3(self) -> None:
+        self.check_overlaps(102)
+
+    def test_random_code_page_changes(self) -> None:
+        """Blocks with code of several pages: remaps, unmaps, supervisor-only pages, rewritten code, PFLUSH(A), a wrap of
+        the soft TLB's generation, and routines that change their return address."""
+        for seed in range(4):
+            st = self.check(f"pages{seed}", make_image(assemble(prog_code_pages(seed))), dump=(0x20000, 8 * 72 + 12), ref=False)
+            self.assertGreater(st.get("BLK", 0), 4)
+
     def test_random_mmu_changes(self) -> None:
         """Random remaps, unmaps, write protection, supervisor-only pages, PFLUSH / PFLUSHA, rewritten code and
         user / supervisor switches around a hot routine: the TLB (soft and hardware) never answers stale."""
@@ -1863,15 +2048,18 @@ class TestM68k040Jit(unittest.TestCase):
                             ref=False)
             self.assertGreater(st.get("BLK", 0), 0)
 
-    def test_dropped_flags_at_faults(self) -> None:
-        """A fault right after a flag write that the translation drops: the exception frame has its flags."""
-        forms = dropped_flag_faults()
-        for i in range(0, len(forms), 80):
-            part = forms[i:i + 80]
-            st = self.check(f"dropped{i // 80}", make_image(assemble(prog_faults(part))),
-                            dump=(0x20000, 4 * len(part) * len(FAULT_ADDRS)), ref=False)
-            if JIT_STATS:
-                self.assertGreater(st["XI"], 1000, "the faults were not taken in translated code")
+    # A fault right after a flag write that the translation drops: the exception frame has its flags.
+    def test_dropped_flags_at_faults_1(self) -> None:
+        self.check_faults("dropped1", dropped_flag_faults()[0::4])
+
+    def test_dropped_flags_at_faults_2(self) -> None:
+        self.check_faults("dropped2", dropped_flag_faults()[1::4])
+
+    def test_dropped_flags_at_faults_3(self) -> None:
+        self.check_faults("dropped3", dropped_flag_faults()[2::4])
+
+    def test_dropped_flags_at_faults_4(self) -> None:
+        self.check_faults("dropped4", dropped_flag_faults()[3::4])
 
     def test_dropped_flags_at_interrupts(self) -> None:
         img = make_image(assemble(prog_flag_irq()))
@@ -1989,12 +2177,15 @@ class TestM68k040Jit(unittest.TestCase):
         jit = build_m68k040_binary(jit=True)[0]
         stored = [(t.addr, t.addr + len(t.code)) for t in TEMPLATES.values()]
         self.assertEqual(audit_templates(TEMPLATES)[1], [])
+        for t in TEMPLATES.values():           # (the optimiser replaces its byte swap operations)
+            self.assertEqual([v for v in audit_widths(t.code, 0)
+                              if not re.search(r"alu0 op 0x1c[0-2]( width code 0)? ", v)], [], t.name)
         for name, blob, skip in (("040 jit", jit, stored), ("040", build_m68k040_binary(jit=False)[0], []),
                                  ("68000", build_m68k_stage2_binary()[0], [])):
             n, bad = audit_code(blob, M040_CODE_BASE, skip=skip)
             self.assertGreater(n, 0)
             self.assertEqual(bad, [], name)
-            self.assertEqual(audit_widths(blob, M040_CODE_BASE), [], name)
+            self.assertEqual(audit_widths(blob, M040_CODE_BASE, data=skip), [], name)
             print(f"  [sub-word audit] {name}: {n} loads")
 
         # narrow ALU forms merge as well; none may creep in: or.8 / or.16 rr, ori.16, andl.16, sel

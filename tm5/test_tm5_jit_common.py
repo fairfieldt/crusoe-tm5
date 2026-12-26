@@ -85,6 +85,8 @@ class TestTm5JitCommon(unittest.TestCase):
             self.assertEqual((n, bad == []), (1, ok), f"ld{8 * k} {ext.hex()}: {bad}")
 
     def test_cross_frontend_subword_audit(self) -> None:
+        from m68k040_jit import TEMPLATES
+
         # 68000 Stage-2 + JIT: 0 width violations, 0 subword violations
         m68k_blob, _ = build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit)
         w_bad, s_bad = audit_stage2_blob(m68k_blob, M68K_CODE_BASE)
@@ -98,7 +100,8 @@ class TestTm5JitCommon(unittest.TestCase):
 
         # 68040 Stage-2 + JIT: 0 width violations across whole core
         m040_blob, _ = build_m68k040_binary(jit=True)
-        m040_w_bad, _ = audit_stage2_blob(m040_blob, M040_CODE_BASE, check_subword=False)
+        stored = [(t.addr, t.addr + len(t.code)) for t in TEMPLATES.values()]  # audited in test_m68k040_jit
+        m040_w_bad, _ = audit_stage2_blob(m040_blob, M040_CODE_BASE, skip=stored, check_subword=False)
         self.assertEqual(m040_w_bad, [])
 
     def test_shared_hwtlb_flush_is_cmit0(self) -> None:

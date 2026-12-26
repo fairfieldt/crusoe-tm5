@@ -68,7 +68,7 @@ import struct
 import sys
 
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE
-from m68k040_stage2 import OFF4_ACCESS_FAULTS, OFF4_DUMP_ADDR, OFF4_DUMP_LEN, OFF4_POLL_EVERY
+from m68k040_stage2 import OFF4_ACCESS_FAULTS, OFF4_DUMP_ADDR, OFF4_DUMP_LEN, OFF4_EARLY, OFF4_POLL_EVERY
 from m68k_stage2_bus import (
     CFG_FLAG_QUIET_COM1,
     HW_TSC_TICKS_PER_PS2,
@@ -3240,6 +3240,8 @@ def _emit_init(a, *, addr32: bool = False) -> None:
     qcfg(R_V0, "flags")
     stv(a, "FLAGS", R_V0)
     stsh(a, SH_CFG_FLAGS, R_V0)
+    a.andi(R_V0, R_V0, QCFG_F_TSC_CLOCK)
+    a.st_st(OFF4_EARLY, R_V0)
     qcfg(R_V0, "ram_size")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "pi_ram_max")

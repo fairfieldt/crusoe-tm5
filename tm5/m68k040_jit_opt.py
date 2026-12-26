@@ -3,7 +3,9 @@
 `jit_compile` writes the hot part of a block to a buffer (J_IR), one operation per molecule.  `jo_run`
 translates that to the final code:
 
-  1. Forward: copies are propagated, and everything that is written to one of the LAZY registers (the operands of
+  1. Forward: every value has a number.  Copies are propagated, constants folded, and a load of bytes that a register
+     is known to hold (from an earlier load or store at the same base and displacement, J_MT; a store forgets what it
+     may overwrite) becomes a copy.  Everything that is written to one of the LAZY registers (the operands of
      the lazy flags, X, the flag kind, the countdown) is held back for as long as its operands stay unchanged.
      What is overwritten before anything needs it disappears.  An exit out of the block does not need it in the
      hot code: it goes to a stub in the cold code that first performs what is being held back there, so that the
@@ -11,7 +13,8 @@ translates that to the final code:
   2. Backward: operations whose result nobody reads are dropped; guest registers are live at every exit.  Scratch
      registers get new names, so that the same one in two templates does not order their operations.
   3. List scheduling in program order: every operation goes to the earliest molecule its operands and the silicon
-     rules (m68k040_pack) allow, also in front of earlier operations.
+     rules (m68k040_pack) allow, also in front of earlier operations.  A load may pass stores that have the same
+     base and other bytes (J_RS).
   4. Output, NOPs where a delay has to be waited for.
   5. Exit stubs in the cold code, and the entries of the fault map.
 
@@ -20,7 +23,8 @@ refuse (then the molecule has no effect at all and execution goes to the stub th
 m68k040_hwtlb).  Guest state is what has been written in program order before the exit:
 
   - operations after it in program order write no guest or flag register in a molecule before the exit's, nor in
-    the branch's own (only scratch registers), and memory accesses stay in order;
+    the branch's own (only scratch registers), and memory accesses stay in order, but for loads in front of stores to
+    other bytes.  If such a load leaves the block, its stub first performs the stores it had passed;
   - operations before it that were scheduled behind it (or into the molecule of a refused access) are in its stub,
     in program order, followed by what is held back.
 
@@ -36,47 +40,67 @@ after pass 2.  Slots: one per molecule (SLOTSZ bytes); times are slot addresses.
 from __future__ import annotations
 
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE, TM5_NOP
-from m68k_stage2_bus import CC_GE, R_A0, R_A1, R_A2, R_LR, R_SP, R_TICK, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
+from m68k_stage2_bus import CC_GE, CC_L, R_A0, R_A1, R_A2, R_LR, R_SP, R_TICK, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
 from tm5_jit_common import EXT8_OP
 from tm5_subword_audit import ALU0_IN_ALU1
 
-J_IR = 0x00830000                       # the buffer: J_IR_LIMIT bytes + one more instruction
-J_IR_LIMIT = 0x1400
-J_REC = 0x00832000                      # records
-J_REC_END = 0x00849000
-J_SLOT = 0x00849000                     # molecules
-J_SLOT_END = 0x0085B000
-J_ORD = 0x0085B000                      # u32 record addresses
-J_ORD2_END = 0x0085E800                 # (from here down)
-J_ORD2 = 0x0085D000
+J_IR = 0x00800000                       # the buffer: J_IR_LIMIT bytes + one more instruction
+J_IR_LIMIT = 0x2000
+J_REC = 0x00803000                      # records
+J_REC_END = 0x0082B000
+# Registers are numbered 0..63; pass 1 gives every value of a scratch register a number of its own, -1 - JV_FIRST and
+# down (signed compares with 62 therefore tell a register from the constants 62, 63), pass 2 a real register again.
+JV_MAX = 958
+J_REGT = 0x0083A000                     # RTSZ bytes per register, those of the numbers below 0 in front of it
+J_SLOT = 0x0083B000                     # molecules
+J_SLOT_END = 0x0084D000
+J_ORD = 0x0084D000                      # u32 record addresses
+J_ORD2 = 0x0084F000
+J_ORD2_END = 0x00851000                 # (from here down)
 # per register: copy source (-1: none), time of the copy, time of the last write, number in LAZY (TEMP: scratch,
 # lost in calls; PLAIN) | pass 2: new name (0: not live) | pass 3: first molecule that may read or overwrite it, first
 # one whose memory access may use it, last one that reads it
-J_REGT = 0x0085E800
-RT_SRC, RT_CTIME, RT_WTIME, RT_CLASS, RT_MAP, RT_RA, RT_RL, RT_RD = range(0, 32, 4)
-J_PIDX = 0x0085F000                     # per register: number in TEMPS
-J_POOL = 0x0085F100                     # TEMPS
-J_PREC = 0x0085F180                     # per LAZY register: record of the operation being held back
-J_READS = 0x0085F200                    # per 32 bytes of the routines of emit_jit_mem: scratch registers they read
+# pass 1 besides: RT_TOK + RT_DSP: the value as address, an unknown base (a number no other one has) plus a
+# displacement, valid if RT_TOKT is the time the block began; RT_BP: the register holding the same bytes swapped, valid
+# if it was last written at RT_BPT and this one at RT_BOWN (bit 31: only the low halves, bytes 1 and 0)
+RTSZ = 64
+(RT_SRC, RT_CTIME, RT_WTIME, RT_CLASS, RT_MAP, RT_RA, RT_RL, RT_RD, RT_DM, RT_KZT, RT_TOK, RT_DSP, RT_TOKT, RT_BP, RT_BPT,
+ RT_BOWN) = range(0, 64, 4)
+J_PIDX = 0x00851000                     # per register: number in TEMPS
+J_POOL = 0x00851100                     # TEMPS
+J_PREC = 0x00851180                     # per LAZY register: record of the operation being held back
+J_READS = 0x00851200                    # per 32 bytes of the routines of emit_jit_mem: scratch registers they read
                                         # (bits: numbers in TEMPS), << 16: those they set
-J_FPRDY = 0x0085FFB8                    # Pass 3 scratch: ready slot (E+4*M1) per FPU reg w0..w9 (10 x u32)
-J_LFPU = 0x0085FFE0                     # Pass 3 scratch: last hardware FPU ALU1 slot
-J_LMUL = 0x0085FFE4                     # Pass 3 scratch: last local5/IMUL slot
-J_LMA = 0x0085FFE8                      # Pass 3 scratch: st32_local5(8) -> fild(31) -> IMULS/IMULUS slot
-J_LMB = 0x0085FFEC                      # Pass 3 scratch: st32_local5(9) slot
-J_LOOP_PRO = 0x0085FFF0                 # self-loop: pro's br_cc record (0 if not a self-loop)
-J_LOOP_HEAD = 0x0085FFF4                # self-loop: LOOP_HEAD slot address
-J_KZ0 = 0x0085FFF8                      # Pass 1 scratch: known-zero masks of current op's X and Y
-J_KZ1 = 0x0085FFFC
-J_OPT_END = 0x00860000
+J_FPRDY = 0x00851FB8                    # Pass 3 scratch: ready slot (E+4*M1) per FPU reg w0..w9 (10 x u32)
+J_LFPU = 0x00851FE0                     # Pass 3 scratch: last hardware FPU ALU1 slot
+J_LMUL = 0x00851FE4                     # Pass 3 scratch: last local5/IMUL slot
+J_LMA = 0x00851FE8                      # Pass 3 scratch: st32_local5(8) -> fild(31) -> IMULS/IMULUS slot
+J_LMB = 0x00851FEC                      # Pass 3 scratch: st32_local5(9) slot
+J_LOOP_PRO = 0x00851FF0                 # self-loop: pro's br_cc record (0 if not a self-loop)
+J_LOOP_HEAD = 0x00851FF4                # self-loop: LOOP_HEAD slot address
+J_KZ0 = 0x00851FF8                      # Pass 1 scratch: known-zero masks of current op's X and Y
+J_KZ1 = 0x00851FFC
+# what memory holds, as far as pass 1 knows: base, displacement, size (0: unused), register with the bytes as they are
+# in memory, when that was written
+J_MT = 0x00852000
+MT_TOK, MT_DSP, MT_SZ, MT_VAL, MT_VALT = range(0, 20, 4)
+MT_SIZE, MT_N = 32, 24
+J_CUR = 0x00852300                      # per register: the number its value has now
+# pass 1 scratch: next number, entries and next entry of J_MT, base and displacement of an operand, key of an access,
+# state of a byte swap; the most operations between a value and its reuse; what to go back to for another attempt
+(J_NV, J_MTN, J_MTI, J_XT, J_XD, J_KT, J_KD, J_KS, J_BX, J_BD, J_BK, J_WIN, J_SV_SP, J_SV_JH, J_SV_JC,
+ J_RSN, J_RSF) = range(0x00852400, 0x00852444, 4)
+J_RS = 0x00852480                       # pass 3: the last stores: molecule, base, displacement, size
+RS_N = 8
+J_OPT_END = 0x00853000
 RECSZ = 96
 SLOTSZ = 32
 R_ATOM, R_LIT, R_TYPE, R_IRA, R_PMASK, R_PREC, R_SNAP, R_X, R_Y, R_D = 0, 4, 8, 12, 16, 20, 48, 52, 56, 60
 # its molecule, the last one used up to it, the last load before it, "registers have their new names", known-zero X/Y
 R_CYC, R_PMAX, R_LDC, R_NEW, R_KZ0, R_KZ1 = 64, 68, 72, 76, 80, 84
-# Pass 1 reuses RT_MAP/RT_RA/RT_RL/RT_RD for known-zero & constant tracking; Pass 2 reuses RT_SRC for demanded bits
-RT_KZT, RT_KZ, RT_CON, RT_CONT = RT_MAP, RT_RA, RT_RL, RT_RD
-RT_DM = RT_SRC
+R_TOK, R_DSP = 88, 92                    # a load or store: base and displacement of its address
+# Pass 1 reuses RT_RA/RT_RL/RT_RD for known-zero & constant tracking
+RT_KZ, RT_CON, RT_CONT = RT_RA, RT_RL, RT_RD
 # slot: the words of the molecule (S_W0: literal or branch), which are used, its address
 S_A0, S_A1, S_LSU, S_W0, S_MASK, S_ADDR = range(0, 24, 4)
 SM_A0, SM_A1, SM_LSU, SM_LIT, SM_BR, SM_FLEX, SM_MUL = (1 << i for i in range(7))   # FLEX: ALU0->ALU1; MUL: 64-bit IMUL
@@ -85,6 +109,10 @@ TY_ALU0, TY_ALU1, TY_LIT, TY_BCC, TY_JMP, TY_CALL, TY_BAR, TY_LD, TY_ST, TY_MLSU
 # Branch targets with this address bit set are side exits: their stubs may be entered with operations held back,
 # but do not contain a branch that jit_chain will patch.
 SIDE_EXIT = 0x02000000
+# Byte swaps are one operation each until pass 1 has seen whether the value is known: d = x swapped; the low halfword
+# swapped, bits 31..16 undefined; the same, zero-extended
+OP_BSW32, OP_BSW16, OP_BSW16Z = 0x1C0, 0x1C1, 0x1C2
+WINDOWS = (512, 48, 0)                  # J_WIN of the attempts: long-lived values can take up all scratch registers
 BACK_EDGE = 0x04000000                  # loop-closing br_cc back to LOOP_HEAD (skipping pro)
 
 _ALU_NOP_MOL = 0xC0000000 | TM5_NOP
@@ -124,7 +152,7 @@ def emit_jit_opt(a, J) -> None:
     LIT, TYPE, D, X, Y, OP = J.R_T0, J.R_T1, J.R_T2, J.R_T3, J.R_T4, J.R_T5
 
     def regt(dst: int, r: int) -> None:
-        a.shli(dst, r, 5)
+        a.shli(dst, r, 6)
         a.addl(dst, dst, J_REGT)
 
     def ld(dst: int, base: int, off: int) -> None:
@@ -167,25 +195,49 @@ def emit_jit_opt(a, J) -> None:
         op(hi, hi, s0)
         a.label(v)
 
+    def disjoint(yes: str, d1: int, z1: int, d2: int, z2: int, sc: int) -> None:
+        """branch to `yes` if z1 bytes at d1 and z2 bytes at d2 (same base) have nothing in common and are less than a
+        page apart, else fall through"""
+        u, no = a.uid("jdj"), a.uid("jdj")
+        a.sub(sc, d2, d1)
+        a.cmpi(sc, 0)
+        a.br_cc(CC_L, u)
+        a.cmp(sc, z1)
+        a.br_cc(CC_B, no)
+        a.cmpl(sc, 4096 - 8)
+        a.br_cc(CC_B, yes)
+        a.br(no)
+        a.label(u)
+        a.sub(sc, 63, sc)
+        a.cmp(sc, z2)
+        a.br_cc(CC_B, no)
+        a.cmpl(sc, 4096 - 8)
+        a.br_cc(CC_B, yes)
+        a.label(no)
+
     # ------------------------------------------------------------------ tables (jit_init)
     lo, hi = a._labels["jm_mem_lo"], a._labels["jm_mem_hi"]
     n_rd = (hi - lo + 31) // 32
     assert J_READS + 4 * n_rd <= J_FPRDY
     a.label("jo_init")
-    a.movl(R_V0, J_REGT)
     a.addi(R_V1, 63, -1)
     a.addi(R_V2, 63, 0)
-    a.addi(R_V3, 63, PLAIN)
-    a.addi(R_V4, 63, 64)
+    a.movl(R_V0, J_REGT - RTSZ * (JV_MAX + 2))
+    a.movl(R_V4, JV_MAX + 2 + 64)
+    a.addi(R_V5, 63, TEMP)
     a.label("joi_lp")
-    for r in (R_V1, R_V2, R_V2, R_V3, R_V2, R_V2, R_V2, R_V2):
-        a.st32_cms(R_V0, r)
+    a.cmpi(R_V4, 64)
+    a.br_cc(CC_A, "joi_v")
+    a.addi(R_V5, 63, PLAIN)
+    a.label("joi_v")
+    for i in range(RTSZ // 4):
+        a.st32_cms(R_V0, {RT_SRC: R_V1, RT_CLASS: R_V5, RT_BOWN: R_V1}.get(4 * i, R_V2))
         a.addi(R_V0, R_V0, 4)
     a.addi(R_V4, R_V4, -1)
     a.cmpi(R_V4, 0)
     a.br_cc(CC_NE, "joi_lp")
     for r in (*LAZY, *TEMPS):
-        a.movl(R_V0, J_REGT + 32 * r + RT_CLASS)
+        a.movl(R_V0, J_REGT + RTSZ * r + RT_CLASS)
         a.addi(R_V1, 63, cls[r])
         a.st32_cms(R_V0, R_V1)
     for i, r in enumerate(TEMPS):
@@ -194,6 +246,10 @@ def emit_jit_opt(a, J) -> None:
         a.st32_cms(R_V0, R_V1)
         a.movl(R_V0, J_POOL + 4 * i)
         a.addi(R_V1, 63, r)
+        a.st32_cms(R_V0, R_V1)
+    for i in range(64):
+        a.movl(R_V0, J_CUR + 4 * i)
+        a.addi(R_V1, 63, i)
         a.st32_cms(R_V0, R_V1)
     a.movl(R_V0, J_READS)
     a.addi(R_V1, 63, 0)
@@ -242,6 +298,10 @@ def emit_jit_opt(a, J) -> None:
     st(R_V3, 4, NOW)
     st(R_V3, RT_KZT, 63)
     st(R_V3, RT_CONT, 63)
+    a.orl(R_V2, NOW, 0x40000000)
+    st(R_V3, RT_TOK, R_V2)
+    st(R_V3, RT_DSP, 63)
+    st(R_V3, RT_TOKT, START)
     a.addi(R_V2, 63, -1)
     a.andl(R_V4, R_V4, 0x1FF000FF)          # mov d,x ?
     a.cmpl(R_V4, 0x138000FF)
@@ -301,7 +361,13 @@ def emit_jit_opt(a, J) -> None:
     # performed for that).  Clobbers V*, A0
     a.label("jo_res")
     a.cmpi(R_A1, 62)
-    a.br_cc(CC_AE, "jor_ret")
+    a.br_cc(CC_GE, "jor_ret")
+    a.cmpi(R_A1, 0)
+    a.br_cc(CC_L, "jor_v")
+    a.shli(R_V0, R_A1, 2)
+    a.addl(R_V0, R_V0, J_CUR)
+    a.ld32_cms(R_A1, R_V0)
+    a.label("jor_v")
     regt(R_V0, R_A1)
     ld(R_V1, R_V0, RT_CLASS)
     a.cmpi(R_V1, len(LAZY))
@@ -321,6 +387,15 @@ def emit_jit_opt(a, J) -> None:
     a.mov(R_A1, R_V5)                       # a copy: its source has not changed, or it would not be held back
     a.ret()
     a.label("jor_copy")
+    ld(R_V2, R_V0, RT_CONT)                 # known to be 0?
+    a.cmp(R_V2, START)
+    a.br_cc(CC_NE, "jor_ncon")
+    ld(R_V2, R_V0, RT_CON)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "jor_ncon")
+    a.addi(R_A1, 63, 63)
+    a.ret()
+    a.label("jor_ncon")
     ld(R_V2, R_V0, 4)                       # time of the copy
     ld(R_V3, R_V0, 0)                       # source
     a.cmpi(R_V3, -1)
@@ -507,9 +582,219 @@ def emit_jit_opt(a, J) -> None:
     a.label("jsk_ret")
     a.pop_lr_ret()
 
+    def cla(dst: int, addr: int) -> None:
+        a.movl(dst, addr)
+        a.ld32_cms(dst, dst)
+
+    def csa(addr: int, v: int, sc: int = R_V0) -> None:
+        a.movl(sc, addr)
+        a.st32_cms(sc, v)
+
+    def fld(dst: int, r: int, sh: int) -> None:
+        """dst = register r as a field of an atom at bit sh; 0 for a number below 0 (pass 2 fills it in)"""
+        a.srai(dst, r, 31)
+        a.andn(dst, r, dst)
+        a.shli(dst, dst, sh)
+
+    # jo_dst: a scratch register D gets a new number.  Clobbers V0-V2
+    a.label("jo_dst")
+    a.cmpi(D, 62)
+    a.br_cc(CC_GE, "jod_ret")
+    regt(R_V0, D)
+    ld(R_V0, R_V0, RT_CLASS)
+    a.cmpi(R_V0, TEMP)
+    a.br_cc(CC_NE, "jod_ret")
+    a.movl(R_V0, J_NV)
+    a.ld32_cms(R_V1, R_V0)
+    a.addi(R_V1, R_V1, -1)
+    a.st32_cms(R_V0, R_V1)
+    a.cmpl(R_V1, -JV_MAX & 0xFFFFFFFF)
+    a.br_cc(CC_L, "jo_fail")
+    a.shli(R_V0, D, 2)
+    a.addl(R_V0, R_V0, J_CUR)
+    a.st32_cms(R_V0, R_V1)
+    a.mov(D, R_V1)
+    regt(R_V0, D)
+    st(R_V0, RT_MAP, 63)
+    st(R_V0, RT_DM, 63)
+    a.label("jod_ret")
+    a.ret()
+
+    # jo_tok(A1 = register) -> V0, V1 = base and displacement of its value.  Clobbers V2, V3
+    a.label("jo_tok")
+    a.mov(R_V0, R_A1)
+    a.addi(R_V1, 63, 0)
+    a.cmpi(R_A1, 62)
+    a.br_cc(CC_GE, "jot_ret")
+    regt(R_V2, R_A1)
+    ld(R_V3, R_V2, RT_TOKT)
+    a.cmp(R_V3, START)
+    a.br_cc(CC_NE, "jot_ret")
+    ld(R_V0, R_V2, RT_TOK)
+    ld(R_V1, R_V2, RT_DSP)
+    a.label("jot_ret")
+    a.ret()
+
+    # jo_key: J_KT, J_KD, J_KS = base, displacement and size of the access WORD at register Y.  Clobbers V0-V3, A1
+    a.label("jo_key")
+    a.push_lr(R_LR)
+    a.mov(R_A1, Y)
+    a.call("jo_tok")
+    csa(J_KT, R_V0, R_V2)
+    csa(J_KD, R_V1, R_V2)
+    a.andi(R_V1, WORD, 3)
+    a.cmpi(R_V1, 3)
+    a.br_cc(CC_NE, "jok_1")
+    a.addi(R_V1, 63, 4)
+    a.label("jok_1")
+    csa(J_KS, R_V1, R_V2)
+    a.pop_lr_ret()
+
+    # jo_usable(A1 = register, V5 = when it was written) -> equal: its value can still be used.  Clobbers V0-V2
+    a.label("jo_usable")
+    regt(R_V0, R_A1)
+    ld(R_V1, R_V0, RT_WTIME)
+    a.cmp(R_V1, R_V5)
+    a.br_cc(CC_NE, "jou_ret")
+    ld(R_V1, R_V0, RT_CLASS)
+    a.cmpi(R_V1, TEMP)
+    a.br_cc(CC_NE, "jou_yes")               # (a guest register; LAZY ones are never entered)
+    a.cmp(R_V5, LASTCALL)
+    a.br_cc(CC_BE, "jou_no")
+    a.sub(R_V1, NOW, R_V5)
+    cla(R_V2, J_WIN)
+    a.cmp(R_V1, R_V2)
+    a.br_cc(CC_A, "jou_no")
+    a.label("jou_yes")
+    a.cmp(63, 63)
+    a.ret()
+    a.label("jou_no")
+    a.cmpi(63, 1)
+    a.label("jou_ret")
+    a.ret()
+
+    # jo_mtfind -> A1 = register that has what the access J_K* reads (63: none).  Clobbers V0-V5, A0, A2
+    a.label("jo_mtfind")
+    a.push_lr(R_LR)
+    cla(R_A0, J_MTN)
+    a.movl(R_A2, J_MT)
+    a.label("jmf_lp")
+    a.cmpi(R_A0, 0)
+    a.br_cc(CC_E, "jmf_no")
+    for off, k in ((MT_TOK, J_KT), (MT_DSP, J_KD), (MT_SZ, J_KS)):
+        ld(R_V0, R_A2, off)
+        cla(R_V1, k)
+        a.cmp(R_V0, R_V1)
+        a.br_cc(CC_NE, "jmf_nx")
+    ld(R_A1, R_A2, MT_VAL)
+    ld(R_V5, R_A2, MT_VALT)
+    a.call("jo_usable")
+    a.br_cc(CC_E, "jmf_ret")
+    a.label("jmf_nx")
+    a.addi(R_A2, R_A2, MT_SIZE)
+    a.addi(R_A0, R_A0, -1)
+    a.br("jmf_lp")
+    a.label("jmf_no")
+    a.addi(R_A1, 63, 63)
+    a.label("jmf_ret")
+    a.pop_lr_ret()
+
+    # jo_mtkill: a store to J_K*: forget what it may overwrite.  Equal addresses are the same bytes, and different
+    # ones less than a page apart are not (whatever the MMU maps them to).  Clobbers V0-V5, A0
+    a.label("jo_mtkill")
+    cla(R_A0, J_MTN)
+    a.movl(R_V5, J_MT)
+    a.label("jmk_lp")
+    a.cmpi(R_A0, 0)
+    a.br_cc(CC_E, "jmk_ret")
+    ld(R_V0, R_V5, MT_TOK)
+    cla(R_V1, J_KT)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_NE, "jmk_kill")
+    ld(R_V0, R_V5, MT_DSP)
+    ld(R_V1, R_V5, MT_SZ)
+    cla(R_V2, J_KD)
+    cla(R_V3, J_KS)
+    disjoint("jmk_nx", R_V0, R_V1, R_V2, R_V3, R_V4)
+    a.label("jmk_kill")
+    st(R_V5, MT_SZ, 63)
+    a.label("jmk_nx")
+    a.addi(R_V5, R_V5, MT_SIZE)
+    a.addi(R_A0, R_A0, -1)
+    a.br("jmk_lp")
+    a.label("jmk_ret")
+    a.ret()
+
+    # jo_mtadd(A1 = register): memory at J_K* holds its value.  Clobbers V0-V5
+    a.label("jo_mtadd")
+    a.cmpi(R_A1, 62)
+    a.br_cc(CC_GE, "jma_ret")
+    cla(R_V5, J_MTI)
+    a.shli(R_V4, R_V5, 5)
+    assert MT_SIZE == 32
+    a.addl(R_V4, R_V4, J_MT)
+    a.addi(R_V5, R_V5, 1)
+    cla(R_V0, J_MTN)
+    a.cmp(R_V0, R_V5)
+    a.br_cc(CC_AE, "jma_1")
+    csa(J_MTN, R_V5)
+    a.label("jma_1")
+    a.cmpi(R_V5, MT_N)
+    a.br_cc(CC_NE, "jma_2")
+    a.addi(R_V5, 63, 0)
+    a.label("jma_2")
+    csa(J_MTI, R_V5)
+    for off, k in ((MT_TOK, J_KT), (MT_DSP, J_KD), (MT_SZ, J_KS)):
+        cla(R_V0, k)
+        st(R_V4, off, R_V0)
+    st(R_V4, MT_VAL, R_A1)
+    regt(R_V0, R_A1)
+    ld(R_V1, R_V0, RT_WTIME)
+    st(R_V4, MT_VALT, R_V1)
+    a.label("jma_ret")
+    a.ret()
+
+    # jo_fix(A1 = scratch register): a call wants its value in the register itself
+    a.label("jo_fix")
+    a.push_lr(R_LR)
+    a.shli(R_V0, R_A1, 2)
+    a.addl(R_V0, R_V0, J_CUR)
+    a.ld32_cms(R_V1, R_V0)
+    a.cmp(R_V1, R_A1)
+    a.br_cc(CC_E, "jfx_ret")
+    a.push(R_A1)
+    a.call("jo_res")
+    a.mov(X, R_A1)
+    a.pop(D)
+    a.shli(R_V0, D, 2)
+    a.addl(R_V0, R_V0, J_CUR)
+    a.st32_cms(R_V0, D)
+    a.addi(Y, 63, 63)
+    a.movl(LIT, TM5_NOP)
+    a.addi(TYPE, 63, TY_ALU0)
+    a.shli(R_V0, D, 14)
+    a.orl(WORD, R_V0, _MOV)
+    csa(J_KZ0, 63)
+    csa(J_KZ1, 63)
+    a.call("jo_new")
+    a.st32_cms(ORD, R_A2)
+    a.addi(ORD, ORD, 4)
+    a.mov(R_V2, D)
+    a.mov(R_V4, WORD)
+    a.mov(R_V5, X)
+    a.call("jo_wrote")
+    a.label("jfx_ret")
+    a.pop_lr_ret()
+
     # ------------------------------------------------------------------ jo_run
     a.label("jo_run")
     a.push_lr(R_LR)
+    csa(J_SV_SP, R_SP)
+    csa(J_SV_JH, J.C_JH)
+    csa(J_SV_JC, J.C_JC)
+    a.movl(R_V1, WINDOWS[0])
+    csa(J_WIN, R_V1)
+    a.label("jo_again")
     # (times run on from block to block, so that J_REGT need not be cleared)
     J.cld(a, NOW, "JO_NOW")
     a.addi(NOW, NOW, 1)
@@ -522,6 +807,15 @@ def emit_jit_opt(a, J) -> None:
     a.addi(SML, 63, 0)
     a.addi(SMH, 63, 0)
     a.addi(SNAP, 63, 0)
+    a.addi(R_V1, 63, -1)
+    csa(J_NV, R_V1)
+    csa(J_MTN, 63)
+    csa(J_MTI, 63)
+    a.movl(R_V0, J_CUR)
+    for r in TEMPS:
+        a.addi(R_V1, 63, r)
+        a.movl(R_V0, J_CUR + 4 * r)
+        a.st32_cms(R_V0, R_V1)
 
     # ---- 1. forward
     a.label("jof_lp")
@@ -585,6 +879,9 @@ def emit_jit_opt(a, J) -> None:
     a.shri(X, WORD, 8)
     a.andi(X, X, 63)
     a.addi(Y, 63, 63)
+    a.andl(R_V0, OP, 0x1FC)
+    a.cmpl(R_V0, OP_BSW32)
+    a.br_cc(CC_E, "joa_bsw")
     # addi TICK,TICK,n: add up
     a.andl(R_V0, WORD, 0x1FFFFF00)
     a.cmpl(R_V0, 0x10300000 | R_TICK << 14 | R_TICK << 8)
@@ -610,6 +907,27 @@ def emit_jit_opt(a, J) -> None:
     a.mov(R_A1, X)
     a.call("jo_res")
     a.mov(X, R_A1)
+    # cmpl with a known equal value, then a branch if not equal: nothing (a return to a call in the same block)
+    a.cmpl(OP, 0x1F3)
+    a.br_cc(CC_NE, "joa_ncmp")
+    a.call("jo_get_con")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "joa_ncmp")
+    a.cmp(R_V1, LIT)
+    a.br_cc(CC_NE, "joa_ncmp")
+    a.ld32_cms(R_V0, INP)
+    a.shri(R_V0, R_V0, 25)
+    a.cmpi(R_V0, (5 << 4) | CC_NE)
+    a.br_cc(CC_NE, "joa_ncmp")
+    a.addi(R_V1, INP, 4)
+    a.ld32_cms(R_V1, R_V1)
+    a.shri(R_V1, R_V1, 29)
+    a.andi(R_V1, R_V1, 3)
+    a.cmpi(R_V1, 3)
+    a.br_cc(CC_NE, "joa_ncmp")
+    a.addi(INP, INP, 8)
+    a.br("joa_ret")
+    a.label("joa_ncmp")
     a.testi(OP, 3)
     a.br_cc(CC_NE, "joa_imm")
     a.shri(R_A1, WORD, 2)
@@ -618,15 +936,38 @@ def emit_jit_opt(a, J) -> None:
     a.mov(Y, R_A1)
     # (an operation performed for Y writes a LAZY register, and X is one only if nothing is held back for it)
     a.andl(WORD, WORD, 0x1FFFC003)
-    a.shli(R_V0, Y, 2)
+    fld(R_V0, Y, 2)
     a.or_(WORD, WORD, R_V0)
     a.br("joa_x")
     a.label("joa_imm")
     a.andl(WORD, WORD, 0x1FFFC0FF)
     a.label("joa_x")
-    a.shli(R_V0, X, 8)
+    fld(R_V0, X, 8)
     a.or_(WORD, WORD, R_V0)
+    a.label("joa_known")                    # (X, Y: numbers; WORD: with them; D: a register)
+    # an extension of 0 (x = 63 is another operation, y then its operand)
+    a.cmpl(OP, EXT8_OP)
+    a.br_cc(CC_NE, "joa_next0")
+    a.cmpi(X, 63)
+    a.br_cc(CC_NE, "joa_next0")
+    a.cmpi(TYPE, TY_ALU1)
+    a.br_cc(CC_E, "joa_ext0")
+    a.cmpi(Y, 63)
+    a.br_cc(CC_NE, "joa_next0")
+    a.label("joa_ext0")
+    a.addi(R_V4, 63, -1)
+    a.br("joa_movx")
+    a.label("joa_next0")
     # small-constant folding: add/sub/and with a known small constant -> addi/andi
+    a.cmpl(OP, 0x183)
+    a.br_cc(CC_NE, "joa_fadd")
+    a.addl(R_V2, LIT, 128)
+    a.cmpl(R_V2, 256)
+    a.br_cc(CC_AE, "joa_fkz")
+    a.mov(R_V1, LIT)
+    a.movl(LIT, TM5_NOP)
+    a.br("joa_mkaddi")
+    a.label("joa_fadd")
     a.cmpl(OP, 0x100)
     a.br_cc(CC_NE, "joa_fsub")
     a.mov(R_A1, Y)
@@ -660,8 +1001,8 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_AE, "joa_fkz")
     a.label("joa_mkaddi")
     a.andl(R_V1, R_V1, 0xFF)
-    a.shli(R_V2, D, 14)
-    a.shli(R_V3, X, 8)
+    fld(R_V2, D, 14)
+    fld(R_V3, X, 8)
     a.or_(WORD, R_V2, R_V3)
     a.or_(WORD, WORD, R_V1)
     a.orl(WORD, WORD, 0x10300000)
@@ -680,8 +1021,8 @@ def emit_jit_opt(a, J) -> None:
     a.cmpl(R_V2, 256)
     a.br_cc(CC_AE, "joa_fkz")
     a.andl(R_V1, R_V1, 0xFF)
-    a.shli(R_V2, D, 14)
-    a.shli(R_V3, X, 8)
+    fld(R_V2, D, 14)
+    fld(R_V3, X, 8)
     a.or_(WORD, R_V2, R_V3)
     a.or_(WORD, WORD, R_V1)
     a.orl(WORD, WORD, 0x12300000)
@@ -715,9 +1056,9 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_NE, "joa_skz")
     a.label("joa_cor2")
     a.cmpi(X, 62)
-    a.br_cc(CC_AE, "joa_skz")
+    a.br_cc(CC_GE, "joa_skz")
     a.cmpi(Y, 62)
-    a.br_cc(CC_AE, "joa_skz")
+    a.br_cc(CC_GE, "joa_skz")
     a.cmpi(R_V4, -1)
     a.br_cc(CC_NE, "joa_cory")
     a.mov(X, Y)
@@ -727,8 +1068,8 @@ def emit_jit_opt(a, J) -> None:
     a.cmpi(R_V5, -1)
     a.br_cc(CC_NE, "joa_skz")
     a.label("joa_movx")
-    a.shli(R_V2, D, 14)
-    a.shli(R_V3, X, 8)
+    fld(R_V2, D, 14)
+    fld(R_V3, X, 8)
     a.or_(WORD, R_V2, R_V3)
     a.orl(WORD, WORD, _MOV)
     a.movl(LIT, TM5_NOP)
@@ -758,8 +1099,15 @@ def emit_jit_opt(a, J) -> None:
     a.cmp(X, D)
     a.br_cc(CC_E, "joa_ret")
     a.label("joa_dst")
+    a.mov(R_A1, X)
+    a.call("jo_tok")
+    csa(J_XT, R_V0, R_V2)
+    csa(J_XD, R_V1, R_V2)
+    a.call("jo_dst")
     a.cmpi(D, 62)
-    a.br_cc(CC_AE, "joa_put")               # compare
+    a.br_cc(CC_GE, "joa_put")               # compare
+    a.cmpi(D, 0)
+    a.br_cc(CC_L, "joa_put")                # (nothing can be waiting to read a new number)
     regt(R_V0, D)
     ld(R_V1, R_V0, 12)
     a.cmpi(R_V1, len(LAZY))
@@ -768,7 +1116,7 @@ def emit_jit_opt(a, J) -> None:
     for r in (X, Y):
         u = a.uid("joa_s")
         a.cmpi(r, 62)
-        a.br_cc(CC_AE, u)
+        a.br_cc(CC_GE, u)
         regt(R_V0, r)
         ld(R_V2, R_V0, 12)
         a.cmpi(R_V2, len(LAZY))
@@ -785,8 +1133,14 @@ def emit_jit_opt(a, J) -> None:
     a.shli(R_V1, R_V1, 2)
     a.addl(R_V1, R_V1, J_PREC)
     a.st32_cms(R_V1, R_A2)
-    for r in (X, Y):
-        set_bit(SML, SMH, r, R_V0, R_V1)
+    for r in (X, Y):                        # (a number below 0 never gets another value: only for jof_call)
+        u = a.uid("joa_h")
+        a.mov(R_V2, r)
+        a.cmpi(r, 0)
+        a.br_cc(CC_GE, u)
+        a.addi(R_V2, 63, J.XH)
+        a.label(u)
+        set_bit(SML, SMH, R_V2, R_V0, R_V1)
     a.br("joa_ret")
     a.label("joa_lazy_now")                 # what was held back for it is dead
     a.addi(R_V2, 63, 1)
@@ -804,14 +1158,176 @@ def emit_jit_opt(a, J) -> None:
     a.st32_cms(ORD, R_A2)
     a.addi(ORD, ORD, 4)
     a.cmpi(D, 62)
-    a.br_cc(CC_AE, "joa_ret")
+    a.br_cc(CC_GE, "joa_ret")
     a.mov(R_V2, D)
     a.mov(R_V4, WORD)
     a.mov(R_V5, X)
     a.call("jo_wrote")
     a.call("jo_set_kz")
+    # as an address: mov, addi, addl
+    a.addi(R_V5, 63, 0)
+    a.andl(R_V0, WORD, 0x1FF000FF)
+    a.cmpl(R_V0, _MOV)
+    a.br_cc(CC_E, "joa_tok")
+    a.mov(R_V5, LIT)
+    a.cmpl(OP, 0x183)
+    a.br_cc(CC_E, "joa_tok")
+    a.shli(R_V5, WORD, 24)
+    a.srai(R_V5, R_V5, 24)
+    a.cmpl(OP, 0x103)
+    a.br_cc(CC_NE, "joa_ret")
+    a.label("joa_tok")
+    regt(R_V3, D)
+    cla(R_V0, J_XT)
+    cla(R_V1, J_XD)
+    a.add(R_V1, R_V1, R_V5)
+    st(R_V3, RT_TOK, R_V0)
+    st(R_V3, RT_DSP, R_V1)
     a.label("joa_ret")
     a.pop_lr_ret()
+
+    # jo_alux: the ALU operation WORD, OP, LIT, TYPE with the operands X, Y (numbers, resolved) for register D
+    a.label("jo_alux")
+    a.push_lr(R_LR)
+    fld(R_V0, D, 14)
+    a.or_(WORD, WORD, R_V0)
+    a.br("joa_known")
+
+    # ---- a byte swap: of a constant, back of what was swapped before, or five operations
+    a.label("joa_bsw")
+    a.mov(R_A1, X)
+    a.call("jo_res")
+    a.mov(X, R_A1)
+    a.addi(Y, 63, 63)
+    a.movl(LIT, TM5_NOP)
+    a.addi(TYPE, 63, TY_ALU0)
+    a.andi(R_V0, OP, 3)
+    csa(J_BK, R_V0, R_V1)
+    a.call("jo_get_con")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "job_ncon")
+    a.shri(R_V2, R_V1, 24)
+    a.shri(R_V3, R_V1, 8)
+    a.andl(R_V3, R_V3, 0xFF00)
+    a.or_(R_V2, R_V2, R_V3)                 # (bits 31..16 in 15..0)
+    a.shli(R_V3, R_V1, 24)
+    a.shli(R_V4, R_V1, 8)
+    a.andl(R_V4, R_V4, 0xFF0000)
+    a.or_(R_V3, R_V3, R_V4)                 # (bits 15..0 in 31..16)
+    a.or_(LIT, R_V2, R_V3)
+    cla(R_V0, J_BK)
+    a.cmpi(R_V0, OP_BSW32 & 3)
+    a.br_cc(CC_E, "job_con")
+    a.shri(LIT, R_V3, 16)
+    a.label("job_con")
+    a.addi(X, 63, 63)
+    a.movl(OP, 0x183)
+    a.addi(TYPE, 63, TY_LIT)
+    a.movl(WORD, 0x18300000 | 63 << 8)
+    a.br("joa_known")
+    a.label("job_ncon")
+    a.cmpi(X, 62)
+    a.br_cc(CC_GE, "job_exp")
+    regt(R_V3, X)
+    ld(R_V0, R_V3, RT_WTIME)
+    ld(R_V1, R_V3, RT_BOWN)
+    cla(R_V2, J_BK)
+    a.cmpi(R_V2, OP_BSW32 & 3)
+    a.br_cc(CC_E, "job_k32")
+    a.orl(R_V0, R_V0, 0x80000000)
+    a.label("job_k32")
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_NE, "job_exp")
+    ld(R_A1, R_V3, RT_BP)
+    ld(R_V5, R_V3, RT_BPT)
+    a.call("jo_usable")
+    a.br_cc(CC_NE, "job_exp")
+    a.mov(X, R_A1)
+    a.movl(OP, 0x138)
+    a.movl(WORD, _MOV)
+    cla(R_V2, J_BK)
+    a.cmpi(R_V2, OP_BSW16Z & 3)
+    a.br_cc(CC_NE, "joa_known")
+    a.movl(OP, 0x1A3)
+    a.movl(WORD, 0x1A300000)
+    a.movl(LIT, 0xFFFF)
+    a.addi(TYPE, 63, TY_LIT)
+    a.br("joa_known")
+
+    a.label("job_exp")
+    csa(J_BX, X)
+    csa(J_BD, D)
+    T1, T2 = R_V3, R_V4                     # (as registers of the IR)
+
+    def step(op: int, ty: int, d: int | None, x: int | None, y: int | None = None, imm: int = 0, lit: int | None = None) -> None:
+        """x, y: a register of the IR, None: the value to be swapped"""
+        for var, r in ((X, x), (Y, y)):
+            if var == Y and (op & 3 or y is None):
+                a.addi(Y, 63, 63)
+            elif r is None:
+                cla(var, J_BX)
+            else:
+                a.addi(R_A1, 63, r)
+                a.call("jo_res")
+                a.mov(var, R_A1)
+        a.movl(OP, op)
+        a.movl(WORD, op << 20 | (imm if op & 3 else 3))    # (3: full width)
+        a.movl(LIT, TM5_NOP if lit is None else lit)
+        a.addi(TYPE, 63, ty)
+        if d is None:
+            cla(D, J_BD)
+        else:
+            a.addi(D, 63, d)
+        a.call("jo_alux")
+
+    cla(R_V0, J_BK)
+    a.cmpi(R_V0, OP_BSW16 & 3)
+    a.br_cc(CC_E, "job_e16")
+    a.cmpi(R_V0, OP_BSW16Z & 3)
+    a.br_cc(CC_E, "job_e16z")
+    step(0x0A3, TY_ALU1, T1, None, imm=8)
+    step(0x120, TY_ALU0, T2, None, J.BSWAP)
+    step(0x120, TY_ALU0, T1, T1, J.BSWAP)
+    step(0x0A3, TY_ALU1, T2, T2, imm=24)
+    a.br("job_eor")
+    a.label("job_e16")
+    step(0x09B, TY_ALU1, T1, None, imm=8)
+    step(0x120, TY_ALU0, T2, None, J.BSWAP)
+    step(0x120, TY_ALU0, T1, T1, J.BSWAP)
+    step(0x093, TY_ALU1, T2, T2, imm=8)
+    a.br("job_eor")
+    a.label("job_e16z")                     # (literal masks: the known zero bits follow from them)
+    step(0x09B, TY_ALU1, T1, None, imm=8)
+    step(0x1A3, TY_LIT, T2, None, lit=0xFF)
+    step(0x1A3, TY_LIT, T1, T1, lit=0xFF)
+    step(0x093, TY_ALU1, T2, T2, imm=8)
+    a.label("job_eor")
+    step(0x138, TY_ALU0, None, T1, T2)
+    # D and J_BX are each other's swap from now on
+    cla(X, J_BX)
+    a.cmpi(X, 62)
+    a.br_cc(CC_GE, "joa_ret")
+    a.cmp(X, D)
+    a.br_cc(CC_E, "joa_ret")
+    a.addi(R_V5, 63, 0)
+    cla(R_V0, J_BK)
+    a.cmpi(R_V0, OP_BSW32 & 3)
+    a.br_cc(CC_E, "job_p32")
+    a.movl(R_V5, 0x80000000)
+    a.label("job_p32")
+    regt(R_V2, D)
+    regt(R_V3, X)
+    ld(R_V0, R_V2, RT_WTIME)
+    ld(R_V1, R_V3, RT_WTIME)
+    st(R_V2, RT_BP, X)
+    st(R_V3, RT_BP, D)
+    st(R_V2, RT_BPT, R_V1)
+    st(R_V3, RT_BPT, R_V0)
+    a.or_(R_V0, R_V0, R_V5)
+    a.or_(R_V1, R_V1, R_V5)
+    st(R_V2, RT_BOWN, R_V0)
+    st(R_V3, RT_BOWN, R_V1)
+    a.br("joa_ret")
 
     # jo_new -> A2 = new record of WORD, LIT, TYPE, D, X, Y (and J_KZ0/J_KZ1)
     a.label("jo_new")
@@ -847,11 +1363,24 @@ def emit_jit_opt(a, J) -> None:
     a.label("joe_ret")
     a.ret()
 
-    # jo_fail: a table is full: do not translate this block
+    # jo_fail: a table is full or no scratch register free: once more with values reused over shorter distances
     a.label("jo_fail")
+    cla(R_V0, J_WIN)
+    for w, nxt in zip(WINDOWS, WINDOWS[1:]):
+        u = a.uid("jofw")
+        a.cmpl(R_V0, w)
+        a.br_cc(CC_NE, u)
+        a.movl(R_V1, nxt)
+        csa(J_WIN, R_V1)
+        cla(R_SP, J_SV_SP)
+        cla(J.C_JH, J_SV_JH)
+        cla(J.C_JC, J_SV_JC)
+        J._inc(a, "ST_JOAGAIN")
+        J.cst(a, "JO_NOW", NOW)
+        a.br("jo_again")
+        a.label(u)
     J._inc(a, "ST_JOFAIL")
-    J.cld(a, R_SP, "SAVSP")
-    a.br("jc_fail")
+    a.br("jc_small")
 
     # ---- a load or store (WORD) and the branch behind it (VA), or an on-chip local5 access (no fault branch)
     a.label("jof_lsu")
@@ -874,22 +1403,34 @@ def emit_jit_opt(a, J) -> None:
     a.call("jo_res")
     a.mov(X, R_A1)
     a.andl(WORD, WORD, 0x1FFFC003)
-    a.shli(R_V0, X, 8)
+    fld(R_V0, X, 8)
     a.or_(WORD, WORD, R_V0)
+    a.call("jo_key")
     a.addi(TYPE, 63, TY_ST)
     a.br("jofl_go")
     a.label("jofl_ld")
     a.shri(D, WORD, 14)
     a.andi(D, D, 63)
     a.andl(WORD, WORD, 0x1FFFFF03)
+    a.call("jo_key")
+    a.call("jo_mtfind")
+    a.cmpi(R_A1, 62)
+    a.br_cc(CC_GE, "jofl_mem")
+    # what is there is known, and that the access is allowed: a copy
+    a.mov(X, R_A1)
+    a.addi(Y, 63, 63)
+    a.movl(OP, 0x138)
+    a.movl(WORD, _MOV)
+    a.movl(LIT, TM5_NOP)
+    a.addi(TYPE, 63, TY_ALU0)
+    a.addi(INP, INP, 16)
+    a.call("jo_alux")
+    a.br("jof_lp")
+    a.label("jofl_mem")
     a.addi(TYPE, 63, TY_LD)
-    bit_of(SML, SMH, D, R_V0, R_V1)         # held-back operations that need the old value first
-    a.cmpi(R_V0, 0)
-    a.br_cc(CC_E, "jofl_go")
-    a.mov(R_A2, D)
-    a.call("jo_mat_src")
+    a.call("jo_dst")                        # (always a scratch register)
     a.label("jofl_go")
-    a.shli(R_V0, Y, 2)
+    fld(R_V0, Y, 2)
     a.or_(WORD, WORD, R_V0)
     a.addi(INP, INP, 8)
     a.ld32_cms(LIT, INP)
@@ -898,14 +1439,25 @@ def emit_jit_opt(a, J) -> None:
     a.call("jo_new")
     a.st32_cms(ORD, R_A2)
     a.addi(ORD, ORD, 4)
+    cla(R_V1, J_KT)
+    st(R_A2, R_TOK, R_V1)
+    cla(R_V1, J_KD)
+    st(R_A2, R_DSP, R_V1)
     a.call("jo_exit")
     a.addi(INP, INP, 8)
     a.cmpi(TYPE, TY_LD)
-    a.br_cc(CC_NE, "jof_lp")
+    a.br_cc(CC_E, "jofl_wr")
+    a.call("jo_mtkill")
+    a.mov(R_A1, X)
+    a.call("jo_mtadd")
+    a.br("jof_lp")
+    a.label("jofl_wr")
     a.mov(R_V2, D)
     a.mov(R_V4, WORD)
     a.mov(R_V5, X)
     a.call("jo_wrote")
+    a.mov(R_A1, D)
+    a.call("jo_mtadd")
     a.br("jof_lp")
 
     # on-chip local5 scratchpad accesses for inline multiply (0x47 st32, 0x53 ld32, 0x8A fild, 0x8F fist)
@@ -923,7 +1475,7 @@ def emit_jit_opt(a, J) -> None:
     a.call("jo_res")
     a.mov(X, R_A1)
     a.andl(WORD, WORD, 0x1FFFC0FF)
-    a.shli(R_V0, X, 8)
+    fld(R_V0, X, 8)
     a.or_(WORD, WORD, R_V0)
     a.br("jofm_put")
     a.label("jofm_ld")
@@ -931,6 +1483,9 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_NE, "jofm_put")
     a.shri(D, WORD, 14)
     a.andi(D, D, 63)
+    a.call("jo_dst")
+    a.cmpi(D, 0)
+    a.br_cc(CC_L, "jofm_put")
     bit_of(SML, SMH, D, R_V0, R_V1)
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "jofm_put")
@@ -941,7 +1496,7 @@ def emit_jit_opt(a, J) -> None:
     a.st32_cms(ORD, R_A2)
     a.addi(ORD, ORD, 4)
     a.cmpi(D, 62)
-    a.br_cc(CC_AE, "jof_lp")
+    a.br_cc(CC_GE, "jof_lp")
     a.mov(R_V2, D)
     a.mov(R_V4, WORD)
     a.mov(R_V5, X)
@@ -999,7 +1554,12 @@ def emit_jit_opt(a, J) -> None:
     a.label("jofc_tmp")
     a.call("jo_mat_tmp")
     a.label("jofc_ok")
+    a.call("jo_args")
     a.addi(TYPE, 63, TY_CALL)
+    a.addi(X, 63, 63)
+    a.addi(D, 63, 63)
+    a.shri(WORD, TGT, 3)
+    a.orl(WORD, WORD, 0x82000000)
     a.mov(LIT, TGT)
     a.mov(Y, OP)                            # what it reads
     a.call("jo_new")
@@ -1007,20 +1567,59 @@ def emit_jit_opt(a, J) -> None:
     a.addi(ORD, ORD, 4)
     a.addi(NOW, NOW, 1)
     a.mov(LASTCALL, NOW)
-    for r in TEMPS:
-        if r not in KEPT:
-            a.movl(R_V0, J_REGT + 32 * r)
-            st(R_V0, RT_KZT, 63)
-            st(R_V0, RT_CONT, 63)
+    a.call("jo_forget")
     for r in KEPT:
         u = a.uid("jock")
         a.testl(OP, tm(r) << 16)
         a.br_cc(CC_E, u)
-        a.movl(R_V0, J_REGT + 32 * r)
-        st(R_V0, RT_KZT, 63)
-        st(R_V0, RT_CONT, 63)
+        a.addi(R_A1, 63, r)
+        a.call("jo_forget1")
         a.label(u)
     a.br("jof_lp")
+
+    # jo_args: before a call that reads the registers OP (bits: numbers in TEMPS): those, and what can live on
+    a.label("jo_args")
+    a.push_lr(R_LR)
+    for i, r in enumerate(TEMPS):
+        u = a.uid("joar")
+        if r not in KEPT:
+            a.testl(OP, 1 << i)
+            a.br_cc(CC_E, u)
+        a.push(OP)
+        a.addi(R_A1, 63, r)
+        a.call("jo_fix")
+        a.pop(OP)
+        a.label(u)
+    a.pop_lr_ret()
+
+    # jo_forget: behind a call (at NOW): scratch registers have other values, and memory
+    a.label("jo_forget")
+    a.push_lr(R_LR)
+    csa(J_MTN, 63)
+    csa(J_MTI, 63)
+    for r in TEMPS:
+        if r not in KEPT:
+            a.addi(R_A1, 63, r)
+            a.call("jo_forget1")
+    a.pop_lr_ret()
+    a.label("jo_forget1")                   # (register A1)
+    a.shli(R_V0, R_A1, 2)
+    a.addl(R_V0, R_V0, J_CUR)
+    a.st32_cms(R_V0, R_A1)
+    regt(R_V3, R_A1)
+    a.addi(R_V1, 63, -1)
+    st(R_V3, RT_SRC, R_V1)
+    for off in (RT_KZT, RT_CONT, RT_DSP):
+        st(R_V3, off, 63)
+    st(R_V3, RT_WTIME, NOW)
+    st(R_V3, RT_TOKT, START)
+    a.addl(R_V1, R_A1, 0x20000000)
+    a.add(R_V1, R_V1, NOW)
+    a.shli(R_V1, R_V1, 6)
+    a.or_(R_V1, R_V1, R_A1)
+    a.orl(R_V1, R_V1, 0x80000000)
+    st(R_V3, RT_TOK, R_V1)
+    a.ret()
 
     a.label("jof_bar")                      # any other routine: may read and write all LAZY and scratch registers
     a.call("jo_mat_all")
@@ -1036,6 +1635,17 @@ def emit_jit_opt(a, J) -> None:
         a.br_cc(CC_NE, u)
         a.movl(Y, tm(*regs))
         a.label(u)
+    a.push(Y)
+    a.mov(OP, Y)
+    a.call("jo_args")
+    a.pop(Y)
+    a.addi(TYPE, 63, TY_BAR)
+    a.addi(X, 63, 63)
+    a.addi(D, 63, 63)
+    a.mov(LIT, TGT)
+    a.mov(WORD, TGT)
+    a.shri(WORD, WORD, 3)
+    a.orl(WORD, WORD, 0x82000000)
     a.call("jo_new")
     a.st32_cms(ORD, R_A2)
     a.addi(ORD, ORD, 4)
@@ -1043,14 +1653,13 @@ def emit_jit_opt(a, J) -> None:
     a.mov(LASTCALL, NOW)
     a.addi(R_V1, 63, -1)
     for r in LAZY:                          # (what they were copies of is forgotten)
-        a.movl(R_V0, J_REGT + 32 * r)
+        a.movl(R_V0, J_REGT + RTSZ * r)
         a.st32_cms(R_V0, R_V1)
         st(R_V0, RT_KZT, 63)
         st(R_V0, RT_CONT, 63)
-    for r in TEMPS:
-        a.movl(R_V0, J_REGT + 32 * r)
-        st(R_V0, RT_KZT, 63)
-        st(R_V0, RT_CONT, 63)
+        st(R_V0, RT_WTIME, NOW)
+        st(R_V0, RT_TOKT, 63)
+    a.call("jo_forget")
     a.br("jof_lp")
 
     # ---- 2. backward: RT_DM = 32-bit demanded bitmask per register (for TEMP: RT_DM != 0 <=> RT_MAP != 0);
@@ -1059,7 +1668,7 @@ def emit_jit_opt(a, J) -> None:
     DM, NX, NY = SML, SMH, INP
 
     def rt(r: int, off: int) -> int:
-        return J_REGT + 32 * r + off
+        return J_REGT + RTSZ * r + off
 
     def dm_set_all(regs) -> None:
         a.addi(R_V0, 63, -1)
@@ -1102,7 +1711,7 @@ def emit_jit_opt(a, J) -> None:
     # jb_use(A1 = register an operation reads, A0 = demanded bitmask != 0) -> A1 = its new name.  Clobbers V0-V3
     a.label("jb_use")
     a.cmpi(R_A1, 62)
-    a.br_cc(CC_AE, "jbu_ret")
+    a.br_cc(CC_GE, "jbu_ret")
     regt(R_V3, R_A1)
     ld(R_V0, R_V3, RT_DM)
     a.or_(R_V0, R_V0, R_A0)
@@ -1278,7 +1887,7 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_AE, "jol_gotb")
     ld(R_V2, R_V1, R_D)
     a.cmpi(R_V2, 62)
-    a.br_cc(CC_AE, "job_start")
+    a.br_cc(CC_GE, "job_start")
     regt(R_V3, R_V2)
     ld(R_V3, R_V3, RT_CLASS)
     a.cmpi(R_V3, len(LAZY))
@@ -1366,11 +1975,11 @@ def emit_jit_opt(a, J) -> None:
     a.label("job_start")
     J.cst(a, "JO_NOW", NOW)
     a.movl(R_V0, J_REGT)
-    a.movl(R_V1, J_REGT + 32 * 64)
+    a.movl(R_V1, J_REGT + RTSZ * 64)
     a.label("jobi_lp")
     st(R_V0, RT_DM, 63)
     st(R_V0, RT_MAP, 63)
-    a.addi(R_V0, R_V0, 32)
+    a.addl(R_V0, R_V0, RTSZ)
     a.cmp(R_V0, R_V1)
     a.br_cc(CC_NE, "jobi_lp")
     dm_set_all([*GUEST, *LAZY])
@@ -1398,7 +2007,7 @@ def emit_jit_opt(a, J) -> None:
     ld(Y, REC, R_Y)
     a.addi(DM, 63, -1)
     a.cmpi(D, 62)
-    a.br_cc(CC_AE, "job_dem")
+    a.br_cc(CC_GE, "job_dem")
     regt(R_V3, D)
     ld(R_V1, R_V3, RT_CLASS)
     a.cmpi(R_V1, TEMP)
@@ -1431,9 +2040,9 @@ def emit_jit_opt(a, J) -> None:
     a.cmpl(OP, 0x138)
     a.br_cc(CC_NE, "job_commit_d")
     a.cmpi(X, 62)
-    a.br_cc(CC_AE, "job_commit_d")
+    a.br_cc(CC_GE, "job_commit_d")
     a.cmpi(Y, 62)
-    a.br_cc(CC_AE, "job_commit_d")
+    a.br_cc(CC_GE, "job_commit_d")
     ld(R_V0, REC, R_KZ0)
     a.andn(R_V2, DM, R_V0)
     a.cmpi(R_V2, 0)
@@ -1465,8 +2074,8 @@ def emit_jit_opt(a, J) -> None:
     a.label("job_smov")
     a.cmp(D, X)                             # self-copy (e.g. andl XV, XV, 0xFF with DM=0xFF): drop, keep RT_MAP/DM
     a.br_cc(CC_E, "job_lp")
-    a.shli(R_V0, D, 14)
-    a.shli(R_V2, X, 8)
+    fld(R_V0, D, 14)                        # (a scratch register is filled in below)
+    fld(R_V2, X, 8)
     a.or_(WORD, R_V0, R_V2)
     a.orl(WORD, WORD, _MOV)
     a.addi(Y, 63, 63)
@@ -1494,7 +2103,7 @@ def emit_jit_opt(a, J) -> None:
     a.addi(NX, 63, -1)
     a.addi(NY, 63, -1)
     a.cmpi(D, 62)
-    a.br_cc(CC_AE, "job_uses")
+    a.br_cc(CC_GE, "job_uses")
     a.cmpi(DM, -1)
     a.br_cc(CC_E, "job_dem_full")
     a.shri(OP, WORD, 20)
@@ -1608,6 +2217,38 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_NE, "job_uses")
     a.addi(NX, 63, 1)
     a.label("job_uses")
+    # a copy of a scratch register that is not used later: both can be the same register
+    a.andl(R_V0, WORD, 0x1FF000FF)
+    a.cmpl(R_V0, _MOV)
+    a.br_cc(CC_NE, "job_uses1")
+    a.cmpi(D, 62)
+    a.br_cc(CC_GE, "job_uses1")
+    a.cmpi(X, 62)
+    a.br_cc(CC_GE, "job_uses1")
+    regt(R_V3, D)
+    ld(R_V0, R_V3, RT_CLASS)
+    a.cmpi(R_V0, TEMP)
+    a.br_cc(CC_NE, "job_uses1")
+    regt(R_V3, X)
+    ld(R_V0, R_V3, RT_CLASS)
+    a.cmpi(R_V0, TEMP)
+    a.br_cc(CC_NE, "job_uses1")
+    a.addi(R_V3, R_V3, RT_MAP)
+    a.ld32_cms(R_V0, R_V3)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "job_uses1")
+    a.st32_cms(R_V3, D)
+    a.shli(R_V0, D, 2)
+    a.addl(R_V0, R_V0, J_PIDX)
+    a.ld32_cms(R_V0, R_V0)
+    a.addi(R_V1, 63, 1)
+    a.sll(R_V1, R_V1, R_V0)
+    a.andn(FREE, FREE, R_V1)
+    a.mov(R_A1, X)
+    a.mov(R_A0, NX)
+    a.call("jb_use")
+    a.br("job_lp")
+    a.label("job_uses1")
     a.call("jb_xy")
     a.mov(R_A2, REC)
     a.call("jb_put")
@@ -1798,7 +2439,7 @@ def emit_jit_opt(a, J) -> None:
         """register r (constant 62, 63: none) is read at t.  Clobbers V0-V2"""
         u = a.uid("jrd")
         a.cmpi(r, 62)
-        a.br_cc(CC_AE, u)
+        a.br_cc(CC_GE, u)
         regt(R_V2, r)
         a.addi(R_V2, R_V2, RT_RD)
         a.ld32_cms(R_V0, R_V2)
@@ -1851,14 +2492,14 @@ def emit_jit_opt(a, J) -> None:
     a.movl(R_V0, J_REGT + RT_RA)
     a.movl(R_V1, J_SLOT)
     a.movl(R_V2, J_SLOT + 2 * M1)
-    a.movl(R_V3, J_REGT + RT_RA + 32 * 62)
+    a.movl(R_V3, J_REGT + RT_RA + RTSZ * 62)
     a.label("josi_lp")
     a.st32_cms(R_V0, R_V1)
     a.addi(R_V4, R_V0, RT_RL - RT_RA)
     a.st32_cms(R_V4, R_V2)
     a.addi(R_V4, R_V0, RT_RD - RT_RA)
     a.st32_cms(R_V4, R_V1)
-    a.addi(R_V0, R_V0, 32)
+    a.addl(R_V0, R_V0, RTSZ)
     a.cmp(R_V0, R_V3)
     a.br_cc(CC_NE, "josi_lp")
     for r in (FLW, FLR, LBR, FLOOR, LFLOOR, SEND):
@@ -1867,6 +2508,8 @@ def emit_jit_opt(a, J) -> None:
     a.mov(LST, LLSU)
     a.mov(MAXC, LLSU)
     a.addi(LLD, R_V1, -3 * M1)
+    csa(J_RSN, 63)
+    csa(J_RSF, R_V1)
     a.movl(R_V0, J_SLOT - 6 * M1)
     for addr in (J_LFPU, J_LMUL, J_LMA, J_LMB, *(J_FPRDY + 4 * i for i in range(10))):
         a.movl(R_V2, addr)
@@ -1897,13 +2540,13 @@ def emit_jit_opt(a, J) -> None:
     for r, t in ((X, R_V3), (Y, R_V4)):
         u = a.uid("josa")
         a.cmpi(r, 62)
-        a.br_cc(CC_AE, u)
+        a.br_cc(CC_GE, u)
         regt(t, r)
         ld(R_V0, t, RT_RA)
         mx(E, R_V0)
         a.label(u)
     a.cmpi(D, 62)
-    a.br_cc(CC_B, "josa_d")
+    a.br_cc(CC_L, "josa_d")
     # a compare: after the branch on the last one; a store's stub destroys the flags
     mx(E, FLW)
     mx(E, FLR)
@@ -2005,7 +2648,7 @@ def emit_jit_opt(a, J) -> None:
         a.label(u)
     a.addi(R_V0, E, M1)
     a.cmpi(D, 62)
-    a.br_cc(CC_B, "josa_wr")
+    a.br_cc(CC_L, "josa_wr")
     a.mov(FLW, R_V0)
     a.br("jos_next")
     a.label("josa_wr")
@@ -2030,10 +2673,44 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_E, "jos_mlsu")
     a.cmpi(TYPE, TY_LD)
     a.br_cc(CC_B, "jos_bru")
-    # a load or store: in order, behind the last branch and any earlier local5/IMUL
+    # a load or store: behind the last branch and any earlier local5/IMUL.  A store comes after all accesses before
+    # it, a load after the loads and the stores that may write the same bytes
     mx(E, LFLOOR)
     mx(E, LBR)
+    a.cmpi(TYPE, TY_LD)
+    a.br_cc(CC_E, "josm_ld")
     mxl(E, LLSU, 1)
+    a.br("josm_both")
+    a.label("josm_ld")
+    mxl(E, LLD, 1)
+    cla(R_V0, J_RSF)
+    mx(E, R_V0)
+    cla(R_V5, J_RSN)
+    a.movl(R_A2, J_RS)
+    a.label("josm_rs")
+    a.cmpi(R_V5, 0)
+    a.br_cc(CC_E, "josm_both")
+    ld(R_V0, R_A2, 4)
+    ld(R_V1, REC, R_TOK)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_NE, "josm_after")
+    ld(R_V0, R_A2, 8)
+    ld(R_V1, R_A2, 12)
+    ld(R_V2, REC, R_DSP)
+    a.andi(R_V3, W, 3)
+    a.cmpi(R_V3, 3)
+    a.br_cc(CC_NE, "josm_sz")
+    a.addi(R_V3, 63, 4)
+    a.label("josm_sz")
+    disjoint("josm_next", R_V0, R_V1, R_V2, R_V3, R_V4)
+    a.label("josm_after")
+    a.ld32_cms(R_V0, R_A2)
+    mxl(E, R_V0, 1)
+    a.label("josm_next")
+    a.addi(R_A2, R_A2, 16)
+    a.addi(R_V5, R_V5, -1)
+    a.br("josm_rs")
+    a.label("josm_both")
     a.movl(R_V0, J_LMUL)
     a.ld32_cms(R_V0, R_V0)
     mxl(E, R_V0, 1)
@@ -2054,6 +2731,15 @@ def emit_jit_opt(a, J) -> None:
     a.ld32_cms(R_V1, R_V1)
     mx(E, R_V0)
     mx(E, R_V1)
+    a.label("josm_slot")                    # (between the stores it passes)
+    a.cmp(E, SEND)
+    a.br_cc(CC_AE, "josm_free")
+    ld(R_V0, E, S_MASK)
+    a.testi(R_V0, SM_LSU | SM_BR | SM_MUL)
+    a.br_cc(CC_E, "josm_free")
+    a.addi(E, E, M1)
+    a.br("josm_slot")
+    a.label("josm_free")
     a.addi(R_V0, E, 3 * M1)
     st(R_V5, RT_RA, R_V0)
     st(R_V5, RT_RL, R_V0)
@@ -2061,16 +2747,50 @@ def emit_jit_opt(a, J) -> None:
     a.br("josm_put")
     a.label("josm_st")
     a.cmpi(X, 62)
-    a.br_cc(CC_AE, "josm_nx")
+    a.br_cc(CC_GE, "josm_nx")
     regt(R_V3, X)
     ld(R_V0, R_V3, RT_RL)
     mx(E, R_V0)
     a.label("josm_nx")
     rd_max(X, E)
     a.mov(LST, E)
+    cla(R_V5, J_RSN)                        # note it; the first one goes if there are too many
+    a.cmpi(R_V5, RS_N)
+    a.br_cc(CC_B, "josm_nrs")
+    cla(R_V0, J_RS)
+    a.addi(R_V0, R_V0, M1)
+    csa(J_RSF, R_V0, R_V1)
+    a.movl(R_V2, J_RS)
+    a.label("josm_mv")
+    a.addi(R_V3, R_V2, 16)
+    a.ld32_cms(R_V0, R_V3)
+    a.st32_cms(R_V2, R_V0)
+    a.addi(R_V2, R_V2, 4)
+    a.cmpl(R_V2, J_RS + 16 * (RS_N - 1))
+    a.br_cc(CC_B, "josm_mv")
+    a.addi(R_V5, 63, RS_N - 1)
+    a.label("josm_nrs")
+    a.shli(R_V0, R_V5, 4)
+    a.addl(R_V0, R_V0, J_RS)
+    a.addi(R_V5, R_V5, 1)
+    csa(J_RSN, R_V5, R_V1)
+    a.st32_cms(R_V0, E)
+    ld(R_V1, REC, R_TOK)
+    ld(R_V2, REC, R_DSP)
+    a.addi(R_V5, R_V0, 4)
+    a.st32_cms(R_V5, R_V1)
+    a.addi(R_V5, R_V0, 8)
+    a.st32_cms(R_V5, R_V2)
+    a.andi(R_V1, W, 3)
+    a.cmpi(R_V1, 3)
+    a.br_cc(CC_NE, "josm_rz")
+    a.addi(R_V1, 63, 4)
+    a.label("josm_rz")
+    a.addi(R_V5, R_V0, 12)
+    a.st32_cms(R_V5, R_V1)
     a.label("josm_put")
     rd_max(Y, E)
-    a.mov(LLSU, E)
+    mx(LLSU, E)
     a.cmp(E, SEND)
     a.br_cc(CC_B, "josm_1")
     a.call("jo_grow")
@@ -2098,7 +2818,7 @@ def emit_jit_opt(a, J) -> None:
     a.cmpl(R_V5, 0x47)                      # st32_local5(idx, X): X ready dist >= 3
     a.br_cc(CC_NE, "josml_fild")
     a.cmpi(X, 62)
-    a.br_cc(CC_AE, "josml_put")
+    a.br_cc(CC_GE, "josml_put")
     regt(R_V3, X)
     ld(R_V0, R_V3, RT_RL)
     mx(E, R_V0)
@@ -2322,7 +3042,7 @@ def emit_jit_opt(a, J) -> None:
         a.shri(R_V1, R_V5, 2)
         a.andi(R_V1, R_V1, 63)
         a.cmpi(R_V1, 62)
-        a.br_cc(CC_AE, u)
+        a.br_cc(CC_GE, u)
         regt(R_V2, R_V1)
         ld(R_V0, R_V2, RT_RL)
         a.addi(R_V0, R_V0, -(1 + d) * M1)
@@ -2333,7 +3053,7 @@ def emit_jit_opt(a, J) -> None:
         a.shri(R_V1, R_V5, 8)
         a.andi(R_V1, R_V1, 63)
         a.cmpi(R_V1, 62)
-        a.br_cc(CC_AE, u)
+        a.br_cc(CC_GE, u)
         regt(R_V2, R_V1)
         ld(R_V0, R_V2, RT_RL)
         a.addi(R_V0, R_V0, -(1 + d) * M1)
@@ -2611,8 +3331,8 @@ def emit_jit_opt(a, J) -> None:
     a.label("jope_ret")
     a.ret()
 
-    # jo_tail(POS, LIM, PM): the operations before this exit that come behind LIM, what is held back, then a
-    # branch to TGT -> A1 = address of the branch
+    # jo_tail(POS, LIM, PM): the operations before this exit that come behind LIM (stores too, if a load went in front
+    # of them), what is held back, then a branch to TGT -> A1 = address of the branch
     a.label("jo_tail")
     a.push_lr(R_LR)
     a.addi(R_A2, ORD, -4)
@@ -2625,15 +3345,55 @@ def emit_jit_opt(a, J) -> None:
     a.addi(R_V1, R_A0, R_CYC)
     a.ld32_cms(TYPE, R_V0)
     a.ld32_cms(R_V1, R_V1)
-    a.cmpi(TYPE, TY_BCC)
-    a.br_cc(CC_AE, "jot_lp")
     a.cmp(R_V1, LIM)
     a.br_cc(CC_BE, "jot_lp")
+    a.cmpi(TYPE, TY_ST)
+    a.br_cc(CC_E, "jot_st")
+    a.cmpi(TYPE, TY_BCC)
+    a.br_cc(CC_AE, "jot_lp")
     ld(WORD, R_A0, R_ATOM)
     ld(LIT, R_A0, R_LIT)
     a.call("jo_put")
     a.br("jot_lp")
+    # a store: through the soft TLB; if that does not work, leave where it would have left
+    a.label("jot_st")
+    a.movl(R_V0, TM5_NOP)
+    a.movl(R_V1, 0xC0000000 | 0x103 << 20 | J.SS_MOL << 14 | 63 << 8)
+    a.call("jo_put2")
+    a.push(R_A2)
+    a.mov(R_A2, R_A0)
+    a.call("jo_ssargs")
+    a.push(J.C_JH)
+    a.addi(J.C_JH, J.C_JH, 8)
+    a.push(REC)
+    a.push(PM)
+    a.push(TGT)
+    a.mov(REC, R_A2)
+    ld(PM, REC, R_PMASK)
+    ld(TGT, REC, R_LIT)
+    a.andl(TGT, TGT, ~SIDE_EXIT & 0xFFFFFFFF)
+    a.addi(D, 63, 0)
+    a.call("jo_heldjmp")
+    a.pop(TGT)
+    a.pop(PM)
+    a.pop(REC)
+    a.pop(R_V2)
+    a.shri(R_V0, J.C_JH, 3)
+    a.orl(R_V0, R_V0, (5 << 29) | (CC_E << 25))
+    a.movl(R_V1, 0xE0000000 | TM5_NOP)
+    a.addi(R_V3, R_V2, 4)
+    a.st32_cms(R_V2, R_V0)
+    a.st32_cms(R_V3, R_V1)
+    a.pop(R_A2)
+    a.addi(D, 63, 0)
+    a.br("jot_lp")
     a.label("jot_held")
+    a.call("jo_heldjmp")
+    a.pop_lr_ret()
+
+    # jo_heldjmp(REC, PM, TGT): what is held back at an exit, then a branch to TGT
+    a.label("jo_heldjmp")
+    a.push_lr(R_LR)
     for i in range(len(LAZY)):
         u = a.uid("jot")
         a.testi(PM, 1 << i)
@@ -2729,18 +3489,16 @@ def emit_jit_opt(a, J) -> None:
 
     # store: {SS_MOL = its molecule} {SS_ADDR, SS_VAL} {call jm_ss*} {not equal: to the tail} {the rest of the
     # molecule} {branch behind it} tail.  jm_ss_redir relies on the first four
-    a.label("jox_st")
-    a.mov(R_V0, HA)
-    a.movl(R_V1, 0xC0000000 | 0x183 << 20 | J.SS_MOL << 14 | 63 << 8)
-    a.call("jo_put2")
-    ld(R_V0, REC, R_Y)
-    ld(R_V1, REC, R_X)
+    a.label("jo_ssargs")                    # {SS_ADDR, SS_VAL} {call jm_ss*} for the store A2
+    a.push_lr(R_LR)
+    ld(R_V0, R_A2, R_Y)
+    ld(R_V1, R_A2, R_X)
     a.shli(R_V0, R_V0, 8)
     a.shli(R_V1, R_V1, 8)
     a.orl(R_V0, R_V0, _MOV | J.SS_ADDR << 14)
     a.orl(R_V1, R_V1, 0xC0000000 | _MOV | J.SS_VAL << 14)
     a.call("jo_put2")
-    ld(R_V2, REC, R_ATOM)
+    ld(R_V2, R_A2, R_ATOM)
     a.andi(R_V2, R_V2, 3)
     a.movl(R_V0, 0x82000000 | abs_of("jm_ss4") >> 3)
     for k, z in ((1, 1), (2, 2)):
@@ -2751,6 +3509,13 @@ def emit_jit_opt(a, J) -> None:
         a.label(u)
     a.movl(R_V1, 0xE0000000 | TM5_NOP)
     a.call("jo_put2")
+    a.pop_lr_ret()
+    a.label("jox_st")
+    a.mov(R_V0, HA)
+    a.movl(R_V1, 0xC0000000 | 0x183 << 20 | J.SS_MOL << 14 | 63 << 8)
+    a.call("jo_put2")
+    a.mov(R_A2, REC)
+    a.call("jo_ssargs")
     a.push(J.C_JH)
     a.addi(J.C_JH, J.C_JH, 8)
     a.mov(E, ES)

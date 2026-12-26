@@ -182,6 +182,8 @@ OFF4_TLB_GEN = 0x6A0                  # JIT builds: current soft-TLB generation 
 OFF4_HWKEY = 0x6A4                    # JIT builds: the R4_SKEY that the hardware TLB's entries belong to
 OFF4_HWT_ON = 0x6A8                   # JIT builds: 1 once hwt_init has set up the hardware TLB
 OFF4_HWT_N = 0x6AC                    # JIT builds: entries in the fault map
+OFF4_EARLY = 0x6B0                    # JIT builds: 1: the platform clock is real time, a poll may come before its
+                                      # countdown has ended (platform_init)
 OFF4_UNDO = 0x700                     # undo log: 32 x {u32 state_off, u32 old}
 UNDO_MAX = 32
 OFF4_FP0 = 0x800                      # FP0..FP7: 16 B each (x87 layout: u64 mantissa, u16 sign|exp)
@@ -643,9 +645,10 @@ def emit_040_mmu(a: M68k040Asm) -> None:
         a.cmpi(R_V2, 0)
         a.br_cc(CC_NE, lp)
     if a.JIT:
-        from m68k040_jit import emit_jit_mapping_change
+        from m68k040_jit import emit_jit_mapping_change, jit_stale
 
         emit_jit_mapping_change(a)
+        jit_stale(a, 2)
         a.label("tlbfa_ret")
         a.call("hwt_sync")                 # the hardware TLB caches the soft TLB: flush it too
         a.pop_lr_ret()

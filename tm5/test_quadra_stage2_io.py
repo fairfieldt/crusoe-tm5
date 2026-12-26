@@ -744,7 +744,7 @@ class QuadraIODifferential(unittest.TestCase):
         audit_tm5_blob("quadra-stage2-io", raw)
         stored = [(t.addr, t.addr + len(t.code)) for t in TEMPLATES.values()]
         self.assertEqual(audit_code(raw, M040_CODE_BASE, skip=stored)[1], [])
-        self.assertEqual(audit_widths(raw, M040_CODE_BASE), [])
+        self.assertEqual(audit_widths(raw, M040_CODE_BASE, data=stored), [])
 
     def test_disk_that_never_answers(self) -> None:
         """The core gives up on the drive (crash report on the VAIO) instead of waiting for ever."""
