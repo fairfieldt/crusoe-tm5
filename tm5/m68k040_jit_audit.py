@@ -5,7 +5,7 @@ mistake is only visible here and on the real machine.
   - only full-width ALU operations, in a slot that has them; well-formed, aligned 128-bit molecules
   - no use of the upper bits of a sub-word load (quirk 2.1)
   - register write -> address or value of an access: 3 molecules; load -> use or overwrite of its register: 3;
-    store -> load: 3; along every path, also into and out of the exit stubs and into the shared routines
+    store -> load: 3, except d=56 -> x=48 (quirk 5.7); along every path, also into and out of the exit stubs and into the shared routines
   - no molecule writes a register twice
   - an access through the hardware TLB has CMIT=1 and no branch in its molecule (not tried on the VAIO)"""
 
@@ -36,7 +36,7 @@ class _Mol:
         self.ld: set[int] = set()
         self.st_local: set[int] = set()
         self.fild_local: set[int] = set()
-        self.store = self.load = self.va = self.other = False
+        self.store = self.load = self.va = self.near = self.other = False
         self.imul = self.fist_local = self.fpu = False
         self.fpu_rd: set[int] = set()
         self.fpu_wr: set[int] = set()
@@ -54,10 +54,12 @@ class _Mol:
                 self.wr.append(a.d)
                 self.load = True
                 self.va = a.op == _LOAD and a.x in (32, 48)
+                self.near = a.op == _LOAD and a.x == 48
             elif a.op in (_STORE, 0x54, 0x5C):
                 self.lsu_rd |= {a.x, a.y}
                 self.store = True
                 self.va = a.op == _STORE and a.d in (40, 56)
+                self.near = a.op == _STORE and a.d == 56
             elif a.op == 0x47:
                 self.lsu_rd.add(a.x)
                 self.st_local.add(a.imm)
@@ -139,7 +141,7 @@ def audit_latencies(mem: bytes, base: int = M040_CODE_BASE,
                             bad.append(f"{pc:#x} -> {p:#x}: r{r} is an address or value {dist} after it was written")
                         for r in m.ld & (q.alu_rd | set(q.wr)) - {SINK, 63}:
                             bad.append(f"{pc:#x} -> {p:#x}: r{r} used or overwritten {dist} after its load")
-                        if m.store and q.load:
+                        if m.store and q.load and not (m.near and q.near):
                             bad.append(f"{pc:#x} -> {p:#x}: load {dist} after a store")
                     if dist < 2 and (m.st_local & q.fild_local):
                         bad.append(f"{pc:#x} -> {p:#x}: FILD.local {dist} after ST.local")

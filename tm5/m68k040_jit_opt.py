@@ -2025,7 +2025,7 @@ def emit_jit_opt(a, J) -> None:
     mx(E, R_V0)
     a.cmpi(TYPE, TY_LD)
     a.br_cc(CC_NE, "josm_st")
-    mxl(E, LST, 3)
+    # (no turnaround after a store: x=48 / d=56 accesses need none, quirk 5.7)
     regt(R_V5, D)
     a.addi(R_V0, R_V5, RT_RA)
     a.addi(R_V1, R_V5, RT_RD)
@@ -2275,7 +2275,7 @@ def emit_jit_opt(a, J) -> None:
     ld(R_V0, REC, R_LIT)
     a.testl(R_V0, BACK_EDGE)
     a.br_cc(CC_E, "josb_put")
-    # Back-edge jumps to LOOP_HEAD (skipping pro): satisfy ALU/load/call -> LSU & store -> load across the edge
+    # Back-edge jumps to LOOP_HEAD (skipping pro): satisfy ALU/load/call -> LSU across the edge
     a.movl(R_V4, J_LOOP_HEAD)
     a.ld32_cms(R_V4, R_V4)
     for d in (0, 1):
@@ -2306,9 +2306,8 @@ def emit_jit_opt(a, J) -> None:
         ld(R_V0, R_V2, RT_RL)
         a.addi(R_V0, R_V0, -(1 + d) * M1)
         mx(E, R_V0)
-        v = a.uid("jbks")
-        a.cmpl(R_V3, 0x44)                  # store vs load
-        a.br_cc(CC_NE, v)
+        a.cmpl(R_V3, 0x44)                  # a store: its value too
+        a.br_cc(CC_NE, u)
         a.label("jbk_stx" + str(d))
         a.shri(R_V1, R_V5, 8)
         a.andi(R_V1, R_V1, 63)
@@ -2318,9 +2317,6 @@ def emit_jit_opt(a, J) -> None:
         ld(R_V0, R_V2, RT_RL)
         a.addi(R_V0, R_V0, -(1 + d) * M1)
         mx(E, R_V0)
-        a.br(u)
-        a.label(v)
-        mxl(E, LST, 2 - d)
         a.label(u)
     a.br("josb_put")
     a.label("josb_bar")                     # (these routines do not expect results or stores in flight)
