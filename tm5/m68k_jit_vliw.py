@@ -2,9 +2,12 @@
 """Stage-2 Native TM5800 VLIW Dynamic Binary Translator for Motorola 68000 (JIT v2).
 
 Translates hot Motorola 68000 basic blocks on-the-fly inside Transmeta Crusoe
-TM5800 CMS RAM (`JIT_CODE_BASE = 0x00490000..0x00C00000`, 7.44 MiB code cache)
+TM5800 CMS RAM (`JIT_CODE_BASE..JIT_CODE_END`, 0x00490000..0x00B60000, 6.8 MiB code cache)
 with all 16 architectural 68000 registers (`D0..D7` -> `r1..r8`, `A0..A7` ->
 `r9..r16`) hardware-pinned in TM5800 registers across translated blocks!
+
+The translator writes one operation per molecule; `jp_pack` (m68k_jit_pack.py) optimises and schedules each
+finished block before it is published.
 
 Enforces all real-silicon Sony VAIO PCG-C1MSX TM5800 microarchitecture rules
 for both the JIT compiler and every dynamically emitted VLIW bundle:
@@ -20,13 +23,14 @@ for both the JIT compiler and every dynamically emitted VLIW bundle:
     * `MOVE.B/W/L`, `MOVEA.W/L`, `MOVEQ`
     * `OP 0`: `ORI/ANDI/SUBI/ADDI/EORI/CMPI` (`.B/.W/.L` on `Dn` & memory EAs)
     * `OP 4`: `NOP`, `RTS`, `LEA`, `PEA`, `JSR`, `JMP`, `CLR.B/W/L`, `TST.B/W/L`,
-      `SWAP`, `EXT.W/L`, `NOT.B/W/L`, `NEG.B/W/L`, `LINK`, `UNLK`,
+      `SWAP`, `EXT.W/L`, `Scc Dn`, bit operations on `Dn`, `NOT.B/W/L`, `NEG.B/W/L`, `LINK`, `UNLK`,
       `MOVEM.L <list>,-(An)` & `MOVEM.L (An)+,<list>`
     * `OP 5`: `ADDQ/SUBQ` (`.B/.W/.L` on `Dn`, `An`, memory EAs), `DBRA`
     * `OP 6`: `BRA` (tight self-loop!), `BSR`, all 14 `Bcc` with inline CCR checks
       and tight self-looping
     * `OP 8/9/B/C/D`: `OR/SUB/CMP/EOR/AND/ADD` (`.B/.W/.L`, all EAs, both dirs),
-      `ADDA/SUBA/CMPA` (`.W/.L`), `MULU.W/MULS.W`, `EXG`
+      `ADDA/SUBA/CMPA` (`.W/.L`), `MULU.W/MULS.W`, `EXG`,
+      `ADDX/SUBX Dn,Dn`
     * `OP E`: register & immediate `ASL/ASR/LSL/LSR/ROL/ROR` (`.B/.W/.L`) with
       fast hardware ALU1 32-bit path for `LSL/LSR/ROL/ROR`!
 """

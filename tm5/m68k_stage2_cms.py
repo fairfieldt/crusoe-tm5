@@ -167,6 +167,7 @@ from m68k_stage2_bus import (
     emit_io_helpers,
     emit_mac_bus_and_via,
 )
+from quadra_stage2_crash import emit_deadline_init, emit_program_end
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE, CC_NS, CC_S
 from tm5_jit_common import emit_mmx_mul32
 
@@ -2940,6 +2941,8 @@ def emit_stage2_entry_and_loop(
     a.addi(R_TMP, R_T0, 0x08)
     a.ld32_phys(R_T2, R_TMP)           # flags
     a.st_st(OFF_CFG_FLAGS, R_T2)
+    if a.S4_DEADLINE is not None:
+        emit_deadline_init(a, a.S4_DEADLINE)
     a.emit_com1_lit_str("M68K:S2\r\n")
     a.addi(R_TMP, R_T0, 0x0C)
     a.ld32_phys(R_V0, R_TMP)
@@ -3252,24 +3255,30 @@ def build_m68k_stage2_binary(
     emit_jit_fn: Callable[[M68kStage2Asm], None] | None = None,
     cpu040: bool = False,
     platform_emit: Callable[[M68kStage2Asm], None] | None = None,
+    s4_deadline_s: int | None = None,
 ) -> tuple[bytes, dict[str, int]]:
     """Assemble the complete Stage-2 native TM5800 68000 / Mac Plus binary at `0x00400000`.
 
     `cpu040=True` builds the 68040 interpreter core instead (see `m68k040_stage2`): the
     platform (`platform_emit(a)`) supplies phys_r*/phys_w*/phys_map_page/platform_init/
     platform_poll; without it the flat-mode platform stubs are used. The 68000 build
-    (cpu040=False) ignores `platform_emit` and is byte-identical to the pre-040 binary."""
+    (cpu040=False) ignores `platform_emit` and is byte-identical to the pre-040 binary.
+    `s4_deadline_s` (68000 on the VAIO): end the run in the S4 power cycle, after the program or at this time
+    (0 = only after the program); see `quadra_stage2_crash`."""
     if cpu040:
         assert emit_jit_fn is None, "the 68040 core is interpreter-only"
         from m68k040_stage2 import build_m68k040_binary
 
         return build_m68k040_binary(platform_emit=platform_emit)
     a = M68kStage2Asm()
+    a.S4_DEADLINE = s4_deadline_s
     emit_stage2_entry_and_loop(a, has_jit=emit_jit_fn is not None)
     emit_m68k_opcodes(a)
     emit_m68k_core_helpers(a)
     emit_io_helpers(a)
     emit_mac_bus_and_via(a)
+    if s4_deadline_s is not None:
+        emit_program_end(a)
     if emit_jit_fn is not None:
         emit_jit_fn(a)
     raw, syms = a.finalize(STAGE2_CODE_BASE)

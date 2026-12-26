@@ -364,8 +364,12 @@ def run_native(img: bytes, t: Target, timeout_s: float = 600.0, *, entry: int | 
         cfg = build_mac_config(mode=0, flags=jit_flags, max_insns=0, vbl_every=1000, init_pc=0, init_sp=0)
         cfg += struct.pack("<16I", FLAT_CFG_MAGIC, t.ram, 0, 0, 0, 0, *([0] * 10))
     else:
-        code = build_m68k_stage2_binary()[0]
-        cfg = build_mac_config(mode=0, max_insns=0, init_pc=struct.unpack_from(">I", img, 4)[0] if entry is None
+        import os
+        from m68k_jit_vliw import emit_m68k_jit
+        from m68k_stage2_bus import CFG_FLAG_ENABLE_JIT
+        jit = os.environ.get("M68K_JIT", "0") not in ("", "0")  # through the 68000 JIT
+        code = build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit if jit else None)[0]
+        cfg = build_mac_config(mode=0, flags=CFG_FLAG_ENABLE_JIT if jit else 0, max_insns=0, init_pc=struct.unpack_from(">I", img, 4)[0] if entry is None
                                else entry, init_sp=sp)
     disk = build_m68k_boot_disk(stage2_code=code, config_bytes=cfg, guest_ram_init=bytes(img),
                                 guest_ram_zero=t.ram)

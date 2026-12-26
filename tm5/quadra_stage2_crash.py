@@ -148,8 +148,8 @@ def emit_deadline_poll(a) -> None:
 SHOW_S = 40  # long enough for a photo
 
 
-def emit_crash(a, *, panel8: bool) -> None:
-    """`hw_trap_report`, `vaio_s4_cycle` and the device accesses they call. Never return to the Mac."""
+def emit_devices(a) -> None:
+    """`mmio_read` and `mmio_write`: the device accesses of the report and of the S4 sequence."""
     A0, A2, VAL = s2.R_A0, s2.R_A2, s2.R_M1
     P, P4, V = s2.R_M3, s2.R_M5, s2.R_M4
 
@@ -273,6 +273,11 @@ def emit_crash(a, *, panel8: bool) -> None:
     a.fence()
     a.ret()
 
+
+def emit_crash(a, *, panel8: bool) -> None:
+    """`hw_trap_report`, `vaio_s4_cycle` and the device accesses they call. Never return to the Mac."""
+    emit_devices(a)
+
     def to_32bpp() -> None:
         if panel8:
             from quadra_stage2_panel8 import p8_addr
@@ -288,6 +293,12 @@ def emit_crash(a, *, panel8: bool) -> None:
 
     emit_trap_report(a, words=WORDS, shown=SHOWN, show_s=SHOW_S, before_draw=to_32bpp)
     a.br("crash_s4")
+    emit_power_cycle(a)
+
+
+def emit_power_cycle(a) -> None:
+    """`crash_shutdown` and `crash_s4` (need `emit_devices`; own stack and state area, so any core can branch there)."""
+    A0, A2 = s2.R_A0, s2.R_A2
     a.label("crash_shutdown")  # Shut Down: time for the disk to write its cache
     a.movl(A2, 0x80000000)  # 2.5 s
     a.call("s4_delay")
@@ -302,3 +313,17 @@ def emit_crash(a, *, panel8: bool) -> None:
     a.label("crash_spin")
     a.br("crash_spin")
 
+
+
+RESULT_S = 4  # units of 3.75 s: how long the result of a finished program stays on the panel
+
+
+def emit_program_end(a) -> None:
+    """The 68000 core's end of a run on the VAIO: `prog_end` shows the result for 15 s, then the power cycle."""
+    emit_devices(a)
+    a.label("prog_end")
+    for _ in range(RESULT_S):
+        a.movl(s2.R_A2, 0xC0000000)
+        a.call("s4_delay")
+    a.br("crash_s4")
+    emit_power_cycle(a)

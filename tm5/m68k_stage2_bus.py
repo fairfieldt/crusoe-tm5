@@ -306,6 +306,8 @@ OFF_IDE_BUF = 0x1000
 class M68kStage2Asm(RV32Asm):
     """TM5800 native assembler extending `RV32Asm` with 68000 / Mac Plus helpers."""
 
+    S4_DEADLINE: int | None = None  # 68000 core on the VAIO: seconds until the S4 power cycle (quadra_stage2_crash)
+
     def roli(self, d: int, x: int, sh: int, *, commit: bool | None = None) -> None:
         assert 0 <= sh <= 31
         self.alu1(_imm(0x0A3, d, x, sh), commit=commit)
@@ -425,6 +427,14 @@ class M68kStage2Asm(RV32Asm):
         self.ret()
 
 
+def _poll_deadline(a: M68kStage2Asm) -> None:
+    """Clobbers R_V0..R_V2, R_TMP."""
+    if a.S4_DEADLINE is not None:
+        from quadra_stage2_crash import emit_deadline_poll
+
+        emit_deadline_poll(a)
+
+
 def emit_io_helpers(a: M68kStage2Asm) -> None:
     """Emit COM1 serial, QEMU exit, IDE PIO LBA28, PS/2 i8042, and Mac FB blitter routines."""
 
@@ -528,7 +538,7 @@ def emit_io_helpers(a: M68kStage2Asm) -> None:
     a.out8(R_TMP, R_A0)
     a.fence()
     a.label("qemu_halt_spin")
-    a.br("qemu_halt_spin")
+    a.br("qemu_halt_spin" if a.S4_DEADLINE is None else "prog_end")
 
     # --- port_out8_sync(R_A0 = port, R_A1 = val) — real-silicon paced ISA out8 ---
     a.label("port_out8_sync")
@@ -3000,6 +3010,7 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     a.ld_st(R_V0, OFF_CFG_FLAGS)
     a.testi(R_V0, CFG_FLAG_HW_TSC)
     a.br_cc(CC_E, "mr32_fm_pit")
+    _poll_deadline(a)
     a.emit_rd_hw_time(R_V0, R_V1, R_V2)
     a.ret()
     a.label("mr32_fm_pit")
@@ -3197,6 +3208,7 @@ def emit_mac_bus_and_via(a: M68kStage2Asm) -> None:
     # --- vbl_tick() — called every OFF_VBL_EVERY guest instructions in Mac Plus mode ---
     a.label("vbl_tick")
     a.push_lr(R_LR)
+    _poll_deadline(a)
     # Reload R_TICK
     a.ld_st(R_TICK, OFF_VBL_EVERY)
     # Tick VIA T1/T2 & keyboard countdown by VBL_EVERY

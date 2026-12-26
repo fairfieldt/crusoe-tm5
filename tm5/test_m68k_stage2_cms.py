@@ -51,6 +51,8 @@ from mac_plus import patch_rom_screen_size, patch_rom_sony_driver
 import test_tm5_m68k as _t68k
 from m68k_stage2_bus import (
     CFG_FLAG_ENABLE_JIT,
+    CFG_FLAG_HW_TSC,
+    CFG_FLAG_NO_QEMU_EXIT,
     CFG_FLAG_REALTIME_VBL,
     CFG_FLAG_WARMSTART,
     MAC_CONFIG_GUEST_ADDR,
@@ -1043,6 +1045,21 @@ _start:
             loads, stale = audit_code(mem, STAGE2_CODE_BASE, only=only)
             self.assertEqual((late + stale + audit_widths(mem, STAGE2_CODE_BASE, only=only))[:10], [])
             print(f"  [68000 jit random {seed}] {n:,} molecules, {loads} sub-word loads audited")
+
+    def test_s4_deadline_ends_an_endless_loop(self) -> None:
+        """The VAIO images (`s4_deadline_s`) leave a program that only reads the timer; in QEMU the power cycle finds no
+        ALi power management and falls back to the keyboard controller's reset."""
+        ram = bytearray(0x1000)
+        ram[0x400:0x408] = bytes.fromhex("203900F8000C60F8")  # l: move.l $F8000C,d0; bra l
+        code, _ = build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit, s4_deadline_s=2)
+        cfg = build_mac_config(mode=0, flags=CFG_FLAG_HW_TSC | CFG_FLAG_ENABLE_JIT | CFG_FLAG_NO_QEMU_EXIT, max_insns=0,
+                               vbl_every=25_000, vga_mode=0, init_pc=0x400, init_sp=0x10000)
+        res = run_m68k_on_tm5(
+            disk_bytes=build_m68k_boot_disk(stage2_code=code, config_bytes=cfg, guest_ram_init=bytes(ram)),
+            load_mbr=ensure_vaio_mbr_snapshot(stage2_code=code), timeout_s=30.0, qemu_args=("-no-reboot",))
+        self.assertEqual(res["stopped"], "EXIT", res["serial"])
+        self.assertIn("M68K:GO", res["serial"])
+        self.assertNotIn("M68K:STOP", res["serial"])
 
     def test_jit_random_1(self) -> None:
         self.check_random(1)

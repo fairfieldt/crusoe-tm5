@@ -6,6 +6,7 @@ Reuses the proven zero-flash 2-pass Stage-1 + WRMSR `0x8086C0DF` launcher
 (`vaio_warm_loader.c`) with:
   - Mandatory `audit_tm5_blob` real-silicon hazard verification before linking
   - Mandatory ALi M7101 hardware safety watchdog (`--wdt-min`, default 60s)
+  - The run ends in an S4 power cycle back to netboot: 15 s after the program, at the latest 20 s before the watchdog
   - LongRun 867 MHz boost, OHCI SMM handoff, i8042 prep
   - 80x25 VGA text mode (`fib-test`) or native Radeon M6 1280x600x32 (`mac-qmark`, `mac-sys6`)
 
@@ -54,6 +55,7 @@ from m68k_stage2_bus import (  # noqa: E402
 )
 from m68k_stage2_cms import build_m68k_stage2_binary, build_mac_config  # noqa: E402
 from mac_plus import patch_rom_screen_size, patch_rom_sony_driver  # noqa: E402
+from rv32_stage2_s4 import WDT_MARGIN_S  # noqa: E402
 from vaio_warm_boot import (  # noqa: E402
     LINKER_SCRIPT_TMPL,
     WARM_HI_LADDER_VA,
@@ -254,8 +256,10 @@ def build_vaio_m68k_elf(
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=4)
     stage1_install_p1, stage1_install_hi, stage1_install_s4 = build_stage1_install_payload()
 
+    wdt_s = min(max(wdt_min, 1), 63) * 60
     stage2_bin, syms = build_m68k_stage2_binary(
         emit_jit_fn=emit_m68k_jit if enable_jit else None,
+        s4_deadline_s=wdt_s - WDT_MARGIN_S,
     )
     audit_stats = _audit_stage2_blob(f"m68k-{target}{'-jit' if enable_jit else ''}", stage2_bin)
 
