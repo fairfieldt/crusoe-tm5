@@ -70,7 +70,7 @@ Building on the Tier-1 frontend above, a complete **Stage-2 native Transmeta Cru
   - `patch_rom_sony_driver(rom)`: replaces the `.Sony` `DRVR` at `rom+0x17D30` with a ~150-byte 68000 driver (allocates 784B `SonyVars @ 0x0134`, calls `_InsTime` on `SonyVars+280` to initialize `TimeVars @ 0x0B30`, registers drive 1 / refNum `-5` via `_AddDrive`, and forwards `Open`/`Prime`/`Control`/`Status` to `0xF40000`) and recomputes the ROM checksum.
   - `patch_rom_screen_size(rom, width=1280, height=600)`: **32-site in-place** Mac Plus rev 3 ROM patch (zero external trampolines; preserves the `0x3FFC80..0x3FFCFF` ROM debugger save area and `0x3FFD00..0x3FFFFF` Sound Buffer by placing `ScrnBase` at `MemTop - 0x18000 = 0x3E8000`, fixes signed 16-bit `SUBA.W` and signed 8-bit `MOVEQ` cursor-stride traps in-place, updates QuickDraw `screenBits`/`ScreenRow`/`CrsrPin`/boot-icon centering/`_Launch` bounds, and recomputes the ROM checksum).
 - **[`tm5/m68k_stage2_bus.py`](../tm5/m68k_stage2_bus.py)** *(Milestones 2–4)*:
-  - `M68kStage2Asm(RV32Asm)` enforcing all **9 empirically verified Sony VAIO PCG-C1MSX TM5800 silicon rules** (`lsu_delay=2`, `load_delay=2`, `st_cms_delay=2`, `mtlr` + 3 NOPs + `fence`, `push_lr`, ALU1-only shifters).
+  - `M68kStage2Asm(RV32Asm)` enforcing all **9 empirically verified Sony VAIO PCG-C1MSX TM5800 silicon rules** (`lsu_delay=2`, `load_delay=2`, `st_cms_delay=2`, 5 molecules between `mtlr` and `ret`, `push_lr`, ALU1-only shifters).
   - Native TM5800 COM1 logger, PIIX3 IDE PIO LBA28 sector read/write (`ide_rw_sector` + arbitrary byte-range RMW in `sony_ide_xfer`), full 6522 VIA + RTC/PRAM + SCC + IWM + SCSI + `.Sony` paravirt bus, `i8042` PS/2 keyboard bridge, and optimized banked Bochs VBE 32bpp framebuffer blitter (`0xA0000..0xAFFFF` with per-8-pixel bank hoisting).
 - **[`tm5/m68k_stage2_cms.py`](../tm5/m68k_stage2_cms.py)** *(Milestones 2–4)*:
   - Complete Stage-2 native TM5800 Motorola 68000 interpreter (`60.6 KiB`, 512 symbols at `0x00400000`) with all 16 opcode groups (including `MOVEP`, `MOVEM`, `ABCD`/`SBCD`/`NBCD`, `MULU`/`MULS`, `DIVU`/`DIVS`, Line-A Toolbox traps, User/Supervisor `USP`/`SSP` swap, level-1 VIA autovector IRQs, and `STOP` wake-on-VBL).
@@ -199,6 +199,25 @@ native results bit-for-bit (FPSR status bits excepted where noted below).
   propagation follows QEMU's rule.
 - Not modeled: FP arithmetic exception delivery other than BSUN (and therefore the E3/exceptional
   operand paths of the BUSY frame), CACR cache behaviour, ATC size limits.
+
+### What the 68k cores share with RV32, and what they do not
+
+Taken over from the RV32 work on 2026-12-26 (the rules are in `TM5800-REAL-SILICON-QUIRKS.md`):
+
+| Rule | 68040 | 68000 |
+|---|---|---|
+| no register save in an IRAM vector slot (5.6) | `m68k040_hwtlb.py` | has no TLB handlers |
+| 5 molecules instead of a `FENCE` between `MTLR` and `RET` (1.4) | `PackAsm`, `jx_look` issues `MTLR` before its tag check | `jit_lookup` the same |
+| no gap between a `d=56` store and an `x=48` load (1.5, 5.7) | scheduler, also over a loop's back edge | uses physical addresses, keeps 3 |
+| `sext8` / `sext16` in one operation (5.1), `shladd` for scaled indexes | templates, optimiser, core | emitted code (no scaled indexes), core |
+| device polls paced by the TSC (5.7) | already there | already there |
+
+Encodings, constants and `audit_link_gap` (checks `MTLR` on every path of an image) are in `tm5_jit_common.py`; TSC reads and
+port access come from `RV32Asm`.
+
+Not taken over: gated stores with rollback and load forwarding past them (947e02d7). `ROLLBK` restores `r0..r47` only, and
+the 68040 JIT keeps D6, D7 and A0-A7 in `r48..r57`. It would need another register map, a way back to the start of a window
+for every fault, and its own test campaign on the VAIO. The 68000 JIT has no scheduler that could use any of this.
 
 ### Programmer's switch, crash report, end of a run on the VAIO
 
