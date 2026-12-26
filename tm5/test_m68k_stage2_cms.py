@@ -18,6 +18,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import random
 import re
 import socket
 import struct
@@ -62,7 +63,9 @@ from m68k_stage2_cms import (
     build_m68k_stage2_binary,
     build_mac_config,
 )
+from m68k040_jit_audit import audit_latencies
 from m68k_jit_vliw import emit_m68k_jit
+from tm5_subword_audit import NOP, audit_code, audit_widths, decode, words
 from test_rv32_stage2_cms import (
     DEFAULT_EVIDENCE_DIR,
     LOAD_TABLE_GUEST_ADDR,
@@ -593,6 +596,87 @@ def parse_stop_report(serial: str) -> dict[str, int] | None:
     return {k: int(m.group(i + 1), 16) for i, k in enumerate(keys)}
 
 
+def prog_random_68000(seed: int, n: int = 110) -> str:
+    """Cases of 1 to 6 random instructions, run three times each; registers, SR and memory go into a sum (%d0 at the end)."""
+    r = random.Random(seed)
+    o = r.choice
+    ccs = "hi ls cc cs ne eq vc vs pl mi ge lt gt le".split()
+    d = lambda: f"%d{r.randrange(4)}"                                # noqa: E731
+    vals = [0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF]
+    lab = [0]
+
+    def ea(z: str, wr: bool = False) -> str:
+        k = o([0, 2, 4, 6, 10, 12]) + (r.randrange(2) if z == "b" else 0)
+        step = ["(%a2)+", "-(%a3)"] * (z != "b")                     # (no odd addresses)
+        return o([d(), d(), "(%a2)", *step, f"{k}(%a2)", f"{0x5000 + k:#x}:w", f"{0x5000 + k:#x}:l",
+                  f"{k - 4}(%a2,%d4.w)"] + ([] if wr else [f"#{r.getrandbits({'b': 7, 'w': 15, 'l': 32}[z]):#x}"]))
+
+    def insn() -> list[str]:
+        z = o("bwl")
+        im = r.getrandbits({"b": 8, "w": 16, "l": 32}[z])
+        lab[0] += 1
+        skip = f"8{lab[0]}"
+        return o([
+            lambda: [f"move.{z} {ea(z)},{ea(z, True)}"], lambda: [f"move.{z} {ea(z)},{ea(z, True)}"],
+            lambda: [f"{o(['add', 'sub', 'and', 'or', 'cmp'])}.{z} {ea(z)},{d()}"],
+            lambda: [f"{o(['add', 'sub', 'and', 'or'])}.{z} {d()},{ea(z, True)}"], lambda: [f"eor.{z} {d()},{ea(z, True)}"],
+            lambda: [f"{o(['addi', 'subi', 'andi', 'ori', 'eori', 'cmpi'])}.{z} #{im},{ea(z, True)}"],
+            lambda: [f"{o(['addq', 'subq'])}.{z} #{r.randrange(1, 9)},{ea(z, True)}"],
+            lambda: [f"{o(['neg', 'not', 'clr', 'tst'])}.{z} {d()}"], lambda: [f"{o(['clr', 'tst'])}.{z} {ea(z, True)}"],
+            lambda: [f"{o(['asl', 'asr', 'lsl', 'lsr', 'rol', 'ror', 'roxl', 'roxr'])}.{z} {o(['#1', '#3', '#8', d()])},{d()}"],
+            lambda: [f"{o(['addx', 'subx'])}.{z} {d()},{d()}"], lambda: [f"{o(['addx', 'subx'])}.l {d()},{d()}"],
+            lambda: [f"{o(['btst', 'bchg', 'bclr', 'bset'])} {o([d(), f'#{r.randrange(32)}'])},{d()}"],
+            lambda: [f"s{o(ccs)} {d()}"], lambda: [f"b{o(ccs)}.s {skip}f", f"addq.l #5,{d()}", f"{skip}:"],
+            lambda: [f"{o(['mulu', 'muls'])}.w {ea('w')},{d()}"], lambda: [f"swap {d()}"], lambda: [f"ext.{o('wl')} {d()}"],
+            lambda: [f"exg {d()},{d()}"], lambda: [f"moveq #{r.randrange(-128, 128)},{d()}"],
+            lambda: [f"move.l {d()},-(%sp)", f"add.{z} {d()},{d()}", f"move.l (%sp)+,{d()}"],
+            lambda: [f"adda.{o('wl')} {ea('w')},%a4"], lambda: [f"cmpa.{o('wl')} {ea('w')},%a4"], lambda: ["bsr leaf"],
+            lambda: ["movem.l %d0-%d3,-(%sp)", f"not.{z} {d()}", "movem.l (%sp)+,%d0-%d2/%a4"],
+            lambda: [f"{o(['move', 'add', 'cmp'])}.b (%a2)+,{d()}", "addq.l #1,%a2"],
+            lambda: [f"move.b {d()},-(%a3)", "subq.l #1,%a3"], lambda: [f"move.b {d()},-(%sp)", f"add.b (%sp)+,{d()}"],
+            lambda: [f"lea {o([2, -6, 120])}(%a2,%d4.w),%a4"], lambda: ["link %a4,#-8", "unlk %a4"]])()
+
+    out = ["    .text", "    .globl _start", "_start:", "    lea 0x8000,%sp", "    clr.l 0x6000"]
+    for i in range(n):
+        out += [f"    move.w #{r.choice([2, 2, 60])},%d6", f"9{i}:"]
+        out += [f"    move.l #{o(vals + [r.getrandbits(32)] * 8):#x},%d{k}" for k in range(4)]
+        out += ["    lea 0x5000,%a2", "    lea 0x5010,%a3", f"    moveq #{o([0, 2, 4, 6])},%d4", "    move.l %d1,(%a2)",
+                "    move.l %d2,6(%a2)", f"    move.w #{r.getrandbits(5):#x},%ccr"]
+        for _ in range(r.randrange(1, 7)):
+            out += ["    " * (":" not in x or " " in x) + x for x in insn()]
+        out += ["    move.w %sr,%d5", "    bsr mix", f"    dbra %d6,9{i}b"]
+    return "\n".join(out) + """
+    move.l 0x6000,%d0
+    stop #0x2700
+leaf:
+    addq.l #1,%d3
+    rol.l #3,%d2
+    rts
+mix:
+    add.l 0x6000,%d5
+    rol.l #5,%d5
+    eor.l %d0,%d5
+    rol.l #5,%d5
+    add.l %d1,%d5
+    rol.l #5,%d5
+    eor.l %d2,%d5
+    rol.l #5,%d5
+    add.l %d3,%d5
+    rol.l #5,%d5
+    add.l %a4,%d5
+    add.l %a2,%d5
+    rol.l #5,%d5
+    add.l %a3,%d5
+    lea 0x5000,%a2
+    moveq #7,%d4
+1:  rol.l #5,%d5
+    add.l (%a2)+,%d5
+    dbra %d4,1b
+    move.l %d5,0x6000
+    rts
+"""
+
+
 class TestM68kStage2CMS(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -879,7 +963,6 @@ class TestM68kStage2CMS(unittest.TestCase):
         translated code."""
         from m68k_stage2_bus import JIT_CODE_BASE
         from test_m68k040_stage2 import M68K_AS, assemble
-        from tm5_subword_audit import NOP, decode, words
 
         if not M68K_AS:
             self.skipTest("m68k-elf-as not found")
@@ -915,14 +998,60 @@ _start:
                 with tempfile.TemporaryDirectory() as td:
                     dump = Path(td) / "code.bin" if "code-dump" in qemu_machine_options(DEFAULT_QEMU) else None
                     res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=self.mbr_snap, timeout_s=30.0, code_dump=dump)
-                    mem = dump.read_bytes()[JIT_CODE_BASE - STAGE2_CODE_BASE:][:0x10000] if dump else b""
+                    mem = dump.read_bytes() if dump else b""
                 rep = parse_stop_report(str(res["serial"]))
                 assert rep is not None, res["serial"]
                 self.assertEqual([rep[k] for k in ("pc", "sr", "d0", "d1", "d2", "d3")], [ref.pc, ref.sr, *ref.d[:4]])
                 if mem:
-                    atoms = [a for o in range(0, len(mem), 8) if (w := words(mem, o))[1] for a in decode(*w)[0] if a.op != NOP]
+                    atoms, pc = [], JIT_CODE_BASE - STAGE2_CODE_BASE
+                    while (w := words(mem, pc))[1]:
+                        atoms += [a for a in decode(*w)[0] if a.op != NOP]
+                        pc += 4 * len(w)
                     self.assertGreaterEqual(sum(a.op == 0x0C8 and a.unit == "alu1" for a in atoms), 4)
                     self.assertGreaterEqual(sum(a.op == 0x0C8 and a.unit == "alu0" for a in atoms), 1)
+
+    def check_random(self, seed: int) -> None:
+        """A random program (prog_random_68000): translated code and interpreter agree, and the translated code keeps the
+        silicon's rules (m68k040_jit_audit).  No instruction limit, so blocks are chained and loop in themselves."""
+        from m68k_stage2_bus import JIT_CODE_BASE, JIT_CODE_END
+        from test_m68k040_stage2 import M68K_AS, assemble
+
+        if not M68K_AS:
+            self.skipTest("m68k-elf-as not found")
+        code = assemble(prog_random_68000(seed))
+        self.assertLess(len(code), 0x4800)     # (its data is at 0x5000)
+        ram = bytearray(0x10000)
+        ram[0x400:0x400 + len(code)] = code
+        jit_code, _syms = build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit)
+        reps, mem = [], b""
+        for flags in (0, CFG_FLAG_ENABLE_JIT):
+            cfg = build_mac_config(mode=0, flags=flags, max_insns=0, init_pc=0x400, init_sp=0x8000)
+            disk = build_m68k_boot_disk(stage2_code=jit_code, config_bytes=cfg, guest_ram_init=bytes(ram))
+            with tempfile.TemporaryDirectory() as td:
+                dump = Path(td) / "code.bin" if flags and "code-dump" in qemu_machine_options(DEFAULT_QEMU) else None
+                res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=self.mbr_snap, timeout_s=60.0, code_dump=dump)
+                mem = dump.read_bytes() if dump else b""
+            reps.append(parse_stop_report(str(res["serial"])))
+            self.assertIsNotNone(reps[-1], res["serial"])
+        ref, got = reps
+        assert ref is not None and got is not None
+        keys = ("pc", "sr", "d0", "d1", "d2", "d3", "a7")
+        self.assertEqual([got[k] for k in keys], [ref[k] for k in keys], f"seed {seed}")
+        if mem:
+            only = [(JIT_CODE_BASE, JIT_CODE_END)]
+            n, late = audit_latencies(mem, STAGE2_CODE_BASE, only=only)
+            loads, stale = audit_code(mem, STAGE2_CODE_BASE, only=only)
+            self.assertEqual((late + stale + audit_widths(mem, STAGE2_CODE_BASE, only=only))[:10], [])
+            print(f"  [68000 jit random {seed}] {n:,} molecules, {loads} sub-word loads audited")
+
+    def test_jit_random_1(self) -> None:
+        self.check_random(1)
+
+    def test_jit_random_2(self) -> None:
+        self.check_random(2)
+
+    def test_jit_random_3(self) -> None:
+        self.check_random(3)
 
     def test_milestone5b_vaio_native_1280x600_system6_on_vaio_c1msx(self) -> None:
         """Boot real Macintosh Plus System 6 + LightspeedC at native Sony VAIO PCG-C1MSX

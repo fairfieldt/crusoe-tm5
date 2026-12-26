@@ -48,9 +48,10 @@ STAGE2_CODE_BASE = 0x00400000
 STAGE2_STACK_TOP = 0x0043FFF0
 STAGE2_STATE_BASE = 0x00440000
 JIT_TB_BASE = 0x00450000       # 32768 x 8B = 256 KiB direct-mapped TB table (zero ROM collisions!)
-JIT_CODE_BASE = 0x00490000     # 7.44 MiB bump-allocated VLIW JIT code cache (safe < 0xEFF000 OEM)
-JIT_CODE_END = 0x00C00000
-JIT_CODE_WATERMARK = 0x00BF0000
+JIT_CODE_BASE = 0x00490000     # 6.8 MiB bump-allocated VLIW JIT code cache (safe < 0xEFF000 OEM)
+JIT_CODE_END = 0x00B60000
+JIT_CODE_WATERMARK = 0x00B50000
+JIT_PACK_BASE = 0x00B60000     # tables of m68k_jit_pack.py while a block is translated (up to 0x00C00000)
 JIT_DIRTY_BITMAP = 0x00448000  # 1024-byte dirty-page bitmap
 
 # --- x86 Guest Physical DRAM Map (VAIO TOM = 112 MiB) ---
