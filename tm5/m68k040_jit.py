@@ -635,29 +635,22 @@ def _define_templates() -> None:
     for sc in range(4):
         @template(f"idxw{sc}", "r:d r:s r:x l:v")
         def _(a, p, sc=sc):
-            a.shli(R_V5, p.x, 16)
-            a.srai(R_V5, R_V5, 16 - sc)
-            a.add(R_V5, R_V5, p.s)
+            a.sext16(R_V5, p.x)
+            a.shladd(R_V5, R_V5, p.s, sc) if sc else a.add(R_V5, R_V5, p.s)
             a.addl(p.d, R_V5, p.v)
 
         @template(f"idxl{sc}", "r:d r:s r:x l:v")
         def _(a, p, sc=sc):
-            if sc:
-                a.shli(R_V5, p.x, sc)
-                a.add(R_V5, R_V5, p.s)
-            else:
-                a.add(R_V5, p.x, p.s)
+            a.shladd(R_V5, p.x, p.s, sc) if sc else a.add(R_V5, p.x, p.s)
             a.addl(p.d, R_V5, p.v)
 
     @template("sxb", "r:d r:s")
     def _(a, p):
-        a.shli(p.d, p.s, 24)
-        a.srai(p.d, p.d, 24)
+        a.sext8(p.d, p.s)
 
     @template("sxw", "r:d r:s")
     def _(a, p):
-        a.shli(p.d, p.s, 16)
-        a.srai(p.d, p.d, 16)
+        a.sext16(p.d, p.s)
 
     # ---- guest memory: hardware-TLB accesses.  The branch right after one is not executed: it names the side
     # exit for an access that the TLB refuses (m68k040_jit_opt makes a stub of it).  Everything a template
@@ -758,8 +751,7 @@ def _define_templates() -> None:
         def _(a, p, z=z):
             a.call(f"jm_lhp{z}")
             if z == 2:
-                a.shli(XV, XV, 16)
-                a.srai(p.d, XV, 16)
+                a.sext16(p.d, XV)
             else:
                 a.mov(p.d, XV)
 
@@ -985,10 +977,8 @@ def _define_templates() -> None:
         @template(f"{nm}2", "r:d r:s", raw=True)
         def _(a, p, sgn=sgn):
             if sgn:
-                a.shli(R_V4, p.s, 16)
-                a.srai(R_V4, R_V4, 16)
-                a.shli(R_V5, p.d, 16)
-                a.srai(R_V5, R_V5, 16)
+                a.sext16(R_V4, p.s)
+                a.sext16(R_V5, p.d)
             else:
                 a.andl(R_V4, p.s, 0xFFFF)
                 a.andl(R_V5, p.d, 0xFFFF)
@@ -1049,22 +1039,19 @@ def _define_templates() -> None:
 
     @template("extw", "r:d")
     def _(a, p):
-        a.shli(R_V5, p.d, 24)
-        a.srai(R_V5, R_V5, 24)
+        a.sext8(R_V5, p.d)
         a.andl(R_V5, R_V5, 0xFFFF)
         _merge(a, p.d, R_V5, 2)
         a.shli(CCR, R_V5, 16)
 
     @template("extl", "r:d")
     def _(a, p):
-        a.shli(R_V5, p.d, 16)
-        a.srai(p.d, R_V5, 16)
+        a.sext16(p.d, p.d)
         a.mov(CCR, p.d)
 
     @template("extbl", "r:d")
     def _(a, p):
-        a.shli(R_V5, p.d, 24)
-        a.srai(p.d, R_V5, 24)
+        a.sext8(p.d, p.d)
         a.mov(CCR, p.d)
 
     @template("swap", "r:d")
@@ -3863,8 +3850,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.pop_lr_ret()
     a.label("jce_d16")
     a.call("jc_fetch16")
-    a.shli(R_V0, R_V0, 16)
-    a.srai(R_V0, R_V0, 16)
+    a.sext16(R_V0, R_V0)
     a.mov(R_A0, R_V0)
     a.call("jc_gchk_an")
     cld(a, R_V1, "EA_OUT")
@@ -3909,8 +3895,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.br("jce_immw")
     a.label("jce_absw")
     a.call("jc_fetch16")
-    a.shli(R_V0, R_V0, 16)
-    a.srai(R_V0, R_V0, 16)
+    a.sext16(R_V0, R_V0)
     a.br("jce_const")
     a.label("jce_absl")
     a.call("jc_fetch32")
@@ -3919,8 +3904,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.push(C_NPC)
     a.call("jc_fetch16")
     a.pop(R_V1)
-    a.shli(R_V0, R_V0, 16)
-    a.srai(R_V0, R_V0, 16)
+    a.sext16(R_V0, R_V0)
     a.add(R_V0, R_V0, R_V1)
     a.label("jce_const")
     a.mov(R_A0, R_V0)
@@ -3944,8 +3928,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.call("jc_chk_pend")
     a.pop(R_V0)
     a.andl(R_V1, R_V0, 0xFF)
-    a.shli(R_V1, R_V1, 24)
-    a.srai(R_V1, R_V1, 24)
+    a.sext8(R_V1, R_V1)
     cld(a, R_V2, "EA_CONST")
     a.add(R_V1, R_V1, R_V2)
     cst(a, "SAVE1", R_V1)
@@ -4066,8 +4049,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.label("jcf_dw")
     a.push_lr(R_LR)
     a.call("jc_fetch16")
-    a.shli(R_V0, R_V0, 16)
-    a.srai(R_V0, R_V0, 16)
+    a.sext16(R_V0, R_V0)
     a.pop_lr_ret()
 
     a.label("jce_idx_sel")
@@ -4650,8 +4632,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     cld(a, R_V0, "SZ")
     a.cmpi(R_V0, 2)
     a.br_cc(CC_NE, "jao_imm4")
-    a.shli(R_V1, R_V1, 16)
-    a.srai(R_V1, R_V1, 16)
+    a.sext16(R_V1, R_V1)
     a.label("jao_imm4")
     T(a, "li", XV, Rg(R_V1))
     a.addi(R_V0, 63, XV)
@@ -4964,8 +4945,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.call("jc_use")
     a.mov(C_X, R_V0)
     a.andl(R_V1, C_OP, 0xFF)
-    a.shli(R_V1, R_V1, 24)
-    a.srai(R_V1, R_V1, 24)
+    a.sext8(R_V1, R_V1)
     cst(a, "CK_V", R_V1)
     _field(a, R_V0, C_OP, 9, 7)
     cst(a, "CK_R", R_V0)
@@ -5031,8 +5011,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.call("jc_mat_hot")
     a.mov(C_Y, C_NPC)
     a.call("jc_fetch16")
-    a.shli(R_V0, R_V0, 16)
-    a.srai(R_V0, R_V0, 16)
+    a.sext16(R_V0, R_V0)
     a.add(R_V0, R_V0, C_Y)
     a.testi(R_V0, 1)
     a.br_cc(CC_NE, "jc_bail")
@@ -5056,8 +5035,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.label("j5_dbf")
     a.mov(C_Y, C_NPC)                      # displacement base
     a.call("jc_fetch16")
-    a.shli(R_V0, R_V0, 16)
-    a.srai(R_V0, R_V0, 16)
+    a.sext16(R_V0, R_V0)
     a.add(R_V0, R_V0, C_Y)
     a.testi(R_V0, 1)
     a.br_cc(CC_NE, "jc_bail")
@@ -5078,13 +5056,11 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.br_cc(CC_E, "jb_w")
     a.cmpl(R_V0, 0xFF)
     a.br_cc(CC_E, "jb_l")
-    a.shli(R_V0, R_V0, 24)
-    a.srai(R_V0, R_V0, 24)
+    a.sext8(R_V0, R_V0)
     a.br("jb_t")
     a.label("jb_w")
     a.call("jc_fetch16")
-    a.shli(R_V0, R_V0, 16)
-    a.srai(R_V0, R_V0, 16)
+    a.sext16(R_V0, R_V0)
     a.br("jb_t")
     a.label("jb_l")
     a.call("jc_fetch32")
@@ -5591,8 +5567,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.call("jc_use")
     a.mov(C_X, R_V0)                       # An host
     a.call("jc_fetch16")
-    a.shli(R_V0, R_V0, 16)
-    a.srai(R_V0, R_V0, 16)
+    a.sext16(R_V0, R_V0)
     cst(a, "SAVE3", R_V0)
     a.call("jc_stub")
     T(a, "push4", Rg(C_X), Rg(R_V0))
@@ -5970,8 +5945,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.testi(C_OP, 0x40)
     a.br_cc(CC_NE, "jhf_fb_l")
     a.call("jc_fetch16")
-    a.shli(R_V0, R_V0, 16)
-    a.srai(R_V0, R_V0, 16)
+    a.sext16(R_V0, R_V0)
     a.br("jhf_fb_t")
     a.label("jhf_fb_l")
     a.call("jc_fetch32")

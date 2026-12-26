@@ -26,8 +26,8 @@ from pathlib import Path
 
 os.environ.setdefault("M68K040_JIT_STATS", "1")       # (some checks count side exits; 0 = the normal build)
 
-from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, JIT_STATS, TEMPLATES
-from m68k040_jit_audit import audit_cache
+from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, J_HOT, JIT_STATS, TEMPLATES
+from m68k040_jit_audit import audit_cache, audit_latencies
 from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
 from m68k_stage2_cms import build_m68k_stage2_binary, build_mac_config
 from test_m68k040_stage2 import (
@@ -56,7 +56,7 @@ from test_m68k_stage2_cms import (
     run_m68k_on_tm5,
 )
 from test_vaio_real_silicon_audit import audit_tm5_blob
-from tm5_subword_audit import audit_code, audit_templates, audit_widths
+from tm5_subword_audit import audit_code, audit_templates, audit_widths, decode, words
 
 _BINS: dict[bool, tuple[bytes, dict[str, int]]] = {}
 # $QHWTLB_FORCE (qemu's HW TLB model): every translated access misses first (1) or takes the slow path (2).
@@ -73,7 +73,9 @@ def stage2_bin(jit: bool) -> bytes:
 
 def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_000,
              poll_every: int = 1000, dump: tuple[int, int] = DUMP, timer: tuple[int, int] = (0, 0),
-             timeout_s: float = 120.0, flags: int = 0) -> tuple[dict[str, object] | None, str]:
+             timeout_s: float = 120.0, flags: int = 0,
+             dumps: list[bytes] | None = None) -> tuple[dict[str, object] | None, str]:
+    """`dumps`: gets the translated code of a JIT run (the used part of J_HOT)."""
     flags |= (thresh & 0xFF) << CFG_JIT_THRESH_SHIFT
     cfg = build_mac_config(mode=0, flags=flags, max_insns=max_insns, vbl_every=poll_every, init_pc=0, init_sp=0)
     cfg += struct.pack("<16I", FLAT_CFG_MAGIC, 4 << 20, dump[0], dump[1], timer[0], timer[1], *([0] * 10))
@@ -86,6 +88,8 @@ def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_0
         if code is not None:
             st = jit_stats(str(res["serial"]))
             audit_translated(code.read_bytes(), hot=st.get("HOT"), cold=st.get("COLD"))
+            if dumps is not None:
+                dumps.append(code.read_bytes()[J_HOT - M040_CODE_BASE:st["HOT"] - M040_CODE_BASE])
     serial = str(res["serial"])
     return parse_040_report(serial), serial
 
@@ -827,6 +831,84 @@ far:
 """
 
 _CCS = ["t", "f", "hi", "ls", "cc", "cs", "ne", "eq", "vc", "vs", "pl", "mi", "ge", "lt", "gt", "le"]
+
+
+def prog_extend() -> str:
+    """Sign extensions (also of what is stored or masked right after), scaled indexes, and loads of bytes that were
+    stored just before, of every size, for operands at the edges.  Twelve rounds: translated at either threshold."""
+    vals = (0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x12345680, 0xFFFF7F7F, 0x80000000, 0xA5A58001)
+    return """    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a0
+    lea 0x30000,%a2
+    lea vals(%pc),%a3
+    moveq #""" + str(len(vals) - 1) + """,%d7
+1:  move.l (%a3)+,%d0
+    move.l %d0,%d1
+    ext.w %d1
+    move.w %sr,(%a0)+
+    move.l %d1,(%a0)+
+    ext.l %d1
+    move.w %sr,(%a0)+
+    move.l %d1,(%a0)+
+    move.l %d0,%d2
+    extb.l %d2
+    move.w %sr,(%a0)+
+    move.l %d2,(%a0)+
+    move.l %d0,%d3              | only the low bits of the extension are used
+    ext.l %d3
+    move.w %d3,(%a0)+
+    move.l %d0,%d3
+    extb.l %d3
+    move.b %d3,(%a0)+
+    move.b %d3,(%a0)+
+    move.l %d0,%d3
+    extb.l %d3
+    and.w #0x1ff,%d3
+    move.w %d3,(%a0)+
+    move.l %d0,%d4
+    and.w #0x807c,%d4           | an index with either sign
+    lea 4(%a2,%d4.w),%a4
+    move.l %a4,(%a0)+
+    lea -4(%a2,%d4.w*2),%a4
+    move.l %a4,(%a0)+
+    lea 4(%a2,%d4.w*4),%a4
+    move.l %a4,(%a0)+
+    lea 4(%a2,%d4.w*8),%a4
+    move.l %a4,(%a0)+
+    lea 4(%a2,%d0.l*8),%a4
+    move.l %a4,(%a0)+
+    lea 4(%a2,%d0.l*2),%a4
+    move.l %a4,(%a0)+
+    move.l %d0,%d5
+    muls %d1,%d5
+    move.l %d5,(%a0)+
+    move.w %d0,%a4
+    move.l %a4,(%a0)+
+    add.w %d0,%a4
+    move.l %a4,(%a0)+
+    move.l %d0,(%a2)            | loads right behind stores to the same bytes
+    move.b (%a2),%d1
+    move.w 2(%a2),%d2
+    move.b %d1,3(%a2)
+    move.l (%a2),%d3
+    move.w %d2,(%a2)
+    move.w 1(%a2),%d4
+    move.l %d3,2(%a2)
+    move.l (%a2),%d5
+    move.b 5(%a2),%d6
+    movem.l %d1-%d6,(%a0)
+    lea 24(%a0),%a0
+    move.l %d0,-(%sp)
+    move.l (%sp)+,%d1
+    move.l %d1,(%a0)+
+    dbra %d7,1b
+    stop #0x2700
+    .align 4
+vals:
+    .long """ + ",".join(f"{v:#x}" for v in vals) + "\n"
 
 
 def _random_ops(r: random.Random) -> str:
@@ -1811,6 +1893,51 @@ class TestM68k040Jit(unittest.TestCase):
         """Randomised ALU / shift / bit / Scc / MUL / MOVEM sequences with random CCR inputs."""
         for seed in range(3):
             self.check(f"random{seed}", make_image(assemble(prog_random(seed))), dump=(0x20000, 0x4000))
+
+    def test_extensions_and_store_to_load(self) -> None:
+        """prog_extend is right, and its translation has the code it is meant to have: one operation per sign extension,
+        shladd for scaled indexes, hardware-TLB loads directly behind stores."""
+        img = make_image(assemble(prog_extend()))
+        self.check("extend", img, dump=(0x20000, 0x800))
+        if HW_FORCED or "code-dump" not in qemu_machine_options(DEFAULT_QEMU):
+            return
+        dumps: list[bytes] = []
+        run_flat(img, jit=True, thresh=1, dumps=dumps)
+        code, off, sext, shladd, near, last = dumps[0], 0, {"alu0": 0, "alu1": 0}, 0, 0, -9
+        shl: dict[int, int] = {}
+        i = 0
+        while off < len(code):
+            m = words(code, off)
+            off += 4 * len(m)
+            if not m[1]:
+                continue
+            i += 1
+            for a in decode(*m)[0]:
+                if a.op == 0x0C8:
+                    sext[a.unit] += 1
+                elif a.unit == "alu1" and a.op in (0x048, 0x050, 0x058):
+                    shladd += 1
+                elif a.unit == "alu1" and a.op == 0x093 and a.imm in (16, 24):
+                    shl[a.d] = a.imm
+                elif a.unit == "alu1" and a.op == 0x08B and a.imm in (16, 24):
+                    self.assertNotEqual(shl.get(a.x), a.imm, "a sign extension with two shifts")
+                elif a.unit == "lsu" and a.op == 0x44 and a.d == 56:
+                    last = i
+                elif a.unit == "lsu" and a.op == 0x40 and a.x == 48 and i - last < 3:
+                    near += 1
+        self.assertGreater(sext["alu0"], 1)
+        self.assertGreater(sext["alu1"], 3)
+        self.assertGreater(shladd, 3)
+        self.assertGreater(near, 0, "every load keeps away from the store before it")
+        print(f"  [codegen] {i} molecules, sign extensions {sext}, shladd {shladd}, loads right behind a store {near}")
+
+    def test_latency_audit_rules(self) -> None:
+        """d=56 -> x=48 needs no gap, every other store -> load does."""
+        def lsu(op: int, d: int, x: int) -> bytes:
+            return struct.pack("<II", 0x14B00000, 0xA0000000 | op << 20 | d << 14 | x << 8 | 20 << 2 | 3)
+        for st, ld, ok in ((56, 48, True), (12, 48, False), (56, 16, False), (24, 48, False)):
+            code = lsu(0x44, st, 5) + lsu(0x40, 6, ld) + bytes(32)
+            self.assertEqual(audit_latencies(code, 0, [(0, 16)])[1] == [], ok, (st, ld))
 
     def test_constant_shifts(self) -> None:
         for part in range(2):

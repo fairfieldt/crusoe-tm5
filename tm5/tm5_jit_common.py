@@ -45,6 +45,24 @@ IRAM_BR_W1 = 0x74800003
 # LSU atom of an entry is lost when a DMA trap (cause 14) interrupts it, so it must never be a save (quirk 3.8).
 IRAM_DUMMY_W1 = 0x243F85A5
 
+# Sign and zero extension in one operation (quirk 5.1).  The two ALUs decode opcode 0x0C8 differently.
+EXT8_OP = 0x0C8
+
+
+def zext8_alu0(d: int, s: int) -> int:
+    """ALU0 only: d = s & 0xFF"""
+    return EXT8_OP << 20 | (d & 63) << 14 | 63 << 8 | (s & 63) << 2 | 3
+
+
+def sext8_alu0(d: int, s: int) -> int:
+    """ALU0 only: d = (int8) s"""
+    return EXT8_OP << 20 | (d & 63) << 14 | (s & 63) << 8 | (s & 63) << 2 | 3
+
+
+def sext16_alu1(d: int, s: int) -> int:
+    """ALU1 only: d = (int16) s"""
+    return EXT8_OP << 20 | (d & 63) << 14 | (s & 63) << 8 | 3
+
 
 def emit_rule7_publish_loop(
     a,

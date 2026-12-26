@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import struct
 import sys
 import unittest
 
@@ -19,11 +20,26 @@ from tm5_jit_common import (
     PTE_RO,
     PTE_RW,
     STOCK_BR_11B0A0,
+    IRAM_DUMMY_W1,
+    audit_link_gap,
     audit_stage2_blob,
     emit_hwtlb_flush,
     emit_mmx_mul32,
+    sext8_alu0,
+    sext16_alu1,
+    zext8_alu0,
 )
-from tm5_subword_audit import decode, words
+from tm5_subword_audit import audit_code, audit_widths, decode, words
+
+NOP = 0x14B00000
+
+
+def alu0(w: int) -> bytes:
+    return struct.pack("<II", NOP, 0xC0000000 | w)
+
+
+def alu1(w: int) -> bytes:
+    return struct.pack("<II", w, 0xC0000000 | NOP)
 
 
 class TestTm5JitCommon(unittest.TestCase):
@@ -31,6 +47,42 @@ class TestTm5JitCommon(unittest.TestCase):
         self.assertEqual((PTE_RW, PTE_RO), (0x5F, 0x1D))
         self.assertEqual(IRAM_SLOT_VEC1, 0x11002)
         self.assertEqual(STOCK_BR_11B0A0, (0x80023614, 0x74800003))
+        self.assertEqual(IRAM_DUMMY_W1, 0x243F85A5)
+
+    def test_link_gap_on_every_path(self) -> None:
+        """MTLR -> RET / CALL_LINK / CALL, every frontend and every path (quirk 1.4)."""
+        from m68k040_jit import TEMPLATES
+
+        builds = [("68000", build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit)[0], M68K_CODE_BASE, []),
+                  ("rv32", build_rv32_stage2(enable_jit=True, enable_hw_tlb=True)[0], RV32_CODE_BASE, [])]
+        m040 = build_m68k040_binary(jit=True)[0]
+        builds.append(("68040", m040, M040_CODE_BASE, [(t.addr, t.addr + len(t.code)) for t in TEMPLATES.values()]))
+        for name, blob, base, skip in builds:
+            with self.subTest(name):
+                n, bad = audit_link_gap(blob, base, skip=skip)
+                self.assertGreater(n, 5)
+                self.assertEqual(bad, [])
+        mtlr, ret, nop = alu1(0x46803A03 | 41 << 2), struct.pack("<II", 0, 0xE0000000 | NOP), alu0(NOP)
+        fence = struct.pack("<II", NOP, 0xA2C00003)
+        call = struct.pack("<II", 0x82000000, 0xE0000000 | NOP)
+        skip4 = struct.pack("<II", 5 << 29 | 7, 0xE0000000 | NOP)         # br.cc to molecule 7
+        for code, ok in ((mtlr + 5 * nop + ret, True), (mtlr + 4 * nop + ret, False), (mtlr + 3 * nop + fence + ret, True),
+                         (mtlr + 4 * nop + call, False), (mtlr + skip4 + 5 * nop + ret, False)):
+            self.assertEqual(audit_link_gap(code + 2 * nop, 0)[1] == [], ok, code.hex())
+
+    def test_extension_forms(self) -> None:
+        """op 0x0C8: ALU0 has zext8 and sext8, ALU1 has sext16 (quirk 5.1); the audits accept exactly those, and follow
+        a sub-word load through them."""
+        for code, ok in ((alu0(zext8_alu0(40, 44)), True), (alu0(sext8_alu0(40, 44)), True), (alu1(sext16_alu1(40, 44)), True),
+                         (alu1(zext8_alu0(40, 44)), False), (alu1(sext8_alu0(40, 44)), False),
+                         (alu0(sext16_alu1(40, 44)), False)):
+            self.assertEqual(audit_widths(code, 0) == [], ok, code.hex())
+        store = struct.pack("<II", NOP, 0xA0000000 | 0x44 << 20 | 24 << 14 | 40 << 8 | 42 << 2 | 3)     # st32 [r42], r40
+        for k, ext, ok in ((1, alu0(sext8_alu0(40, 44)), True), (1, alu0(zext8_alu0(40, 44)), True),
+                           (2, alu1(sext16_alu1(40, 44)), True), (1, alu1(sext16_alu1(40, 44)), False)):
+            load = struct.pack("<II", NOP, 0xA0000000 | 0x40 << 20 | 44 << 14 | 48 << 8 | 43 << 2 | k)
+            n, bad = audit_code(load + 2 * alu0(NOP) + ext + 2 * alu0(NOP) + store + struct.pack("<II", 0, 0xE0000000 | NOP), 0)
+            self.assertEqual((n, bad == []), (1, ok), f"ld{8 * k} {ext.hex()}: {bad}")
 
     def test_cross_frontend_subword_audit(self) -> None:
         # 68000 Stage-2 + JIT: 0 width violations, 0 subword violations

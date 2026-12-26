@@ -56,6 +56,7 @@ STOCK_MOLECULES = {(0x00800000, 0x94800003, 0x14800003, 0x03B00600), (0x80023614
 # i.e. that the VAIO has executed with correct checksums (results/vaio-rv32-hwtlb-bench-20261218.log; OR
 # immediate, 0x13B, in its soft-TLB probe: results/vaio-rv32-perf-s4-bench-20261218.log).
 ALU0_IN_ALU1 = {0x100, 0x103, 0x118, 0x11B, 0x120, 0x123, 0x130, 0x138, 0x13B}
+_EXT8 = 0x0C8                   # sign / zero extension: another set of forms in each ALU (quirk 5.1), see _ext_bits
 _FULL_ALU1 = ALU0_IN_ALU1 | {0x048, 0x050, 0x058, 0x07B, 0x088, 0x08B, 0x090, 0x093, 0x098, 0x09B, 0x0A3}
 
 
@@ -108,6 +109,15 @@ def words(code: bytes, off: int) -> tuple[int, ...]:
     return w
 
 
+def _ext_bits(a: Atom) -> int:
+    """Source bits of a well-formed sign or zero extension (op 0x0C8), else 0."""
+    if a.op != _EXT8 or a.k != 3:
+        return 0
+    if a.unit == "alu0":                         # zext8 d,y (x = 63) / sext8 d,x (y = x)
+        return 8 if a.x in (63, a.y) and a.y < SINK else 0
+    return 16 if a.unit == "alu1" and a.y == 0 and a.x < SINK else 0
+
+
 def narrow_or_unknown(a: Atom) -> str | None:
     """Why this ALU operation is not a known full-width one (None: it is).  Width field: the two low
     opcode bits of immediate forms, the two low bits of the word of register forms; 3 = 32 bits."""
@@ -117,6 +127,8 @@ def narrow_or_unknown(a: Atom) -> str | None:
         return None if a.op in _LOADS_STORES else f"memory op {a.op:#x}"
     if a.unit == "sys":                          # CSR reads are 32 bits wide with width code 3
         return None if a.op not in (0x460, 0x4E0) or a.k == 3 else f"CSR read width code {a.k}"
+    if a.op == _EXT8:
+        return None if _ext_bits(a) else f"{a.unit} EXT8/SEXT form x={a.x} y={a.y} k={a.k}"
     if a.op & 3 == 0 and a.k != 3:
         return f"{a.unit} op {a.op:#x} width code {a.k}"
     return None if a.op in (_FULL_ALU0 if a.unit == "alu0" else _FULL_ALU1) else f"{a.unit} op {a.op:#x}"
@@ -172,6 +184,10 @@ def _step(a: Atom, r: int, n: int) -> tuple[str | None, int | None, bool]:
         if a.op in _LIT_LOW:
             return None, n, True
         return "compare", None, False
+    if a.op == _EXT8 and a.unit in ("alu0", "alu1"):
+        if r != (a.y if a.x == ZERO else a.x):   # (y = r0 of sext16 is no operand)
+            return None, None, a.d not in (SINK, ZERO)
+        return None, (None if n >= _ext_bits(a) else n), True
     if a.unit == "alu0" or (a.unit == "alu1" and (a.op & ~3) not in (0x088, 0x090, 0x098, 0x078, 0x094)):
         rr = a.op & 3 == 0
         used = a.x == r or (rr and a.y == r)

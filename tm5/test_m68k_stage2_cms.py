@@ -874,6 +874,56 @@ class TestM68kStage2CMS(unittest.TestCase):
         w, h = ppm_to_png(ppm_path, png_path)
         print(f"  [M5A JIT System 6 IDE] OK in {res['elapsed_s']:.2f}s -> {png_path} ({w}x{h})")
 
+    def test_jit_sign_extensions(self) -> None:
+        """68000 JIT: EXT, MOVEA.W, ADDA.W and word indexes against the reference, and as one operation each in the
+        translated code."""
+        from m68k_stage2_bus import JIT_CODE_BASE
+        from test_m68k040_stage2 import M68K_AS, assemble
+        from tm5_subword_audit import NOP, decode, words
+
+        if not M68K_AS:
+            self.skipTest("m68k-elf-as not found")
+        jit_code, _syms = build_m68k_stage2_binary(emit_jit_fn=emit_m68k_jit)
+        for val in (0x12345680, 0xFFFF7F7F, 0x0000FFFF, 0x80008001):
+            with self.subTest(hex(val)):
+                code = assemble(f"""    .text
+    .globl _start
+_start:
+    moveq #40,%d7
+    lea 0x4000,%a1
+1:  move.l #{val:#x},%d0
+    move.l %d0,%d1
+    move.l %d0,%d2
+    ext.w %d1
+    ext.l %d2
+    move.w %d0,%a2
+    add.w %d0,%a2
+    and.w #0x807e,%d0
+    lea 6(%a1,%d0.w),%a3
+    move.l %a3,%d3
+    move.l %a2,%d0
+    dbra %d7,1b
+    stop #0x2700
+""")
+                ram = bytearray(0x10000)
+                ram[0x400:0x400 + len(code)] = code
+                ref = State(ram=bytearray(ram), pc=0x400, sr=0x2700)
+                ref.a[7] = 0x8000
+                run_m68k_ref(ref, Reference(), budget=100_000)
+                cfg = build_mac_config(mode=0, flags=CFG_FLAG_ENABLE_JIT, max_insns=100_000, init_pc=0x400, init_sp=0x8000)
+                disk = build_m68k_boot_disk(stage2_code=jit_code, config_bytes=cfg, guest_ram_init=bytes(ram))
+                with tempfile.TemporaryDirectory() as td:
+                    dump = Path(td) / "code.bin" if "code-dump" in qemu_machine_options(DEFAULT_QEMU) else None
+                    res = run_m68k_on_tm5(disk_bytes=disk, load_mbr=self.mbr_snap, timeout_s=30.0, code_dump=dump)
+                    mem = dump.read_bytes()[JIT_CODE_BASE - STAGE2_CODE_BASE:][:0x10000] if dump else b""
+                rep = parse_stop_report(str(res["serial"]))
+                assert rep is not None, res["serial"]
+                self.assertEqual([rep[k] for k in ("pc", "sr", "d0", "d1", "d2", "d3")], [ref.pc, ref.sr, *ref.d[:4]])
+                if mem:
+                    atoms = [a for o in range(0, len(mem), 8) if (w := words(mem, o))[1] for a in decode(*w)[0] if a.op != NOP]
+                    self.assertGreaterEqual(sum(a.op == 0x0C8 and a.unit == "alu1" for a in atoms), 4)
+                    self.assertGreaterEqual(sum(a.op == 0x0C8 and a.unit == "alu0" for a in atoms), 1)
+
     def test_milestone5b_vaio_native_1280x600_system6_on_vaio_c1msx(self) -> None:
         """Boot real Macintosh Plus System 6 + LightspeedC at native Sony VAIO PCG-C1MSX
         resolution (`1280x600` 1-bit) natively on `qemu-system-tm5 -M vaio-c1msx` with VLIW JIT!"""

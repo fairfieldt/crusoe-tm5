@@ -104,7 +104,7 @@ from m68k_stage2_bus import (
     M68kStage2Asm,
 )
 from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE
-from tm5_jit_common import emit_rule7_publish_loop
+from tm5_jit_common import emit_rule7_publish_loop, sext8_alu0, sext16_alu1
 
 # Compiler working registers (live during `jit_compile_block` only; r1..r16 untouched!):
 #   R_M0 = emit cursor (CMS code write pointer in [JIT_CODE_BASE, JIT_CODE_END))
@@ -859,8 +859,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     _emit_j_mov_from_reg(a, R_T3, R_V1)
     a.testl(R_V4, 0x0800)
     a.br_cc(CC_NE, "jea_m6_add")
-    _emit_j_alu1_const(a, _imm(0x093, R_T3, R_T3, 16))
-    _emit_j_alu1_const(a, _imm(0x08B, R_T3, R_T3, 16))
+    _emit_j_alu1_const(a, sext16_alu1(R_T3, R_T3))
     a.label("jea_m6_add")
     # R_T2 = An + R_T3; if disp8 != 0: R_T2 += disp8
     a.addi(R_V1, R_F2, 9)
@@ -1347,8 +1346,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.br_cc(CC_NE, "jc_mv_not_an")
     a.cmpi(R_F3, 2)
     a.br_cc(CC_NE, "jc_mv_an_st")
-    _emit_j_alu1_const(a, _imm(0x093, R_T0, R_T0, 16))
-    _emit_j_alu1_const(a, _imm(0x08B, R_T0, R_T0, 16))
+    _emit_j_alu1_const(a, sext16_alu1(R_T0, R_T0))
     a.label("jc_mv_an_st")
     a.addi(R_V1, R_F2, 9)
     _emit_j_mov_to_reg(a, R_V1, R_T0)
@@ -1590,8 +1588,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.andi(R_F2, R_M5, 7)
     a.addi(R_T3, R_F2, 1)
     _emit_j_mov_from_reg(a, R_T0, R_T3)
-    _emit_j_alu1_const(a, _imm(0x093, R_T0, R_T0, 24))
-    _emit_j_alu1_const(a, _imm(0x08B, R_T0, R_T0, 24))
+    _emit_j_alu0_const(a, sext8_alu0(R_T0, R_T0))
     a.addi(R_F3, 63, 2)
     a.call("jc_emit_write_dn")
     a.call("jc_emit_flags_logic_sz")
@@ -1605,8 +1602,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.andi(R_T3, R_M5, 7)
     a.addi(R_T3, R_T3, 1)
     _emit_j_mov_from_reg(a, R_T0, R_T3)
-    _emit_j_alu1_const(a, _imm(0x093, R_T0, R_T0, 16))
-    _emit_j_alu1_const(a, _imm(0x08B, R_T0, R_T0, 16))
+    _emit_j_alu1_const(a, sext16_alu1(R_T0, R_T0))
     _emit_j_mov_to_reg(a, R_T3, R_T0)
     a.addi(R_V4, 63, R_T0)
     a.call("j_emit_flags_logic32")
@@ -2341,8 +2337,7 @@ def emit_m68k_jit(a: M68kStage2Asm) -> None:
     a.call("jc_emit_ea_load")          # R_T0 = src
     a.cmpi(R_T5, 2)
     a.br_cc(CC_NE, "jc_aa_op")
-    _emit_j_alu1_const(a, _imm(0x093, R_T0, R_T0, 16))
-    _emit_j_alu1_const(a, _imm(0x08B, R_T0, R_T0, 16))
+    _emit_j_alu1_const(a, sext16_alu1(R_T0, R_T0))
     a.label("jc_aa_op")
     a.addi(R_V1, R_T4, 9)              # host reg dst An (9..16)
     a.cmpi(R_T0, 0xB)                  # CMPA -> j_flags_cmp32(An, R_T0)!

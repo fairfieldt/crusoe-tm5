@@ -42,6 +42,7 @@ from rv32_stage2_cms import (
     MTLR_RET_GAP,
     RV32Asm,
 )
+from tm5_jit_common import sext8_alu0, sext16_alu1
 
 # --- Stage-2 CMS RAM Layout (inside lower 8 MiB exposed TM5800 CMS window) ---
 STAGE2_CODE_BASE = 0x00400000
@@ -427,12 +428,10 @@ class M68kStage2Asm(RV32Asm):
         self.roli(dst, dst, 16)
 
     def sext8(self, dst: int, src: int) -> None:
-        self.shli(dst, src, 24)
-        self.srai(dst, dst, 24)
+        self.alu0(sext8_alu0(dst, src))
 
     def sext16(self, dst: int, src: int) -> None:
-        self.shli(dst, src, 16)
-        self.srai(dst, dst, 16)
+        self.alu1(sext16_alu1(dst, src))
 
     def emit_com1_lit_str(self, text: str) -> None:
         """Emit inline calls to `com1_putc` for a short ASCII status string."""

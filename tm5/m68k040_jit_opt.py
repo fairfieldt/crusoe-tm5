@@ -37,6 +37,7 @@ from __future__ import annotations
 
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE, TM5_NOP
 from m68k_stage2_bus import CC_GE, R_A0, R_A1, R_A2, R_LR, R_SP, R_TICK, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
+from tm5_jit_common import EXT8_OP
 from tm5_subword_audit import ALU0_IN_ALU1
 
 J_IR = 0x00830000                       # the buffer: J_IR_LIMIT bytes + one more instruction
@@ -1418,12 +1419,15 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_E, "job_lp")                 # dead
     # Demanded-bits simplification BEFORE consuming D (so self-copies can drop without freeing RT_MAP):
     #   andl/andi with (DM & ~mask) == 0 -> mov D, X
+    #   the same for a sign extension, mask 0xFF / 0xFFFF
     #   or with (DM & ~kz0) == 0 -> mov D, Y; (DM & ~kz1) == 0 -> mov D, X
     a.shri(OP, WORD, 20)
     a.cmpl(OP, 0x1A3)
     a.br_cc(CC_E, "job_sandl")
     a.cmpl(OP, 0x123)
     a.br_cc(CC_E, "job_sandi")
+    a.cmpl(OP, EXT8_OP)
+    a.br_cc(CC_E, "job_ssx")
     a.cmpl(OP, 0x138)
     a.br_cc(CC_NE, "job_commit_d")
     a.cmpi(X, 62)
@@ -1442,6 +1446,12 @@ def emit_jit_opt(a, J) -> None:
     a.cmpi(R_V2, 0)
     a.br_cc(CC_NE, "job_commit_d")
     a.br("job_smov")
+    a.label("job_ssx")
+    a.movl(R_V0, 0xFF)
+    a.cmpi(TYPE, TY_ALU0)
+    a.br_cc(CC_E, "job_sandm")
+    a.movl(R_V0, 0xFFFF)
+    a.br("job_sandm")
     a.label("job_sandl")
     ld(R_V0, REC, R_LIT)
     a.br("job_sandm")
@@ -1513,6 +1523,8 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_E, "job_d_sar")
     a.cmpl(OP, 0x0A3)
     a.br_cc(CC_E, "job_d_rol")
+    a.cmpl(OP, EXT8_OP)
+    a.br_cc(CC_E, "job_d_sx")
     a.br("job_uses")
     # Even when DM == -1, shli/andl/andi still narrow their source demand (e.g. shli CCR, d, 16 -> 0xFFFF!)
     a.label("job_dem_full")
@@ -1523,6 +1535,15 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_E, "job_d_andl")
     a.cmpl(OP, 0x123)
     a.br_cc(CC_E, "job_d_andi")
+    a.cmpl(OP, EXT8_OP)
+    a.br_cc(CC_NE, "job_uses")
+    a.label("job_d_sx")                     # sext8 (ALU0, x = y) / sext16 (ALU1, y = r0): the low byte / word
+    a.movl(NX, 0xFF)
+    a.cmpi(TYPE, TY_ALU0)
+    a.br_cc(CC_E, "job_d_sx8")
+    a.movl(NX, 0xFFFF)
+    a.label("job_d_sx8")
+    a.mov(NY, NX)
     a.br("job_uses")
     a.label("job_d_same")
     a.mov(NX, DM)
