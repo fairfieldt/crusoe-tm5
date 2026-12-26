@@ -11,7 +11,7 @@ TM5800-REAL-SILICON-QUIRKS.md):
   - load -> use or overwrite of the register: 3 molecules, also across branches, calls, returns
   - store -> load: 3 molecules
   - compare -> conditional branch: the next molecule or later
-  - MTLR, 3 NOPs, FENCE before a return
+  - MTLR -> return: MTLR_RET_GAP (5) molecules in between, which other operations may fill (quirk 1.4)
 
 Differences to `_PackedAsm`: pipeline state is tracked through forward branches to local labels (all
 its sources are known when the label is placed), and it is checked at backward ones.  A routine starts
@@ -29,6 +29,7 @@ import struct
 
 from cms_mod_loader import TM5_NOP
 from m68k040_stage2 import M68k040Asm
+from rv32_stage2_cms import MTLR_RET_GAP
 from tm5_subword_audit import ALU0_IN_ALU1
 
 _LSU_NOP = 0x03B00600
@@ -62,23 +63,24 @@ class _State:
         self.wr = [wr] * _N
         self.ld = [_FAR] * _N
         self.st = st
-        self.fl = _FAR
+        self.fl = self.lr = _FAR           # last compare, last MTLR
 
     def shifted(self, by: int) -> "_State":
         s = _State()
         s.wr = [c - by for c in self.wr]
         s.ld = [c - by for c in self.ld]
-        s.st, s.fl = self.st - by, self.fl - by
+        s.st, s.fl, s.lr = self.st - by, self.fl - by, self.lr - by
         return s
 
     def merge(self, o: "_State") -> None:
         self.wr = [max(a, b) for a, b in zip(self.wr, o.wr)]
         self.ld = [max(a, b) for a, b in zip(self.ld, o.ld)]
-        self.st, self.fl = max(self.st, o.st), max(self.fl, o.fl)
+        self.st, self.fl, self.lr = max(self.st, o.st), max(self.fl, o.fl), max(self.lr, o.lr)
 
     def covers(self, o: "_State") -> bool:
         return (all(a >= min(b, -1) or b < -2 for a, b in zip(self.wr, o.wr))
-                and all(a >= b or b < -2 for a, b in zip(self.ld, o.ld)) and (self.st >= o.st or o.st < -2))
+                and all(a >= b or b < -2 for a, b in zip(self.ld, o.ld)) and (self.st >= o.st or o.st < -2)
+                and (self.lr >= o.lr or o.lr < -MTLR_RET_GAP))
 
 
 class PackAsm(M68k040Asm):
@@ -232,16 +234,14 @@ class PackAsm(M68k040Asm):
         return
 
     def mtlr(self, y: int, *, commit: bool | None = None) -> None:
+        """%link = y.  `_branch` keeps returns away.  Issue it as early as y is known: what follows fills the gap.
+        The target of an `ext` conditional branch in the gap must not call or return in its first 5 molecules."""
         c = max(self._earliest((y,), ()), 0)
         while self._mol(c).alu1 is not None:
             c += 1
         self._mol(c).alu1 = 0x46803A03 | (y << 2)
         self._done(c, (y,), ())
-        f = max(c + 4, len(self._mols))        # 3 molecules, then the FENCE
-        while f <= self._last_lsu:
-            f += 1
-        self._mol(f).lsu = _FENCE
-        self._cur.st, self._last_lsu, self._floor = _FAR, f, f + 1
+        self._cur.lr = c
 
     # ---- branches ----
     def _drain_cycle(self, c: int, *, full: bool) -> int:
@@ -259,6 +259,8 @@ class PackAsm(M68k040Asm):
             c = max(c, s.fl + 1)
         if not local:
             c = self._drain_cycle(c, full=full)
+            if not cond:                       # a return, or a branch or call to where one may follow
+                c = max(c, s.lr + MTLR_RET_GAP + (word == 0))
         while self._mol(c).bru is not None or self._mol(c).lit is not None:
             c += 1
         m = self._mol(c)

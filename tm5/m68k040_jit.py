@@ -2529,9 +2529,9 @@ def emit_jit_shared(a: M68k040Asm) -> None:
     p.addi(R_V2, R_V0, 4)
     p.ld32_cms(R_V3, R_V0)
     p.ld32_cms(R_V4, R_V2)
+    p.mtlr(R_V4)                           # early: the tag check fills the gap before the return
     p.cmp(R_V3, R_V1)
-    p.br_cc(CC_NE, "jx_main", ext=True)
-    p.mtlr(R_V4)
+    p.br_cc(CC_NE, "jx_main", ext=True)    # (no call there before the guest registers are stored)
     p.ret()
     p.finish()
 
@@ -2833,9 +2833,6 @@ def emit_jit_mem(a: M68k040Asm) -> None:
     for r in (R_V0, R_A1, R_A0, R_TMP2, R_TMP, R_LR):
         a.pop(r)
     a.mtlr(R_V0)
-    for _ in range(3):
-        a.nop()
-    a.fence()
     a.br("jm_ss_ok")
 
     # ---- write probe failed (V0 = addend, V1 = tag wanted, V4 = tag, XA, XH = bytes - 1) ----
@@ -2850,9 +2847,6 @@ def emit_jit_mem(a: M68k040Asm) -> None:
     a.mflr(R_LR)
     a.call("jit_wchk")
     a.mtlr(R_LR)
-    for _ in range(3):                     # both ways out end in a return (silicon rule)
-        a.nop()
-    a.fence()
     a.cmpi(R_V5, 0)
     a.br_cc(CC_NE, "jm_miss")
     a.mov(XI, R_V3)

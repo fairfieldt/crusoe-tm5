@@ -4,7 +4,7 @@
 Provides:
   - `M68kStage2Asm(RV32Asm)`: inherits all 9 real-silicon Sony VAIO PCG-C1MSX
     TM5800 microarchitecture hazard rules (`lsu_delay=2`, `load_delay=2`,
-    `st_cms_delay=2`, `mtlr + 3 NOPs + fence`, `push_lr`, ALU1-only shifters)
+    `st_cms_delay=2`, `mtlr` with its gap before a return, `push_lr`, ALU1-only shifters)
     and adds 68000-specific big-endian byte-swap, sign-extension, and CMS state helpers.
   - Shared CMS RAM state layout (`STAGE2_STATE_BASE = 0x00440000`) and permanent
     register map (keeping `r1..r16` contiguous for Milestone 5 JIT-pinned D0..D7/A0..A7).
@@ -28,6 +28,7 @@ from cms_mod_loader import (
     CC_NE,
     MASK32,
     TM5_NOP,
+    TM5Asm,
     _imm,
     _rr,
 )
@@ -38,6 +39,7 @@ from rv32_stage2_cms import (
     CC_LE,
     CC_NS,
     CC_S,
+    MTLR_RET_GAP,
     RV32Asm,
 )
 
@@ -437,6 +439,23 @@ class M68kStage2Asm(RV32Asm):
         for ch in text:
             self.addi(R_A0, 63, ord(ch))
             self.call("com1_putc")
+
+    def mtlr_early(self, y: int) -> None:
+        """MTLR without the gap: `ret_after_mtlr` pads what the operations in between do not fill.  A branch out of
+        the gap must not lead to a call or return in the next 5 molecules (else `mtlr_settle` first)."""
+        TM5Asm.mtlr(self, y)
+        self._mtlr_end = len(self.code)
+
+    def ret_after_mtlr(self) -> None:
+        """Return through the last `mtlr_early` (straight-line code; every molecule of this assembler has 8 bytes)."""
+        while len(self.code) < self._mtlr_end + 8 * MTLR_RET_GAP:
+            self.nop()
+        self.ret()
+
+    def mtlr_settle(self) -> None:
+        """Before a call shortly after `mtlr_early`: which of the two writes of %link wins is not known (quirk 1.4)."""
+        for _ in range(MTLR_RET_GAP):
+            self.nop()
 
     def pop_lr_ret(self) -> None:
         self.pop(R_LR)

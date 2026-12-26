@@ -17,8 +17,8 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 
 from cms_mod_loader import CC_AE, CC_B, CC_NE
-from rv32_stage2_cms import CC_GE
-from tm5_subword_audit import audit_code, audit_widths
+from rv32_stage2_cms import CC_GE, MTLR_RET_GAP
+from tm5_subword_audit import _flow, audit_code, audit_widths, decode, reader
 
 # =============================================================================
 # Verified Sony VAIO PCG-C1MSX TM5800 Hardware TLB & IRAM Constants
@@ -61,8 +61,7 @@ def emit_rule7_publish_loop(
 
     Performs per 64-byte line:
       FENCE -> FLUSHC(line) -> FLUSHC(line+32) -> FENCE -> MTLR(line) -> INVAL -> FENCE
-    Note: `INVAL` needs MTLR + 3 NOPs + FENCE. `RV32Asm.mtlr_inval()` emits that; `a.mtlr()` of the
-    m68k assemblers always does.
+    Note: `INVAL` needs MTLR + 3 NOPs + FENCE: `mtlr_inval()`, which every assembler has from `RV32Asm`.
     """
     lp = f"{label_prefix}_lp"
     done = f"{label_prefix}_done"
@@ -77,7 +76,7 @@ def emit_rule7_publish_loop(
     a.addi(r_tmp, r_cur, 32)
     a.flushc(r_tmp)
     a.fence()
-    getattr(a, "mtlr_inval", a.mtlr)(r_cur)
+    a.mtlr_inval(r_cur)
     a.inval()
     a.fence()
     if per_line_hook is not None:
@@ -201,6 +200,37 @@ def emit_mmx_mul32(
     a.nop()
     a.nop()
     a.ld32_local5(dst, local_slot)
+
+
+def audit_link_gap(code: bytes, base: int, *, skip: Iterable[tuple[int, int]] = ()) -> tuple[int, list[str]]:
+    """(MTLRs, violations): along every path, a RET or CALL_LINK needs MTLR_RET_GAP molecules after the MTLR (or a
+    FENCE), and no CALL may come as early either: which write of %link wins then is not known (quirk 1.4).
+    `skip`: address ranges that are data."""
+    read, no = reader(code, base), list(skip)
+    n, bad = 0, []
+    after = base
+    for pc0 in range(base, base + len(code) - 7, 8):
+        m = read(pc0)
+        if pc0 < after or m is None or not m[1] or any(lo <= pc0 < hi for lo, hi in no):
+            continue
+        after = pc0 + 4 * len(m)
+        slot1 = m[2] if len(m) == 4 else m[0]
+        if slot1 & 0xFFFFFF03 != 0x46803A03 or (m[1] >> 29) & 3 == 3:
+            continue
+        n += 1
+        front = set(_flow(pc0, decode(*m)[1], pc0 + 4 * len(m))[0])
+        for dist in range(1, MTLR_RET_GAP + 1):
+            nxt: set[int] = set()
+            for pc in front:
+                if (q := read(pc)) is None or not q[1]:
+                    continue
+                atoms, br = decode(*q)
+                if br is not None and (br in (0, 0x02000000) or br >> 25 == 0x41):
+                    bad.append(f"{pc0:#x} -> {pc:#x}: {'CALL' if br >> 25 == 0x41 else 'RET'} {dist} after MTLR")
+                elif not any(a.unit == "lsu" and a.op == 0x2C for a in atoms):
+                    nxt.update(_flow(pc, br, pc + 4 * len(q))[0])
+            front = nxt
+    return n, bad
 
 
 def audit_stage2_blob(
