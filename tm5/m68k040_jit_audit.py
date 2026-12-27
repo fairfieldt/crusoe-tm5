@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import struct
 
-from m68k040_jit import J_COLD, J_COLD_END, J_HOT, J_HOT_END, SS_MOL, SS_VAL, XA, XB, XH, XI, XV, XW
+from m68k040_jit import J_COLD, J_COLD2, J_COLD2_END, J_COLD_END, J_HOT, J_HOT_END, SS_MOL, SS_VAL, XA, XB, XH, XI, XV, XW
 from m68k040_stage2 import M040_CODE_BASE
 from m68k_stage2_bus import R_LR, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5
 from tm5_subword_audit import LSU_NOP, NOP, SINK, Atom, _flow, audit_code, audit_widths, decode, words
@@ -158,7 +158,7 @@ def audit_latencies(mem: bytes, base: int = M040_CODE_BASE,
 
 
 def audit_cache(mem: bytes, syms: dict[str, int], base: int = M040_CODE_BASE, *,
-                hot: int | None = None, cold: int | None = None) -> tuple[int, int, list[str]]:
+                hot: int | None = None, cold: int | None = None, cold1: int | None = None) -> tuple[int, int, list[str]]:
     """(molecules, sub-word loads, violations) of the code cache in the dump `mem` of the build with `syms`"""
     def at(*names: str) -> list[int]:
         return [syms[f"jm_{n}"] for n in names]
@@ -177,19 +177,22 @@ def audit_cache(mem: bytes, syms: dict[str, int], base: int = M040_CODE_BASE, *,
     def edge(pc: int, to: int, reg: int, call: int | None) -> bool | None:
         """Scratch registers are dead where translated code is left for good, everything else is exact there.
         Over a call only XA, XB, XI, XV, XW live on, unless the routine sets them."""
-        if not J_HOT <= pc < J_COLD_END:
+        if not (J_HOT <= pc < J_COLD_END or J_COLD2 <= pc < J_COLD2_END):
             return True
         if call is not None and to == call:
             return reg not in SCRATCH or reg in args.get(call, SCRATCH)
         if call is not None:
             return (call in ss and reg != SS_VAL) or reg not in SCRATCH or (reg in (XA, XB, XI, XV, XW) and sets.get(call) != reg)
-        if J_HOT <= to < J_COLD_END:
+        if J_HOT <= to < J_COLD_END or J_COLD2 <= to < J_COLD2_END:
             return True
         return False if reg in SCRATCH else None
 
     # live code regions only (after a cache flush, bytes past HOT/COLD are stale pre-flush code)
     hot_hi = hot if hot is not None and J_HOT <= hot <= J_HOT_END else J_HOT_END
     cold_hi = cold if cold is not None and J_COLD <= cold <= J_COLD_END else J_COLD_END
+    cold2 = J_COLD2
+    if cold is not None and J_COLD2 <= cold <= J_COLD2_END:    # the first part is full
+        cold2, cold_hi = cold, cold1 or J_COLD_END
     # stores that jm_ss_redir sent straight to their stub: if the molecule had 128 bits, its second half is dead
     code = bytearray(mem)
     code[hot_hi - base:J_HOT_END - base] = bytes(J_HOT_END - hot_hi)
@@ -199,7 +202,7 @@ def audit_cache(mem: bytes, syms: dict[str, int], base: int = M040_CODE_BASE, *,
         if w1 == _REDIRECTED and w3 >> 29 == 4:
             code[off + 8:off + 16] = bytes(8)
     mem = bytes(code)
-    only = [(J_HOT, hot_hi), (J_COLD, cold_hi)]
+    only = [(J_HOT, hot_hi), (J_COLD, cold_hi), (J_COLD2, min(cold2, base + len(mem) - 16))]     # (QEMU's dump ends at 0xC00000)
     loads, bad = audit_code(mem, base, only=only, edge=edge)
     n, late = audit_latencies(mem, base, only=only)
     return n, loads, bad + audit_widths(mem, base, only=only) + late

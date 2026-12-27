@@ -16,12 +16,14 @@ Run:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import random
 import re
 import struct
 import tempfile
 import unittest
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -29,6 +31,7 @@ from unittest import mock
 os.environ.setdefault("M68K040_JIT_STATS", "1")       # (some checks count side exits; 0 = the normal build)
 
 import m68k040_jit
+import m68k040_jit_audit
 from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, J_HOT, JIT_STATS, TEMPLATES
 from m68k040_jit_audit import audit_cache, audit_latencies
 from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
@@ -76,6 +79,16 @@ def stage2_bin(jit: bool, eager: bool = False) -> bytes:
     return _BINS[jit, eager][0]
 
 
+@contextlib.contextmanager
+def small_code_cache() -> Iterator[None]:
+    """Builds and audits with two cold regions of 72 KB, the second one where qemu's dump shows it: the cache is
+    emptied all the time."""
+    size = {"J_COLD_END": m68k040_jit.J_COLD + (72 << 10), "J_COLD2": 0x00A00000, "J_COLD2_END": 0x00A00000 + (72 << 10)}
+    with mock.patch.multiple(m68k040_jit, **size), mock.patch.multiple(m68k040_jit_audit, **size), mock.patch.dict(_BINS):
+        _BINS.clear()
+        yield
+
+
 def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_000,
              poll_every: int = 1000, dump: tuple[int, int] = DUMP, timer: tuple[int, int] = (0, 0),
              timeout_s: float = 120.0, flags: int = 0, eager: bool = False,
@@ -92,16 +105,17 @@ def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_0
                               code_dump=code)
         if code is not None:
             st = jit_stats(str(res["serial"]))
-            audit_translated(code.read_bytes(), eager=eager, hot=st.get("HOT"), cold=st.get("COLD"))
+            audit_translated(code.read_bytes(), eager=eager, hot=st.get("HOT"), cold=st.get("COLD"), cold1=st.get("COLDA"))
             if dumps is not None:
                 dumps.append(code.read_bytes()[J_HOT - M040_CODE_BASE:st["HOT"] - M040_CODE_BASE])
     serial = str(res["serial"])
     return parse_040_report(serial), serial
 
 
-def audit_translated(mem: bytes, *, eager: bool = False, hot: int | None = None, cold: int | None = None) -> None:
+def audit_translated(mem: bytes, *, eager: bool = False, hot: int | None = None, cold: int | None = None,
+                     cold1: int | None = None) -> None:
     """What qemu does not model: latencies, sub-word loads, operation widths (m68k040_jit_audit)."""
-    n, loads, bad = audit_cache(mem, _BINS[True, eager][1], hot=hot, cold=cold)
+    n, loads, bad = audit_cache(mem, _BINS[True, eager][1], hot=hot, cold=cold, cold1=cold1)
     AUDITED["molecules"] += n
     AUDITED["loads"] += loads
     assert not bad, "\n".join(["translated code breaks a silicon rule:", *bad[:20]])
@@ -1785,6 +1799,60 @@ vectors:
 """
 
 
+def prog_beside(seed: int, patch: bool, rounds: int = 150) -> str:
+    """Routines with their variables right before and behind them, stores of every size up to the last byte next to an
+    instruction.  `patch`: stores into code as well: immediates, the target of a JMP at the end of a block, and from
+    the variables across into the instruction behind them (06 -> 04: ADDI becomes SUBI)."""
+    r = random.Random(seed)
+    n = 14
+    src = []
+    for i in range(n):
+        size = r.choice([2, 4, 6, 8, 10])
+        body = [f"addi.l #{r.getrandbits(32):#x},%d7", f"p{i}: addi.l #{r.getrandbits(32):#x},%d6", f"lea v{i}(%pc),%a0"]
+        for _ in range(r.randrange(1, 4)):
+            z = r.choice([x for x in (1, 2, 4) if x <= size])
+            at = r.choice([0, size - z, r.randrange(size - z + 1)])
+            op = r.choice(["add.{z} %d7,{m}", "move.{z} %d6,{m}", "eor.{z} %d6,{m}", "addq.{z} #3,{m}", "not.{z} {m}", "clr.{z} {m}",
+                           "add.{z} {m},%d6"] + ["st {m}"] * (z == 1))
+            body.append(op.format(z="?bw?l"[z], m=f"{at}(%a0)" if at else "(%a0)"))
+        if patch and r.random() < 0.4:
+            z = r.choice([1, 2, 4])
+            to = f"p{r.randrange(n)}+{2 + r.randrange(0, 5 - z)}"
+            body.insert(r.randrange(1, len(body) + 1), r.choice(["move.{z} %d7,{m}", "addq.{z} #1,{m}", "eor.{z} %d6,{m}"]).format(z="?bw?l"[z], m=to))
+        k = r.randrange(6) if patch else 9
+        if k == 0:
+            body.append(f"eori.w #{r.getrandbits(8) << 8 | 2},{size - 1}(%a0)")
+        elif k == 1 and size > 2:
+            body.append(f"eori.l #{r.getrandbits(24) << 8 | 2},{size - 3}(%a0)")
+        elif k == 2:
+            body += [f"eori.b #2,q{i}+5"]
+        elif k == 3 and size > 2 and i < n - 1:
+            body += [f"move.l r{i + 1},%d5", "bchg #25,%d5", f"movem.l %d4-%d5,{size - 4}(%a0)"]
+        body += ["rol.l #3,%d7"]
+        body += ["bra.s 2f", ".balign 4", f"t{i}: addq.l #1,%d6", "addq.l #2,%d7", "rts", "2:", f"q{i}: jmp t{i}:l"] if k == 2 else ["rts"]
+        body += [f"v{i}: .byte " + ",".join(str(r.getrandbits(8)) for _ in range(size))]
+        src += [f"r{i}:"] + body
+    nl = "\n"
+    calls = [f"bsr.w r{r.randrange(n)}" for _ in range(2 * n)]
+    return f"""    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a6
+    moveq #0,%d6
+    moveq #0,%d7
+    move.w #{rounds - 1},%d3
+1:
+{nl.join("    " + c for c in calls)}
+    move.l %d6,(%a6)+
+    move.l %d7,(%a6)+
+    dbra %d3,1b
+    stop #0x2700
+{nl.join(src)}
+    .long 0
+"""
+
+
 def prog_code_pages(seed: int, rounds: int = 72) -> str:
     """A hot loop that calls routines on two other pages, one of which calls the other; between rounds these pages (and
     the data page) go to other frames with other code, are unmapped, supervisor-only or rewritten through another
@@ -2177,6 +2245,25 @@ class TestM68k040Jit(unittest.TestCase):
         """Stores to data next to translated code in the same page; a store into the code."""
         st = self.check("mixed", make_image(assemble(PROG_JIT_MIXED)))
         self.assertGreater(st.get("SMC", 0), 0, "no SMC invalidation happened")
+
+    def test_small_code_cache(self) -> None:
+        """Nothing translated before the cache was emptied runs afterwards, however often its page has changed since."""
+        with small_code_cache():
+            flushes = 0
+            for seed in (4, 11):
+                st = self.check(f"small{seed}", make_image(assemble(prog_beside(seed, True, 50))), dump=(0x20000, 400), thresholds=(1,))
+                flushes += st["FLU"]
+            self.assertGreater(flushes, 3)
+
+    def test_variables_beside_code(self) -> None:
+        """Stores beside translated instructions drop nothing; an instruction that is changed again and again is left to the
+        interpreter, the rest of its page is not."""
+        for seed in range(6):
+            patch = seed >= 3
+            st = self.check(f"beside{seed}", make_image(assemble(prog_beside(seed, patch))), dump=(0x20000, 1200), min_blocks=10)
+            if not patch:
+                self.assertEqual(st["SMC"], 0, "a store beside the code dropped translations")
+            self.assertLess(st["SMC"], 60, "instructions that change are translated every time")
 
     def test_hot_stores_into_code_page(self) -> None:
         """The calls of stores into a page with translations are redirected: few of them trap."""

@@ -58,16 +58,16 @@ Self-modifying code
   Pages holding translated code never get plain W soft-TLB entries: `tlb_fill` tags their W
   entries with bit 2 (`JIT_WTAG_CODE`), which the inline fast paths never match.  Every guest
   store into such a page therefore takes the core's write-miss path, which recognises the
-  tagged entry (no table walk), checks the 128-byte chunk mask (`jit_smc_w`) and bumps the
-  page generation if the store hits translated code.  Translated stores go through the hardware
+  tagged entry (no table walk), checks the 128-byte chunk mask, then a map of the page's translated
+  halfwords (`jit_smc_w`), and bumps the page generation if the store hits translated code.  Translated stores go through the hardware
   TLB, which holds a page read-write only for a plain W entry (m68k040_hwtlb), so a store to a
   code page diverts to the soft-TLB routine, leaves the block (precisely, before the instruction)
   and the interpreter performs it.  When a page first becomes a code page all W tags are flushed,
   and the hardware TLB with them.
   Device writes that bypass the CPU must call `jit_inval_host` (R_A0 = host addr, R_A1 = len).
-  W entries are tagged only while the page holds translations; a page invalidated JIT_SMC_LIMIT
-  times (code and hot data sharing a 128-byte chunk) is no longer translated until the next full
-  flush of the code cache.
+  W entries are tagged only while the page holds translations.  Mac OS keeps variables beside code: a
+  store there drops nothing.  An instruction that stores go on changing (a patched JMP) is left to the
+  interpreter, which reads it anew each time; the code around it is translated.
   CINV/CPUSH need no JIT action: translated code is always coherent with guest stores.
 
 Precise state
@@ -107,6 +107,8 @@ CMS RAM (owned by the 68040 core)
   0x00853000..0x0086FFFF  segments of the block being compiled, blocks that span pages (J_XPT)
   0x00870000..0x00AEFFFF  cold code (side exits, split accesses, unpatched exits), bump allocated
   0x00AF0000..0x00AF1FFF  J_HEAT: event counts of first-stage blocks
+  0x00C80000..0x00D0FFFF  exact maps of translated halfwords (J_FIDX, J_FINE), behind the fault map of m68k040_hwtlb
+  0x00D10000..0x00E7FFFF  more cold code (J_COLD2)
   0x0051E000..0x0051FFFF  jump table
   State block +0x8000..   JIT variables / statistics (OFF_J*)
 """
@@ -229,7 +231,19 @@ JIT_UNROLL = 8                          # this many times
 JIT_CALL_INSNS = 72                     # calls are followed up to this place in a block
 JIT_DEFAULT_THRESHOLD = 32
 JIT_WTAG_CODE = 4                       # W soft-TLB tag bit: page holds translated code
-JIT_SMC_LIMIT = 32                      # stop translating a page after this many SMC invalidations
+JIT_SMC_LIMIT = 4096                    # stop translating a page after this many SMC invalidations
+JIT_XPG_LIMIT = 8                       # ... following other pages' code into it
+JIT_SMC_MARK = 4                        # after this many, an instruction that a store changes stays with the interpreter
+# Which halfwords of a page are translated, exactly (the chunk masks of J_PAGES are the quick test before it), and which
+# of them stores have changed after translation.
+J_FIDX = 0x00C80000                     # per host page: address of its two maps (0: none)
+J_FINE, J_FINE_N, J_FINE_SZ = 0x00C90000, 1024, 512     # 2048 bits translated, 2048 bits changed
+# Debug profile (env M68K040_JIT_PROF, never in normal builds): see emit_jit_prof below
+J_PROF = 0x00D10000
+J_PROF_N = 32768
+# Cold code goes on here when J_COLD is full (the memory from 0xE90000 up is not ours)
+J_COLD2 = 0x00D10000 if not os.environ.get("M68K040_JIT_PROF", "").strip() else J_PROF + 16 * J_PROF_N
+J_COLD2_END = 0x00E80000
                                         # (until the next full flush)
 
 # Runtime control through the 64-byte boot config flags word (+0x08, OFF_CFG_FLAGS):
@@ -284,7 +298,7 @@ from m68k040_jit_opt import J_IR, J_IR_LIMIT, OP_BSW16, OP_BSW16Z, OP_BSW32, SID
 
 # --- JIT variables in the CPU state block ---
 _JV_NAMES = (
-    "HOT", "COLD", "THRESH", "BHOST", "PGHOST", "BSTART", "CSTART", "BVPC", "SAVSP",
+    "HOT", "COLD", "COLD_END", "COLD1", "THRESH", "BHOST", "PGHOST", "BSTART", "CSTART", "BVPC", "SAVSP",
     "S_JH", "S_JC", "S_KIND", "S_TKD", "S_KREG", "S_HOST", "S_NPC",
     "PEND_N", "PEND_R0", "PEND_I0", "PEND_R1", "PEND_I1",
     "LA_JH", "LA_BASE", "LA_D", "XV_USED", "WVAL",
@@ -294,7 +308,7 @@ _JV_NAMES = (
     "SAVE0", "SAVE1", "SAVE2", "SAVE3", "PROA",
     "FP_ACT", "FP_CW", "FP_RM", "FP_WM", "FP_LAST", "FP_IAR", "FP_STUB", "FP_PATCH",
     "JO_NOW",             # block optimiser: time stamp
-    "JLIM", "UN_LEFT", "FOLLOW", "SEG_H", "SEG_PC", "SEG_N", "RS_N", "EA_ISC", "EA_CV", "XP", "XP_USED", "XP_STALE", "TBE", "PRED", "FIRST",
+    "JLIM", "UN_LEFT", "FOLLOW", "SEG_H", "SEG_PC", "SEG_N", "RS_N", "EA_ISC", "EA_CV", "XP", "XP_USED", "XP_STALE", "FINE_N", "MARKS", "TBE", "PRED", "FIRST",
     "EARLY_AT",           # instructions retired at the last event that came before the countdown had ended
     "CK_R", "CK_V",       # last MOVEQ: data register (-1: none) known to hold the constant CK_V
     "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES", "ST_GBAIL", "ST_CHAIN", "ST_HOT",
@@ -1721,6 +1735,8 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     cst(a, "HOT", R_V0)
     a.movl(R_V0, J_COLD)
     cst(a, "COLD", R_V0)
+    a.movl(R_V0, J_COLD_END)
+    cst(a, "COLD_END", R_V0)
     cst(a, "XP_USED", 63)
     a.movl(R_V0, J_XPG)
     a.addi(R_V1, 63, 64)
@@ -1754,6 +1770,8 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     cst(a, "HOT", R_V0)
     a.movl(R_V0, J_COLD)
     cst(a, "COLD", R_V0)
+    a.movl(R_V0, J_COLD_END)
+    cst(a, "COLD_END", R_V0)
     a.ld_st(R_V1, OFF_CFG_FLAGS)
     a.shri(R_V2, R_V1, CFG_JIT_THRESH_SHIFT)
     a.andl(R_V2, R_V2, 0xFF)
@@ -1821,7 +1839,11 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.movl(R_V0, J_PAGES)
     a.movl(R_V1, J_PAGES_N)
     a.addi(R_V2, 63, 0)
+    a.movl(R_V4, J_FIDX)
+    cst(a, "FINE_N", R_V2)
     a.label("jin_pg")
+    a.st32_cms(R_V4, R_V2)
+    a.addi(R_V4, R_V4, 4)
     a.st32_cms(R_V0, R_V2)
     a.addi(R_V3, R_V0, 4)
     a.st32_cms(R_V3, R_V2)
@@ -2239,8 +2261,35 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.xori(R_V0, R_V4, 1)
     a.ret()
 
+    def exact(hit: str, miss: str) -> None:
+        """Is one of the halfwords from host address V3 to V4 (same page) translated?  At `hit`: V1 = maps, V2 = the
+        halfword's number.  Clobbers V1, V2, V4, V5, TMP."""
+        lp = a.uid("jex")
+        a.shri(R_V1, R_V3, 12)
+        a.shli(R_V1, R_V1, 2)
+        a.addl(R_V1, R_V1, J_FIDX)
+        a.ld32_cms(R_V1, R_V1)
+        a.andl(R_V2, R_V3, 0xFFF)
+        a.shri(R_V2, R_V2, 1)
+        a.andl(R_V4, R_V4, 0xFFF)
+        a.shri(R_V4, R_V4, 1)
+        a.cmpi(R_V1, 0)                    # no maps left for this page: the chunk decides
+        a.br_cc(CC_E, hit)
+        a.label(lp)
+        a.shri(R_V5, R_V2, 5)
+        a.shli(R_V5, R_V5, 2)
+        a.add(R_V5, R_V5, R_V1)
+        a.ld32_cms(R_V5, R_V5)
+        a.srl(R_V5, R_V5, R_V2)
+        a.testi(R_V5, 1)
+        a.br_cc(CC_NE, hit)
+        a.addi(R_V2, R_V2, 1)
+        a.cmp(R_V2, R_V4)
+        a.br_cc(CC_BE, lp)
+        a.br(miss)
+
     # --- jit_smc_w(V3 = host address of a guest store, V4 = size - 1): invalidate the host page's
-    #     translations if the store touches a chunk holding translated code.
+    #     translations if the store touches translated code.
     #     Preserves A0..A2 and V3; clobbers V0..V2, V4, V5, TMP, TMP2. ---
     a.label("jit_smc_w")
     a.shri(R_V0, R_V3, 12)
@@ -2252,6 +2301,7 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.cmpi(R_V1, 0)
     a.br_cc(CC_E, "jsw_ret")
     a.add(R_V4, R_V3, R_V4)                # last byte
+    a.mov(R_TMP2, R_V4)
     a.shri(R_V4, R_V4, 7)
     a.andi(R_V4, R_V4, 31)
     a.addi(R_V5, 63, 1)
@@ -2263,6 +2313,24 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.and_(R_V2, R_V2, R_V1)
     a.cmpi(R_V2, 0)
     a.br_cc(CC_E, "jsw_ret")
+    a.mov(R_V4, R_TMP2)
+    exact("jsw_hit", "jsw_ret")
+    a.label("jsw_hit")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "jsw_inval")
+    a.addi(R_V4, R_V0, 4)
+    a.ld32_cms(R_V4, R_V4)                 # changed again and again: note where
+    a.cmpi(R_V4, JIT_SMC_MARK)
+    a.br_cc(CC_B, "jsw_inval")
+    a.shri(R_V4, R_V2, 5)
+    a.shli(R_V4, R_V4, 2)
+    a.add(R_V4, R_V4, R_V1)
+    a.addl(R_V4, R_V4, J_FINE_SZ // 2)
+    a.addi(R_V5, 63, 1)
+    a.sll(R_V5, R_V5, R_V2)
+    a.ld32_cms(R_V1, R_V4)
+    a.or_(R_V1, R_V1, R_V5)
+    a.st32_cms(R_V4, R_V1)
     a.label("jsw_inval")                   # V0 = &J_PAGES[page]
     a.addi(R_V1, 63, 0)
     a.st32_cms(R_V0, R_V1)
@@ -2292,14 +2360,15 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.label("jsw_ret")
     a.ret()
 
-    # --- jit_wchk(V3 = host address, V4 = size - 1) -> V5 = overlapping translated chunks
-    #     (0: the store cannot touch translated code).  Preserves V3, A*, X*; clobbers V0..V2, V4.
+    # --- jit_wchk(V3 = host address, V4 = size - 1) -> V5 = 0: the store does not touch translated code.
+    #     Preserves V3, A*, X*; clobbers V0..V2, V4, TMP, TMP2.
     a.label("jit_wchk")
     a.shri(R_V0, R_V3, 12)
     a.shli(R_V0, R_V0, 3)
     a.addl(R_V0, R_V0, J_PAGES)
     a.ld32_cms(R_V1, R_V0)                 # chunk mask (the page is below J_HOST_MAX: it is tagged)
     a.add(R_V4, R_V3, R_V4)
+    a.mov(R_TMP2, R_V4)
     a.shri(R_V4, R_V4, 7)
     a.andi(R_V4, R_V4, 31)
     a.addi(R_V5, 63, 1)
@@ -2309,6 +2378,16 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.sll(R_V2, R_V5, R_V2)
     a.or_(R_V2, R_V2, R_V4)
     a.and_(R_V5, R_V2, R_V1)
+    a.cmpi(R_V5, 0)
+    a.br_cc(CC_E, "jwc_ret")
+    a.mov(R_V4, R_TMP2)
+    exact("jwc_hit", "jwc_no")
+    a.label("jwc_no")
+    a.addi(R_V5, 63, 0)
+    a.ret()
+    a.label("jwc_hit")
+    a.addi(R_V5, 63, 1)
+    a.label("jwc_ret")
     a.ret()
 
     # --- jit_inval_host(A0 = host address, A1 = length): device writes that bypass the CPU ---
@@ -2376,7 +2455,67 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.call("jit_wflush")
     a.pop(R_A1)
     a.pop(R_A0)
+    a.shri(R_V0, R_A0, 12)                 # nothing translated yet: empty its map
+    a.shli(R_V0, R_V0, 2)
+    a.addl(R_V0, R_V0, J_FIDX)
+    a.ld32_cms(R_V3, R_V0)
+    a.addi(R_V1, 63, J_FINE_SZ // 64)      # (32 bytes each)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "jmc_clr")
+    cld(a, R_V2, "FINE_N")
+    a.cmpl(R_V2, J_FINE_N)
+    a.br_cc(CC_AE, "jmc_old")
+    a.shli(R_V3, R_V2, J_FINE_SZ.bit_length() - 1)
+    a.addl(R_V3, R_V3, J_FINE)
+    a.st32_cms(R_V0, R_V3)
+    a.addi(R_V2, R_V2, 1)
+    cst(a, "FINE_N", R_V2)
+    a.addi(R_V1, 63, J_FINE_SZ // 32)
+    a.label("jmc_clr")
+    for i in range(8):
+        a.addi(R_V2, R_V3, 4 * i)
+        a.st32_cms(R_V2, 63)
+    a.addi(R_V3, R_V3, 32)
+    a.addi(R_V1, R_V1, -1)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jmc_clr")
     a.label("jmc_old")
+    a.shri(R_V0, R_A0, 12)                 # the exact map
+    a.shli(R_V0, R_V0, 2)
+    a.addl(R_V0, R_V0, J_FIDX)
+    a.ld32_cms(R_V3, R_V0)
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_E, "jmc_chunk")
+    a.andl(R_V0, R_A0, 0xFFF)
+    a.shri(R_V0, R_V0, 1)                  # from halfword V0 ...
+    a.addi(R_V1, R_A1, -1)
+    a.andl(R_V1, R_V1, 0xFFF)
+    a.shri(R_V1, R_V1, 1)                  # ... to V1
+    a.shri(R_V2, R_V0, 5)
+    a.shli(R_V2, R_V2, 2)
+    a.add(R_V3, R_V3, R_V2)
+    a.shri(R_V4, R_V1, 5)
+    a.shri(R_V2, R_V0, 5)
+    a.sub(R_V4, R_V4, R_V2)                # words after the first one
+    a.addi(R_V2, 63, -1)
+    a.sll(R_V2, R_V2, R_V0)
+    a.label("jmc_wd")
+    a.cmpi(R_V4, 0)
+    a.br_cc(CC_NE, "jmc_all")
+    a.addi(R_V5, 63, -1)
+    a.xori(R_V0, R_V1, 31)
+    a.srl(R_V5, R_V5, R_V0)
+    a.and_(R_V2, R_V2, R_V5)
+    a.label("jmc_all")
+    a.ld32_cms(R_V5, R_V3)
+    a.or_(R_V5, R_V5, R_V2)
+    a.st32_cms(R_V3, R_V5)
+    a.addi(R_V3, R_V3, 4)
+    a.addi(R_V2, 63, -1)
+    a.addi(R_V4, R_V4, -1)
+    a.cmpi(R_V4, 0)
+    a.br_cc(CC_GE, "jmc_wd")
+    a.label("jmc_chunk")
     a.pop(R_V0)
     a.ld32_cms(R_V1, R_V0)
     a.addi(R_A1, R_A1, -1)
@@ -3465,7 +3604,8 @@ def emit_jit_mem(a: M68k040Asm) -> None:
         p.srl(R_V2, R_V0, R_V2)
         p.or_(R_V1, R_V1, R_V2)
         p.testi(R_V1, 1)
-        p.br_cc(CC_NE, "jm_ss_no", ext=True)
+        p.br_cc(CC_NE, f"jm_ss{z}_x")
+        p.label(f"jm_ss{z}_s", loop=True)
         store(R_V3, SS_VAL)
         p.cmpi(SS_MOL, 0)
         p.br_cc(CC_E, f"jm_ss{z}_ok")
@@ -3476,6 +3616,26 @@ def emit_jit_mem(a: M68k040Asm) -> None:
         p.testi(R_V0, 15)
         p.br_cc(CC_NE, f"jm_ss{z}_ok")
         p.br("jm_ss_redir", ext=True)
+        p.label(f"jm_ss{z}_x")                 # code in the same chunk: the exact map
+        p.shri(R_V0, R_V3, 12)
+        p.shli(R_V0, R_V0, 2)
+        p.addl(R_V0, R_V0, J_FIDX)
+        p.ld32_cms(R_V0, R_V0)
+        p.cmpi(R_V0, 0)
+        p.br_cc(CC_E, "jm_ss_no", ext=True)
+        for k in {1: (0,), 2: (0, 1), 4: (0, 2, 3)}[z]:
+            p.addi(R_V1, R_V3, k)
+            p.andl(R_V1, R_V1, 0xFFF)
+            p.shri(R_V2, R_V1, 6)
+            p.shri(R_V1, R_V1, 1)
+            p.shli(R_V2, R_V2, 2)
+            p.add(R_V2, R_V2, R_V0)
+            p.ld32_cms(R_V2, R_V2)
+            p.andi(R_V1, R_V1, 31)
+            p.srl(R_V2, R_V2, R_V1)
+            p.testi(R_V2, 1)
+            p.br_cc(CC_NE, "jm_ss_no", ext=True)
+        p.br(f"jm_ss{z}_s")
     for ok in (True, False):
         p.entry("jm_ss_ok" if ok else "jm_ss_no")
         ss_out(ok)
@@ -3802,16 +3962,14 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     _stat(a, "ST_XN")
     a.br("ml_exec_i")
 
-    a.label("jd_compile")                  # V3 = entry, V2 = host, V5 = page generation, A0 = count
+    a.label("jd_compile")                  # V3 = entry, V2 = host, A0 = count
     a.push(R_V3)
-    a.push(R_V5)
     a.push(R_A0)
     cst(a, "TBE", R_V3)
     a.mov(R_A0, R_V2)
     emit_phase(a, PH_COMPILE)
     a.call("jit_compile")                  # -> V0 = entry address or 0
     a.pop(R_A0)
-    a.pop(R_V5)
     a.pop(R_V3)
     # failed: count again from 1 (bits 8..11 = failures so far); give up after 15 attempts
     a.cmpi(R_V0, 0)
@@ -3824,6 +3982,10 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.ori(R_V0, R_A0, 1)
     a.label("jd_cok")
     a.add(R_V2, R_PC, R4_FADD)
+    a.shri(R_V5, R_V2, 12)                 # the page generation now: jit_compile may have emptied the cache.  With the
+    a.shli(R_V5, R_V5, 3)                  # old number the block would come back to life when the page reaches it again
+    a.addl(R_V5, R_V5, J_PAGES + 4)
+    a.ld32_cms(R_V5, R_V5)
     a.st32_cms(R_V3, R_V2)
     a.addi(R_A0, R_V3, 4)
     a.st32_cms(R_A0, R_PC)
@@ -4038,10 +4200,8 @@ def emit_jit_smc_direct(a: M68k040Asm, size: int) -> None:
 
 # --- debug profile (env M68K040_JIT_PROF=<first retired instruction>; never in normal builds):
 # histogram of interpreted instructions by PC in a 32K-entry table {pc, count, opcode, 0} at
-# J_PROF (outside the normal JIT map: emulator only), printed as "Q:PF pc count opcode" lines
+# J_PROF, printed as "Q:PF pc count opcode" lines
 # (count >= J_PROF_MIN) by the final report.
-J_PROF = 0x00D00000
-J_PROF_N = 32768
 J_PROF_MIN = 64
 
 
@@ -4144,7 +4304,7 @@ def emit_jit_report(a: M68k040Asm) -> None:
     for n, lbl in (("ST_BLOCKS", "BLK"), ("ST_INSNS", "INS"), ("ST_COMPILES", "CMP"),
                    ("ST_NOJIT", "NOJ"), ("ST_FLUSHES", "FLU"), ("ST_SMC", "SMC"),
                    ("ST_WFLUSH", "WFL"), ("ST_GBAIL", "GB"), ("ST_CHAIN", "CHN"), ("ST_HOT", "SEC"), ("ST_JRET", "JR"),
-                   ("ST_XI", "XI"), ("ST_HWDIV", "DIV"), ("ST_JOFAIL", "JOF"), ("HOT", "HOT"), ("COLD", "COLD")):
+                   ("ST_XI", "XI"), ("ST_HWDIV", "DIV"), ("ST_JOFAIL", "JOF"), ("HOT", "HOT"), ("COLD", "COLD"), ("COLD1", "COLDA")):
         a.emit_com1_lit_str(f" {lbl}=")
         cld(a, R_A0, n)
         a.call("com1_hex32")
@@ -4251,10 +4411,36 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.andl(R_V2, C_HOST, 0xFFFFF000)
     a.cmp(R_V1, R_V2)
     a.br_cc(CC_NE, "jc_bail")
+    cld(a, R_V1, "MARKS")                  # stores keep changing this word: the interpreter reads it anew each time
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_E, "jc_f16")
+    a.andl(R_V0, C_HOST, 0xFFF)
+    a.shri(R_V2, R_V0, 6)
+    a.shli(R_V2, R_V2, 2)
+    a.add(R_V2, R_V2, R_V1)
+    a.ld32_cms(R_V2, R_V2)
+    a.shri(R_V0, R_V0, 1)
+    a.srl(R_V2, R_V2, R_V0)
+    a.testi(R_V2, 1)
+    a.br_cc(CC_NE, "jc_bail")
+    a.label("jc_f16")
     a.ld16_raw(R_V0, C_HOST)
     a.bswap16_lo(R_V0, R_V0)
     a.addi(C_HOST, C_HOST, 2)
     a.addi(C_NPC, C_NPC, 2)
+    a.ret()
+
+    # jc_marks(V0 = host page): MARKS = its map of changed halfwords, or 0.  Clobbers V0
+    a.label("jc_marks")
+    cst(a, "PGHOST", R_V0)
+    a.shri(R_V0, R_V0, 10)
+    a.addl(R_V0, R_V0, J_FIDX)
+    a.ld32_cms(R_V0, R_V0)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "jcm_no")
+    a.addl(R_V0, R_V0, J_FINE_SZ // 2)
+    a.label("jcm_no")
+    cst(a, "MARKS", R_V0)
     a.ret()
 
     a.label("jc_fetch32")
@@ -5017,9 +5203,18 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.movl(R_V0, J_HOT_END - J_SPACE_MARGIN)
     a.cmp(C_JH, R_V0)
     a.br_cc(CC_AE, "jc_flush")
-    a.movl(R_V0, J_COLD_END - J_SPACE_MARGIN)
+    cld(a, R_V1, "COLD_END")
+    a.addl(R_V0, R_V1, -J_SPACE_MARGIN & MASK32)
     a.cmp(C_JC, R_V0)
-    a.br_cc(CC_AE, "jc_flush")
+    a.br_cc(CC_B, "jc_room")
+    a.cmpl(R_V1, J_COLD_END)
+    a.br_cc(CC_NE, "jc_flush")
+    cst(a, "COLD1", C_JC)                  # (for m68k040_jit_audit)
+    a.movl(C_JC, J_COLD2)
+    cst(a, "COLD", C_JC)
+    a.movl(R_V0, J_COLD2_END)
+    cst(a, "COLD_END", R_V0)
+    a.label("jc_room")
     a.ld_st(R_V0, OFF4_HWT_N)
     a.cmpl(R_V0, HWT_MAP_MAX)
     a.br_cc(CC_B, "jc_go")
@@ -5054,7 +5249,7 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.br_cc(CC_AE, "jc_fail")
     cst(a, "BHOST", R_A0)
     a.andl(R_V0, R_A0, 0xFFFFF000)
-    cst(a, "PGHOST", R_V0)
+    a.call("jc_marks")
     a.mov(C_HOST, R_A0)
     a.mov(C_NPC, R_PC)
     cst(a, "BVPC", R_PC)
@@ -5120,7 +5315,8 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.movl(R_V0, J_IR + J_IR_LIMIT)
     a.cmp(C_JH, R_V0)
     a.br_cc(CC_AE, "jc_end_here")
-    a.movl(R_V0, J_COLD_END - 0x6000)
+    cld(a, R_V0, "COLD_END")
+    a.addl(R_V0, R_V0, -0x6000 & MASK32)
     a.cmp(C_JC, R_V0)
     a.br_cc(CC_AE, "jc_end_here")
     cst(a, "S_JH", C_JH)
@@ -6227,7 +6423,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.shli(R_V0, R_V0, 3)
     a.addl(R_V0, R_V0, J_PAGES + 4)
     a.ld32_cms(R_V0, R_V0)
-    a.cmpi(R_V0, JIT_SMC_LIMIT // 4)
+    a.cmpi(R_V0, JIT_XPG_LIMIT)
     a.br_cc(CC_AE, "jpg_no")
     a.addi(R_V2, 63, 1)
     a.pop_lr_ret()
@@ -6261,7 +6457,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     cst(a, "SEG_H", C_HOST)
     cst(a, "SEG_PC", C_NPC)
     a.andl(R_V0, C_HOST, 0xFFFFF000)
-    cst(a, "PGHOST", R_V0)
+    a.call("jc_marks")
     a.cmpi(R_V2, 0)
     a.br_cc(CC_E, "jc_next")
     # note the page, then the guard
