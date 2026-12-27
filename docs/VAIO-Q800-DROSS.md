@@ -143,6 +143,26 @@ before.  On physical VAIO builds `CFG_FLAG_QUIET_COM1` is set, so no COM1 port w
   option (12.8 MiB, below the 24 MiB cap), `disk_blocks=524288` for a 256 MiB disposable ext4.
   Diagnostic compatibility check only; Dross source is not modified here.
 
+The TM5800 model also passed ESP reads of 8, 32 and 128 sectors on a disposable
+`QDISK_IDE_SLAVE` image, including the RFLAGS polling used by Dross. ESP writes,
+extent boundaries and `SYNCHRONIZE CACHE` were checked separately. With the
+complete Dross image the TM5800 model reached SCSI geometry and fsd's
+whole-disk probe. This is not a full desktop result on the Crusoe runtime:
+the measured TCG runs ranged from about 50,000 to 300,000 guest instructions
+per second, and the runs stopped at their instruction budgets. The same
+image and disk mounted ext4 and drew Notepad on `qemu-system-m68k`.
+
+## Checking a physical run
+
+Use the netboot agent's S4 cold cycle, not a warm reboot from XP. If a new
+D: file must be provisioned in XP, use the documented DrossRestart cold
+cycle for the return to netboot; a plain Windows restart can stall at BIOS
+`0211`/F1. Verify the new disk by readback and never replace an existing Mac
+or i586 image. A bounded trial can stay up for five minutes (`--wdt-sec 300`)
+to let an observer check the panel and keyboard. Staging plus watchdog
+return to Linux netboot alone does **not** prove a presented app frame,
+storage persistence or audible playback.
+
 ## Audio and memory limits
 
 The EASC output goes to the loader's private ALi M5451 AC'97 ring when the
