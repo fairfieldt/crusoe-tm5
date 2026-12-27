@@ -262,7 +262,7 @@ def emit_jit_opt(a, J) -> None:
     a.br_cc(CC_NE, "joi_lp2")
     PR = tm(J.XA, J.XB) | tm(J.XI) << 16
     for n, v in (("prn", PR), ("pwn", PR), ("pw1", PR),
-                 *((f"lh{z}", tm(J.XI) | tm(J.XV) << 16) for z in ("1", "2", "4", "p2", "p4")),
+                 *((f"lh{z}", tm(J.XI) | tm(J.XV) << 16) for z in ("p2", "p4")),
                  *((f"shp{z}", tm(J.XI, J.XV)) for z in (1, 2, 4)),
                  ("bfr", tm(J.XA, J.XB, J.XH) | tm(J.XA, J.XB, J.XV) << 16), ("bfrd", tm(J.XV, J.XB, J.XH) | tm(J.XB, J.XV) << 16),
                  *((n, tm(J.XA, J.XB, J.XH, J.XV, J.XI) | tm(J.XA, J.XB, J.XV, J.XI) << 16) for n in ("bfw", "bfwd"))):
@@ -611,7 +611,7 @@ def emit_jit_opt(a, J) -> None:
     a.addi(R_V1, R_V1, -1)
     a.st32_cms(R_V0, R_V1)
     a.cmpl(R_V1, -JV_MAX & 0xFFFFFFFF)
-    a.br_cc(CC_L, "jo_fail")
+    a.br_cc(CC_L, "jo_fail1")
     a.shli(R_V0, D, 2)
     a.addl(R_V0, R_V0, J_CUR)
     a.st32_cms(R_V0, R_V1)
@@ -1349,7 +1349,7 @@ def emit_jit_opt(a, J) -> None:
     a.addi(REC, REC, RECSZ)
     a.movl(R_V0, J_REC_END - RECSZ)
     a.cmp(REC, R_V0)
-    a.br_cc(CC_A, "jo_fail")
+    a.br_cc(CC_A, "jo_fail1")
     a.ret()
 
     # jo_exit: note in exit record A2 what is being held back
@@ -1369,7 +1369,11 @@ def emit_jit_opt(a, J) -> None:
     a.label("joe_ret")
     a.ret()
 
-    # jo_fail: a table is full or no scratch register free: once more with values reused over shorter distances
+    # jo_fail1 (pass 1), jo_fail (later): a table is full or no scratch register free: once more with values reused over
+    # shorter distances.  JO_NOW never goes back, or what earlier blocks and this attempt left in J_REGT would count
+    # again.  Pass 1 has not saved it yet; from pass 2 on it is saved (job_start), and NOW is another variable
+    a.label("jo_fail1")
+    J.cst(a, "JO_NOW", NOW)
     a.label("jo_fail")
     cla(R_V0, J_WIN)
     for w, nxt in zip(WINDOWS, WINDOWS[1:]):
@@ -1382,7 +1386,6 @@ def emit_jit_opt(a, J) -> None:
         cla(J.C_JH, J_SV_JH)
         cla(J.C_JC, J_SV_JC)
         J._inc(a, "ST_JOAGAIN")
-        J.cst(a, "JO_NOW", NOW)
         a.br("jo_again")
         a.label(u)
     J._inc(a, "ST_JOFAIL")

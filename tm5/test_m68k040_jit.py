@@ -1853,6 +1853,68 @@ _start:
 """
 
 
+def prog_rmw(seed: int, passes: int = 12) -> str:
+    """Long blocks of read-modify-write instructions, mixed with loads and stores of the same addresses: "read, combine, mask,
+    write back", as QuickDraw draws the edges of a pattern.  They keep more values alive than there are scratch
+    registers, so that the optimiser starts again (jo_fail).  Every pass logs all registers and SR from 0x24000 on."""
+    r = random.Random(seed)
+    body = []
+    for b in range(8):
+        insns = []
+        for _ in range(r.choice([3, 6, 12])):
+            z, p = r.choice("lllwb"), r.choice(["%a0", "%a1", "%a2"])
+            d, e, m = r.sample([f"%d{i}" for i in range(7)], 3)
+            off = r.choice([0, 0, 2, 4, 8])
+            ea = f"{off}({p})"
+            dst = r.choice([ea, ea, f"({p})+" if not off else ea])
+            op, op2 = (r.choice(["eor", "eor", "or", "and", "add", "sub"]) for _ in range(2))
+            mix = r.choice([[f"eor.{z} {d},{e}", f"and.{z} {m},{e}"], [f"and.{z} {m},{d}", f"eor.{z} {d},{e}"], [f"not.{z} {e}"],
+                            [f"move.l {d},{e}"], []])
+            insns += r.choice([
+                [f"move.{z} {ea},{d}", *mix, f"{op}.{z} {e},{dst}"], [f"move.{z} {ea},{d}", *mix, f"{op}.{z} {d},{dst}"],
+                [f"move.l (%a3)+,{e}", f"move.{z} {ea},{d}", *mix, f"{op}.{z} {e},{dst}"],
+                [f"{op}.{z} {d},{ea}", f"move.{z} {ea},{e}", f"{op2}.{z} {e},{ea}"],
+                [f"move.{z} {d},{ea}", *mix, f"{op}.{z} {e},{ea}", f"move.{z} {ea},{m}"], [f"{op}.{z} {d},{ea}", f"{op2}.{z} {e},{dst}"],
+                [f"{r.choice(['not', 'neg'])}.{z} {ea}", f"{r.choice(['addq', 'subq'])}.{z} #{r.randint(1, 8)},{ea}"],
+                [f"{r.choice(['bset', 'bclr', 'bchg'])} {d},{ea}", f"s{r.choice(['eq', 'cs', 'mi'])} {e}"]])
+        if b % 2:                                          # a dozen addresses, then all of them again
+            some = [f"{4 * k}({p})" for p in ("%a0", "%a1") for k in range(r.randint(4, 7))]
+            for _ in range(2):
+                r.shuffle(some)
+                insns += [f"{r.choice(['eor', 'eor', 'and', 'or', 'add'])}.l %d{r.randrange(7)},{ea}" for ea in some]
+        if r.random() < 0.3:
+            insns.insert(r.randrange(3), "pflusha")        # (the next stores find no write entry)
+        a0, a1, a2 = (r.choice([0x20800, 0x20800, 0x20820, 0x20FF8]) + r.randrange(16) for _ in range(3))
+        body.append(f"""    move.w #{passes},%a6
+b{b}: lea {a0:#x},%a0
+    lea {a1:#x},%a1
+    lea {a2:#x},%a2
+    lea {0x21000 + r.randrange(4):#x},%a3
+    move.l %a6,%d7
+""" + "\n".join("    " + x for x in insns) + f"""
+    move.w %sr,52(%a4)
+    movem.l %d0-%d7/%a0-%a3/%a6,(%a4)
+    lea 64(%a4),%a4
+    subq.l #1,%a6
+    cmpa.w #0,%a6
+    bne b{b}
+""")
+    return """    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a0
+    move.w #0x7ff,%d0
+    move.l #0x12345678,%d1
+1:  move.l %d1,(%a0)+
+    add.l #0x9e3779b9,%d1
+    rol.l #3,%d1
+    dbra %d0,1b
+    lea 0x24000,%a4
+    movem.l 0x20100,%d0-%d6
+""" + "".join(body) + "    stop #0x2700\n"
+
+
 def prog_code_pages(seed: int, rounds: int = 72) -> str:
     """A hot loop that calls routines on two other pages, one of which calls the other; between rounds these pages (and
     the data page) go to other frames with other code, are unmapped, supervisor-only or rewritten through another
@@ -2255,6 +2317,13 @@ class TestM68k040Jit(unittest.TestCase):
                 flushes += st["FLU"]
             self.assertGreater(flushes, 3)
 
+    def test_read_modify_write(self) -> None:
+        """Also when the optimiser starts again: nothing it knew from earlier blocks or attempts may count then."""
+        again = 0
+        for seed in range(8):
+            again += self.check(f"rmw{seed}", make_image(assemble(prog_rmw(seed))), dump=(0x24000, 64 * 8 * 12), thresholds=(1,))["JOA"]
+        self.assertGreater(again, 10, "the optimiser hardly ever started again")
+
     def test_variables_beside_code(self) -> None:
         """Stores beside translated instructions drop nothing; an instruction that is changed again and again is left to the
         interpreter, the rest of its page is not."""
@@ -2526,8 +2595,8 @@ class TestM68k040Jit(unittest.TestCase):
 
         # the bug that hung the real machine (8259ed2): two halves combined without a mask
         syms = build_m68k040_binary(jit=True)[1]
-        o = jit.index(struct.pack("<I", 0xFFFF), syms["jm_lh4_2"] - M040_CODE_BASE)
-        self.assertLess(o, syms["jm_lh4_2"] - M040_CODE_BASE + 256)
+        o = jit.index(struct.pack("<I", 0xFFFF), syms["jm_lhp4_2"] - M040_CODE_BASE)
+        self.assertLess(o, syms["jm_lhp4_2"] - M040_CODE_BASE + 256)
         broken = jit[:o] + struct.pack("<I", 0xFFFFFFFF) + jit[o + 4:]
         self.assertNotEqual(audit_code(broken, M040_CODE_BASE, skip=stored)[1], [])
 

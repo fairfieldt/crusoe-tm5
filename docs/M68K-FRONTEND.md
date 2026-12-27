@@ -258,7 +258,8 @@ later uses read that one. System 7 stopped with a bomb; no benchmark and no rand
 | next 50 M | 24 % | conversion of screen pixels |
 | last 52 M, from disk | 6 % | the SCSI chip's model 15 %, byte by byte |
 
-Three things came of this (68040, `vaio_quadra_boot.py`); the dialog now comes after 12.5 s instead of 15.5 to 15.75 s:
+Three things came of this (68040, `vaio_quadra_boot.py`); the dialog came after 12.5 s instead of 15.5 to 15.75 s
+(11.0 s with the three changes further down):
 
 - *Fewer instructions for the interpreter.* A-line traps, `RTE` and bit fields (except `BFFFO`) are translated. An instruction
   that is not translated no longer keeps the interpreter running after it, which also made Mandelbrot 1.57 times as fast.
@@ -271,6 +272,32 @@ Three things came of this (68040, `vaio_quadra_boot.py`); the dialog now comes a
   did not clearly help and was left out.
 
 A change of the palette now redraws only the pixels whose colour changed.
+
+**Variables beside code.** Mac OS and its programs keep variables between their routines. A store within 128 bytes of translated
+code used to drop all translations of the page, and after 32 times the page was interpreted until the code cache was emptied. In a
+session of 7 steps (desktop, folders, SimpleText, typing), none of the logged stores had hit an instruction. A map now has one bit for each
+translated halfword (`J_FINE`, 1024 pages); the 128-byte masks are the quick test before it. An instruction that stores do change
+(System 7 patches the targets of `JMP`s) stays with the interpreter after the fourth time, the code around it does not. While typing,
+0.4 M instructions are interpreted instead of 2.9 M.
+
+**Emptying the code cache.** The part for side exits was full first. It has 1.4 MB more now (`J_COLD2`), and code is no longer thrown away
+for the stores above: 1 flush in that session instead of 8. A flush also starts the page generations at 0 again. `jd_compile` had
+kept the number from before `jit_compile`, which may flush: such a block was entered with the old number and became valid again
+when its page got there, with code that might have changed since. `test_small_code_cache` has a cache that is emptied all the time.
+
+**Read-modify-write.** `ADDQ #1,(A0)` and the like called three routines (find the page, load, store), 17 M times in a start of System 7. Now
+load and store are inline through the hardware TLB like any other. The new value is computed on its own and stored before the flags
+and address registers change, so a refused store leaves the instruction undone. If nobody reads the flags, the
+optimiser drops the second computation.
+
+**When the optimiser starts again.** If it runs out of scratch registers, it does the block once more and reuses values over shorter distances.
+What it knows about a register carries a time stamp; the time must only go forward, or knowledge from an earlier block counts again.
+A failure in the second pass saved the time from a register that is a buffer address by then. Before read-modify-write was inline this
+hardly ever happened (0 of 24,500 blocks of a session). With it, D7 got an address instead of A6's value, the edges of windows had wrong pixels,
+and System 7 froze at the first folder in five of six sessions on the VAIO. All tests and 600 seeds of a new fuzzer had passed: they never made
+the optimiser start again. `test_read_modify_write` uses a dozen addresses and then all of them again; with the old mistake
+34 of 60 seeds fail. `JOA` in the `M68K:JIT` line counts the restarts. What found the block: pictures of the same scripted session
+from two builds, compared pixel by pixel.
 
 **Where new code goes in the translator.** The translators of the line-E instructions fall through into each other. The one for bit fields first
 stood in the middle of the register shifts; a shift by a `MOVEQ` count in D4 to D7 became a bit field (in D0 to D3 it was only slow). The

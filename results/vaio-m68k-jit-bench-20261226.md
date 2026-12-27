@@ -21,6 +21,9 @@ FPU test 317/317 in all runs. Mandelbrot lost 1.3 % against the first round.
 With traps, bit fields and faster device and disk access (same day, two runs): Mandelbrot 10.39 / 10.39 (1.57x), everything else within
 1 % of the column "with the new optimiser".
 
+With the exact map of translated code, the bigger code cache and inline read-modify-write (same day, two runs): SHA-256 7.83 / 7.83 (+4 %),
+Mandelbrot 10.10 / 10.09 (-3 %), everything else within 1 %. All checksums right, FPU test 317/317.
+
 ## System 7.5.3 start (`vaio_quadra_boot.py`, filmed at 4 frames/s)
 
 Seconds from the first Mac screen to the dialog "This computer may not have been shut down properly":
@@ -31,8 +34,10 @@ Seconds from the first Mac screen to the dialog "This computer may not have been
 | new optimiser on every block (never delivered) | 19.5 | 24.0 |
 | two stages (`0c080c54`) | 13.25 / 13.5 | 15.5 / 15.75 |
 | traps, bit fields, device and disk access | 10.5 / 10.5 | 12.5 / 12.5 |
+| exact map of translated code, bigger code cache | 10.5 / 10.5 | 11.75 / 11.75 |
+| read-modify-write inline | 9.75 / 9.5 | 11.0 / 11.0 |
 
-The last two rows are two runs each. With the JIT's timers built in, the first two took 17.0 and 24.75 s; the translator took
+The last four rows are two runs each. With the JIT's timers built in, the first two took 17.0 and 24.75 s; the translator took
 2.0 and 8.2 s of that.
 
 ## 68000 (`vaio_m68k_boot.py --target bench --jit`)
@@ -53,3 +58,9 @@ Both builds got the same S4 exit for this comparison (the old one had only the w
 
 The 68000 runs went back to netboot through the S4 cycle alone. The 68040 runs, old and new, wake into the BIOS stop
 "0211: Keyboard error" and leave it when the 60 s watchdog fires 20 s after the S4 cycle has begun.
+
+## Desktop sessions of the last build
+
+Three runs that open and close the System Folder seven times, two that open folders and SimpleText, type two lines, copy them and paste them four
+times: all without a fault. The first build with inline read-modify-write froze in five of six such runs, although every test in
+the emulator passed (`docs/M68K-FRONTEND.md`, "When the optimiser starts again").

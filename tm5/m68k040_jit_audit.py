@@ -165,7 +165,7 @@ def audit_cache(mem: bytes, syms: dict[str, int], base: int = M040_CODE_BASE, *,
 
     ss = at("ss1", "ss2", "ss4")                               # (these save and restore what they use)
     mat = at("add", "asl", "cmp", "dyn", "logic", "rot", "shf", "sub", "xout")
-    lh, prn = at("lh1", "lh2", "lh4", "lhp2", "lhp4"), at("prn", "pwn", "pw1")
+    lh, prn = at("lhp2", "lhp4"), at("prn", "pwn", "pw1")
     sets = {**dict.fromkeys(lh, XV), **dict.fromkeys(prn, XI)}
     args = {**dict.fromkeys(ss, (SS_VAL,)), **dict.fromkeys(mat, ()), **dict.fromkeys(lh, (XI,)), **dict.fromkeys(prn, (XA, XB)),
             **dict.fromkeys(at("shp1", "shp2", "shp4"), (XI, XV)), syms["js_shift"]: (R_V0, R_V1, R_V2, R_V3),

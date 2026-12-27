@@ -308,7 +308,7 @@ _JV_NAMES = (
     "SAVE0", "SAVE1", "SAVE2", "SAVE3", "PROA",
     "FP_ACT", "FP_CW", "FP_RM", "FP_WM", "FP_LAST", "FP_IAR", "FP_STUB", "FP_PATCH",
     "JO_NOW",             # block optimiser: time stamp
-    "JLIM", "UN_LEFT", "FOLLOW", "SEG_H", "SEG_PC", "SEG_N", "RS_N", "EA_ISC", "EA_CV", "XP", "XP_USED", "XP_STALE", "FINE_N", "MARKS", "TBE", "PRED", "FIRST",
+    "JLIM", "UN_LEFT", "FOLLOW", "SEG_H", "SEG_PC", "SEG_N", "RS_N", "EA_ISC", "EA_CV", "RMW", "XP", "XP_USED", "XP_STALE", "FINE_N", "MARKS", "TBE", "PRED", "FIRST",
     "EARLY_AT",           # instructions retired at the last event that came before the countdown had ended
     "CK_R", "CK_V",       # last MOVEQ: data register (-1: none) known to hold the constant CK_V
     "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES", "ST_GBAIL", "ST_CHAIN", "ST_HOT",
@@ -1040,10 +1040,6 @@ def _define_templates() -> None:
         def _(a, p, z=z, _wr=_wr):
             _wr(a, p.a, p.n, p.s, p.x, z)
 
-        @template(f"lh{z}")                             # XV = [XI]
-        def _(a, p, z=z):
-            a.call(f"jm_lh{z}")
-
         @template(f"sth{z}")                            # [XI] = XV
         def _(a, p, z=z):
             a.call(f"jm_shp{z}")
@@ -1212,6 +1208,28 @@ def _define_templates() -> None:
                     a.andn(p.d, p.d, R_V4)
                 elif bop == "bset":
                     a.or_(p.d, p.d, R_V4)
+
+    # ---- read-modify-write: XI = the new value of XV, nothing else (the flags come after the store)
+    for nm, op in (("add", "add"), ("sub", "sub"), ("and", "and_"), ("or", "or_"), ("eor", "xor")):
+        @template(f"v{nm}", "r:s")
+        def _(a, p, op=op):
+            getattr(a, op)(XI, XV, p.s)
+
+    @template("vneg")
+    def _(a, p):
+        a.sub(XI, 63, XV)
+
+    @template("vnot")
+    def _(a, p):
+        a.xori(XI, XV, -1)
+
+    for bop, op in (("bchg", "xor"), ("bclr", "andn"), ("bset", "or_")):      # (in memory: bytes)
+        @template(f"v{bop}", "r:s")
+        def _(a, p, op=op):
+            a.andi(R_V5, p.s, 7)
+            a.addi(R_V4, 63, 1)
+            a.sll(R_V4, R_V4, R_V5)
+            getattr(a, op)(XI, XV, R_V4)
 
     # ---- shifts / rotates by a constant 1 <= n <= width (kinds K_SHF, K_ASL, K_ROT).  XFB = the operand
     # shifted by n - 1 (left shifts: in the top bits), XFA = twice the result (right) / the result (left),
@@ -3403,7 +3421,7 @@ def emit_jit_mem(a: M68k040Asm) -> None:
     all blocks.
 
       jm_prn, jm_pwn   XI = host address of XA for XB + 2 bytes; jm_pw1 for one byte
-      jm_lh1/2/4       XV = [XI]                    jm_lhp2/4, jm_shp1/2/4   the same / store, XI += size
+      jm_lhp2/4        XV = [XI], XI += size       jm_shp1/2/4   [XI] = XV, the same
       jm_ss1/2/4       [SS_ADDR] = SS_VAL (in memory byte order): a store that the hardware TLB refused
 
     jm_p* and jm_ss* come back "equal" if they did it, "not equal" (nothing changed) if the soft TLB has
@@ -3498,29 +3516,21 @@ def emit_jit_mem(a: M68k040Asm) -> None:
         p.ret()
 
     # ---- accesses through one ----
-    p.entry("jm_lh1")
-    p.ld8_raw(XV, XI)
-    p.andl(XV, XV, 0xFF)
+    p.entry("jm_lhp2", align=32)
+    load2(XI)
+    p.addi(XI, XI, 2)
     p.ret()
-    for name in ("lh2", "lhp2"):
-        p.entry(f"jm_{name}", align=32)
-        load2(XI)
-        if name == "lhp2":
-            p.addi(XI, XI, 2)
+    p.entry("jm_lhp4")
+    p.testi(XI, 2)
+    p.mov(H, XI)
+    p.br_cc(CC_NE, "jm_lhp4_2")
+    for split in (False, True):
+        if split:
+            p.label("jm_lhp4_2")
+            p.addi(R_V3, XI, 2)
+        p.addi(XI, XI, 4)
+        load4(H, R_V3, split)
         p.ret()
-    for name in ("lh4", "lhp4"):
-        p.entry(f"jm_{name}")
-        p.testi(XI, 2)
-        p.mov(H, XI)
-        p.br_cc(CC_NE, f"jm_{name}_2")
-        for split in (False, True):
-            if split:
-                p.label(f"jm_{name}_2")
-                p.addi(R_V3, XI, 2)
-            if name == "lhp4":
-                p.addi(XI, XI, 4)
-            load4(H, R_V3, split)
-            p.ret()
     p.entry("jm_shp1", align=32)
     p.st8_guest(XI, XV)
     p.ret()
@@ -4304,7 +4314,7 @@ def emit_jit_report(a: M68k040Asm) -> None:
     for n, lbl in (("ST_BLOCKS", "BLK"), ("ST_INSNS", "INS"), ("ST_COMPILES", "CMP"),
                    ("ST_NOJIT", "NOJ"), ("ST_FLUSHES", "FLU"), ("ST_SMC", "SMC"),
                    ("ST_WFLUSH", "WFL"), ("ST_GBAIL", "GB"), ("ST_CHAIN", "CHN"), ("ST_HOT", "SEC"), ("ST_JRET", "JR"),
-                   ("ST_XI", "XI"), ("ST_HWDIV", "DIV"), ("ST_JOFAIL", "JOF"), ("HOT", "HOT"), ("COLD", "COLD"), ("COLD1", "COLDA")):
+                   ("ST_XI", "XI"), ("ST_HWDIV", "DIV"), ("ST_JOFAIL", "JOF"), ("ST_JOAGAIN", "JOA"), ("HOT", "HOT"), ("COLD", "COLD"), ("COLD1", "COLDA")):
         a.emit_com1_lit_str(f" {lbl}=")
         cld(a, R_A0, n)
         a.call("com1_hex32")
@@ -4781,7 +4791,38 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     _chain(a, R_A1, [(z, f"em_rd{z}") for z in (4, 2, 1)] + [(16 + z, f"em_wr{z}") for z in (4, 2, 1)]
            + [(32 + z, f"em_wr{z}v") for z in (4, 2, 1)], "jc_panic")
 
-    # jc_pw(A0 = address register, A2 = size): XI = host address for a read-modify-write
+    # jc_rmw(A0 = address register, A2 = size; OP, SV): XV = memory, memory = new value.  The store may be refused, so this
+    # goes before anything that changes the flags or a guest register, like jc_wr; the operation itself follows
+    a.label("jc_rmw")
+    a.push_lr(R_LR)
+    a.push(R_A2)
+    a.call("jc_aopt")
+    a.push(R_V2)
+    a.push(R_V1)
+    a.call("jc_stub")
+    a.mov(QREGS[2], R_V0)
+    a.ld32_cms(QREGS[0], R_SP)
+    a.addi(R_V1, R_SP, 4)
+    a.ld32_cms(QREGS[1], R_V1)
+    a.addi(R_V1, R_SP, 8)
+    a.ld32_cms(R_A1, R_V1)
+    a.call("jac_sel")
+    cld(a, R_V1, "OP")
+    cld(a, QREGS[0], "SV")
+    a.call("jrm_sel")
+    a.call("jc_stub")
+    a.mov(QREGS[2], R_V0)
+    a.pop(QREGS[0])
+    a.pop(QREGS[1])
+    a.pop(R_A1)
+    a.addi(R_A1, R_A1, 32)
+    a.addi(QREGS[3], 63, XI)
+    a.call("jac_sel")
+    a.pop_lr_ret()
+    a.label("jrm_sel")
+    _chain(a, R_V1, [(o, f"em_v{_OP_NAMES[o]}") for o in sorted(_OP_WRITES_DST & _OP_READS_DST - {OP_MULU, OP_MULS})], "jc_panic")
+
+    # jc_pw(A0 = address register, A2 = size): XI = host address for a value that is only written (Scc)
     a.label("jc_pw")
     a.push_lr(R_LR)
     a.push(R_A2)
@@ -4800,8 +4841,6 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.cmpi(R_A2, 1)
     a.br_cc(CC_E, "em_pw1")
     a.br("em_pwn")
-    a.label("jc_lh")                       # (A2 = size) XV = [XI]
-    _chain(a, R_A2, [(z, f"em_lh{z}") for z in (1, 2, 4)], "jc_panic")
     a.label("jc_sh")                       # (A2 = size) [XI] = XV
     _chain(a, R_A2, [(z, f"em_sth{z}") for z in (1, 2, 4)], "jc_panic")
 
@@ -5542,8 +5581,8 @@ def _set_alu(a: M68k040Asm, op: int | None, sz: int | None, src: int | None, dst
 def _emit_handlers(a: M68k040Asm) -> None:
     # ------------------------------------------------------------------ generic ALU
     # source operand first (memory: XV, immediate: XV, or XW if a memory destination is read too), then the
-    # destination: memory that is only read: XV; written and read: host address XI, value XV; only
-    # written (MOVE, CLR): stored before the flags change
+    # destination: memory that is only read: XV; written: stored before the flags change (Scc: after it, XI = the
+    # host address)
     a.label("jc_alu")
     cld(a, R_V0, "OP")                     # C_X = op reads dst, C_Y = op writes dst
     a.addi(R_V1, 63, 1)
@@ -5657,11 +5696,13 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.label("ja_dpw")
     cld(a, R_A0, "DV")
     cld(a, R_A2, "SZ")
-    a.call("jc_pw")
+    cst(a, "RMW", C_X)
     a.cmpi(C_X, 0)
-    a.br_cc(CC_E, "ja_dxv")
-    cld(a, R_A2, "SZ")
-    a.call("jc_lh")
+    a.br_cc(CC_NE, "ja_drw")
+    a.call("jc_pw")
+    a.br("ja_dxv")
+    a.label("ja_drw")
+    a.call("jc_rmw")
     a.label("ja_dxv")
     a.addi(R_V1, 63, XV)
     cst(a, "DV", R_V1)
@@ -5715,6 +5756,9 @@ def _emit_handlers(a: M68k040Asm) -> None:
     cld(a, R_V0, "OP")
     a.cmpi(R_V0, OP_CLR)
     a.br_cc(CC_E, "ja_def")
+    cld(a, R_V0, "RMW")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "ja_def")
     cld(a, R_A2, "SZ")
     a.call("jc_sh")
     a.label("ja_def")
