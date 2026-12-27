@@ -788,6 +788,193 @@ vectors:
     .long h_trap,0,0,0,0,0,0,0
 """
 
+def prog_bitfields(seed: int) -> str:
+    """Bit fields of registers and memory: constant and variable offsets (also negative) and widths, fields over word
+    and page boundaries and next to translated code; result, flags and the memory around go into a sum."""
+    r = random.Random(seed)
+    body: list[str] = []
+    for _ in range(44):
+        op = r.choice(["bfextu", "bfextu", "bfexts", "bfins", "bfins", "bftst", "bfset", "bfclr", "bfchg", "bfffo"])
+        reads = op in ("bfextu", "bfexts", "bftst", "bfffo")
+        body.append(f"move.l #{r.choice([r.randrange(32), r.randrange(-70, 200), r.getrandbits(32)]) & 0xFFFFFFFF:#x},%d3"
+                    if r.random() < 0.5 else "add.l %d7,%d3")
+        ea = r.choice(["%d1", "%d2", "%d4", "(%a0)", "(%a0)", f"{r.randrange(-40, 40)}(%a0)", "(%a1)", f"{r.randrange(-9, 9)}(%a2)",
+                       "2(%a0,%d5.w)", "0x20844:l"] + (["data(%pc)"] if reads else []))
+        if "(%a" in ea and r.random() < 0.4 or ea[0] == "%":
+            # (BFFFO Dn{Dm:w} with Dm outside 0..31: the references do not agree on the result)
+            off = "%d3" if ea[0] == "%" and op != "bfffo" and r.random() < 0.5 else str(r.randrange(32))
+        else:
+            body.append(f"move.l #{r.randrange(-64, 64)},%d3")
+            off = "%d3"
+        width = r.choice([f"#{r.randrange(1, 33)}", f"#{r.randrange(1, 33)}", "%d6", "%d3"])
+        fld = f"{{{off if off[0] == '%' else '#' + off}:{width}}}"
+        reg = r.choice(["%d0", "%d1", "%d2", "%d4"])
+        body.append(f"bfins {reg},{ea}{fld}" if op == "bfins" else f"{op} {ea}{fld}" + (f",{reg}" if op in ("bfextu", "bfexts", "bfffo") else ""))
+        body += r.choice([["scs %d0", "sne %d0", "smi %d0"][r.randrange(3):], ["move.w %sr,%d0", "add.l %d0,%d7"], ["addx.l %d1,%d7"], []])
+        body += ["bra.s 7f", "nop", "7:"] if r.random() < 0.3 else []     # (a place where translation starts again)
+        body += [f"add.l {r.choice(['%d1', '%d2', '%d4', '(%a0)', '4(%a0)', '(%a1)', '4(%a1)', '(%a2)'])},%d7", f"rol.l #{r.randrange(1, 9)},%d7"]
+    src = "\n    ".join(body)
+    return rf"""    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea 0x20800,%a0
+    lea 0x21FFE,%a1
+    lea near,%a2
+    lea 0x207C0,%a3
+    move.l #{r.getrandbits(32):#x},%d0
+    moveq #31,%d1
+1:  move.l %d0,(%a3)+
+    rol.l #5,%d0
+    addi.l #0x9E3779B9,%d0
+    dbra %d1,1b
+    move.l %d0,0x21FFC
+    move.l %d0,0x22000
+    move.l #{r.getrandbits(32):#x},%d1
+    move.l #{r.getrandbits(32):#x},%d2
+    move.l #{r.getrandbits(32):#x},%d4
+    moveq #0,%d7
+    moveq #0,%d3
+    moveq #{r.randrange(64)},%d6
+    moveq #{r.randrange(-16, 16)},%d5
+    lea 0x20000,%a6
+    move.w #40,%a5
+loop:
+    {src}
+    addq.l #1,%d6
+    move.l %d7,(%a6)+
+    subq.l #1,%a5
+    move.l %a5,%d0
+    bne loop
+    move.l 0x20844,(%a6)+
+    stop #0x2700
+    .align 4
+data: .long 0x12345678,0x9abcdef0,0x0f1e2d3c,0x4b5a6978
+    .space 256                          | (the same page, not the same 128 bytes)
+near: .long 0x13579bdf,0x2468ace0,0x55aa55aa,0x33cc33cc
+"""
+
+
+def prog_traps(seed: int) -> str:
+    """A-line instructions and RTE, as Mac OS uses them and otherwise: stacks at 0 and 2 mod 4, frames over a page
+    boundary, a stack among code, flags of an operation just before; handlers that return with RTE, with RTS after
+    dropping the frame, with another interrupt mask, a format $2 frame or to user mode, and calls from user mode."""
+    r = random.Random(seed)
+    stacks = [0x8000, 0x8100, 0x8102, 0x8206, 0x9100, 0x9106, 0x8002, 0x9004, "stack_in_code", "stack_in_code + 2"]
+    flag_ops = ["add.l %d1,%d2", "sub.w %d1,%d2", "cmp.b %d1,%d2", "lsl.l #3,%d2", "asr.w #1,%d2", "tst.l %d2", "roxl.b #1,%d2",
+                "move.b %d1,%d3", "neg.l %d2", "addq.b #5,%d2", "ror.l #7,%d2", "subq.l #1,%d1", ""]
+    rounds: list[str] = []
+    for i in range(24):
+        kind = r.choice([0, 0, 0, 1, 1, 2, 3, 4, 5])
+        user = kind != 4 and r.random() < 0.15
+        rounds += [f"lea {r.choice(stacks)},%sp", f"move.w #{r.randrange(32)},%ccr" if r.random() < 0.1 else f"move.w #{0x2000 + r.randrange(32):#x},%sr"]
+        if user:
+            rounds += ["move.l %sp,%a1", "lea 0xB002,%a0", "move.l %a0,%usp", "andi.w #0xdfff,%sr"]
+        rounds += [r.choice(flag_ops) for _ in range(r.randint(0, 3))]
+        rounds += [f".word {0xA000 + kind + 8 * r.randrange(64):#x}"] * r.choice([1, 1, 2, 3])
+        rounds += [r.choice(["addx.l %d2,%d7", "scs %d6", "bcs.s 7f\n    addq.l #1,%d7\n7:", "bvs.s 7f\n    addq.l #3,%d7\n7:", "eor.l %d2,%d7"])]
+        if kind == 4 or user:
+            rounds += ["trap #0"]
+        rounds += ["move.w %sr,%d0", "add.w %d0,%d7", "add.l %sp,%d7", "rol.l #3,%d7", "move.w #0x2000,%sr"]
+        if r.random() < 0.2:
+            rounds += [f"lea {r.choice(['vectors', 'vectors2'])},%a0", "movec %a0,%vbr"]
+    body = "\n    ".join(rounds)
+    return rf"""    .text
+    .globl _start
+_start:
+    lea vectors,%a0
+    movec %a0,%vbr
+    lea 0x20000,%a6
+    move.l #{r.getrandbits(32):#x},%d1
+    move.l #{r.getrandbits(32):#x},%d2
+    moveq #0,%d7
+    moveq #0,%d6
+    moveq #13,%d5
+loop:
+    {body}
+    move.l %d7,(%a6)+
+    move.l %d6,(%a6)+
+    subq.w #1,%d5
+    bne loop
+    move.l calls,(%a6)+
+    lea 0x8000,%sp
+    stop #0x2700
+
+    .align 4
+    .space 64
+stack_in_code:
+    .space 8
+h_aline:
+    movem.l %d0-%d1/%a0-%a1,0x30000
+    lea calls,%a1
+    addq.l #1,(%a1)
+    move.w (%sp),%d0                    | the frame: SR, PC, format and vector
+    add.l %d0,%d7
+    move.l 2(%sp),%a0
+    add.l %a0,%d7
+    rol.l #5,%d7
+    move.w 6(%sp),%d0
+    add.l %d0,%d7
+    move.w (%a0)+,%d1
+    move.l %a0,2(%sp)
+    andi.w #7,%d1
+    beq 9f
+    cmpi.w #1,%d1
+    beq 1f
+    cmpi.w #2,%d1
+    beq 2f
+    cmpi.w #3,%d1
+    beq 3f
+    cmpi.w #4,%d1
+    beq 4f
+    eori.w #0x1f,(%sp)                  | 5: other flags
+9:  movem.l 0x30000,%d0-%d1/%a0-%a1
+    rte
+1:  btst #5,(%sp)                       | 1: like a toolbox call: drop the frame, go on without RTE
+    beq 9b
+    move.l %a0,4(%sp)
+    movem.l 0x30000,%d0-%d1/%a0-%a1
+    addq.l #4,%sp
+    rts
+2:  move.w (%sp),%d0                    | 2: another interrupt mask
+    eori.w #0x0300,%d0
+    move.w %d0,(%sp)
+    bra 9b
+3:  move.l (%sp),-(%sp)                 | 3: a frame of format $2
+    move.l 8(%sp),4(%sp)
+    move.w #0x2028,6(%sp)
+    move.l #0x1234,8(%sp)
+    bra 9b
+4:  btst #5,(%sp)                       | 4: to user mode, once
+    beq 9b
+    lea 8(%sp),%a1
+    lea 0xB002,%a0
+    move.l %a0,%usp
+    andi.w #0xdfff,(%sp)
+    bra 9b
+h_trap0:
+    addq.l #8,%sp
+    move.l -6(%sp),-(%sp)
+    rts
+
+    .equ calls, 0x30010                 | (not on a code page)
+    .align 4
+vectors:
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,h_aline,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long h_trap0,0,0,0,0,0,0,0
+    .space 16
+vectors2:
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,h_aline,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long h_trap0,0,0,0,0,0,0,0
+"""
+
+
 PROG_JIT_CHAIN = r"""    .text
     .globl _start
 _start:
@@ -1005,7 +1192,8 @@ def prog_shifts(part: int) -> str:
         # (the MOVEQ constant must be forgotten when something else writes its register)
         more = ("move.l %d1,%d2", "add.l %d1,%d2", "addq.l #3,%d2", "lsr.l #1,%d2", "not.l %d2", "exg %d1,%d2",
                 "lsl.l %d1,%d2", "ror.w %d2,%d2")[i % 8]
-        out.append(f"""    lea vals,%a1
+        # (bits 11..9, the register of the count, are the operation of a bit field: D4 and D5 too)
+        text = f"""    lea vals,%a1
     moveq #{2 * len(SHIFT_VALS) - 1},%d6
 9{i}: move.l (%a1)+,%d0
     move.l %d6,%d1
@@ -1027,7 +1215,8 @@ def prog_shifts(part: int) -> str:
     eor.l %d0,%d3
     dbra %d6,9{i}b
     move.l %d3,(%a0)+
-""")
+"""
+        out.append(text.replace("%d2", f"%d{(2, 4, 5)[i % 3]}"))
     return ("    .text\n    .globl _start\n_start:\n    lea 0x8000,%sp\n    lea 0x20000,%a0\n    moveq #0,%d3\n"
             "    suba.l %a3,%a3\n    moveq #0,%d7\n    bra.w 1f\nvals: .long "
             + ",".join(map(hex, SHIFT_VALS * 2)) + "\n1:\n"
@@ -1046,7 +1235,8 @@ FAULT_FORMS = (
     "cmpm.l (%a0)+,(%a1)+", "mulu.w (%a0)+,%d0", "cmpi.l #0x12345678,(%a0)+",
     "move.b %d0,(%a0)", "move.b %d0,-(%a0)", "move.w %d0,(%a0)+", "move.l %d0,(%a0)", "move.l %d0,-(%a0)",
     "move.l %a0,-(%a0)", "move.l %d1,12(%a0)", "clr.w (%a0)+", "clr.l -(%a0)", "st (%a0)+",
-    "move.l #0x89ABCDEF,(%a0)+", "move.w (%a0)+,(%a0)+", "move.l (%a1)+,(%a0)+", "move.l (%a0)+,(%a1)+",
+    "move.l #0x89ABCDEF,(%a0)+", "move.w (%a0)+,(%a0)+", "move.l (%a0)+,(%a0)", "move.w (%a0)+,(%a0)",
+    "move.b (%a0)+,(%a0)", "move.l (%a0)+,(-4,%a0)", "move.w (%a0)+,(2,%a0)", "move.l (%a0)+,(0x10,%a0)", "move.b (%a0)+,(-3,%a0)", "move.l (%a1)+,(%a0)+", "move.l (%a0)+,(%a1)+",
     "move.l (%a0)+,-(%a1)", "move.w -(%a1),-(%a0)",
     "add.l %d0,(%a0)+", "addq.w #1,(%a0)", "subi.b #5,(%a0)+", "neg.l -(%a0)", "not.w (%a0)+", "ori.l #0x55,4(%a0)",
     "eor.l %d1,-(%a0)", "bset %d1,(%a0)+", "asl.w (%a0)+", "addx.l -(%a0),-(%a1)", "tas (%a0)+",
@@ -2120,6 +2310,16 @@ class TestM68k040Jit(unittest.TestCase):
         img = make_image(assemble(PROG_JIT_SR))
         for poll, timer in ((1000, (0, 0)), (37, (3, 3)), (5, (3, 7)), (1, (3, 40))):
             self.check(f"sr{poll}", img, poll_every=poll, timer=timer, ref=False)
+
+    def test_bitfields(self) -> None:
+        """prog_bitfields, also against qemu-system-m68k."""
+        for seed in range(4):
+            self.check(f"bits{seed}", make_image(assemble(prog_bitfields(seed))), dump=(0x20000, 0xB0), min_blocks=10)
+
+    def test_traps(self) -> None:
+        """A-line instructions and RTE in translated code, the usual case and all others."""
+        for seed in range(4):
+            self.check(f"traps{seed}", make_image(assemble(prog_traps(seed))), dump=(0x20000, 0x80), ref=False, min_blocks=20)
 
     def test_random_flag_sequences(self) -> None:
         """Randomised ALU / shift / bit / Scc / MUL / MOVEM sequences with random CCR inputs."""

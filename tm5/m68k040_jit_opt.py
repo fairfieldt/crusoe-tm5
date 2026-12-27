@@ -263,7 +263,9 @@ def emit_jit_opt(a, J) -> None:
     PR = tm(J.XA, J.XB) | tm(J.XI) << 16
     for n, v in (("prn", PR), ("pwn", PR), ("pw1", PR),
                  *((f"lh{z}", tm(J.XI) | tm(J.XV) << 16) for z in ("1", "2", "4", "p2", "p4")),
-                 *((f"shp{z}", tm(J.XI, J.XV)) for z in (1, 2, 4))):
+                 *((f"shp{z}", tm(J.XI, J.XV)) for z in (1, 2, 4)),
+                 ("bfr", tm(J.XA, J.XB, J.XH) | tm(J.XA, J.XB, J.XV) << 16), ("bfrd", tm(J.XV, J.XB, J.XH) | tm(J.XB, J.XV) << 16),
+                 *((n, tm(J.XA, J.XB, J.XH, J.XV, J.XI) | tm(J.XA, J.XB, J.XV, J.XI) << 16) for n in ("bfw", "bfwd"))):
         off = a._labels[f"jm_{n}"] - lo
         assert off % 32 == 0 and 0 <= off < hi - lo
         a.movl(R_V0, J_READS + off // 8)
