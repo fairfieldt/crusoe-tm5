@@ -53,10 +53,39 @@ PYTHONPATH=tm5 python3 tm5/vaio_quadra_boot.py \
   --q800-kernel "$IMAGE/kernel.elf" --q800-bundle "$IMAGE/boot.bundle"
 ```
 
-`q800_kernel` and `q800_bundle` must be given together; `--hda`/`hda_path` is rejected for q800
-mode (no Quadra ROM, no disk, no D:/dross/quadra.hda lookup is compiled into the loader in this
-mode).  Stage the resulting ELF through the existing netboot agent exactly as before; the
-24 MiB `VAIO_MAX_AGENT_UPLOAD` limit is enforced and never bypassed.
+`q800_kernel` and `q800_bundle` must be given together.  Diskless is the default: `--hda` /
+`hda_path` alone is refused and no `D:/dross/quadra.hda` lookup is compiled into the loader.
+
+An optional q800 data image can be selected **only** with the exact separate path
+`D:/dross/quadra-dross.hda`:
+
+```python
+info = build_vaio_quadra_elf(
+    out_path=Path("/tmp/vaio-quadra-q800.elf"),
+    q800_kernel=Path("kernel.elf"), q800_bundle=Path("boot.bundle"),
+    q800_disk_file="dross/quadra-dross.hda",      # case/slashes normalised; any other path refused
+    q800_disk_path=Path("/tmp/quadra-dross.hda"), # local copy used for its size
+)
+```
+
+```sh
+python3 tm5/vaio_quadra_boot.py --out /tmp/vaio-quadra-q800.elf \
+  --q800-kernel kernel.elf --q800-bundle boot.bundle \
+  --q800-disk-file dross/quadra-dross.hda --q800-disk-path /tmp/quadra-dross.hda
+# --hda may stand in for --q800-disk-path (local size copy) when --q800-disk-file is given
+```
+
+`_q800_disk_rel` accepts only `dross/quadra-dross.hda` (case- and slash-insensitive, canonicalised
+to that exact header string) and refuses `dross/quadra.hda`, traversal and every other name.  The
+local copy must be 4 KiB-aligned in size; its sectors become QCFG `disk_blocks` and
+`QDISK_EXTENTS`.  In the loader, `vaio_resolve_d_drive_mac_disk` clears the extent-table slot,
+resolves the NTFS extent table and then verifies `VNE_OK`, magic, checksum, extent bounds and
+`total_sectors == Q800_DISK_BLOCKS`; any failure prints a diagnostic, arms the 25 s watchdog and
+halts **before** Stage-2 (no diskless fallback).  The runtime ESP SCSI implementation includes
+2865's SYNCHRONIZE CACHE -> ATA FLUSH CACHE durability prerequisite (commits 47bf267a, 20cf963b).
+
+Stage the resulting ELF through the existing netboot agent exactly as before; the 24 MiB
+`VAIO_MAX_AGENT_UPLOAD` limit is enforced and never bypassed.
 
 What the builder does:
 
@@ -94,14 +123,25 @@ before.  On physical VAIO builds `CFG_FLAG_QUIET_COM1` is set, so no COM1 port w
 
 - `tm5/test_vaio_q800_boot.py`: bootinfo/vector/initrd layout, host-layout disjointness below
   ACPI, JIT geometry, QCFG NO_ROM bit, host-compiled `vaio_inflate.h` across zlib levels and
-  corrupt streams, compressed Multiboot ELF build, a synthetic ROM-free 64 MiB boot on
-  `qemu-system-tm5`, and (when a managed q800 image is present) an interpreter
+  corrupt streams, compressed Multiboot ELF build (including the explicit
+  `dross/quadra-dross.hda` extents option and Mac-file refusals), a synthetic ROM-free 64 MiB
+  boot on `qemu-system-tm5`, and (when a managed q800 image is present) an interpreter
   (`M68K040_JIT=0`) boot of the real Dross shared kernel + `boot.bundle` at 64 MiB that reaches
   the kernel banner and reports `RAM up to 0x4000000`.
+- Native JIT (extended `J_PAGES`/`J_HOT` geometry) was also exercised with the HW-TLB QEMU build
+  `/tmp/m040jit/qfst-build/qemu-system-tm5` (`QEMU_TM5=...`, `M68K040_JIT=1`): a ROM-free 64 MiB
+  synthetic boot passed and reported `JIT ... HOT=005A8020` with no faults.  The default
+  `qemu/build/qemu-system-tm5` lacks the HW-TLB model and needs the interpreter fallback:
+  build with `M68K040_JIT=0` in the environment before invoking `vaio_quadra_boot.py` /
+  `build_vaio_quadra_elf` (fresh process; the embedded Stage-2 is then interpreter-only and
+  needs no `QHWTLB`/HW-TLB QEMU features).  `CFG_F_JIT_OFF` (`1 << 24` in the Mac config flags
+  word) remains available as a runtime dispatcher-only switch in JIT builds.
 - Managed image inputs: `cargo xtask image q800 --out DIR` in Dross produces `kernel.elf` and
   `boot.bundle`; the latest managed builds live under
-  `~/.local/state/dross/build/builds/q800/`.  Diagnostic compatibility check only; Dross source
-  is not modified here.
+  `~/.local/state/dross/build/builds/q800/`.  The compact image (source `9193f7ca6b99`,
+  `boot.bundle` 30,285,824 B, `kernel.elf` 5,176,260 B) builds a 13,407,460 B ELF with the disk
+  option (12.8 MiB, below the 24 MiB cap), `disk_blocks=524288` for a 256 MiB disposable ext4.
+  Diagnostic compatibility check only; Dross source is not modified here.
 
 ## Separate constraints (not solved by this boot prerequisite)
 
