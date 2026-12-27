@@ -3,7 +3,7 @@
 
 Every program runs three times on `qemu-system-tm5 -M vaio-c1msx` in flat mode: interpreter-only
 build, JIT build with hotness threshold 1 (compile on first lookup: maximum translation coverage)
-and JIT build with the default threshold.  The complete architectural report (D0-D7, A0-A7, PC,
+and JIT build with threshold 8 (first interpreted, then translated).  The complete architectural report (D0-D7, A0-A7, PC,
 SR, control registers, FP registers, retired-instruction count and a RAM window) must be
 identical; where the Python 68040 reference can run the program it is compared too.  JIT-specific
 programs cover self-modifying code, MMU context switches, faults in the middle of translated
@@ -24,9 +24,11 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("M68K040_JIT_STATS", "1")       # (some checks count side exits; 0 = the normal build)
 
+import m68k040_jit
 from m68k040_jit import CFG_F_JIT_OFF, CFG_JIT_THRESH_SHIFT, J_HOT, JIT_STATS, TEMPLATES
 from m68k040_jit_audit import audit_cache, audit_latencies
 from m68k040_stage2 import FLAT_CFG_MAGIC, M040_CODE_BASE, build_m68k040_binary
@@ -59,28 +61,30 @@ from test_m68k_stage2_cms import (
 from test_vaio_real_silicon_audit import audit_tm5_blob
 from tm5_subword_audit import audit_code, audit_templates, audit_widths, decode, words
 
-_BINS: dict[bool, tuple[bytes, dict[str, int]]] = {}
+_BINS: dict[tuple[bool, bool], tuple[bytes, dict[str, int]]] = {}
 # $QHWTLB_FORCE (qemu's HW TLB model): every translated access misses first (1) or takes the slow path (2).
 # Exhaustive fault runs: everything must still be identical, only the "stays in translated code" counts differ.
 HW_FORCED = os.environ.get("QHWTLB_FORCE", "0") not in ("", "0")
 AUDITED = {"molecules": 0, "loads": 0}
 
 
-def stage2_bin(jit: bool) -> bytes:
-    if jit not in _BINS:
-        _BINS[jit] = build_m68k040_binary(jit=jit)
-    return _BINS[jit][0]
+def stage2_bin(jit: bool, eager: bool = False) -> bytes:
+    """`eager`: one event at its head is enough to have a block translated for the second time."""
+    if (jit, eager) not in _BINS:
+        with mock.patch.object(m68k040_jit, "JIT_HOT_SAMPLES", 1 if eager else m68k040_jit.JIT_HOT_SAMPLES):
+            _BINS[jit, eager] = build_m68k040_binary(jit=jit)
+    return _BINS[jit, eager][0]
 
 
 def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_000,
              poll_every: int = 1000, dump: tuple[int, int] = DUMP, timer: tuple[int, int] = (0, 0),
-             timeout_s: float = 120.0, flags: int = 0,
+             timeout_s: float = 120.0, flags: int = 0, eager: bool = False,
              dumps: list[bytes] | None = None) -> tuple[dict[str, object] | None, str]:
     """`dumps`: gets the translated code of a JIT run (the used part of J_HOT)."""
     flags |= (thresh & 0xFF) << CFG_JIT_THRESH_SHIFT
     cfg = build_mac_config(mode=0, flags=flags, max_insns=max_insns, vbl_every=poll_every, init_pc=0, init_sp=0)
     cfg += struct.pack("<16I", FLAT_CFG_MAGIC, 4 << 20, dump[0], dump[1], timer[0], timer[1], *([0] * 10))
-    disk = build_m68k_boot_disk(stage2_code=stage2_bin(jit), config_bytes=cfg, guest_ram_init=bytes(img))
+    disk = build_m68k_boot_disk(stage2_code=stage2_bin(jit, jit and eager), config_bytes=cfg, guest_ram_init=bytes(img))
     snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
     with tempfile.TemporaryDirectory(prefix="m68k040-jit-") as td:
         code = Path(td) / "code.bin" if jit and "code-dump" in qemu_machine_options(DEFAULT_QEMU) else None
@@ -88,16 +92,16 @@ def run_flat(img: bytes, *, jit: bool, thresh: int = 0, max_insns: int = 5_000_0
                               code_dump=code)
         if code is not None:
             st = jit_stats(str(res["serial"]))
-            audit_translated(code.read_bytes(), hot=st.get("HOT"), cold=st.get("COLD"))
+            audit_translated(code.read_bytes(), eager=eager, hot=st.get("HOT"), cold=st.get("COLD"))
             if dumps is not None:
                 dumps.append(code.read_bytes()[J_HOT - M040_CODE_BASE:st["HOT"] - M040_CODE_BASE])
     serial = str(res["serial"])
     return parse_040_report(serial), serial
 
 
-def audit_translated(mem: bytes, *, hot: int | None = None, cold: int | None = None) -> None:
+def audit_translated(mem: bytes, *, eager: bool = False, hot: int | None = None, cold: int | None = None) -> None:
     """What qemu does not model: latencies, sub-word loads, operation widths (m68k040_jit_audit)."""
-    n, loads, bad = audit_cache(mem, _BINS[True][1], hot=hot, cold=cold)
+    n, loads, bad = audit_cache(mem, _BINS[True, eager][1], hot=hot, cold=cold)
     AUDITED["molecules"] += n
     AUDITED["loads"] += loads
     assert not bad, "\n".join(["translated code breaks a silicon rule:", *bad[:20]])
@@ -836,7 +840,7 @@ _CCS = ["t", "f", "hi", "ls", "cc", "cs", "ne", "eq", "vc", "vs", "pl", "mi", "g
 
 def prog_extend() -> str:
     """Sign extensions (also of what is stored or masked right after), scaled indexes, and loads of bytes that were
-    stored just before, of every size, for operands at the edges.  Twelve rounds: translated at either threshold."""
+    stored just before, of every size, for operands at the edges, and an unlink from a list between MOVEMs.  Twelve rounds: translated at either threshold."""
     vals = (0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x12345680, 0xFFFF7F7F, 0x80000000, 0xA5A58001)
     return """    .text
     .globl _start
@@ -905,8 +909,25 @@ _start:
     move.l %d0,-(%sp)
     move.l (%sp)+,%d1
     move.l %d1,(%a0)+
+    lea 0x30100,%a4             | saved registers around stores: the address of the frame is needed again behind them
+    lea 0x1234,%a1
+    move.l #0x30140,(%a4)
+    move.l #0x30180,4(%a4)
+    lea unlink(%pc),%a3
+    jsr (%a3)                   | (a block of its own)
+    move.l %a1,(%a0)+
+    move.l 0x30180,(%a0)+
+    move.l 0x30144,(%a0)+
     dbra %d7,1b
     stop #0x2700
+unlink:
+    movem.l %a0-%a1,-(%sp)
+    movea.l 4(%a4),%a0
+    movea.l (%a4),%a1
+    move.l %a1,(%a0)
+    move.l %a0,4(%a1)
+    movem.l (%sp)+,%a0-%a1
+    rts
     .align 4
 vals:
     .long """ + ",".join(f"{v:#x}" for v in vals) + "\n"
@@ -1284,26 +1305,34 @@ def prog_sched_faults(seed: int, n_blocks: int = 24, overlap: bool = False) -> s
     run once with all pages mapped (so it compiles at threshold 1), then once with each memory access's
     page unmapped (and, for stores, write-protected).  The access-fault handler hashes SR, PC, SSW, fault
     address, all registers and all test-page bytes before mapping the page RW and restarting via RTE.
-    `overlap`: loops of ten passes instead, whose pointers are a few bytes apart, move and cross pages, with calls."""
+    `overlap`: loops of ten passes instead, whose pointers are a few bytes apart, move and cross pages, with calls
+    and MOVEMs, also as frames around other instructions."""
     r = random.Random(seed)
     pte = lambda pg: 0x30400 + 4 * (0x40 + pg)                      # noqa: E731
     dregs = [f"%d{i}" for i in range(8)]
     blocks = []
     calls = []
     for b in range(n_blocks if overlap else 0):
-        insns = []
+        groups = []
         ptrs = ["%a0", "%a1"] + (["%a2"] if r.random() < 0.5 else ["%a3", "%a4"] if r.random() < 0.5 else [])
         for _ in range(r.randint(4, 9)):
             p, q, z = r.choice(ptrs), r.choice(ptrs), r.choice("bwlll")
             d1, d2 = r.sample(dregs, 2)
             ea = r.choice([f"({p})+", f"{r.randrange(8) if z == 'b' else r.choice([0, 0, 2, 4, 4, 1, 3])}({p})", f"({p})"])
-            insns += r.choice([
+            some = "/".join(sorted(r.sample(dregs, r.randint(1, 4))))
+            groups.append(r.choice([
                 [f"move.{z} {d1},{ea}"], [f"move.{z} {d1},{ea}"], [f"move.{z} {ea},{d1}"], [f"move.{z} {ea},{d1}"],
                 [f"add.{z} {ea},{d1}"], [f"add.{z} {d1},{ea}"], [f"cmp.{z} {ea},{d1}", f"scs {d2}"], [f"clr.{z} {ea}"],
                 [f"move.{z} {ea},{r.choice([0, 2, 4])}({q})"], [f"move.l {d1},({p})", f"move.w 2({p}),{d2}", f"move.b ({p}),{d1}"],
                 [f"addq.l #{r.choice([1, 2, 4])},{p}"], [f"lea {r.choice([-2, 2, 4])}({p}),{p}"],
                 [f"move.l {d1},-(%sp)", f"add.l {d2},{d1}", f"add.l (%sp)+,{d2}"], [f"bsr leaf_{b}"], [f"bsr leaf_{b}"],
-                [f"eor.l {d1},{d2}"], [f"rol.l #3,{d1}", f"addx.l {d1},{d2}"], [f"swap {d1}"]])
+                [f"movem.l {some},-({p})"], [f"movem.l {some},{r.choice([0, 2, 4])}({p})"], [f"movem.l ({p})+,{some}"],
+                [f"eor.l {d1},{d2}"], [f"rol.l #3,{d1}", f"addx.l {d1},{d2}"], [f"swap {d1}"]]))
+        for _ in range(r.choice([0, 1, 1, 2])):
+            i, j = sorted(r.sample(range(len(groups) + 1), 2))
+            regs = "/".join(sorted(r.sample(dregs + ptrs, r.randint(1, 4))))
+            groups[i:j] = [[f"movem.l {regs},-(%sp)", *(x for g in groups[i:j] for x in g), f"movem.l (%sp)+,{regs}"]]
+        insns = [x for g in groups for x in g]
         insns += ["subq.l #1,%a5", f"cmpa.l #{0x45110 - 10:#x},%a5", f"bne blk_{b}", "rts", f"leaf_{b}:"]
         d1, d2 = r.sample(dregs, 2)
         insns += r.choice([[f"add.l {d1},{d2}"], [f"move.l {d1},-(%sp)", f"move.l {d2},{d1}", f"move.l (%sp)+,{d2}"],
@@ -1915,7 +1944,7 @@ class TestM68k040Jit(unittest.TestCase):
             raise unittest.SkipTest("m68k-elf-as not found")
 
     def check(self, name: str, img: bytes, *, ref: bool = True, dump: tuple[int, int] = DUMP,
-              thresholds: tuple[int, ...] = (1, 0), min_blocks: int = 1, **kw: object) -> dict[str, int]:
+              thresholds: tuple[int, ...] = (1, 8), min_blocks: int = 1, **kw: object) -> dict[str, int]:
         """Interpreter vs JIT (each threshold): identical reports; optionally vs the reference.
         `min_blocks` translations are required with threshold 1."""
         for jit in (False, True):
@@ -2022,6 +2051,21 @@ class TestM68k040Jit(unittest.TestCase):
         st = self.check(f"overlap{seed}", make_image(assemble(prog_sched_faults(seed, 16, overlap=True))),
                         dump=(0x20000, 0x1000), ref=False)
         self.assertGreater(st.get("BLK", 0), 16)
+
+    def test_second_stage(self) -> None:
+        """Blocks translated again when events have found them often enough: changed code, changed mappings, faults, and
+        the way there from blocks that were chained to the first translation."""
+        stage2_bin(True, True)
+        n = 0
+        for name, asm, dump in (("pages", prog_code_pages(3), (0x20000, 8 * 72 + 12)),
+                                ("mmu", prog_mmu_random(3), (0x20000, 4 * 66)),
+                                ("overlap", prog_sched_faults(103, 16, overlap=True), (0x20000, 0x1000)),
+                                ("smc", PROG_JIT_SMC, DUMP)):
+            st = self.check(f"{name}2", make_image(assemble(asm)), dump=dump, ref=False, thresholds=(2,), eager=True,
+                            poll_every=61)
+            n += st["SEC"]
+        self.assertGreater(n, 20, "hardly any block was translated twice")
+        print(f"  [second stage] {n} blocks")
 
     # Loops (several passes per block) with stores and loads of overlapping bytes and calls, and a fault anywhere.
     def test_overlapping_accesses_1(self) -> None:

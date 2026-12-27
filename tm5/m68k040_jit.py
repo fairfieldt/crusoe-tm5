@@ -14,6 +14,12 @@ Translation unit, keying and validity
     followed (the return address found on the stack is compared with the expected one).  A branch
     back to the block start becomes an in-block loop, unrolled if it is short (JIT_UNROLL), and
     ends the block.
+  * That is the second stage.  Translating costs about 10,000 cycles per instruction, and most code of a
+    Mac never earns that back, so the first stage (JIT_FIRST_INSNS) goes straight on only: no branches,
+    calls or other pages followed, no unrolling.  When an event comes due at the head of such a block, J_HEAT counts it; those
+    events are frequent (some 25,000 a second) and find the blocks that take the time.  After
+    JIT_HOT_SAMPLES of them the block is translated again, and the old one's head leads to the new
+    one.  With threshold 1 everything is translated at once in the second stage.
   * A block may contain code of up to XP_PAGES other pages.  Where it goes there, a guard compares
     JKEY (changes with every change of a mapping or of translated pages) with the value for which
     the pages were last found to be what they were at translation.  If it differs, `jx_xpg`
@@ -100,6 +106,7 @@ CMS RAM (owned by the 68040 core)
   0x00800000..0x00852FFF  buffers of the block optimiser (m68k040_jit_opt.py)
   0x00853000..0x0086FFFF  segments of the block being compiled, blocks that span pages (J_XPT)
   0x00870000..0x00AEFFFF  cold code (side exits, split accesses, unpatched exits), bump allocated
+  0x00AF0000..0x00AF1FFF  J_HEAT: event counts of first-stage blocks
   0x0051E000..0x0051FFFF  jump table
   State block +0x8000..   JIT variables / statistics (OFF_J*)
 """
@@ -206,12 +213,18 @@ J_SPACE_MARGIN = 0xA000                 # flush when less than this is left in e
 J_JT = 0x0051E000
 J_JT_ENTRIES = 1024
 
+# Where the time goes: J_HEAT_N x {host address, PC, events that came due at the head of its first-stage block,
+# entry of that block if it is to be replaced}
+J_HEAT, J_HEAT_N = 0x00AF0000, 512
+
 JIT_MAX_INSNS = 96                      # instructions of a block (at most 127: the countdown check)
+JIT_FIRST_INSNS = 48                    # the same in the first stage: straight on only, too
+JIT_HOT_SAMPLES = 32                    # second stage: when events have come due at the block's head this often
 JIT_SMALL_INSNS = 24                    # the same if a table of the optimiser was full with more
 JIT_UNROLL_INSNS = 48                   # a loop is unrolled up to this many instructions, and up to
 JIT_UNROLL = 8                          # this many times
 JIT_CALL_INSNS = 72                     # calls are followed up to this place in a block
-JIT_DEFAULT_THRESHOLD = 8
+JIT_DEFAULT_THRESHOLD = 32
 JIT_WTAG_CODE = 4                       # W soft-TLB tag bit: page holds translated code
 JIT_SMC_LIMIT = 32                      # stop translating a page after this many SMC invalidations
                                         # (until the next full flush)
@@ -278,10 +291,10 @@ _JV_NAMES = (
     "SAVE0", "SAVE1", "SAVE2", "SAVE3", "PROA",
     "FP_ACT", "FP_CW", "FP_RM", "FP_WM", "FP_LAST", "FP_IAR", "FP_STUB", "FP_PATCH",
     "JO_NOW",             # block optimiser: time stamp
-    "JLIM", "UN_LEFT", "FOLLOW", "SEG_H", "SEG_PC", "SEG_N", "RS_N", "EA_ISC", "EA_CV", "XP", "XP_USED", "XP_STALE", "TBE", "PRED",
+    "JLIM", "UN_LEFT", "FOLLOW", "SEG_H", "SEG_PC", "SEG_N", "RS_N", "EA_ISC", "EA_CV", "XP", "XP_USED", "XP_STALE", "TBE", "PRED", "FIRST",
     "EARLY_AT",           # instructions retired at the last event that came before the countdown had ended
     "CK_R", "CK_V",       # last MOVEQ: data register (-1: none) known to hold the constant CK_V
-    "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES", "ST_GBAIL", "ST_CHAIN",
+    "ST_BLOCKS", "ST_INSNS", "ST_FLUSHES", "ST_SMC", "ST_NOJIT", "ST_WFLUSH", "ST_COMPILES", "ST_GBAIL", "ST_CHAIN", "ST_HOT",
     # run-time counters: JENT = R_RET_LO when translated code was last entered / left; JRET =
     # instructions retired in translated code; XC = exits with an unpatched chain slot, XM = target not
     # in the jump table, XI = side exits (JIT_STATS builds only)
@@ -573,6 +586,11 @@ def _define_templates() -> None:
     def _(a, p):
         a.movl(R_PC, p.pc)
         a.br("jx_slow")
+
+    @template("slow1", "l:pc")
+    def _(a, p):
+        a.movl(R_PC, p.pc)
+        a.br("jx_slow1")
 
     if JIT_TIME:
         @template("profe", "l:s")
@@ -1425,6 +1443,13 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.addi(R_V1, R_V1, -1)
     a.cmpi(R_V1, 0)
     a.br_cc(CC_NE, "jfl_xp")
+    a.movl(R_V0, J_HEAT + 12)              # (the counts stay: what was hot goes straight to the second stage)
+    a.addl(R_V1, R_V0, 16 * J_HEAT_N)
+    a.label("jfl_ht")
+    a.st32_cms(R_V0, 63)
+    a.addi(R_V0, R_V0, 16)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_B, "jfl_ht")
     cld(a, R_V0, "ST_FLUSHES")
     a.addi(R_V0, R_V0, 1)
     cst(a, "ST_FLUSHES", R_V0)
@@ -1453,6 +1478,13 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
     a.label("jin_on")
     cst(a, "THRESH", R_V2)
     a.call("jit_vd_clear")
+    a.movl(R_V0, J_HEAT)
+    a.addl(R_V1, R_V0, 16 * J_HEAT_N)
+    a.label("jin_ht")
+    a.st32_cms(R_V0, 63)
+    a.addi(R_V0, R_V0, 4)
+    a.cmp(R_V0, R_V1)
+    a.br_cc(CC_B, "jin_ht")
     if JIT_TIME:
         cst(a, "THRESH0", R_V2)
         a.movl(R_V0, int(os.environ.get("M68K040_JIT_AB", "0"), 0))   # (tests: start in a variant)
@@ -1475,6 +1507,25 @@ def emit_jit_runtime(a: M68k040Asm) -> None:
         a.rdcsr1_tsc_lo(R_V0)
         cst(a, "PT_LAST", R_V0)
     a.pop_lr_ret()
+
+    # --- jit_heat(A0 = host address of PC) -> V0 = address of its count in J_HEAT, V1 = count, equal: it is its own ---
+    a.label("jit_heat")
+    a.shri(R_V0, R_A0, 1)
+    a.shri(R_V1, R_A0, 10)
+    a.xor(R_V0, R_V0, R_V1)
+    a.andl(R_V0, R_V0, J_HEAT_N - 1)
+    a.shli(R_V0, R_V0, 4)
+    a.addl(R_V0, R_V0, J_HEAT)
+    a.addi(R_V2, R_V0, 4)
+    a.ld32_cms(R_V3, R_V0)
+    a.ld32_cms(R_V2, R_V2)
+    a.addi(R_V0, R_V0, 8)
+    a.ld32_cms(R_V1, R_V0)
+    a.xor(R_V3, R_V3, R_A0)
+    a.xor(R_V2, R_V2, R_PC)
+    a.or_(R_V3, R_V3, R_V2)
+    a.cmpi(R_V3, 0)
+    a.ret()
 
     # --- jit_clear_pages: every host page: no translations, generation 0 ---
     a.label("jit_clear_pages")
@@ -2575,7 +2626,7 @@ def emit_jit_shared(a: M68k040Asm) -> None:
       jx_enter  A0 = block entry; R_PC, R_SR, R_RET_LO, R_TICK and the state block are valid
       jx_look   R_PC = target: go to its translation, registers live, if the jump table has it
       jx_int    R_PC = instruction the interpreter has to execute (R_TICK allows it)
-      jx_slow   R_PC = start of a block the countdown does not allow to run
+      jx_slow   R_PC = start of a block the countdown does not allow to run (jx_slow1: one of the first stage)
       jx_out    V4 = address of the `ch` branch to patch, R_PC = target on the same page"""
     a.label("jx_enter")
     if JIT_TIME:
@@ -2608,12 +2659,15 @@ def emit_jit_shared(a: M68k040Asm) -> None:
     p.ret()
     p.finish()
 
-    # V4: 0 = jx_int, 1 = jx_slow, 2 = jx_look missed, else the `ch` slot
+    # V4: 0 = jx_int, 1 = jx_slow, 2 = jx_look missed, 3 = jx_slow1, else the `ch` slot
     a.label("jx_int")
     a.addi(R_V4, 63, 0)
     a.br("jx_out")
     a.label("jx_main")
     a.addi(R_V4, 63, 2)
+    a.br("jx_out")
+    a.label("jx_slow1")
+    a.addi(R_V4, 63, 3)
     a.br("jx_out")
     a.label("jx_slow")
     a.addi(R_V4, 63, 1)
@@ -2644,6 +2698,8 @@ def emit_jit_shared(a: M68k040Asm) -> None:
         a.mov(R_V4, R_A0)
         a.label("jxo_nf")
     a.mov(R4_IPC, R_PC)
+    a.cmpi(R_V4, 3)
+    a.br_cc(CC_E, "jxo_heat")
     a.cmpi(R_V4, 1)
     a.br_cc(CC_A, "jxo_to")
     a.br_cc(CC_E, "jxo_slow")
@@ -2651,6 +2707,51 @@ def emit_jit_shared(a: M68k040Asm) -> None:
     a.addi(R_V0, 63, 1)
     cst(a, "FORCE", R_V0)                  # look up the instruction after this one
     a.br("ml_exec_i")
+    # An event is due and PC is the head of a first-stage block: the more often, the more time goes there.  From
+    # JIT_HOT_SAMPLES on the dispatcher has it translated once more.  Till then the old block goes on, and
+    # after that its head leads to the new one (jd_cok).
+    a.label("jxo_heat")
+    a.andl(R_V1, R_PC, 0xFFFFF000)
+    a.cmp(R_V1, R4_FKEY)
+    a.br_cc(CC_E, "jxh_page")
+    _tlb_lookup(a, R_PC, 0xFFFFF000, R4_ITAG, R4_IADD, "jxo_slow")
+    a.andl(R4_FKEY, R_PC, 0xFFFFF000)
+    a.mov(R4_FADD, R_V0)
+    a.label("jxh_page")
+    a.add(R_A0, R_PC, R4_FADD)
+    a.call("jit_heat")
+    a.br_cc(CC_NE, "jxh_other")
+    a.addi(R_V1, R_V1, 1)
+    a.st32_cms(R_V0, R_V1)
+    a.cmpi(R_V1, JIT_HOT_SAMPLES)
+    a.br_cc(CC_B, "jxo_slow")
+    a.push(R_V0)
+    _tb_probe(a, "jxh_none", "jxh_none")
+    a.pop(R_V0)
+    a.cmpl(R_A0, 0x1000)
+    a.br_cc(CC_B, "jxo_slow")
+    a.addi(R_V0, R_V0, 4)
+    a.st32_cms(R_V0, R_A0)
+    a.addi(R_V3, R_V3, 8)
+    a.addl(R_V0, 63, 0xFE)                 # (one short of any threshold)
+    a.st32_cms(R_V3, R_V0)
+    a.br("jxo_slow")
+    a.label("jxh_none")
+    a.pop(R_V0)
+    a.br("jxo_slow")
+    a.label("jxh_other")                   # another block's place: ours when that one has cooled down
+    a.addi(R_V1, R_V1, -1)
+    a.st32_cms(R_V0, R_V1)
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_G, "jxo_slow")
+    a.addi(R_V1, 63, 1)
+    a.st32_cms(R_V0, R_V1)
+    a.addi(R_V1, R_V0, 4)
+    a.st32_cms(R_V1, 63)
+    a.addi(R_V1, R_V0, -4)
+    a.st32_cms(R_V1, R_PC)
+    a.addi(R_V1, R_V0, -8)
+    a.st32_cms(R_V1, R_A0)
     a.label("jxo_slow")
     a.cmpi(R_TICK, 0)
     a.br_cc(CC_LE, "ml_event")
@@ -3202,7 +3303,34 @@ def emit_jit_dispatch(a: M68k040Asm) -> None:
     a.st32_cms(R_A1, R_V0)
     a.cmpl(R_V0, 0x1000)
     a.br_cc(CC_B, "jd_force")
-    a.mov(R_A0, R_V0)
+    a.mov(R_A0, R_V2)                      # does it replace a block of the first stage?
+    a.mov(R_A2, R_V0)
+    a.call("jit_heat")
+    a.br_cc(CC_NE, "jd_new1")
+    a.addi(R_V0, R_V0, 4)
+    a.ld32_cms(R_A0, R_V0)
+    a.cmpi(R_A0, 0)
+    a.br_cc(CC_E, "jd_new1")
+    a.st32_cms(R_V0, 63)
+    a.shri(R_V0, R_A2, 3)                  # {br to the new one} {nop}: chained branches lead to the old one
+    a.orl(R_V0, R_V0, 0x80000000)
+    a.st32_cms(R_A0, R_V0)
+    a.movl(R_V0, 0xE0000000 | TM5_NOP)
+    a.addi(R_V1, R_A0, 4)
+    a.st32_cms(R_V1, R_V0)
+    a.addi(R_V1, R_A0, 8)
+    a.movl(R_V0, TM5_NOP)
+    a.st32_cms(R_V1, R_V0)
+    a.addi(R_V1, R_A0, 12)
+    a.orl(R_V0, R_V0, 0xC0000000)
+    a.st32_cms(R_V1, R_V0)
+    a.addi(R_A1, R_A0, 16)
+    a.push(R_A2)
+    a.call("jit_publish")
+    a.pop(R_A2)
+    _inc(a, "ST_HOT")
+    a.label("jd_new1")
+    a.mov(R_A0, R_A2)
     a.br("jd_enter")
 
     a.label("jd_force")                    # PC is interpreted: look the next instruction up
@@ -3458,7 +3586,7 @@ def emit_jit_prof_report(a: M68k040Asm) -> None:
 
 
 JS_FIELDS = (("ST_JRET", "JR"), ("ST_ENTER", "EN"), ("ST_LOOK", "LK"), ("ST_XC", "XC"), ("ST_XM", "XM"),
-             ("ST_XI", "XI"), ("ST_CHAIN", "CH"), ("ST_COMPILES", "CP"), ("ST_NOJIT", "NJ"),
+             ("ST_XI", "XI"), ("ST_CHAIN", "CH"), ("ST_COMPILES", "CP"), ("ST_HOT", "S2"), ("ST_NOJIT", "NJ"),
              ("ST_FLUSHES", "FL"), ("ST_SMC", "SM"), ("ST_WFLUSH", "WF"), ("ST_GBAIL", "GB"),
              ("ST_XU", "XU"), ("ST_XN", "XN"), ("ST_DV", "DV"), ("ST_MA", "MA"),
              (OFF4_TLB_MISSES, "TM"), (OFF4_TLB_FLUSHES, "TF"))
@@ -3487,7 +3615,7 @@ def emit_jit_report(a: M68k040Asm) -> None:
     a.emit_com1_lit_str("\r\nM68K:JIT")
     for n, lbl in (("ST_BLOCKS", "BLK"), ("ST_INSNS", "INS"), ("ST_COMPILES", "CMP"),
                    ("ST_NOJIT", "NOJ"), ("ST_FLUSHES", "FLU"), ("ST_SMC", "SMC"),
-                   ("ST_WFLUSH", "WFL"), ("ST_GBAIL", "GB"), ("ST_CHAIN", "CHN"), ("ST_JRET", "JR"),
+                   ("ST_WFLUSH", "WFL"), ("ST_GBAIL", "GB"), ("ST_CHAIN", "CHN"), ("ST_HOT", "SEC"), ("ST_JRET", "JR"),
                    ("ST_XI", "XI"), ("ST_HWDIV", "DIV"), ("ST_JOFAIL", "JOF"), ("HOT", "HOT"), ("COLD", "COLD")):
         a.emit_com1_lit_str(f" {lbl}=")
         cld(a, R_A0, n)
@@ -4347,8 +4475,21 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     cld(a, C_JH, "HOT")
     cld(a, C_JC, "COLD")
     a.label("jc_go")
-    a.addi(R_V0, 63, JIT_MAX_INSNS)
-    cst(a, "JLIM", R_V0)
+    a.addi(R_V4, 63, 0)                    # which stage?  (Threshold 1: always the second)
+    a.addi(R_V5, 63, JIT_MAX_INSNS)
+    cld(a, R_V0, "THRESH")
+    a.cmpi(R_V0, 1)
+    a.br_cc(CC_BE, "jc_stage")
+    a.call("jit_heat")
+    a.br_cc(CC_NE, "jc_first")
+    a.cmpi(R_V1, JIT_HOT_SAMPLES)
+    a.br_cc(CC_AE, "jc_stage")
+    a.label("jc_first")
+    a.addi(R_V4, 63, 1)
+    a.addi(R_V5, 63, JIT_FIRST_INSNS)
+    a.label("jc_stage")
+    cst(a, "FIRST", R_V4)
+    cst(a, "JLIM", R_V5)
     a.label("jc_go1")
     a.shri(R_V0, R_A0, 12)                 # SMC thrash guard: page invalidated too often
     a.shli(R_V0, R_V0, 3)
@@ -4401,7 +4542,14 @@ def emit_jit_compiler(a: M68k040Asm) -> None:
     a.push(C_JC)
     a.call("jc_swap")
     cld(a, R_V0, "BVPC")
+    cld(a, R_V1, "FIRST")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jc_slow1")
     T(a, "slow", Rg(R_V0))
+    a.br("jc_slow2")
+    a.label("jc_slow1")
+    T(a, "slow1", Rg(R_V0))
+    a.label("jc_slow2")
     a.call("jc_swap")
     a.pop(R_V0)
     T(a, "pro", 0, Rg(R_V0))
@@ -5355,6 +5503,9 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.addi(R_V2, 63, 0)
     a.pop_lr_ret()
     a.label("jpg_oth")
+    cld(a, R_V3, "FIRST")
+    a.cmpi(R_V3, 0)
+    a.br_cc(CC_NE, "jpg_no")
     cld(a, R_V3, "XP")
     a.cmpi(R_V3, 0)
     a.br_cc(CC_E, "jpg_new")
@@ -5500,6 +5651,9 @@ def _emit_handlers(a: M68k040Asm) -> None:
 
     # jc_unroll -> not equal: one more copy of the loop from the block's start to this instruction
     a.label("jc_unroll")
+    cld(a, R_V0, "FIRST")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "jcu_0")
     cld(a, R_V0, "UN_LEFT")
     a.cmpi(R_V0, -1)
     a.br_cc(CC_NE, "jcu_1")
@@ -5560,6 +5714,9 @@ def _emit_handlers(a: M68k040Asm) -> None:
     cld(a, R_V1, "BVPC")
     a.cmp(R_V0, R_V1)
     a.br_cc(CC_E, "jb_loop")
+    cld(a, R_V1, "FIRST")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jb_leave")
     a.call("jc_seen")
     a.br_cc(CC_E, "jb_leave")
     cld(a, R_V1, "JLIM")
@@ -5586,6 +5743,9 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.br_cc(CC_E, "jb_leave")
     a.cmpi(C_N, JIT_CALL_INSNS)
     a.br_cc(CC_AE, "jb_leave")
+    cld(a, R_V1, "FIRST")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, "jb_leave")
     cld(a, R_V1, "JLIM")
     a.addi(R_V2, C_N, 2)
     a.cmp(R_V2, R_V1)
@@ -5623,7 +5783,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
             a.cmpi(C_X, cc)
             a.br_cc(CC_NE, nx)
             if act == "never":
-                a.br("jb_never")
+                a.br("jb_nottaken")
             elif act == "always":
                 a.br("jb_always")
             elif act == "mat":
@@ -5663,7 +5823,7 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.br("jb_cont")
     a.label("jb_tsub")
     T(a, "tsub", Rg(R_V0))
-    a.label("jb_never")
+    a.label("jb_nottaken")
     cld(a, R_V0, "FOLLOW")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "jc_next")

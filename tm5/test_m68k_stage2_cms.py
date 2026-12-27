@@ -599,7 +599,8 @@ def parse_stop_report(serial: str) -> dict[str, int] | None:
 
 
 def prog_random_68000(seed: int, n: int = 110) -> str:
-    """Cases of 1 to 6 random instructions, run three times each; registers, SR and memory go into a sum (%d0 at the end)."""
+    """Cases of 1 to 6 random instructions, some between MOVEMs, run three times each; registers, SR and memory go into a
+    sum (%d0 at the end)."""
     r = random.Random(seed)
     o = r.choice
     ccs = "hi ls cc cs ne eq vc vs pl mi ge lt gt le".split()
@@ -644,8 +645,13 @@ def prog_random_68000(seed: int, n: int = 110) -> str:
         out += [f"    move.l #{o(vals + [r.getrandbits(32)] * 8):#x},%d{k}" for k in range(4)]
         out += ["    lea 0x5000,%a2", "    lea 0x5010,%a3", f"    moveq #{o([0, 2, 4, 6])},%d4", "    move.l %d1,(%a2)",
                 "    move.l %d2,6(%a2)", f"    move.w #{r.getrandbits(5):#x},%ccr"]
-        for _ in range(r.randrange(1, 7)):
-            out += ["    " * (":" not in x or " " in x) + x for x in insn()]
+        part = [insn() for _ in range(r.randrange(1, 7))]
+        if r.random() < 0.4:                                         # registers saved around some of them
+            i0, i1 = sorted(r.sample(range(len(part) + 1), 2))
+            regs = "/".join(sorted(r.sample(["%d0", "%d1", "%d2", "%d3", "%a2", "%a3", "%a4"], r.randint(1, 4))))
+            part[i0:i1] = [[f"movem.l {regs},-(%sp)"], *part[i0:i1], [f"movem.l (%sp)+,{regs}"]]
+        for x in (y for p in part for y in p):
+            out.append("    " * (":" not in x or " " in x) + x)
         out += ["    move.w %sr,%d5", "    bsr mix", f"    dbra %d6,9{i}b"]
     return "\n".join(out) + """
     move.l 0x6000,%d0

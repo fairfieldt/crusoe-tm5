@@ -1097,7 +1097,11 @@ def emit_jit_opt(a, J) -> None:
     a.cmpl(R_V0, 0x138000FF)
     a.br_cc(CC_NE, "joa_dst")
     a.cmp(X, D)
-    a.br_cc(CC_E, "joa_ret")
+    a.br_cc(CC_NE, "joa_dst")
+    a.shli(R_V0, D, 2)                      # (it still has that value, but its name may be another one by now:
+    a.addl(R_V0, R_V0, J_CUR)               # movem -(sp) leaves A7 = XA, a store takes XA, movem (sp)+ wants A7)
+    a.st32_cms(R_V0, D)
+    a.br("joa_ret")
     a.label("joa_dst")
     a.mov(R_A1, X)
     a.call("jo_tok")

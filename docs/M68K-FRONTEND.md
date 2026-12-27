@@ -229,6 +229,8 @@ stores and `ROLLBK` behind it (947e02d7). `ROLLBK` restores `r0..r47` only, and 
 | loop unrolling | up to 8 copies, 48 instructions | no |
 | following calls and jumps | yes, code of up to 3 other pages in a block | no |
 
+Unrolling and following apply to the second stage of the 68040 translator only (see below).
+
 **Blocks with code of other pages (68040).** Where a block enters another page, a guard compares the key of the current
 mapping. After any change (PFLUSH, supervisor/user, a store into translated code) `jx_xpg` checks the pages once and renews the
 guards, or drops the block. `test_random_code_page_changes` changes mappings and code under such blocks.
@@ -236,6 +238,29 @@ guards, or drops the block. `test_random_code_page_changes` changes mappings and
 **Early events (68040).** A block runs only if the countdown to the next event covers all its instructions. Longer blocks left
 more of the countdown to the interpreter, which cost more than they gained. If the platform keeps time by the TSC, the
 event now comes early instead (`OFF4_EARLY`). With the deterministic clock nothing changed.
+
+**Two stages (68040).** Translating costs about 10,000 cycles per 68k instruction on the VAIO. The long blocks alone raised every
+benchmark but made System 7 start 45 % slower: it spent 8.2 s in the translator instead of 2.0 s, mostly on code that
+runs a few times. So the first stage takes at most 48 instructions, straight on. An event that comes due at the head of such a
+block is a sample of where the time goes (`J_HEAT`). After 32 samples the block is translated again with everything above, and the
+old head jumps to the new block. Code is interpreted 32 times before the first stage. RV32 has two tiers for the same reason.
+
+**A register that kept its value.** `movem.l ...,-(sp)`, a store, then `movem.l (sp)+,...` ends with A7 = the value it had. The
+optimiser found that the copy to A7 changed nothing and dropped it, but A7 had been given another name for its value in between, and
+later uses read that one. System 7 stopped with a bomb; no benchmark and no random program had shown it. `prog_extend`,
+`prog_sched_faults` and the 68000's random programs now contain such frames.
+
+**Where the time goes in a System 7 start.** Molecules in the emulator (no cache misses, no waits for devices), 142 M instructions:
+
+| Part of the start | in translated code | the largest other parts |
+|---|---:|---|
+| first 40 M instructions | 13 % | memory helpers 27 % (the ROM's memory test), device accesses |
+| next 50 M | 24 % | conversion of screen pixels |
+| last 52 M, from disk | 6 % | the SCSI chip's model 15 %, byte by byte |
+
+Judge changes by software like this, not by the benchmarks alone. The seven kernels hardly show the cost of translating, of devices or
+of the screen. In them, a 68k instruction costs 1.4 to 2.4 times what an RV32 instruction does (Sieve: 0.6 times), while the
+number of instructions is about the same except in CoreMark (1.7 times as many) and Sieve (2.2 times).
 
 Results on the VAIO: `results/vaio-m68k-jit-bench-20261226.md`.
 
