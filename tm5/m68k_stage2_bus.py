@@ -200,6 +200,8 @@ HW_TSC_TICKS_PER_PS2 = 27_996   # ~480 Hz (2.08 ms) PS/2 i8042 polling pace (zer
 # Radeon M6 2D engine & ALi M5451 audio handoff telemetry placed by vaio_warm_loader.c
 VAIO_RADEON_MMIO_PA_ADDR = 0x0001FF20
 VAIO_RADEON_MC_FB_ADDR = 0x0001FF24
+VAIO_AUDIO_MAGIC_ADDR = 0x0001FF1C     # loader handshake: VAIO_AUDIO_MAGIC once M5451 init succeeded
+VAIO_AUDIO_MAGIC = 0x4D353435              # "M545"
 VAIO_AUDIO_BAR0_ADDR = 0x0001FF28      # ALi M5451 BAR0 I/O port (e.g. 0x1800; 0xFFFF=SW ring test; 0=off)
 VAIO_AUDIO_RING_ADDR = 0x0001FF2C      # 4 KiB 8-bit unsigned mono DMA ring PA (0x00060000)
 VAIO_EXTENT_TABLE_PA = 0x0001F000      # Validated D: drive NTFS extent table (magic 0x4D414345)

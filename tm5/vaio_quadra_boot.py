@@ -29,6 +29,13 @@ The platform draws diagnostic counters (QCFG_F_HUD, see `quadra_stage2_hud.py` f
 meanings) in the black border left of a centered Mac screen; `--no-hud` turns them off.  A
 full-bleed screen leaves no border, so the HUD only shows with a smaller `--screen`.
 
+Audio (default on; `--no-audio` disables it): the loader's `M68K_AUDIO_ENABLE` resets the
+ALi M5451 + Yamaha YMF753 AC'97 and starts channel 0 in its proven 8-bit unsigned mono looping
+mode at 22,253.91 Hz over a private 4 KiB ring at PA 0x00060000 (the same path Mac Plus uses);
+the Quadra stage-2 streams the emulated EASC output into that ring when QCFG_F_AUDIO is set
+(see `quadra_stage2_io.py` and `docs/QUADRA-VAIO-AUDIO.md`).  `--audio-eapd-inv` inverts the
+codec EAPD bit for internal-speaker testing.
+
 Parameter RAM starts preset to 32-bit addressing (what the Memory control panel would set);
 `--addr24` leaves it empty, and the ROM then defaults to 24-bit addressing with 8 MiB in use.
 PRAM lives in memory only: changes made in control panels are lost when the machine restarts.
@@ -51,6 +58,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from cms_mod_loader import (  # noqa: E402
+    LOADER_AUDIO_RING,
     STAGE2_FLAG_TAKEOVER,
     STAGE2_PKG_LOW_PA,
     build_stage2_descriptor,
@@ -70,6 +78,7 @@ from quadra_stage2_common import (  # noqa: E402
     Q_GUEST_RAM_PA,
     Q_GUEST_ROM_PA,
     Q_GUEST_ROM_SIZE,
+    QCFG_F_AUDIO,
     QCFG_F_FB,
     QCFG_F_BOOTREC,
     QCFG_F_HUD,
@@ -159,6 +168,7 @@ def build_quadra_boot_config(
     ps2: bool = True,
     hud: bool = True,
     boot_rec: bool = False,
+    audio: bool = True,
 ) -> bytes:
     """128-byte boot config: the 64-byte Mac config block followed by the 64-byte QCFG block."""
     # The DAFB blit (quadra_stage2_io) centers the Mac screen inside fb_width x fb_height
@@ -174,7 +184,7 @@ def build_quadra_boot_config(
         fb_stride=VAIO_RADEON_STRIDE,
     )
     flags = QCFG_F_TSC_CLOCK | QCFG_F_FB | (QCFG_F_PS2 if ps2 else 0) | (QCFG_F_HUD if hud else 0) \
-        | (QCFG_F_BOOTREC if boot_rec else 0)
+        | (QCFG_F_BOOTREC if boot_rec else 0) | (QCFG_F_AUDIO if audio else 0)
     qcfg = build_quadra_config(
         flags=flags,
         ram_size=ram_size,
@@ -206,6 +216,8 @@ def build_vaio_quadra_elf(
     boot_rec: bool = False,
     addr32: bool = True,
     panel8: bool = False,
+    audio: bool = True,
+    audio_eapd_inv: bool = False,
     bare_metal: tuple[bytes, bytes] | None = None,
 ) -> dict[str, object]:
     """`bare_metal`: (guest RAM image, ROM) to run instead of the Quadra ROM and disk (vaio_quadra_bench.py)."""
@@ -235,7 +247,7 @@ def build_vaio_quadra_elf(
         rom_blob = quadra_rom_for_screen(load_quadra_rom(rom_path), mac_width, mac_height)
         disk_blocks = hda_blocks(hda_path)
     cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
-                                        hud=hud, boot_rec=boot_rec)
+                                        hud=hud, boot_rec=boot_rec, audio=audio)
     ram_bss = Q_GUEST_RAM_MAX - len(ram_blob)
     pkg_pa = quadra_stage2_pkg_pa(len(stage2_pkg), len(cfg_blob), len(rom_blob))
 
@@ -272,6 +284,8 @@ def build_vaio_quadra_elf(
         f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",
         f"#define RV32_WDT_REGCC 0x{wdt_regcc:02X}U",
         f'#define M68K_D_DRIVE_FILE "{safe_rel}"',
+        *(["#define M68K_AUDIO_ENABLE 1"] if audio else []),
+        *(["#define M68K_AUDIO_EAPD_INV 1"] if audio and audio_eapd_inv else []),
         "",
         _c_array("vliw_hello_p1_bin", vliw_hello_p1),
         _c_array("vliw_hello_hi_bin", vliw_hello_hi),
@@ -312,8 +326,11 @@ def build_vaio_quadra_elf(
     if ELF_LINK_ADDR + elf_bytes >= Q_GUEST_RAM_PA:
         raise ValueError(f"ELF end 0x{ELF_LINK_ADDR + elf_bytes:08X} overlaps guest RAM at 0x{Q_GUEST_RAM_PA:08X}")
     # the package must survive until Stage-1 copies it: not in the hole, the payload slots or the loader itself
-    check_stage2_pkg_placement(pkg_pa, len(stage2_pkg), {**quadra_payload_regions(len(cfg_blob), len(rom_blob)),
-                                                         "x86 loader ELF": elf_load_extent(out_path)})
+    regions = {**quadra_payload_regions(len(cfg_blob), len(rom_blob)),
+               "x86 loader ELF": elf_load_extent(out_path)}
+    if audio:
+        regions["audio ring"] = LOADER_AUDIO_RING
+    check_stage2_pkg_placement(pkg_pa, len(stage2_pkg), regions)
     assert Q_GUEST_ROM_PA + Q_GUEST_ROM_SIZE < VAIO_ACPI_SAFE_LIMIT
     return {
         "out": str(out_path),
@@ -330,6 +347,7 @@ def build_vaio_quadra_elf(
         "boot_rec": boot_rec,
         "addr32": addr32,
         "panel8": panel8,
+        "audio": bool(audio),
         "stage2_pkg_pa": hex(pkg_pa),
     }
 
@@ -361,6 +379,11 @@ def main() -> int:
                          "(default: 32-bit addressing, all of RAM; quadra_stage2_common.PRAM_ADDR32)")
     ap.add_argument("--panel8", action="store_true",
                     help="switch the panel to 8 bpp while the Mac is at 8 bpp or below (quadra_stage2_panel8.py)")
+    ap.add_argument("--no-audio", action="store_true",
+                    help="disable ALi M5451 + YMF753 AC'97 output (M68K_AUDIO_ENABLE and QCFG_F_AUDIO); "
+                         "by default the loader's proven M5451 init + private 4 KiB ring is enabled")
+    ap.add_argument("--audio-eapd-inv", action="store_true",
+                    help="invert the AC'97 EAPD bit (0x8100 vs 0x0100) for internal VAIO speaker testing")
     args = ap.parse_args()
     width, height = args.screen
     width = args.width or width
@@ -369,6 +392,7 @@ def main() -> int:
         out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
         wdt_sec=args.wdt_sec, no_wdt=args.no_wdt, mac_width=width, mac_height=height, hud=not args.no_hud,
         boot_rec=args.boot_rec, addr32=not args.addr24, panel8=args.panel8,
+        audio=not args.no_audio, audio_eapd_inv=args.audio_eapd_inv,
     )
     print(f"[vaio_quadra_boot] built {info}")
     return 0

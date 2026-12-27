@@ -80,8 +80,15 @@ Deliberate simplifications (vs. the Python model)
 * Host framebuffer: real silicon (VAIO) uses the linear VBE LFB; under qemu-system-tm5
   (QCFG_F_QEMU_EXIT) TM5 stores to the std-VGA LFB BAR are not displayed, so the blit goes
   through the banked 64 KiB VBE window at 0xA0000 instead (bank register via port 0x1CE/0x1CF).
-* ASC: generated samples are not played (QCFG_F_AUDIO ignored).  CD-XA (FIFOCTRL mode 0x82)
-  consumes FIFO bytes exactly like the BRR decoder but the decoded values are not computed.
+* ASC: with QCFG_F_AUDIO clear (the default emulator build) generated samples are not played.
+  With QCFG_F_AUDIO set and the VAIO loader's M5451 telemetry valid (BAR0/private 4 KiB ring at
+  PA 0x00060000, SW-test sentinel BAR0=0xFFFF for unit tests), the generated U8 stereo ASC
+  frames (FIFO raw and wavetable modes, or QEMU's silentbuf workaround) are mixed (L+R)>>1 and
+  streamed into that proven 8-bit unsigned mono ring using the same CSO lead / trailing-silence
+  discipline as mac_audio_vbl; ASC mode/FIFO resets flush the ring to 0x80.  CD-XA (FIFOCTRL
+  mode 0x82) still consumes FIFO bytes exactly like the BRR decoder but its decoded value is
+  emitted as 0x80 silence (no Quadra CD source).  No M5451 port or ring is touched unless the
+  telemetry validates; hardware mode accepts only the private loader ring.
 * SONIC: transmitted frames are dropped (no backend), RCR loopback frames are received
   exactly.  Descriptor and buffer DMA reach guest RAM only (other addresses read 0, writes
   are dropped).  With CR.HTX set QEMU's transmit loop never terminates; here it stops after
@@ -98,6 +105,10 @@ import struct
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE, MASK32
 from m68k_stage2_bus import (
     OFF_IDE_BUF,
+    VAIO_AUDIO_BAR0_ADDR,
+    VAIO_AUDIO_MAGIC,
+    VAIO_AUDIO_MAGIC_ADDR,
+    VAIO_AUDIO_RING_ADDR,
     R_A0,
     R_A1,
     R_A2,
@@ -139,6 +150,7 @@ from quadra_stage2_common import (
     Q_IO_STATE,
     Q_SHARED,
     QCFG_ADDR,
+    QCFG_F_AUDIO,
     QCFG_F_COM1_TRACE,
     QCFG_F_FB,
     QCFG_OFF,
@@ -270,6 +282,12 @@ def build_layout() -> IOLayout:
               "pending_emul", "rs_lo", "rs_hi", "sent_lo", "sent_hi", "peeked", "active",
               "empty", "mixed", "resample_pos", "opos_lo", "opos_hi", "ipos"):
         F(f"asc_{n}")
+    # QCFG_F_AUDIO: generated U8 stereo ASC frames (one byte per u32 slot, max 517 * 2)
+    # staged for the VAIO ALi M5451 ring streamer below.
+    F("asc_mixbuf", 1088)
+    # VAIO audio output ring (loader telemetry at VAIO_AUDIO_BAR0_ADDR / VAIO_AUDIO_RING_ADDR)
+    for n in ("enabled", "bar0", "ring", "wpos", "synced"):
+        F(f"va_{n}")
     # ---- SONIC ----
     F("son_regs", 64)
     F("son_cam", 48)
@@ -3960,6 +3978,17 @@ def emit_blit(e: E) -> None:
 ASC_MODE, ASC_FIFOMODE, ASC_FIFOIRQ, ASC_VERSION = 0x01, 0x03, 0x04, 0x00
 ASC_EASC_VERSION = 0xB0
 ASC_FIFO_CYCLE_TIME = (1_000_000_000 // 22257) * 0x400      # 46007296
+# VAIO ALi M5451 audio hand-off (QCFG_F_AUDIO): the loader's private 4 KiB ring at PA 0x00060000
+# (vaio_warm_loader.c m5451_init_mac_audio), 8-bit unsigned mono looping @ 22,253.91 Hz.
+VAIO_AUDIO_RING_PA = 0x00060000
+VAIO_AUDIO_RING_SIZE = 4096
+VAIO_AUDIO_RING_MASK = 0xFFF
+VAIO_AUDIO_SW_TEST_BAR0 = 0xFFFF      # Mac Plus/emulator SW ring test sentinel: no BAR0 I/O
+VAIO_AUDIO_DRAM_LIMIT = 0x06E00000    # VAIO ACPI-tables limit; SW test ring must stay below
+VAIO_AUDIO_LEAD = 740                 # ~33 ms lead ahead of CSO, same as mac_audio_vbl
+VAIO_AUDIO_LEAD_LOW = 370             # < ~16.6 ms lead -> resync
+VAIO_AUDIO_LEAD_HIGH = 2048           # > ~92 ms lead -> resync
+VAIO_AUDIO_PAD = 740                  # trailing silence cushion (does not advance WPOS)
 AUD_PERIOD_NS = 10_000_000
 AUD_OPOS_INC = (22257 << 32) // 44100
 AUD_RESAMPLE_SIZE = (1024 * 22257) // 44100 + 1             # 517
@@ -4079,13 +4108,21 @@ def emit_asc(e: E) -> None:
         a.ret()
 
     # asc_generate_fifo(R_A0 = maxsamples) -> R_V0 = frames generated
+    # Also stages the stereo U8 frames QEMU's generate_fifo() returns for the VAIO audio
+    # ring (asc_mixbuf, one byte per u32 slot).  CD-XA BRR keeps its existing simplified
+    # consumption (decoded value 0x80 silence: no Quadra CD source uses it).
     a.label("asc_generate_fifo")
-    e.enter(R_M0, R_M1, R_M2)
+    e.enter(R_M0, R_M1, R_M2, R_M3, R_M4)
     a.mov(R_M0, R_A0)
     e.li(R_M1, 0)                       # wcount
     a.label("agf_lp")
     e.br_if(R_M1, ">=u", Reg(R_M0), "agf_done")
     e.li(R_M2, 0)                       # hasdata
+    a.shli(R_M3, R_M1, 1)               # slot 2*wcount (channel A)
+    e.li(R_V0, 0x80)
+    e.stx("asc_mixbuf", R_M3, R_V0)
+    a.addi(R_M4, R_M3, 1)               # slot 2*wcount+1 (channel B)
+    e.stx("asc_mixbuf", R_M4, R_V0)
     for i in (0, 1):
         f = f"asc{i}_"
         raw = e.uid("agf_raw")
@@ -4099,6 +4136,9 @@ def emit_asc(e: E) -> None:
         a.label(raw)
         e.ld(R_V0, f + "cnt")
         e.br_if(R_V0, "==", 0, nxt)
+        e.ld(R_V4, f + "rptr")          # sample byte before asc_fifo_get pops it
+        e.ldx(R_V0, f"asc_fifo{i}", R_V4)
+        e.stx("asc_mixbuf", R_M3 if i == 0 else R_M4, R_V0)
         e.call(f"asc_fifo_get{i}")
         e.li(R_M2, 1)
         a.label(nxt)
@@ -4141,33 +4181,67 @@ def emit_asc(e: E) -> None:
     e.call("asc_raise_irq")
     a.label("agf_ret")
     a.mov(R_V0, R_M1)
-    e.leave(R_M0, R_M1, R_M2)
+    e.leave(R_M0, R_M1, R_M2, R_M3, R_M4)
 
-    # asc_generate_wavetable(R_A0 = samples): phase += samples * incr for the 4 channels
+    # asc_generate_wavetable(R_A0 = samples): QEMU generate_wavetable(), one output sample at a
+    # time (each of the 4 channels adds incr, reads FIFO RAM at (phase >> 15) & 0x1ff and adds
+    # it to left/right; both output bytes are (sum >> 2)).  Also stages the stereo U8 frame in
+    # asc_mixbuf for the VAIO audio ring.
     a.label("asc_generate_wavetable")
-    e.enter(R_M0, R_M1, R_M2, R_M3)
+    e.enter(R_M0, R_M1, R_M2, R_M3, R_M4)
     a.mov(R_M0, R_A0)
-    for ch in range(4):
-        base = 0x10 + 8 * ch
-        a.movl(R_M1, e.L["asc_regs"] + 4 * base)
-        # phase (BE32 in regs[base..base+3]) -> M2, incr -> M3
-        for dst, off in ((R_M2, 0), (R_M3, 4)):
-            e.li(dst, 0)
-            for k in range(4):
-                a.addi(R_TMP, R_M1, 4 * (off + k))
-                a.ld32_cms(R_V0, R_TMP)
-                a.shli(dst, dst, 8)
-                a.or_(dst, dst, R_V0)
-        a.mov(R_A0, R_M3)
-        a.mov(R_A1, R_M0)
-        e.call("io_umul32")
-        a.add(R_M2, R_M2, R_V0)
-        for k in range(4):
-            a.shri(R_V0, R_M2, 24 - 8 * k) if k < 3 else a.mov(R_V0, R_M2)
-            a.andl(R_V0, R_V0, 0xFF)
-            a.addi(R_TMP, R_M1, 4 * k)
-            a.st32_cms(R_TMP, R_V0)
-    e.leave(R_M0, R_M1, R_M2, R_M3)
+    e.li(R_M1, 0)                       # count
+    a.label("agw_lp")
+    e.br_if(R_M1, ">=u", Reg(R_M0), "agw_done")
+    e.li(R_M2, 0)                       # sum of the 4 channels
+    e.li(R_M3, 0)                       # channel 0..3
+    a.label("agw_ch")
+    a.movl(R_M4, e.L["asc_regs"] + 0x40)
+    a.shli(R_V5, R_M3, 5)               # 8 bytes * 4 u32 slots
+    a.add(R_M4, R_M4, R_V5)
+    e.li(R_V0, 0)                       # phase (big-endian 32-bit)
+    e.li(R_V1, 0)                       # increment
+    for k in range(4):
+        a.addi(R_TMP, R_M4, 4 * k)
+        a.ld32_cms(R_TMP2, R_TMP)
+        a.shli(R_V0, R_V0, 8)
+        a.or_(R_V0, R_V0, R_TMP2)
+        a.addi(R_TMP, R_M4, 16 + 4 * k)
+        a.ld32_cms(R_TMP2, R_TMP)
+        a.shli(R_V1, R_V1, 8)
+        a.or_(R_V1, R_V1, R_TMP2)
+    a.add(R_V0, R_V0, R_V1)             # phase += incr (mod 2^32)
+    for k in range(4):
+        if k < 3:
+            a.shri(R_TMP2, R_V0, 24 - 8 * k)
+        else:
+            a.mov(R_TMP2, R_V0)
+        e.andi(R_TMP2, R_TMP2, 0xFF)
+        a.addi(R_TMP, R_M4, 4 * k)
+        a.st32_cms(R_TMP, R_TMP2)
+    a.shri(R_V0, R_V0, 15)
+    e.andi(R_V0, R_V0, 0x1FF)           # sample offset
+    e.br_if(R_M3, "<u", 2, "agw_f0")
+    e.addi(R_V0, R_V0, 0x200)
+    e.ldx(R_V0, "asc_fifo1", R_V0)
+    a.br("agw_add")
+    a.label("agw_f0")
+    e.ldx(R_V0, "asc_fifo0", R_V0)
+    a.label("agw_add")
+    a.add(R_M2, R_M2, R_V0)
+    a.addi(R_M3, R_M3, 1)
+    a.cmpi(R_M3, 4)
+    a.br_cc(CC_NE, "agw_ch")
+    a.shri(R_M2, R_M2, 2)
+    e.andi(R_M2, R_M2, 0xFF)            # left and right are identical
+    a.shli(R_V4, R_M1, 1)
+    e.stx("asc_mixbuf", R_V4, R_M2)
+    a.addi(R_V4, R_V4, 1)
+    e.stx("asc_mixbuf", R_V4, R_M2)
+    a.addi(R_M1, R_M1, 1)
+    a.br("agw_lp")
+    a.label("agw_done")
+    e.leave(R_M0, R_M1, R_M2, R_M3, R_M4)
 
     # asc_out_cb(R_A0 = free bytes)
     a.label("asc_out_cb")
@@ -4202,16 +4276,200 @@ def emit_asc(e: E) -> None:
     e.call("io_muldiv64")
     e.li(R_V1, ASC_FIFO_CYCLE_TIME // 2)
     e.br_if(R_V0, "<=", Reg(R_V1), "aoc_ret")
+    # QCFG_F_AUDIO: mirror QEMU's silentbuf workaround into the VAIO ring as silence
+    a.mov(R_A0, R_M0)
+    e.li(R_A1, 1)
+    e.call("va_audio_stream")
     a.shli(R_A0, R_M0, 1)
     e.call("aud_write")
     a.br("aoc_ret")
     a.label("aoc_write")
+    # QCFG_F_AUDIO: stream the generated ASC U8 stereo frame to the VAIO ring
+    a.mov(R_A0, R_M1)
+    e.li(R_A1, 0)
+    e.call("va_audio_stream")
     a.shli(R_A0, R_M1, 1)
     e.call("aud_write")
     a.label("aoc_ret")
     e.leave(R_M0, R_M1)
     a.label("aoc_ret0")
     a.ret()
+
+    # ------------------------------------------------------------------ VAIO ALi M5451 ring (QCFG_F_AUDIO)
+    # Stage-2 side of the existing VAIO audio hand-off: vaio_warm_loader.c m5451_init_mac_audio()
+    # resets the ALi M5451 + YMF753 AC'97, fills its private 4 KiB DMA ring at PA 0x00060000 with
+    # 0x80 silence and starts channel 0 in 8-bit unsigned mono looping mode @ 22,253.91 Hz, then
+    # publishes BAR0 / ring PA at VAIO_AUDIO_BAR0_ADDR / VAIO_AUDIO_RING_ADDR.  The emulated
+    # ASC's generated U8 stereo frames (22257 Hz) are mixed down ((L + R) >> 1) and streamed into
+    # that same ring using the proven mac_audio_vbl CSO lead / trailing-silence discipline.
+    # Hardware mode accepts ONLY the loader's private ring PA; 0xFFFF is the emulator/unit-test
+    # SW-ring sentinel (no BAR0 I/O, ring in host DRAM).  With QCFG_F_AUDIO clear (or no M5451 /
+    # invalid telemetry) no port or ring address is ever touched.
+
+    # va_ring_silence(R_A0 = ring offset, R_A1 = count): write 0x80 bytes (wrapping the 4 KiB
+    # ring), then FLUSHB.  Preserves R_M0..R_M2.
+    a.label("va_ring_silence")
+    e.enter(R_M0, R_M1, R_M2)
+    e.br_if(R_A1, "==", 0, "vrs_ret")
+    e.ld(R_M0, "va_ring")
+    e.andi(R_A0, R_A0, VAIO_AUDIO_RING_MASK)
+    a.mov(R_M1, R_A0)                   # ring offset
+    a.mov(R_M2, R_A1)                   # remaining count
+    e.li(R_V0, 0x80)
+    a.label("vrs_lp")
+    a.add(R_TMP, R_M0, R_M1)
+    a.label("vrs_sr8")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "vrs_sr8")
+    a.st8_vga(R_TMP, R_V0, vga_sel=25)  # uncached #86a store -> immediately visible to M5451 DMA
+    a.addi(R_M1, R_M1, 1)
+    e.andi(R_M1, R_M1, VAIO_AUDIO_RING_MASK)
+    a.addi(R_M2, R_M2, -1)
+    a.cmpi(R_M2, 0)
+    a.br_cc(CC_NE, "vrs_lp")
+    a.alu1(0x72800003)                  # FLUSHB
+    a.fence()
+    a.label("vrs_ret")
+    e.leave(R_M0, R_M1, R_M2)
+
+    # va_audio_flush(): clean reset of the output to silence (ASC mode change / FIFO clear /
+    # init): the whole 4 KiB ring becomes 0x80 and the next hardware-mode stream resyncs to CSO.
+    a.label("va_audio_flush")
+    e.enter()
+    e.ld(R_V0, "va_enabled")
+    e.br_if(R_V0, "==", 0, "vaf_ret")
+    e.sti("va_wpos", 0)
+    e.sti("va_synced", 0)
+    e.li(R_A0, 0)
+    e.li(R_A1, VAIO_AUDIO_RING_SIZE)
+    e.call("va_ring_silence")
+    a.label("vaf_ret")
+    e.leave()
+
+    # va_audio_init(): validate QCFG_F_AUDIO + loader telemetry; only then enable the ring.
+    a.label("va_audio_init")
+    e.enter(R_M0, R_M1)
+    e.sti("va_enabled", 0)
+    e.sti("va_bar0", 0)
+    e.sti("va_ring", 0)
+    e.sti("va_wpos", 0)
+    e.sti("va_synced", 0)
+    e.ld(R_V0, "cfg_flags")
+    e.br_bits(R_V0, QCFG_F_AUDIO, "vai_fail", set_=False)
+    a.movl(R_V1, VAIO_AUDIO_MAGIC_ADDR)
+    a.ld32_phys(R_V0, R_V1)             # loader completed m5451_init_mac_audio()
+    e.br_if(R_V0, "!=", VAIO_AUDIO_MAGIC, "vai_fail")
+    a.movl(R_V1, VAIO_AUDIO_BAR0_ADDR)
+    a.ld32_phys(R_M0, R_V1)             # ALi M5451 BAR0 I/O port (0 = loader did not start it)
+    a.movl(R_V1, VAIO_AUDIO_RING_ADDR)
+    a.ld32_phys(R_M1, R_V1)             # private ring PA (0 = none)
+    e.br_if(R_M0, "==", 0, "vai_fail")
+    e.br_if(R_M1, "==", 0, "vai_fail")
+    e.st("va_bar0", R_M0)
+    e.st("va_ring", R_M1)
+    e.br_if(R_M0, "==", VAIO_AUDIO_SW_TEST_BAR0, "vai_test")
+    # hardware mode: 16-bit I/O BAR range and ONLY the loader's private 4 KiB ring
+    e.br_if(R_M0, ">u", 0xFFFC, "vai_fail")
+    e.br_if(R_M1, "!=", VAIO_AUDIO_RING_PA, "vai_fail")
+    e.sti("va_enabled", 1)
+    e.call("va_audio_flush")
+    a.br("vai_done")
+    a.label("vai_test")
+    # emulator/unit-test SW ring: 4-byte-aligned 4 KiB window in host DRAM below ACPI tables
+    e.br_bits(R_M1, 3, "vai_fail")
+    e.br_if(R_M1, "<u", 0x00100000, "vai_fail")
+    e.br_if(R_M1, ">=u", VAIO_AUDIO_DRAM_LIMIT - VAIO_AUDIO_RING_SIZE, "vai_fail")
+    e.sti("va_enabled", 1)
+    e.call("va_audio_flush")
+    a.br("vai_done")
+    a.label("vai_fail")
+    e.sti("va_enabled", 0)
+    e.sti("va_bar0", 0)
+    e.sti("va_ring", 0)
+    e.sti("va_synced", 0)
+    a.label("vai_done")
+    e.leave(R_M0, R_M1)
+
+    # va_audio_sync(): select channel 0, read CSO, resync (clear [CSO, CSO+LEAD) to silence and
+    # place WPOS at CSO+LEAD) when the lead is below LEAD_LOW or above LEAD_HIGH.  Hardware mode
+    # only.  Preserves R_M0..R_M2.
+    a.label("va_audio_sync")
+    e.enter(R_M0, R_M1, R_M2)
+    e.ld(R_M0, "va_bar0")
+    a.addl(R_A0, R_M0, 0xA0)            # GC_CIR: select channel 0
+    a.addi(R_A1, 63, 0)
+    e.call("port_out8_sync")
+    a.addl(R_A0, R_M0, 0xE0)            # dword CSO_ALPHA_FMS -> CSO in bits 31:16
+    a.addl(R_A2, R_M0, 0xE4)
+    a.in32_r0(R_A0, R_A2)
+    a.shri(R_V0, 0, 16)
+    e.andi(R_V0, R_V0, VAIO_AUDIO_RING_MASK)
+    a.mov(R_M2, R_V0)                   # M2 = live CSO
+    e.ld(R_V1, "va_synced")
+    e.br_if(R_V1, "==", 0, "vas_resync")
+    e.ld(R_V1, "va_wpos")
+    a.sub(R_V1, R_V1, R_M2)
+    e.andi(R_V1, R_V1, VAIO_AUDIO_RING_MASK)
+    e.br_if(R_V1, "<u", VAIO_AUDIO_LEAD_LOW, "vas_resync")
+    e.br_if(R_V1, "<=u", VAIO_AUDIO_LEAD_HIGH, "vas_done")
+    a.label("vas_resync")
+    a.mov(R_A0, R_M2)
+    e.li(R_A1, VAIO_AUDIO_LEAD)
+    e.call("va_ring_silence")
+    e.addi(R_V2, R_M2, VAIO_AUDIO_LEAD)
+    e.andi(R_V2, R_V2, VAIO_AUDIO_RING_MASK)
+    e.st("va_wpos", R_V2)
+    e.sti("va_synced", 1)
+    a.label("vas_done")
+    e.leave(R_M0, R_M1, R_M2)
+
+    # va_audio_stream(R_A0 = frames, R_A1 = 0 mix asc_mixbuf stereo / 1 silence): stream U8
+    # mono frames into the ring, advance WPOS, pad VAIO_AUDIO_PAD bytes of trailing 0x80 after
+    # WPOS without advancing it.  Preserves R_M0..R_M4.
+    a.label("va_audio_stream")
+    e.enter(R_M0, R_M1, R_M2, R_M3, R_M4)
+    a.mov(R_M0, R_A0)
+    a.mov(R_M4, R_A1)
+    e.ld(R_V0, "va_enabled")
+    e.br_if(R_V0, "==", 0, "vast_ret")
+    e.br_if(R_M0, "==", 0, "vast_ret")
+    e.ld(R_M3, "va_ring")
+    e.ld(R_V0, "va_bar0")
+    e.br_if(R_V0, "==", VAIO_AUDIO_SW_TEST_BAR0, "vast_synced")
+    e.call("va_audio_sync")
+    a.label("vast_synced")
+    e.ld(R_M2, "va_wpos")
+    e.li(R_M1, 0)                       # source slot index 2*k
+    a.label("vast_lp")
+    e.br_if(R_M4, "!=", 0, "vast_sil")
+    e.ldx(R_V0, "asc_mixbuf", R_M1)     # L
+    a.addi(R_V4, R_M1, 1)
+    e.ldx(R_V1, "asc_mixbuf", R_V4)     # R
+    a.add(R_V0, R_V0, R_V1)
+    a.shri(R_V0, R_V0, 1)               # (L + R) >> 1
+    a.br("vast_store")
+    a.label("vast_sil")
+    e.li(R_V0, 0x80)
+    a.label("vast_store")
+    a.add(R_TMP, R_M3, R_M2)
+    a.label("vast_sr8")
+    a.rdcsr_sr8(R_TMP2)
+    a.testi(R_TMP2, 8)
+    a.br_cc(CC_E, "vast_sr8")
+    a.st8_vga(R_TMP, R_V0, vga_sel=25)
+    a.addi(R_M2, R_M2, 1)
+    e.andi(R_M2, R_M2, VAIO_AUDIO_RING_MASK)
+    a.addi(R_M1, R_M1, 2)
+    a.addi(R_M0, R_M0, -1)
+    a.cmpi(R_M0, 0)
+    a.br_cc(CC_NE, "vast_lp")
+    e.st("va_wpos", R_M2)
+    a.mov(R_A0, R_M2)
+    e.li(R_A1, VAIO_AUDIO_PAD)
+    e.call("va_ring_silence")
+    a.label("vast_ret")
+    e.leave(R_M0, R_M1, R_M2, R_M3, R_M4)
 
     # ------------------------------------------------------------------ _NoAudioOut
     # aud_rate_start
@@ -4686,6 +4944,7 @@ def emit_asc(e: E) -> None:
     e.call("asc_fifo_reset0")
     e.call("asc_fifo_reset1")
     e.call("asc_lower_irq")
+    e.call("va_audio_flush")
     e.st("asc_regs", R_M0, ASC_FIFOMODE)
     e.leave(R_M0)
     a.label("aw8_mode")
@@ -4697,6 +4956,7 @@ def emit_asc(e: E) -> None:
     e.call("asc_fifo_reset0")
     e.call("asc_fifo_reset1")
     e.call("asc_lower_irq")
+    e.call("va_audio_flush")
     e.li(R_A0, 0)
     e.br_if(R_M0, "==", 0, "aw8_act")
     e.li(R_A0, 1)
@@ -4754,6 +5014,7 @@ def emit_asc(e: E) -> None:
     e.call("asc_fifo_reset0")
     e.call("asc_fifo_reset1")
     stfi("empty", 1)
+    e.call("va_audio_init")
     e.leave()
 
 

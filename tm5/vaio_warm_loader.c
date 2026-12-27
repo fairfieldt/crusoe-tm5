@@ -603,6 +603,8 @@ static void radeon_m6_set_1280x600_xrgb8888(void) {
 #endif
 #define VAIO_AUDIO_RING_PA   0x00060000U
 #define VAIO_AUDIO_RING_SIZE 4096U
+#define VAIO_AUDIO_MAGIC_ADDR 0x0001FF1CU
+#define VAIO_AUDIO_MAGIC      0x4D353435U /* "M545": published only after M5451 init succeeded */
 
 static void m5451_wait_stimer(uint16_t bar0) {
     uint32_t t0 = inl((uint16_t)(bar0 + 0xC8U));
@@ -637,9 +639,11 @@ static uint16_t m5451_ac97_read(uint16_t bar0, uint8_t reg) {
 
 static void m5451_init_mac_audio(void) {
     volatile uint32_t *ainfo = (volatile uint32_t *)(uintptr_t)0x0001FF28U;
+    volatile uint32_t *amagic = (volatile uint32_t *)(uintptr_t)VAIO_AUDIO_MAGIC_ADDR;
     ainfo[0] = 0U;
     ainfo[1] = 0U;
     ainfo[2] = 0U;
+    *amagic = 0U;
 
     uint8_t adev = 0xFFU;
     for (uint8_t d = 0; d < 32; d++) {
@@ -733,6 +737,7 @@ static void m5451_init_mac_audio(void) {
     ainfo[0] = (uint32_t)bar0;
     ainfo[1] = VAIO_AUDIO_RING_PA;
     ainfo[2] = ((uint32_t)(codec_ok ? 1U : 0U) << 31) | ((uint32_t)(vid1 & 0x7FFFU) << 16) | vid2;
+    *amagic = VAIO_AUDIO_MAGIC;
 }
 #endif
 
