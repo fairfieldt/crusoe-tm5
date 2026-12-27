@@ -141,7 +141,8 @@ def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
                poll_every: int = 1000, screendump_at: int = 0, screendump_ppm: Path | None = None,
                timeout_s: float = 600.0, screen: tuple[int, int] = (640, 480),
                vbe: tuple[int, int] | None = None, realtime_hz: int = 0,
-               panel8: bool = False) -> dict[str, object]:
+               panel8: bool = False, trace_file: Path | None = None,
+               trace_events: str = "ide_bus_exec_cmd") -> dict[str, object]:
     """Full native platform (SYS + IO) on qemu-system-tm5.  With `screendump_at`, a QMP screendump
     of the host framebuffer (`vbe`, default 800x600x32 VBE) is taken when the SYS trace prints its checkpoint at
     `screendump_at` retired instructions (the program must keep the screen static afterwards).
@@ -177,8 +178,10 @@ def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
         img = build_quadra_disk(stage2_code=code, config_bytes=cfg, ram_init=ram_init, rom_bytes=rom, vbe=fb)
         snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
         kw: dict[str, object] = {}
+        if trace_file is not None:
+            kw.update(trace_events=trace_events, trace_file=trace_file)
         if screendump_ppm is not None:
-            kw = dict(qmp_on_marker=b"Q:CK", qmp_on_marker_count=1,
+            kw.update(qmp_on_marker=b"Q:CK", qmp_on_marker_count=1,
                       qmp_callback=lambda sock: _qmp_screendump(sock, screendump_ppm))
         res = run_m68k_on_tm5(disk_bytes=img, load_mbr=snap, slave_disk_path=hda, stop_marker=b"M68K:END",
                               timeout_s=timeout_s, **kw)
@@ -210,13 +213,14 @@ def differential(csrc: str, *, max_insns: int, disk: bytearray | None = None, po
                  screendump_at: int = 0, screendump_ppm: Path | None = None,
                  screen: tuple[int, int] = (640, 480),
                  vbe: tuple[int, int] | None = None,
-                 panel8: bool = False) -> tuple[dict, dict, list[str]]:
+                 panel8: bool = False,
+                 trace_file: Path | None = None) -> tuple[dict, dict, list[str]]:
     code, entry = compile_prog(csrc)
     ram = make_ram(code)
     py = run_python(ram, entry, max_insns=max_insns, disk=disk, screen=screen)
     nat = run_native(ram, entry, max_insns=max_insns, disk=disk, poll_every=poll_every,
                      screendump_at=screendump_at, screendump_ppm=screendump_ppm, screen=screen, vbe=vbe,
-                     panel8=panel8)
+                     panel8=panel8, trace_file=trace_file)
     return nat, py, diff_runs(nat, py)
 
 
@@ -353,6 +357,36 @@ int main(void) {
     REG(3) = 0x02; L(REG(4)); L(REG(14)); via2();
     L(0xBB);
     return 0x600D;
+}
+"""
+
+PROG_SCSI_EXTENTS_WRITE_SYNC = SCSI_LIB + r"""
+static void dma_out_fill(u32 len, u16 val) {
+    u32 i;
+    set_tc(len);
+    REG(3) = 0x90;
+    for (i = 0; i < len; i += 2) PD16 = val;
+    wait_int();
+}
+int main(void) {
+    static const u8 tur[6] = {0x00, 0, 0, 0, 0, 0};
+    static const u8 rs[6] = {0x03, 0, 0, 0, 18, 0};
+    static const u8 rd[10] = {0x28, 0, 0, 0, 0, 15, 0, 0, 2, 0};
+    static const u8 wr[10] = {0x2a, 0, 0, 0, 0, 15, 0, 0, 2, 0};
+    static const u8 wr32[10] = {0x2a, 0, 0, 0, 0, 32, 0, 0, 1, 0};
+    static const u8 sync[10] = {0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    u32 sum, exp, i;
+    sel(0, tur, 6, 0x42); status();
+    sel(0, rs, 6, 0x42); fifo_in(18); status();
+    sel(0, tur, 6, 0x42); status();
+    sel(0, wr, 10, 0x42); dma_out_fill(2 * 512, 0xA55A); status();
+    sel(0, wr32, 10, 0x42); dma_out_fill(512, 0xDEAD); status();
+    sel(0, rd, 10, 0x42); sum = dma_in(2 * 512, 2); status();
+    exp = 0;
+    for (i = 0; i < 512; i++) exp = (exp << 1 | exp >> 31) ^ 0xA55A;
+    if (sum != exp || BUF[0] != 0xA5 || BUF[1] != 0x5A) return 0xBAD0;
+    sel(0, sync, 10, 0x42); status();
+    return 0xE7E7;
 }
 """
 
@@ -750,9 +784,94 @@ class QuadraIODifferential(unittest.TestCase):
 
     def test_esp_scsi_disk(self) -> None:
         disk = make_disk(4096)
-        nat, py, diffs = differential(PROG_SCSI, max_insns=400_000, disk=disk)
-        self.assertEqual(py["d"][7], 0x600D, py["reason"])
-        self.check(nat, py, diffs)
+        with tempfile.TemporaryDirectory(prefix="qio-trace-") as td:
+            trace_path = Path(td) / "ide.trace"
+            nat, py, diffs = differential(PROG_SCSI, max_insns=400_000, disk=disk, trace_file=trace_path)
+            self.assertEqual(py["d"][7], 0x600D, py["reason"])
+            self.check(nat, py, diffs)
+            cmds = [ln for ln in trace_path.read_text().splitlines() if "ide_bus_exec_cmd" in ln]
+            self.assertTrue(any("cmd 0xe7" in ln for ln in cmds),
+                            "SYNCHRONIZE CACHE did not issue ATA FLUSH CACHE (0xE7)")
+
+    def test_esp_scsi_extents_write_and_synchronize_cache(self) -> None:
+        """QDISK_EXTENTS: ESP writes translate only inside two validated extents, an out-of-table
+        write is dropped, and SYNCHRONIZE CACHE sends ATA FLUSH CACHE after the two sector writes."""
+        import struct
+
+        from m68k_stage2_cms import build_m68k_stage2_binary
+        from quadra_stage2_common import QCFG_F_QEMU_EXIT, QDISK_EXTENTS
+        from quadra_stage2_harness import (build_quadra_boot_config, build_quadra_disk,
+                                           make_test_rom, quadra_binary)
+        from test_m68k040_stage2 import parse_040_report
+        from test_m68k_stage2_cms import ensure_vaio_mbr_snapshot, run_m68k_on_tm5
+
+        code, entry = compile_prog(PROG_SCSI_EXTENTS_WRITE_SYNC)
+        ram = make_ram(code)
+        rom = make_test_rom(entry, STACK)
+        stage2_code, _ = quadra_binary(with_io=True)
+        snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
+
+        def cfg_with_table(table: bytes) -> bytes:
+            cfg = build_quadra_boot_config(max_insns=200_000, poll_every=1000,
+                                           qflags=QCFG_F_QEMU_EXIT, disk_mode=QDISK_EXTENTS,
+                                           disk_blocks=64, dump=(LOG, LOG_LEN), mac_screen=(640, 480))
+            pad = 0xF000 - len(cfg)             # config is copied to PA 0x10000; table at 0x1F000
+            assert pad >= 0
+            return cfg + bytes(pad) + table
+
+        # First pass only fixes the boot image length; the table content has a fixed size.
+        placeholder = bytes(16 + 2 * 8)
+        img0 = build_quadra_disk(stage2_code=stage2_code, config_bytes=cfg_with_table(placeholder),
+                                 ram_init=ram, rom_bytes=rom)
+        base_lba = (len(img0) + 511) // 512
+        ext0 = (base_lba, 16)                  # file sectors 0..15
+        ext1 = (base_lba + 32, 16)             # file sectors 16..31 (16-sector gap = decoy)
+        xchk = 0x4D414345 ^ 32 ^ 2 ^ ext0[0] ^ ext0[1] ^ ext1[0] ^ ext1[1]
+        table = struct.pack("<IIIIIIII", 0x4D414345, 32, 2, xchk,
+                            ext0[0], ext0[1], ext1[0], ext1[1])
+        img = build_quadra_disk(stage2_code=stage2_code, config_bytes=cfg_with_table(table),
+                                ram_init=ram, rom_bytes=rom)
+        self.assertEqual(len(img), len(img0))
+
+        full = bytearray((base_lba + 128) * 512)
+        full[:len(img)] = img
+        for s in range(base_lba, base_lba + 128):
+            if not (ext0[0] <= s < ext0[0] + ext0[1] or ext1[0] <= s < ext1[0] + ext1[1]):
+                full[s * 512:(s + 1) * 512] = bytes([0xD0 + (s & 7)]) * 512
+
+        def file_lba(fsec: int) -> int:
+            return ext0[0] + fsec if fsec < 16 else ext1[0] + (fsec - 16)
+
+        for fsec in range(32):
+            off = file_lba(fsec) * 512
+            full[off:off + 512] = struct.pack(">II", 0x4D414300 + fsec, 0xA55A0000 + fsec) * 64
+        before = bytes(full)
+
+        with tempfile.TemporaryDirectory(prefix="qio-ext-") as td:
+            hda_path = Path(td) / "hda.img"
+            hda_path.write_bytes(before)
+            trace_path = Path(td) / "ide.trace"
+            res = run_m68k_on_tm5(disk_bytes=before, hda_path_override=hda_path, load_mbr=snap,
+                                  stop_marker=b"M68K:END", timeout_s=120.0,
+                                  trace_events="ide_bus_exec_cmd", trace_file=trace_path)
+            rep = parse_040_report(str(res["serial"]))
+            self.assertIsNotNone(rep, str(res["serial"])[-3000:])
+            self.assertEqual(rep["d"][7], 0xE7E7, f"guest readback/sync failed: {rep}")
+            after = hda_path.read_bytes()
+            allowed = [((ext0[0] + 15) * 512, (ext0[0] + 16) * 512),
+                       (ext1[0] * 512, (ext1[0] + 1) * 512)]
+            diff = [i for i in range(len(before)) if before[i] != after[i]]
+            self.assertTrue(diff, "extent-mode SCSI writes did not reach the backing image")
+            outside = [i for i in diff if not any(lo <= i < hi for lo, hi in allowed)]
+            self.assertEqual(outside, [], f"writes escaped the validated extents ({len(outside)} bytes)")
+            for lo, _hi in allowed:
+                self.assertEqual(after[lo:lo + 512], bytes([0xA5, 0x5A]) * 256)
+            cmds = [ln for ln in trace_path.read_text().splitlines() if "ide_bus_exec_cmd" in ln]
+            w30 = [i for i, ln in enumerate(cmds) if "cmd 0x30" in ln]
+            sync_e7 = [i for i, ln in enumerate(cmds) if "cmd 0xe7" in ln]
+            self.assertEqual(len(w30), 2, f"expected 2 ATA sector writes (OOB dropped), got {cmds}")
+            self.assertEqual(len(sync_e7), 1, f"expected one ATA FLUSH CACHE, got {cmds}")
+            self.assertGreater(sync_e7[0], w30[-1], f"flush did not follow writes: {cmds}")
 
     def test_dafb_regs_vbl(self) -> None:
         nat, py, diffs = differential(PROG_DAFB_REGS, max_insns=5_000_000)
