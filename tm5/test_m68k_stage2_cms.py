@@ -444,11 +444,14 @@ def run_m68k_on_tm5(
     timeout_s: float = 60.0,
     stream_serial: bool = False,
     code_dump: Path | None = None,
+    trace_events: str | None = None,
+    trace_file: Path | None = None,
 ) -> dict[str, object]:
     """Boot a Stage-2 M68k disk image on `qemu-system-tm5 -M vaio-c1msx`.
 
     Sub-word loads keep the destination's upper bits, as on the real chip, if this QEMU can do it
-    (TM5_SUBWORD_MERGE=0: zero-extend).  `code_dump`: write native code memory there at exit."""
+    (TM5_SUBWORD_MERGE=0: zero-extend).  `code_dump`: write native code memory there at exit.
+    `trace_events` + `trace_file`: QEMU trace pattern (e.g. "ide_bus_exec_cmd"), written there."""
     modded_flash, _container, _report = build_modded_flash(evidence_dir)
 
     with tempfile.TemporaryDirectory(prefix="m68k-stage2-") as tmpdir:
@@ -497,6 +500,10 @@ def run_m68k_on_tm5(
             "-device",
             "isa-debug-exit,iobase=0xf4,iosize=4",
         ]
+        if trace_events is not None:
+            if trace_file is None:
+                raise ValueError("trace_events requires trace_file")
+            cmd += ["-trace", f"enable={trace_events},file={trace_file.resolve()}"]
         if slave_disk_path is not None:
             cmd += ["-drive", f"file={slave_disk_path},format=raw,if=ide,index=1,snapshot=on"]
         if screendump_ppm is not None or qmp_callback is not None:
@@ -1197,6 +1204,7 @@ class TestM68kStage2CMS(unittest.TestCase):
             file_init_sz: int | None = None,
             file_attr_flags: int = 0,
             bm_clear_lcn: int | None = None,
+            new_file_name: str = "quadra-dross.hda",
         ) -> tuple[bytearray, int, list[tuple[int, int]]]:
             # 4 MiB total disk (8192 sectors):
             #   LBA 0: MBR
@@ -1239,18 +1247,23 @@ class TestM68kStage2CMS(unittest.TestCase):
             #   LCN 40..41: mac.dsk Extent 1 (2 clusters = 16 sectors = 8 KiB)
             #   LCN 60: hiberfil.sys (if enabled)
             file_runs = [(20, 2), (40, 2)]
+            quadra_dross_runs = [(80, 2), (100, 2)]
+            quadra_runs = [(120, 2), (140, 2)]
             file_sz = 4 * 4096  # 16 KiB = 32 sectors
-            # Populate distinct recognizable patterns in Extent 0 & Extent 1
-            for ci, (lcn, cnt) in enumerate(file_runs):
-                for s in range(cnt * spc):
-                    fsec = ci * 16 + s
-                    pat = struct.pack(">II", 0x4D414330 + fsec, 0xA55A0000 + fsec) * 64
-                    lba = p5_start + lcn * spc + s
-                    disk[lba * 512 : (lba + 1) * 512] = pat
+            # Populate distinct recognizable patterns in each file's two extents
+            for tag, runs in ((0x4D414330, file_runs), (0x51445200, quadra_dross_runs),
+                              (0x51445280, quadra_runs)):
+                for ci, (lcn, cnt) in enumerate(runs):
+                    for s in range(cnt * spc):
+                        fsec = ci * 16 + s
+                        pat = struct.pack(">II", tag + fsec, 0xA55A0000 + fsec) * 64
+                        lba = p5_start + lcn * spc + s
+                        disk[lba * 512 : (lba + 1) * 512] = pat
 
             # Build $Bitmap (mark all used LCNs allocated)
             bm = bytearray(4096)
-            used_lcns = [0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20, 21, 40, 41, 60]
+            used_lcns = [0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20, 21, 40, 41, 60,
+                         80, 81, 100, 101, 120, 121, 140, 141]
             for u in used_lcns:
                 bm[u >> 3] |= 1 << (u & 7)
             if bm_clear_lcn is not None:
@@ -1272,9 +1285,12 @@ class TestM68kStage2CMS(unittest.TestCase):
                     rec_flags=3,
                 ),
                 6: build_mft_rec([nonres_attr(0x80, [(12, 1)], 4096)]),
-                10: build_mft_rec([res_attr(0x90, idx_root_payload([(11, "mac.dsk")]))], rec_flags=3),
+                10: build_mft_rec([res_attr(0x90, idx_root_payload(
+                    [(11, "mac.dsk"), (13, new_file_name), (14, "quadra.hda")]))], rec_flags=3),
                 11: build_mft_rec([nonres_attr(0x80, file_runs, file_sz, init_sz=file_init_sz, flags=file_attr_flags)]),
                 12: build_mft_rec([nonres_attr(0x80, [(60, 1)], 4096)]),
+                13: build_mft_rec([nonres_attr(0x80, quadra_dross_runs, file_sz)]),
+                14: build_mft_rec([nonres_attr(0x80, quadra_runs, file_sz)]),
             }
             for idx, rbytes in recs.items():
                 mft[idx * 1024 : (idx + 1) * 1024] = rbytes
@@ -1332,6 +1348,24 @@ int main(int argc, char **argv) {
             out_ok = run_case(clean_disk, "dross/mac.dsk", tbl_path)
             self.assertIn("rc=0 magic=4d414345 tot=32 next=2", out_ok, out_ok)
             self.assertIn(f"[{exp_ext[0][0]}:{exp_ext[0][1]}] [{exp_ext[1][0]}:{exp_ext[1][1]}]", out_ok, out_ok)
+
+            # Exact new-file provisioning review: D:\dross\quadra-dross.hda resolves to its own
+            # two extents, disjoint from D:\dross\quadra.hda and mac.dsk.  There is no fallback
+            # to quadra.hda when quadra-dross.hda is absent.
+            exp_new = [(264 + 80 * 8, 16), (264 + 100 * 8, 16)]
+            exp_old = [(264 + 120 * 8, 16), (264 + 140 * 8, 16)]
+            out_new = run_case(clean_disk, "dross/quadra-dross.hda", td_p / "ext_new.bin")
+            self.assertIn("rc=0 magic=4d414345 tot=32 next=2", out_new, out_new)
+            self.assertIn(f"[{exp_new[0][0]}:{exp_new[0][1]}] [{exp_new[1][0]}:{exp_new[1][1]}]", out_new, out_new)
+            self.assertEqual(run_case(clean_disk, "DROSS\\QUADRA-DROSS.HDA"), out_new)
+            out_old = run_case(clean_disk, "dross/quadra.hda", td_p / "ext_old.bin")
+            self.assertIn("rc=0 magic=4d414345 tot=32 next=2", out_old, out_old)
+            self.assertIn(f"[{exp_old[0][0]}:{exp_old[0][1]}] [{exp_old[1][0]}:{exp_old[1][1]}]", out_old, out_old)
+            sectors_of = lambda exts: {s for s, c in exts for s in range(s, s + c)}
+            self.assertFalse(sectors_of(exp_new) & sectors_of(exp_old))
+            self.assertFalse(sectors_of(exp_new) & sectors_of(exp_ext))
+            d_no_new, _, _ = build_ntfs_disk(new_file_name="quadra-other.hda")
+            self.assertTrue(run_case(d_no_new, "dross/quadra-dross.hda").startswith("rc=8 "))
 
             # All safety refusals!
             d_dirty, _, _ = build_ntfs_disk(vol_flags=0x0001)

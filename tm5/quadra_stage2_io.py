@@ -50,6 +50,9 @@ QCFG disk_blocks.  QEMU's SCSI_DMA_BUF_SIZE (128 KiB) chunking is kept exactly (
 to the ESP state machine), but the chunk buffer is virtual: sectors are read on demand into a
 one-sector cache when the FIFO needs their bytes and written back as soon as the guest has
 supplied a whole sector (same guest-visible result, 1 KiB of buffers instead of 128 KiB).
+SYNCHRONIZE CACHE flushes the ATA drive's write cache (`ide_flush_cache`) when a validated
+backing disk is present, so all completed writes are durable before the command reports GOOD.
+The Python model's in-memory disk has no write cache, so it remains guest-visible identical.
 
 Framebuffer blit (QCFG_F_FB)
 ============================
@@ -2030,6 +2033,18 @@ def emit_scsi(e: E) -> None:
     a.label("dws_ret")
     e.leave(R_M4, R_M5)
 
+    # disk_flush() — SYNCHRONIZE CACHE: flush the backing ATA drive's write cache.
+    # disk_select's LBA-0 probe also rejects QDISK_NONE and an invalid QDISK_EXTENTS table,
+    # so a missing or unvalidated D: file never sends an ATA command (R_M4 = drive select).
+    a.label("disk_flush")
+    e.enter()
+    e.li(R_A0, 0)
+    e.call("disk_select")
+    e.br_if(R_A0, "==", -1, "dfl_ret")
+    e.call("ide_flush_cache")
+    a.label("dfl_ret")
+    e.leave()
+
     # disk_select(R_A0 = lba) -> R_A0 = physical lba (-1: none), R_M4 = drive select
     a.label("disk_select")
     e.ld(R_V0, "dev_mode")
@@ -2742,6 +2757,7 @@ def emit_scsi(e: E) -> None:
     e.br_bits(R_M1, 6, "esc_ill")
     a.br("esc_fin")
     a.label("esc_sync")
+    e.call("disk_flush")               # SYNCHRONIZE CACHE -> ATA FLUSH CACHE (durable writes)
     e.li(R_A0, GOOD)
     e.call("scsi_req_complete")
     a.br("esc_ret0")
