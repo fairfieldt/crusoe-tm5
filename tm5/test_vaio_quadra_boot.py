@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 import quadra_panel
-from quadra_stage2_common import QCFG_F_AUDIO, QCFG_MAGIC, QCFG_OFF
+from quadra_stage2_common import QCFG_F_AUDIO, QCFG_F_NO_ROM, QCFG_MAGIC, QCFG_OFF
 from vaio_quadra_boot import (
     DEFAULT_QUADRA_ROM,
     DEFAULT_SCREEN,
@@ -58,6 +58,11 @@ class TestVaioQuadraConfig(unittest.TestCase):
     def test_audio_flag(self):
         self.assertTrue(self._qcfg()["flags"] & QCFG_F_AUDIO, "audio is on by default for a VAIO build")
         self.assertFalse(self._qcfg(audio=False)["flags"] & QCFG_F_AUDIO)
+
+    def test_rom_free_audio_config(self):
+        flags = self._qcfg(no_rom=True)["flags"]
+        self.assertEqual(flags & (QCFG_F_NO_ROM | QCFG_F_AUDIO), QCFG_F_NO_ROM | QCFG_F_AUDIO)
+        self.assertEqual(self._qcfg(no_rom=True, audio=False)["flags"] ^ flags, QCFG_F_AUDIO)
 
     def test_wdt_encoding(self):
         self.assertEqual(wdt_regcc_for_seconds(2), 0x42)    # loader's proven 2 s reset

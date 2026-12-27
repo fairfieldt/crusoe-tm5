@@ -143,18 +143,19 @@ before.  On physical VAIO builds `CFG_FLAG_QUIET_COM1` is set, so no COM1 port w
   option (12.8 MiB, below the 24 MiB cap), `disk_blocks=524288` for a 256 MiB disposable ext4.
   Diagnostic compatibility check only; Dross source is not modified here.
 
-## Separate constraints (not solved by this boot prerequisite)
+## Audio and memory limits
 
-**Disk.**  This mode boots diskless (`QDISK_NONE`; the loader does not even resolve a D: file).
-Dross's q800 disk build expects the ESP SCSI controller with target 0; a separate ext4 image on
-the VAIO D: drive would need (a) a loader-side NTFS resolver for a new path (the existing
-`M68K_D_DRIVE_FILE` resolver is tied to the Mac `dross/quadra.hda`, which must not be overwritten
-or reused for Dross), (b) exposing it as `QDISK_EXTENTS` SCSI target 0 at 64 MiB, and (c) operator
-permission to provision that separate image on the VAIO.  Not exercised on hardware here.
+The EASC output goes to the loader's private ALi M5451 AC'97 ring when the
+loader reports a valid device. The runtime downmixes to mono; there is no
+capture path. `--no-audio` skips M5451 initialization for diagnosis. See
+[the audio notes](QUADRA-VAIO-AUDIO.md) for the difference between the tested
+ASC-to-ring behavior and physical speaker verification.
 
-**Audio.**  `quadra_stage2_io` models the EASC/ASC registers/FIFO/timing and its timing/IRQ
-behaviour, but does not play generated samples (`QCFG_F_AUDIO` is ignored by the native Quadra
-IO path; the ALi M5451 init in the loader is only enabled for the Mac Plus build).  Dross's
-`q800-audio` driver therefore has no audible output on the VAIO until a separate runtime change
-wires EASC output to the ALi M5451 AC'97 (task #2866).  This prerequisite leaves
-`QCFG_F_AUDIO` / bit 5 and the QCFG word layout untouched.
+Dross's desktop image expects ESP SCSI target 0. Use the explicit separate
+Dross data file above for that image; diskless mode is for diagnostics and
+does not satisfy the desktop's fsd readiness check. Never use the old Mac
+disk or the i586 boot-slot image as Dross's data disk.
+
+The managed q800 VM ordinarily has 128 MiB. At this runtime's 64 MiB, the
+compact Dross image passed each app individually with Notepad open in q800
+QEMU; several large app windows open at once can exhaust the guest's RAM.
