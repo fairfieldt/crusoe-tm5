@@ -139,12 +139,12 @@ no new option) the same ESCC channel A TX bytes are also recorded in a bounded r
 one u32 cell per character, `\r` ignored, `\n` starts the next of 6 lines (40 characters each,
 beyond that dropped) and increments the newline count.  `quadra_stage2_hud.scc_draw` shows the
 last 6 lines in uppercase ASCII at 6x10-pixel cells (5x7 font, full ASCII) plus a final
-`NL xxxxxxxx` row (newline count in hex): on a 1280x600 panel with a centered 640x480 Mac it is
-in the right border at (1000, 265), 240x70 px (the boot recorder's area); with a narrower border
-or full-bleed it is a bottom-left overlay (8, fb_height - 78).  It draws only cells whose glyph
-changed and only once a byte has been seen; read ESCC channel A data (GPA 0x5000C006 / 0x5000C026)
-writes for the text, e.g. `launcher: lists ...`, `launcher: started ...`, `first window frame`,
-`panic: restarting`.
+`NL xxxxxxxx` row (newline count in hex), always as a bottom-left overlay: x=8, y=fb_height-78,
+240x70 px (8,522 at 800x600 or 1280x600; the panel camera clips the right edge, and on the VAIO
+with a 1280x600 panel and a centered 640x480 Mac it overlaps the HUD's bottom three rows, JM/JF/JC).
+It draws only cells whose glyph changed and only once a byte has been seen; read ESCC channel A
+data (GPA 0x5000C006 / 0x5000C026) writes for the text, e.g. `launcher: lists ...`,
+`launcher: started ...`, `first window frame`, `panic: restarting`.
 
 ## Verification (source-level / offline)
 

@@ -37,10 +37,9 @@ Rows (all values hex; "a|b" = a in the upper 16 bits, b in the lower 16 bits):
   LD  x86 loader i8042 diag (phys 0x1FF04: st0 | cfg0<<8 | aux-ack<<16 | st1<<24)
 SCC-A text (also with QCFG_F_HUD or QCFG_F_BOOTREC; quadra_stage2_io.scc_wr records every ESCC
 channel A TX byte, Dross's q800 serial console): the last SCC_TXT_LINES (6) lines of up to
-SCC_TXT_COLS (40) characters, uppercase ASCII, in the right border when that is at least 240 px
-wide (VAIO 1280x600 with a 640x480 Mac: x0=1000, y0=265, 6x10-pixel cells; the boot recorder's
-column area, which it overlaps when the recorder is on too) or as a bottom-left overlay
-otherwise; the last row is "NL xxxxxxxx" (newline count, hex).  Drawn only once a TX byte exists.
+SCC_TXT_COLS (40) characters, uppercase ASCII, as a bottom-left overlay (x=8, y=fb_height-78,
+6x10-pixel cells; e.g. 8,522 at 800x600 and 1280x600 — the panel camera clips the right edge);
+the last row is "NL xxxxxxxx" (newline count, hex).  Drawn only once a TX byte exists.
 68040 JIT (zero in interpreter-only builds; "since refresh" = since the previous HUD refresh,
 16-bit fields saturate at FFFF, 24-bit at FFFFFF).  JP, JX and JI only exist in builds that count every
 exit ($M68K040_JIT_STATS=1, measurement builds) and in interpreter-only ones:
@@ -316,13 +315,9 @@ assert SCC_TXT_SIZE <= 0x1000 and SCC_TXT_BASE + SCC_TXT_SIZE <= 0x00B84000
 
 
 def scc_geometry(fb_w: int, fb_h: int, mac_w: int) -> tuple[int, int]:
-    """Python mirror of scc_draw's origin: the right border when SCC_TXT_COLS fit there (the boot
-    recorder's column area), else a bottom-left overlay of the screen."""
-    border = (fb_w - min(mac_w, fb_w)) // 2
-    w, h = SCC_TXT_COLS * 6, SCC_TXT_NROWS * SCC_TXT_ROW_H
-    if border >= w:
-        return fb_w - border + (border - w) // 2, max(0, (fb_h - h) // 2)
-    return 8, max(0, fb_h - h - 8)
+    """Python mirror of scc_draw's origin: always the bottom-left overlay (the panel camera clips
+    the right edge; x = 8, y = fb_h - height - 8)."""
+    return 8, max(0, fb_h - (SCC_TXT_LINES + 1) * SCC_TXT_ROW_H - 8)
 
 
 # HUD rows: (label, value source).  See the module docstring.
@@ -709,8 +704,8 @@ def emit_scc_draw(a, e) -> None:
     """scc_draw: SCC-A diagnostic serial text (quadra_stage2_io.SCC_TXT_*), drawn with QCFG_F_HUD
     or QCFG_F_BOOTREC once any TX byte has been recorded.  Shows the ring's last SCC_TXT_LINES
     lines (uppercase ASCII, SCC_TXT_COLS chars each) and a row "NL xxxxxxxx" (newline count in
-    hex).  Origin: the right border when SCC_TXT_COLS fit there (the boot recorder's area, which
-    it overlaps if the recorder is also on), else a bottom-left overlay (scc_geometry).
+    hex).  Origin: always the bottom-left overlay (scc_geometry: x=8, y=fb_height-78), since
+    the panel camera clips the right edge.
     Fixed 6x10 pixel cells at scale 1; only cells whose glyph changed are drawn (shadow in
     SCC_TXT_CELL), so a refresh costs 280 shadow compares plus the changed glyphs.  Saves
     T0..T5, M0..M5, F0..F3; clobbers V0..V5, A0..A2, TMP, TMP2, like hud_draw."""
@@ -741,19 +736,12 @@ def emit_scc_draw(a, e) -> None:
     a.addi(R_V0, R_V0, 4)
     e.br_if(R_V0, "<u", Reg(R_V1), "sd_inv")
     a.label("sd_geom")
-    e.call("dafb_mode_params")                  # A0 = mode -> V0 depth, V1 Mac width
+    e.call("dafb_mode_params")                  # A0 = mode -> V0 depth
     e.br_if(R_V0, "==", 0, "sd_ret")
-    e.ld(R_V2, "dafb_fb_w")
     e.ld(R_V3, "dafb_fb_h")
     e.ld(R_M3, "dafb_fb_stride")
-    e.br_if(R_V1, "<=u", Reg(R_V2), "sd_mw")
-    a.mov(R_V1, R_V2)
-    a.label("sd_mw")
-    a.sub(R_V4, R_V2, R_V1)
-    a.shri(R_V4, R_V4, 1)                       # border
-    e.li(R_V5, w)
-    e.br_if(R_V4, ">=u", Reg(R_V5), "sd_border")
-    # no room in the right border: bottom-left overlay
+    # always the bottom-left overlay (x = 8, y = fb_h - h - 8): the VAIO camera clips the right
+    # edge of the panel, so the right border is not usable for the serial text.
     e.li(R_M0, 8)
     e.li(R_V0, h + 8)
     e.br_if(R_V3, ">=u", Reg(R_V0), "sd_yov")
@@ -761,19 +749,6 @@ def emit_scc_draw(a, e) -> None:
     a.br("sd_go")
     a.label("sd_yov")
     a.sub(R_M1, R_V3, R_V0)
-    a.br("sd_go")
-    a.label("sd_border")
-    a.sub(R_V0, R_V4, R_V5)                     # border - w
-    a.shri(R_V0, R_V0, 1)
-    a.sub(R_V1, R_V2, R_V4)                     # fb_w - border
-    a.add(R_M0, R_V1, R_V0)
-    e.li(R_V0, h)
-    e.br_if(R_V3, ">=u", Reg(R_V0), "sd_ybc")
-    e.li(R_M1, 0)
-    a.br("sd_go")
-    a.label("sd_ybc")
-    a.sub(R_V0, R_V3, R_V0)
-    a.shri(R_M1, R_V0, 1)
     a.label("sd_go")
     # first displayed row is the oldest line after the current one: (CL + 1) % LINES
     a.movl(R_TMP, SCC_TXT_CL)

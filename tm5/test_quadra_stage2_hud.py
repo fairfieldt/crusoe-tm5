@@ -263,11 +263,13 @@ class TestHudUnit(unittest.TestCase):
         self.assertEqual(SCC_TXT_NROWS, SCC_TXT_LINES + 1)
         self.assertTrue(32 <= SCC_TXT_COLS <= 48)
 
-        # VAIO 1280x600 with a 640x480 Mac: right border; emulator 800x600 and full-bleed: bottom-left
-        self.assertEqual(scc_geometry(1280, 600, 640), (1000, 265))
-        self.assertEqual(scc_geometry(1120, 600, 640), (880, 265))      # border exactly 240 px
+        # always the bottom-left overlay (the panel camera clips the right edge)
+        self.assertEqual(scc_geometry(1280, 600, 640), (8, 522))
+        self.assertEqual(scc_geometry(1120, 600, 640), (8, 522))
         self.assertEqual(scc_geometry(800, 600, 640), (8, 522))
         self.assertEqual(scc_geometry(1280, 600, 1280), (8, 522))
+        self.assertEqual(scc_geometry(640, 480, 640), (8, 402))
+        self.assertEqual(scc_geometry(1280, 60, 640), (8, 0))           # too short: top-aligned
 
         # capture/display model: CR ignored, LF advances, lowercase uppercased, 40 cols, 6-line ring
         self.assertEqual(scc_model(""), [" " * SCC_TXT_COLS] * SCC_TXT_LINES + ["NL 00000000".ljust(SCC_TXT_COLS)])
