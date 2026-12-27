@@ -292,6 +292,42 @@ class Q800ElfBuild(unittest.TestCase):
                 vqb.build_vaio_quadra_elf(out_path=out, bare_metal=(b"", b""), q800_kernel=elf,
                                           q800_bundle=b"DROSSRV1")
 
+    def test_q800_disk_path_only_exact_separate_file(self) -> None:
+        self.assertEqual(vqb._q800_disk_rel("DROSS\\QUADRA-DROSS.HDA"), vqb.Q800_DISK_D_DRIVE_FILE)
+        self.assertEqual(vqb._q800_disk_rel("/dross/quadra-dross.hda"), vqb.Q800_DISK_D_DRIVE_FILE)
+        for bad in ("dross/quadra.hda", "D:/dross/quadra.hda", "dross/mac.dsk",
+                    "dross/../dross/quadra-dross.hda", "quadra-dross.hda", "x/quadra-dross.hda"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "must be exactly"):
+                vqb._q800_disk_rel(bad)
+
+    def test_q800_disk_build_uses_extents_path_never_mac_file(self) -> None:
+        code = tiny_kernel_bytes()
+        elf = m68k_elf([(0x10000, code, len(code) + 0x800)], entry=0x10000)
+        bundle = b"DROSSRV1" + bytes(4088)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "q.elf"
+            disk = Path(td) / "quadra-dross.hda"
+            disk.write_bytes(bytes(1 << 20))
+            info = vqb.build_vaio_quadra_elf(
+                out_path=out, q800_kernel=elf, q800_bundle=bundle,
+                q800_disk_file="dross/quadra-dross.hda", q800_disk_path=disk, wdt_sec=60, hud=False)
+            self.assertEqual(info["disk_blocks"], (1 << 20) // 512)
+            self.assertEqual(info["q800_disk_file"], "dross/quadra-dross.hda")
+            self.assertEqual(info["d_drive_file"], "dross/quadra-dross.hda")
+            data = out.read_bytes()
+            self.assertIn(b"dross/quadra-dross.hda", data)
+            self.assertNotIn(b'"dross/quadra.hda"', data)
+            # no local size copy -> refuse; Mac disk name / traversal -> refuse
+            with self.assertRaisesRegex(ValueError, "local copy"):
+                vqb.build_vaio_quadra_elf(out_path=out, q800_kernel=elf, q800_bundle=bundle,
+                                          q800_disk_file="dross/quadra-dross.hda")
+            with self.assertRaisesRegex(ValueError, "must be exactly"):
+                vqb.build_vaio_quadra_elf(out_path=out, q800_kernel=elf, q800_bundle=bundle,
+                                          q800_disk_file="dross/quadra.hda", q800_disk_path=disk)
+            with self.assertRaisesRegex(ValueError, "explicitly selected"):
+                vqb.build_vaio_quadra_elf(out_path=out, q800_kernel=elf, q800_bundle=bundle,
+                                          q800_disk_path=disk)
+
 
 def _qemu_available() -> bool:
     try:

@@ -22,7 +22,10 @@ ROM-free q800 Dross direct boot (`--q800-kernel KERNEL.ELF --q800-bundle BOOT.BU
   inflates both directly to their final guest addresses (no double copy in guest RAM).  The
   kernel gets QEMU `-M q800` bootinfo records at its __bootinfo (`BI_RAMDISK` points at the plain
   DROSSRV1 bundle placed at `(ram_size - len) & ~0xFFF`), reset PC vector at guest PA 4, and no
-  Quadra ROM, no disk and no D:/dross/quadra.hda access.
+  Quadra ROM or D:/dross/quadra.hda access.  An explicit q800 data image may be enabled ONLY at the
+  exact D:/dross/quadra-dross.hda (`q800_disk_file=...`, CLI `--q800-disk-file` plus a local size
+  copy via `--q800-disk-path`/`--hda`): QCFG uses QDISK_EXTENTS, the loader resolves+validates the
+  extent table (checksum, sectors, extents) and halts before Stage-2 if validation fails.
 
 Stage on the VAIO netboot agent ONLY via:
   curl -fsS -X POST --data-binary @/tmp/vaio-quadra.elf \
@@ -130,6 +133,21 @@ Q800_DEFAULT_SCREEN = (800, 600)
 Q800_BOOTINFO_MAC_VADDR = Q800_VIDEO_BASE + 0xE00   # QEMU macfb default 800x600x8 mode offset
 Q800_BOOTINFO_MAC_VROW = 0x340
 Q800_BOOTINFO_SCCBASE = 0x5000C020
+# The only D: path allowed for a q800 data image.  Never the Mac disk (DEFAULT_D_DRIVE_FILE = dross/quadra.hda).
+Q800_DISK_D_DRIVE_FILE = "dross/quadra-dross.hda"
+
+
+def _q800_disk_rel(path: str) -> str:
+    """Normalise and strictly validate the explicit q800 D: disk path; never fall back to the Mac file."""
+    rel = str(path).replace("\\", "/").strip("/")
+    while "//" in rel:
+        rel = rel.replace("//", "/")
+    parts = [part for part in rel.split("/") if part not in ("", ".")]
+    if len(parts) != 2 or parts[0].lower() != "dross" or parts[1].lower() != "quadra-dross.hda":
+        raise ValueError(
+            f"q800 disk path must be exactly D:/{Q800_DISK_D_DRIVE_FILE} "
+            f"(never D:/{DEFAULT_D_DRIVE_FILE} or another file): {path!r}")
+    return Q800_DISK_D_DRIVE_FILE
 
 
 def load_quadra_rom(path: Path) -> bytes:
@@ -411,6 +429,8 @@ def build_vaio_quadra_elf(
     bare_metal: tuple[bytes, bytes] | None = None,
     q800_kernel: bytes | Path | None = None,
     q800_bundle: bytes | Path | None = None,
+    q800_disk_file: str | None = None,
+    q800_disk_path: Path | None = None,
 ) -> dict[str, object]:
     """Build the Multiboot1 ELF.
 
@@ -440,22 +460,33 @@ def build_vaio_quadra_elf(
     q800_mode = q800_kernel is not None or q800_bundle is not None
     q800_info: dict[str, object] | None = None
     q800_comp: dict[str, bytes] | None = None
+    disk_rel: str | None = None
     if q800_mode:
         if q800_kernel is None or q800_bundle is None:
             raise ValueError("q800 direct boot needs both q800_kernel (ELF) and q800_bundle (boot.bundle)")
         if bare_metal is not None:
             raise ValueError("q800 direct boot cannot be combined with bare_metal")
-        if hda_path is not None:
-            raise ValueError("q800 direct boot is ROM/disk-free; do not pass hda_path")
+        if q800_disk_file is not None:
+            disk_rel = _q800_disk_rel(q800_disk_file)
+            local_disk = q800_disk_path if q800_disk_path is not None else hda_path
+            if local_disk is None:
+                raise ValueError("q800 disk needs q800_disk_path (or hda_path) pointing at a local copy for its size")
+            disk_blocks = hda_blocks(Path(local_disk))
+        else:
+            disk_rel = None
+            if q800_disk_path is not None or hda_path is not None:
+                raise ValueError(
+                    f"q800 direct boot is diskless unless q800_disk_file={Q800_DISK_D_DRIVE_FILE!r} is "
+                    "explicitly selected (hda_path alone is refused)")
+            disk_blocks = 0
         kernel_bytes = _as_bytes(q800_kernel)
         bundle_bytes = _as_bytes(q800_bundle)
         q800_info = build_q800_boot_image(kernel_bytes, bundle_bytes, ram_size=Q_GUEST_RAM_MAX)
         q800_comp = compress_q800_payloads(q800_info)
         ram_blob = b""
         rom_blob = b""
-        disk_blocks = 0
         mac_width, mac_height = Q800_DEFAULT_SCREEN
-        cfg_blob = build_quadra_boot_config(disk_blocks=0, mac_width=mac_width, mac_height=mac_height,
+        cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
                                             mac_depth=8, hud=hud, boot_rec=boot_rec, ram_size=Q_GUEST_RAM_MAX,
                                             no_rom=True)
     elif bare_metal:
@@ -507,7 +538,10 @@ def build_vaio_quadra_elf(
         "#define RV32_PCI_PASSTHRU 0U",
         f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",
         f"#define RV32_WDT_REGCC 0x{wdt_regcc:02X}U",
-        *([] if q800_mode else [f'#define M68K_D_DRIVE_FILE "{safe_rel}"']),
+        *(
+            [f'#define M68K_D_DRIVE_FILE "{disk_rel if q800_mode else safe_rel}"']
+            if ((not q800_mode) or (q800_mode and disk_rel is not None)) else []
+        ),
         *(
             [
                 "#define Q800_BOOT 1",
@@ -519,6 +553,10 @@ def build_vaio_quadra_elf(
                 f"#define Q800_BUNDLE_HOST_PA 0x{Q_GUEST_RAM_PA + int(q800_info['initrd_guest_pa']):08X}U",
                 f"#define Q800_BUNDLE_Z_LEN {len(q800_comp['bundle_z'])}U",
                 f"#define Q800_BUNDLE_RAW_LEN {len(q800_info['bundle'])}U",
+                *(
+                    ["#define Q800_DISK_REQUIRED 1", f"#define Q800_DISK_BLOCKS {disk_blocks}U"]
+                    if disk_rel is not None else []
+                ),
             ]
             if q800_mode else []
         ),
@@ -602,7 +640,7 @@ def build_vaio_quadra_elf(
         "elf_end": hex(elf_hi),
         "stage2_bytes": len(stage2_bin),
         "stage2_molecules": audit_stats.get("molecules") if isinstance(audit_stats, dict) else None,
-        "d_drive_file": None if q800_mode else safe_rel,
+        "d_drive_file": (disk_rel if q800_mode else safe_rel),
         "disk_blocks": disk_blocks,
         "mac_screen": f"{mac_width}x{mac_height}x8",
         "rom_patched": is_panel_size(mac_width, mac_height),
@@ -627,6 +665,8 @@ def build_vaio_quadra_elf(
             "entry": hex(int(q800_info["entry"])),
             "records_guest_pa": hex(int(q800_info["records_guest_pa"])),
             "initrd_guest_pa": hex(int(q800_info["initrd_guest_pa"])),
+            "q800_disk_file": disk_rel,
+            "q800_disk_blocks": disk_blocks if disk_rel else 0,
         })
     return info
 
@@ -636,11 +676,17 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--rom", type=Path, default=DEFAULT_QUADRA_ROM)
     ap.add_argument("--hda", type=Path, default=None,
-                    help="local copy of the .hda staged on D: (for its size; required for Mac ROM boot)")
+                    help="local copy of the .hda staged on D: (for its size; required for Mac ROM boot; "
+                         "also accepted as the local size copy for --q800-disk-file)")
     ap.add_argument("--q800-kernel", type=Path, default=None,
                     help="ROM-free q800 direct boot: external 68040 Dross kernel.elf")
     ap.add_argument("--q800-bundle", type=Path, default=None,
                     help="ROM-free q800 direct boot: external Dross boot.bundle (DROSSRV1)")
+    ap.add_argument("--q800-disk-file", default=None,
+                    help="explicit q800 data image on D: (only D:/dross/quadra-dross.hda is accepted; "
+                         "never the Mac dross/quadra.hda); omit for diskless boot")
+    ap.add_argument("--q800-disk-path", type=Path, default=None,
+                    help="local copy of the q800 D: data image, used for its size (or pass --hda)")
     ap.add_argument("--d-drive-file", default=DEFAULT_D_DRIVE_FILE)
     ap.add_argument("--wdt-sec", type=int, default=DEFAULT_WDT_SEC,
                     help="ALi M7101 watchdog: session length in seconds (<=63 exact, else rounded up to minutes)")
@@ -667,18 +713,30 @@ def main() -> int:
     q800 = args.q800_kernel is not None or args.q800_bundle is not None
     if q800 and (args.q800_kernel is None or args.q800_bundle is None):
         ap.error("--q800-kernel and --q800-bundle must be given together")
-    if q800 and args.hda is not None:
-        ap.error("--hda is for a Mac ROM boot; q800 direct boot is ROM/disk-free")
+    if not q800 and (args.q800_disk_file is not None or args.q800_disk_path is not None):
+        ap.error("--q800-disk-file/--q800-disk-path are only for q800 direct boot")
+    if q800 and args.q800_disk_file is None:
+        if args.hda is not None or args.q800_disk_path is not None:
+            ap.error("q800 disk needs an explicit --q800-disk-file dross/quadra-dross.hda")
+    if q800 and args.q800_disk_file is not None:
+        if args.q800_disk_path is not None and args.hda is not None:
+            ap.error("give only one of --q800-disk-path and --hda for the q800 local size copy")
+        if args.q800_disk_path is None and args.hda is None:
+            ap.error("--q800-disk-file needs a local copy for its size: --q800-disk-path or --hda")
     if not q800 and args.hda is None:
         ap.error("--hda is required unless --q800-kernel and --q800-bundle are given")
     width, height = args.screen
     width = args.width or width
     height = args.height or height
+    local_q800_disk = args.q800_disk_path if args.q800_disk_path is not None else args.hda
     info = build_vaio_quadra_elf(
-        out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
+        out_path=args.out, rom_path=args.rom, hda_path=None if q800 else args.hda,
+        d_drive_file=args.d_drive_file,
         wdt_sec=args.wdt_sec, no_wdt=args.no_wdt, mac_width=width, mac_height=height, hud=not args.no_hud,
         boot_rec=args.boot_rec, addr32=not args.addr24, panel8=args.panel8,
         q800_kernel=args.q800_kernel, q800_bundle=args.q800_bundle,
+        q800_disk_file=args.q800_disk_file,
+        q800_disk_path=local_q800_disk if q800 else None,
     )
     print(f"[vaio_quadra_boot] built {info}")
     return 0

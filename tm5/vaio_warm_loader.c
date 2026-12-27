@@ -801,12 +801,32 @@ static int x86_ata_pio_read_lba28(void *ctx, uint32_t lba, uint8_t out[512]) {
     return -1;
 }
 
-static void vaio_resolve_d_drive_mac_disk(void) {
+static int vaio_resolve_d_drive_mac_disk(void) {
     VaioExtentTable *tbl = (VaioExtentTable *)(uintptr_t)VAIO_EXTENT_TABLE_PA;
+    /* Clear the whole 4 KiB table slot first: a failed resolve must never leave stale extents. */
+    volatile uint32_t *raw = (volatile uint32_t *)(uintptr_t)VAIO_EXTENT_TABLE_PA;
+    for (uint32_t i = 0; i < 0x400U; i++) raw[i] = 0U;
     int rc = vaio_resolve_ntfs_p5_file(x86_ata_pio_read_lba28, (void *)0, M68K_D_DRIVE_FILE, tbl);
     *(volatile uint32_t *)(uintptr_t)0x0001FF34U = (uint32_t)rc;
     *(volatile uint32_t *)(uintptr_t)0x0001FF38U = tbl->num_extents;
     *(volatile uint32_t *)(uintptr_t)0x0001FF3CU = tbl->total_sectors;
+    return rc;
+}
+
+static int vaio_extent_table_valid(const VaioExtentTable *tbl, uint32_t want_sectors) {
+    if (tbl->magic != VAIO_EXTENT_MAGIC || tbl->total_sectors == 0U ||
+        tbl->num_extents == 0U || tbl->num_extents > VAIO_EXTENT_MAX) {
+        return 0;
+    }
+    if (want_sectors != 0U && tbl->total_sectors != want_sectors) return 0;
+    uint32_t x = tbl->magic ^ tbl->total_sectors ^ tbl->num_extents;
+    for (uint32_t i = 0; i < tbl->num_extents; i++) {
+        uint32_t start = tbl->extents[i].start_lba;
+        uint32_t count = tbl->extents[i].count;
+        if (count == 0U || start > 0x0FFFFFFFU || count > 0x0FFFFFFFU - start) return 0;
+        x ^= start ^ count;
+    }
+    return x == tbl->xor_checksum;
 }
 #endif
 
@@ -1023,7 +1043,25 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             m5451_init_mac_audio();
 #endif
 #ifdef M68K_D_DRIVE_FILE
-            vaio_resolve_d_drive_mac_disk();
+            {
+                int drc = vaio_resolve_d_drive_mac_disk();
+#ifdef Q800_DISK_REQUIRED
+                VaioExtentTable *vtbl = (VaioExtentTable *)(uintptr_t)VAIO_EXTENT_TABLE_PA;
+                if (drc != VNE_OK || !vaio_extent_table_valid(vtbl, Q800_DISK_BLOCKS)) {
+                    puts_both("  Q800: D: disk resolve/validation failed rc=");
+                    put_hex32((uint32_t)drc);
+                    puts_both(" sectors="); put_hex32(vtbl->total_sectors);
+                    puts_both(" exts="); put_hex32(vtbl->num_extents);
+                    putc_both('\n');
+                    arm_ali_m7101_watchdog(0x59U);
+                    halt_spin();
+                }
+                puts_both("  Q800: D: disk extents OK, sectors=");
+                put_hex32(vtbl->total_sectors);
+                putc_both('\n');
+#endif
+                (void)drc;
+            }
 #endif
             if (RV32_VBIOS_IN_VRAM) {
                 radeon_m6_copy_vbios_to_vram();
