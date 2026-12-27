@@ -42,6 +42,13 @@ The platform draws diagnostic counters (QCFG_F_HUD, see `quadra_stage2_hud.py` f
 meanings) in the black border left of a centered Mac screen; `--no-hud` turns them off.  A
 full-bleed screen leaves no border, so the HUD only shows with a smaller `--screen`.
 
+Audio (default on; `--no-audio` disables it): the loader's `M68K_AUDIO_ENABLE` resets the
+ALi M5451 + Yamaha YMF753 AC'97 and starts channel 0 in its proven 8-bit unsigned mono looping
+mode at 22,253.91 Hz over a private 4 KiB ring at PA 0x00060000 (the same path Mac Plus uses);
+the Quadra stage-2 streams the emulated EASC output into that ring when QCFG_F_AUDIO is set
+(see `quadra_stage2_io.py` and `docs/QUADRA-VAIO-AUDIO.md`).  `--audio-eapd-inv` inverts the
+codec EAPD bit for internal-speaker testing.
+
 Parameter RAM starts preset to 32-bit addressing (what the Memory control panel would set);
 `--addr24` leaves it empty, and the ROM then defaults to 24-bit addressing with 8 MiB in use.
 PRAM lives in memory only: changes made in control panels are lost when the machine restarts.
@@ -68,6 +75,7 @@ sys.path.insert(0, str(HERE))
 from cms_mod_loader import (  # noqa: E402
     LEGACY_HOLE,
     LOADER_LOW_REGIONS,
+    LOADER_AUDIO_RING,
     STAGE2_FLAG_TAKEOVER,
     STAGE2_PKG_LOW_PA,
     build_stage2_descriptor,
@@ -90,6 +98,7 @@ from quadra_stage2_common import (  # noqa: E402
     Q_GUEST_VRAM_PA,
     Q_GUEST_VRAM_SIZE,
     Q_IO_FB_SHADOW_PA,
+    QCFG_F_AUDIO,
     QCFG_F_FB,
     QCFG_F_BOOTREC,
     QCFG_F_HUD,
@@ -204,6 +213,7 @@ def build_quadra_boot_config(
     hud: bool = True,
     boot_rec: bool = False,
     no_rom: bool = False,
+    audio: bool = True,
 ) -> bytes:
     """128-byte boot config: the 64-byte Mac config block followed by the 64-byte QCFG block."""
     # The DAFB blit (quadra_stage2_io) centers the Mac screen inside fb_width x fb_height
@@ -219,7 +229,7 @@ def build_quadra_boot_config(
         fb_stride=VAIO_RADEON_STRIDE,
     )
     flags = QCFG_F_TSC_CLOCK | QCFG_F_FB | (QCFG_F_PS2 if ps2 else 0) | (QCFG_F_HUD if hud else 0) \
-        | (QCFG_F_BOOTREC if boot_rec else 0) | (QCFG_F_NO_ROM if no_rom else 0)
+        | (QCFG_F_BOOTREC if boot_rec else 0) | (QCFG_F_NO_ROM if no_rom else 0) | (QCFG_F_AUDIO if audio else 0)
     qcfg = build_quadra_config(
         flags=flags,
         ram_size=ram_size,
@@ -426,6 +436,8 @@ def build_vaio_quadra_elf(
     boot_rec: bool = False,
     addr32: bool = True,
     panel8: bool = False,
+    audio: bool = True,
+    audio_eapd_inv: bool = False,
     bare_metal: tuple[bytes, bytes] | None = None,
     q800_kernel: bytes | Path | None = None,
     q800_bundle: bytes | Path | None = None,
@@ -488,12 +500,12 @@ def build_vaio_quadra_elf(
         mac_width, mac_height = Q800_DEFAULT_SCREEN
         cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
                                             mac_depth=8, hud=hud, boot_rec=boot_rec, ram_size=Q_GUEST_RAM_MAX,
-                                            no_rom=True)
+                                            no_rom=True, audio=audio)
     elif bare_metal:
         ram_blob, rom_blob = bare_metal
         disk_blocks = 0
         cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
-                                            hud=hud, boot_rec=boot_rec)
+                                            hud=hud, boot_rec=boot_rec, audio=audio)
     else:
         if hda_path is None:
             raise ValueError("hda_path is required for a Quadra Mac ROM boot (use q800_kernel/q800_bundle for ROM-free)")
@@ -501,7 +513,7 @@ def build_vaio_quadra_elf(
         rom_blob = quadra_rom_for_screen(load_quadra_rom(rom_path), mac_width, mac_height)
         disk_blocks = hda_blocks(hda_path)
         cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
-                                            hud=hud, boot_rec=boot_rec)
+                                            hud=hud, boot_rec=boot_rec, audio=audio)
     ram_bss = 0 if q800_mode else Q_GUEST_RAM_MAX - len(ram_blob)
     rom_reserved = len(rom_blob) or Q_GUEST_ROM_SIZE
     pkg_pa = quadra_stage2_pkg_pa(len(stage2_pkg), len(cfg_blob), rom_reserved)
@@ -560,6 +572,8 @@ def build_vaio_quadra_elf(
             ]
             if q800_mode else []
         ),
+        *(["#define M68K_AUDIO_ENABLE 1"] if audio else []),
+        *(["#define M68K_AUDIO_EAPD_INV 1"] if audio and audio_eapd_inv else []),
         "",
         _c_array("vliw_hello_p1_bin", vliw_hello_p1),
         _c_array("vliw_hello_hi_bin", vliw_hello_hi),
@@ -621,6 +635,8 @@ def build_vaio_quadra_elf(
         raise ValueError(f"ELF size {elf_bytes:,} exceeds the netboot agent limit {VAIO_MAX_AGENT_UPLOAD:,}")
     elf_lo, elf_hi = elf_load_extent(out_path)
     payload_regions = quadra_payload_regions(len(cfg_blob), rom_reserved)
+    if audio:
+        payload_regions["audio ring"] = LOADER_AUDIO_RING
     _check_vaio_layout({
         **{f"loader low: {name}": region for name, region in LOADER_LOW_REGIONS.items()},
         "legacy VGA / BIOS hole": LEGACY_HOLE,
@@ -649,6 +665,7 @@ def build_vaio_quadra_elf(
         "boot_rec": boot_rec,
         "addr32": addr32,
         "panel8": panel8,
+        "audio": bool(audio),
         "stage2_pkg_pa": hex(pkg_pa),
     }
     if q800_mode:
@@ -709,6 +726,11 @@ def main() -> int:
                          "(default: 32-bit addressing, all of RAM; quadra_stage2_common.PRAM_ADDR32)")
     ap.add_argument("--panel8", action="store_true",
                     help="switch the panel to 8 bpp while the Mac is at 8 bpp or below (quadra_stage2_panel8.py)")
+    ap.add_argument("--no-audio", action="store_true",
+                    help="disable ALi M5451 + YMF753 AC'97 output (M68K_AUDIO_ENABLE and QCFG_F_AUDIO); "
+                         "by default the loader's proven M5451 init + private 4 KiB ring is enabled")
+    ap.add_argument("--audio-eapd-inv", action="store_true",
+                    help="invert the AC'97 EAPD bit (0x8100 vs 0x0100) for internal VAIO speaker testing")
     args = ap.parse_args()
     q800 = args.q800_kernel is not None or args.q800_bundle is not None
     if q800 and (args.q800_kernel is None or args.q800_bundle is None):
@@ -737,6 +759,7 @@ def main() -> int:
         q800_kernel=args.q800_kernel, q800_bundle=args.q800_bundle,
         q800_disk_file=args.q800_disk_file,
         q800_disk_path=local_q800_disk if q800 else None,
+        audio=not args.no_audio, audio_eapd_inv=args.audio_eapd_inv,
     )
     print(f"[vaio_quadra_boot] built {info}")
     return 0
