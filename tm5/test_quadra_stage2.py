@@ -889,6 +889,129 @@ class TestQuadraStage2Sys(unittest.TestCase):
         self.assertEqual(mouse, [0x3FD85, 0x30080], [hex(w) for w in events])
 
 
+def usb_memory(reports: list[bytes], *, mouse: list[bytes] = [], header_size: int | None = None,
+               bad_ptr: bool = False) -> bytes:
+    """The memory of vaio_usb_hid.h after the controller finished these reports (at most 7 each)."""
+    import struct
+
+    from quadra_stage2_usb import (USB_HID_BUF, USB_HID_BUF0, USB_HID_ED0, USB_HID_EPS, USB_HID_HEADER,
+                                   USB_HID_KBD, USB_HID_MAGIC, USB_HID_MOUSE, USB_HID_PA, USB_HID_SIZE,
+                                   USB_HID_TD0, USB_HID_TDS)
+
+    m = bytearray(USB_HID_SIZE)
+    struct.pack_into("<4I", m, USB_HID_HEADER, USB_HID_MAGIC, 2, 1,
+                     USB_HID_SIZE if header_size is None else header_size)
+    for k, (kind, size, done) in enumerate(((USB_HID_KBD, 8, reports), (USB_HID_MOUSE, 4, mouse))):
+        assert len(done) < USB_HID_TDS
+        ed = USB_HID_ED0 + 0x20 * k
+        td = USB_HID_TD0 + 16 * USB_HID_TDS * k
+        buf = USB_HID_BUF0 + USB_HID_BUF * USB_HID_TDS * k
+        ed_pa = USB_HID_PA + ed + (0x20 if bad_ptr else 0)
+        struct.pack_into("<4I", m, USB_HID_HEADER + 0x10 + 16 * k, kind, ed_pa,
+                         USB_HID_PA + td, USB_HID_PA + buf)
+        struct.pack_into("<4I", m, ed, size << 16 | 0x1080, USB_HID_PA + td + 16 * (USB_HID_TDS - 1),
+                         USB_HID_PA + td + 16 * len(done) | 2, 0)
+        for i, r in enumerate(done):
+            m[buf + USB_HID_BUF * i:buf + USB_HID_BUF * i + len(r)] = r
+            at = USB_HID_PA + buf + USB_HID_BUF * i
+            struct.pack_into("<I", m, td + 16 * i + 4, 0 if len(r) == size else at + len(r))
+    return bytes(m)
+
+
+class TestQuadraStage2Usb(unittest.TestCase):
+    def test_tables(self) -> None:
+        """A key gives the same Mac key over USB as on the built-in keyboard."""
+        from m68k_stage2_bus import PS2_SET1_TO_MAC_RAW
+        from quadra_stage2_sys import PS2_E0_TO_ADB
+        from quadra_stage2_usb import E0, HID_MODIFIERS, HID_TO_SET1
+
+        self.assertEqual({sc for sc in PS2_SET1_TO_MAC_RAW if sc < 0x80} - {*HID_TO_SET1.values(), *HID_MODIFIERS}, set())
+        self.assertEqual({E0 | sc for sc in PS2_E0_TO_ADB} - {*HID_TO_SET1.values(), *HID_MODIFIERS}, set())
+        for usage, sc in ((0x04, 0x1E), (0x1D, 0x2C), (0x1E, 0x02), (0x27, 0x0B), (0x28, 0x1C), (0x44, 0x57), (0x45, 0x58)):
+            self.assertEqual(HID_TO_SET1[usage], sc)
+        self.assertEqual(len(HID_TO_SET1), len({k for k in HID_TO_SET1 if k < 0x80}))
+
+    def test_region_is_reserved(self) -> None:
+        from quadra_stage2_common import Q_GUEST_RAM_PA, Q_USB_HID_PA, Q_USB_HID_SIZE, quadra_payload_regions
+        from quadra_stage2_usb import USB_HID_PA, USB_HID_SIZE
+
+        self.assertEqual((USB_HID_PA, USB_HID_SIZE), (Q_USB_HID_PA, Q_USB_HID_SIZE))
+        self.assertLessEqual(Q_USB_HID_PA + Q_USB_HID_SIZE, Q_GUEST_RAM_PA)
+        regs = quadra_payload_regions(0x100, 0x1000)
+        self.assertIn("USB HID transfers", regs)
+        items = list(regs.items())
+        for i, (n1, (a1, b1)) in enumerate(items):
+            for n2, (a2, b2) in items[i + 1:]:
+                self.assertFalse(a1 < b2 and a2 < b1, f"{n1} overlaps {n2}")
+
+    @unittest.skipUnless(_have_tools(), "m68k-elf binutils / qemu-system-tm5 missing")
+    def test_usb_reports_reach_adb_queues(self) -> None:
+        """Prepared OHCI report memory -> usb_poll -> PS/2 decoder -> ADB talk R0, same events as the i8042 path."""
+        import struct
+
+        from quadra_stage2_common import QCFG_F_PS2, QCFG_F_QEMU_EXIT
+        from quadra_stage2_harness import make_test_rom, run_quadra_native
+        from quadra_stage2_usb import USB_HID_PA
+
+        reports = [b"\0\0\x04" + bytes(5), bytes(8), b"\0\0\x52" + bytes(5), bytes(8)]
+        mouse = [bytes((0, 5, 0xFD, 0))]
+        img = build_program(PROG_PS2.replace("moveq   #6,%d5", "moveq   #5,%d5"))
+        nat = run_quadra_native(ram_init=img, rom=make_test_rom(ORG, STACK), max_insns=600_000,
+                                dump=(RESULTS, 0x40), qflags=QCFG_F_PS2 | QCFG_F_QEMU_EXIT,
+                                with_io=False, timeout_s=180.0,
+                                extra=((USB_HID_PA, usb_memory(reports, mouse=mouse)),))
+        rep = nat["report"]
+        self.assertIsNotNone(rep, nat["serial"])
+        words = [struct.unpack_from(">I", rep["mem"], i)[0] for i in range(0, len(rep["mem"]), 4)]
+        events = words[:words.index(0x99999999)] if 0x99999999 in words else words
+        kbd = [w for w in events if w >> 16 == 0]
+        mouse_ev = [w for w in events if w >> 16 == 3]
+        self.assertEqual([w >> 8 for w in kbd], [0x00, 0x80, 0x3E, 0xBE], [hex(w) for w in events])
+        self.assertEqual(mouse_ev, [0x3FD85], [hex(w) for w in events])
+
+    @unittest.skipUnless(_have_tools(), "m68k-elf binutils / qemu-system-tm5 missing")
+    def test_usb_mouse_click_reaches_adb_queue(self) -> None:
+        """A boot-mouse button report alone becomes the same ADB mouse event as the i8042 path."""
+        import struct
+
+        from quadra_stage2_common import QCFG_F_PS2, QCFG_F_QEMU_EXIT
+        from quadra_stage2_harness import make_test_rom, run_quadra_native
+        from quadra_stage2_usb import USB_HID_PA
+
+        img = build_program(PROG_PS2.replace("moveq   #6,%d5", "moveq   #1,%d5"))
+        nat = run_quadra_native(ram_init=img, rom=make_test_rom(ORG, STACK), max_insns=600_000,
+                                dump=(RESULTS, 0x40), qflags=QCFG_F_PS2 | QCFG_F_QEMU_EXIT,
+                                with_io=False, timeout_s=180.0,
+                                extra=((USB_HID_PA, usb_memory([], mouse=[bytes((1, 0, 0, 0))])),))
+        rep = nat["report"]
+        self.assertIsNotNone(rep, nat["serial"])
+        words = [struct.unpack_from(">I", rep["mem"], i)[0] for i in range(0, len(rep["mem"]), 4)]
+        events = words[:words.index(0x99999999)] if 0x99999999 in words else words
+        mouse_ev = [w for w in events if w >> 16 == 3]
+        self.assertEqual(mouse_ev, [0x30080], [hex(w) for w in events])
+
+    @unittest.skipUnless(_have_tools(), "m68k-elf binutils / qemu-system-tm5 missing")
+    def test_bad_header_is_ignored(self) -> None:
+        """A wrong size guard or an endpoint pointer outside its slot leaves USB disabled: no ADB events."""
+        import struct
+
+        from quadra_stage2_common import QCFG_F_PS2, QCFG_F_QEMU_EXIT
+        from quadra_stage2_harness import make_test_rom, run_quadra_native
+        from quadra_stage2_usb import USB_HID_PA
+
+        for kw in ({"header_size": 0x1000}, {"bad_ptr": True}):
+            with self.subTest(**kw):
+                img = build_program(PROG_PS2)
+                nat = run_quadra_native(ram_init=img, rom=make_test_rom(ORG, STACK), max_insns=30_000,
+                                        dump=(RESULTS, 0x40), qflags=QCFG_F_PS2 | QCFG_F_QEMU_EXIT,
+                                        with_io=False, timeout_s=60.0,
+                                        extra=((USB_HID_PA, usb_memory([b"\0\0\x04" + bytes(5)], **kw)),))
+                rep = nat["report"]
+                self.assertIsNotNone(rep, nat["serial"])
+                words = [struct.unpack_from(">I", rep["mem"], i)[0] for i in range(0, len(rep["mem"]), 4)]
+                self.assertEqual(words[:2], [0, 0], [hex(w) for w in words])
+
+
 @unittest.skipUnless(_have_tools() and os.environ.get("QUADRA_ROM_TEST"), "set QUADRA_ROM_TEST=1 (slow)")
 class TestQuadraStage2Rom(unittest.TestCase):
     def test_rom_checkpoints_match_python(self) -> None:

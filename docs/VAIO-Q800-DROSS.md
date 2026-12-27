@@ -16,6 +16,7 @@ safe ceiling; TOM 0x07000000).  The Quadra runtime now uses:
 | `0x00100000..0x00200000` | 1 MiB Quadra ROM (Mac boot) / reserved, unused for ROM-free q800 |
 | `0x00200000..0x00600000` | 4 MiB DAFB VRAM (guest PA `0xF9000000..0xF93FFFFF`) |
 | `0x00600000..0x00A00000` | 4 MiB IO framebuffer shadow for blit diffing |
+| `0x00A00000..0x00A02000` | 8 KiB USB HID OHCI queues (loader-owned DMA region; Stage-2 reads reports) |
 | `0x01000000..0x05000000` | **64 MiB guest RAM** (guest PA `0x00000000..0x03FFFFFF`) |
 | `0x05000000..0x06800000` | relocated x86 loader ELF (`ELF_LINK_ADDR`, 24 MiB upload cap) |
 | `0x06900000..0x06A00000` | high Stage-2 package slot (only when package > 0x7FFC0; else `0x00020000`) |
@@ -29,6 +30,19 @@ The 68040 JIT page table was extended for the larger guest: `J_PAGES_N = 20480` 
 (`J_HOST_MAX = 0x05000000`, 80 MiB), `J_PAGES` at `0x00580000..0x005A7FFF`, and `J_HOT` moved to
 `0x005A8000` (hot cache remains ~2.5 MiB; cold/opt tables unchanged).  Host pages of guest RAM,
 the low ROM/VRAM/shadow and the DAFB blit are therefore all inside the JIT's translated range.
+
+## USB keyboard and mouse
+
+`tm5/vaio_usb_hid.h` is included by the x86 loader (`USB_HID_GUEST_PA` = `0x00A00000`): after
+`ohci_bios_handoff()` it starts both OHCI controllers, walks any hubs, scans every interface of
+each configuration descriptor (the Pi gadget's configuration 1 puts CDC-ECM first, then HID boot
+keyboard and mouse), enables boot protocol on the HID interfaces and queues their interrupt-IN
+transfers.  The controller writes reports into the bounded 8 KiB region while Stage-2 runs;
+`tm5/quadra_stage2_usb.py` validates the header magic, size guard and fixed endpoint slots, reads
+finished reports via `ld32_phys`, turns them into PS/2 bytes and feeds the existing PS/2-to-ADB
+keyboard/mouse path.  Linux gadget zero-length reports are skipped.  A controller that ends with
+no HID endpoint is stopped cleanly (interrupts off, HCFS reset, list registers cleared); devices
+plugged in after the loader's scan are not seen until the next start.
 
 ## External kernel + bundle interface
 

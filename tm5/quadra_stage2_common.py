@@ -38,6 +38,7 @@ import struct
 #   0x00100000..0x00200000  1 MiB Quadra ROM (Mac boot) / unused (ROM-free q800 boot)
 #   0x00200000..0x00600000  4 MiB DAFB VRAM (guest PA 0xF9000000..0xF93FFFFF)
 #   0x00600000..0x00A00000  4 MiB IO-owned FB shadow (blit diffing)
+#   0x00A00000..0x00A02000  USB HID OHCI queues (bounded 8 KiB DMA region owned by the loader; quadra_stage2_usb)
 #   0x01000000..0x05000000  64 MiB guest RAM (guest PA 0x00000000..0x03FFFFFF)
 #   0x05000000..0x06800000  relocated x86 loader ELF (agent upload limit 24 MiB)
 #   0x06900000..0x06A00000  Stage-2 package high slot (max 1 MiB; low slot 0x20000 when it fits)
@@ -51,6 +52,8 @@ Q_GUEST_ROM_SIZE = 1 << 20
 Q_GUEST_VRAM_PA = 0x00200000     # 4 MiB DAFB VRAM (guest PA 0xF9000000..0xF93FFFFF)
 Q_GUEST_VRAM_SIZE = 4 << 20
 Q_IO_FB_SHADOW_PA = 0x00600000   # 4 MiB IO-owned host DRAM: shadow of the displayed VRAM (blit diffing)
+Q_USB_HID_PA = 0x00A00000        # 0x2000-byte OHCI/USB HID queue region left by the loader (quadra_stage2_usb)
+Q_USB_HID_SIZE = 0x2000
 # Stage-2 package (descriptor + code) as the loader leaves it for Stage-1: 0x00020000 while it fits below the
 # VGA hole at 0xA0000, else here (above the relocated x86 loader ELF at 0x05000000..0x06800000, below ACPI).
 # Used by the VAIO builders and the emulator harness alike (cms_mod_loader.stage2_pkg_guest_pa).
@@ -75,6 +78,7 @@ def quadra_payload_regions(cfg_len: int, rom_len: int = Q_GUEST_ROM_SIZE,
         "Quadra ROM": (Q_GUEST_ROM_PA, Q_GUEST_ROM_PA + rom_len),
         "VRAM": (Q_GUEST_VRAM_PA, Q_GUEST_VRAM_PA + Q_GUEST_VRAM_SIZE),
         "FB shadow": (Q_IO_FB_SHADOW_PA, Q_IO_FB_SHADOW_PA + Q_GUEST_VRAM_SIZE),
+        "USB HID transfers": (Q_USB_HID_PA, Q_USB_HID_PA + Q_USB_HID_SIZE),
         "guest RAM": (Q_GUEST_RAM_PA, Q_GUEST_RAM_PA + size),
     }
 

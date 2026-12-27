@@ -446,6 +446,7 @@ def run_m68k_on_tm5(
     code_dump: Path | None = None,
     trace_events: str | None = None,
     trace_file: Path | None = None,
+    qemu_args: tuple[str, ...] = (),
 ) -> dict[str, object]:
     """Boot a Stage-2 M68k disk image on `qemu-system-tm5 -M vaio-c1msx`.
 
@@ -495,6 +496,7 @@ def run_m68k_on_tm5(
             "-accel",
             "tcg",
             "-nodefaults",
+            *qemu_args,
             "-serial",
             f"file:{serial_path}",
             "-device",

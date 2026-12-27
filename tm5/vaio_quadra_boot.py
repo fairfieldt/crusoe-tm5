@@ -98,6 +98,7 @@ from quadra_stage2_common import (  # noqa: E402
     Q_GUEST_VRAM_PA,
     Q_GUEST_VRAM_SIZE,
     Q_IO_FB_SHADOW_PA,
+    Q_USB_HID_PA,
     QCFG_F_AUDIO,
     QCFG_F_FB,
     QCFG_F_BOOTREC,
@@ -550,6 +551,7 @@ def build_vaio_quadra_elf(
         "#define RV32_PCI_PASSTHRU 0U",
         f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",
         f"#define RV32_WDT_REGCC 0x{wdt_regcc:02X}U",
+        f"#define USB_HID_GUEST_PA 0x{Q_USB_HID_PA:08X}U",
         *(
             [f'#define M68K_D_DRIVE_FILE "{disk_rel if q800_mode else safe_rel}"']
             if ((not q800_mode) or (q800_mode and disk_rel is not None)) else []
