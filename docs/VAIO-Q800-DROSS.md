@@ -147,12 +147,15 @@ before.  On physical VAIO builds `CFG_FLAG_QUIET_COM1` is set, so no COM1 port w
   label `dross-q800`, `/home` + `/settings`) reaches `q800-scsi: 524288 blocks`, `fsd: ext4
   ready`, `init: wait fsready 60000: Ok("ready")`, `init: all checks passed`,
   `oscar-windowd: first frame`, `oscar-launcher: started oscar-notepad`, and the Notepad window.
-  On the TM5800 runtime, a 68040 ESP test read 8/32/128-sector chunks (up to 64 KiB) from the
-  disposable image through `QDISK_IDE_SLAVE` successfully (D7=`0x600D`), and the same managed
-  image + disk reaches `q800-scsi: 524288 blocks` and `fsd: no GPT: the filesystem is the whole
-  disk` under the interpreted QEMU-TM5800 run; full desktop completion there is very slow under
-  TCG emulation (use `qemu-system-m68k` for fast full-desktop qualification, and real VAIO
-  silicon for the physical run).  The 2865 SYNCHRONIZE CACHE flush is included in the ESP model.
+  On the TM5800 runtime, 68040 ESP tests read 8/32/128-sector chunks (up to 64 KiB, both
+  bulk PDMA and the RFLAGS-polling transfer shape used by `q800-scsi`) from the disposable image
+  through `QDISK_IDE_SLAVE` successfully (D7=`0x600D`), and the same managed image + disk reaches
+  `q800-scsi: 524288 blocks` and `fsd: no GPT: the filesystem is the whole disk` under the
+  TM5800 emulator.  Full desktop completion under `qemu-system-tm5` TCG is not practical: it
+  emulates only ~50–300k 68040 instructions/s, so a desktop boot takes tens of minutes; this is
+  emulator throughput, not an ESP stall.  Use `qemu-system-m68k` for fast full-desktop
+  qualification and real VAIO silicon for the physical run.  The 2865 SYNCHRONIZE CACHE flush is
+  included in the ESP model and its extents/write/flush differential test passes.
 
 ## Separate constraints (not solved by this boot prerequisite)
 
