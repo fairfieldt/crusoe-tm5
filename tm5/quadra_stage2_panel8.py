@@ -91,7 +91,7 @@ def nearest(colors: list[int], want: int) -> int:
 def emit_panel8(e) -> None:
     """All p8_* routines.  Unless noted they clobber V0..V5, A0..A2, TMP, TMP2."""
     from quadra_stage2_bootrec import rec_addr
-    from quadra_stage2_hud import COLOR_LABEL, COLOR_VALUE, H
+    from quadra_stage2_hud import COLOR_LABEL, COLOR_VALUE, H, SCC_TXT_MODE
     from quadra_stage2_io import Reg
 
     a = e.a
@@ -366,9 +366,9 @@ def emit_panel8(e) -> None:
             e.sti("dafb_drawn_mode", -1)
         a.label(same)
     e.br_if(R_M4, "==", 0, "p8s_ret")
-    a.label("p8s_redraw")                  # the HUD and the recorder draw all their cells again
+    a.label("p8s_redraw")                  # the HUD, recorder and SCC-A text draw all their cells again
     e.li(R_V0, -1)
-    for addr in (H("MODE"), rec_addr("MODE")):
+    for addr in (H("MODE"), rec_addr("MODE"), SCC_TXT_MODE):
         a.movl(R_TMP, addr)
         a.st32_cms(R_TMP, R_V0)
     a.label("p8s_ret")

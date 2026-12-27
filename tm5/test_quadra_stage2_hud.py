@@ -22,6 +22,9 @@ from m68k040_jit import JIT_TIME
 from m68k040_stage2 import jit_enabled
 from quadra_stage2_bootrec import N_REC_ROWS, REC_ROWS, REC_TOP, rec_geometry
 from quadra_stage2_hud import (
+    ASCII_CHARS,
+    ASCII_FONT,
+    ASCII_GLYPH,
     CELL_H,
     CELL_W,
     COLOR_LABEL,
@@ -29,12 +32,25 @@ from quadra_stage2_hud import (
     COLS,
     GLYPHS,
     ROW_H,
+    SCC_TXT_BASE,
+    SCC_TXT_CELL,
+    SCC_TXT_COLS,
+    SCC_TXT_FONT,
+    SCC_TXT_LINES,
+    SCC_TXT_MODE,
+    SCC_TXT_NCELLS,
+    SCC_TXT_NROWS,
+    SCC_TXT_ROW_H,
+    SCC_TXT_SIZE,
     HUD_TOP,
     N_ROWS,
     ROWS,
+    ascii_font_words,
+    ascii_glyph_rows,
     font_words,
     glyph_rows,
     hud_geometry,
+    scc_geometry,
 )
 
 PROG_AUTOPOLL = r"""
@@ -139,6 +155,69 @@ def read_hud(path: Path, mac_w: int = 640, *, boot_rec: bool = False) -> dict[st
     return out
 
 
+
+def scc_model(text: str) -> list[str]:
+    """Python mirror of the scc_wr capture (quadra_stage2_io.SCC_TXT_*) + scc_draw rows."""
+    grid = [[" "] * SCC_TXT_COLS for _ in range(SCC_TXT_LINES)]
+    ln = [0] * SCC_TXT_LINES
+    cl = cc = nl = 0
+    for ch in text:
+        b = ord(ch)
+        if b == 0x0D:                                        # CR ignored
+            continue
+        if b == 0x0A:
+            nl += 1
+            cl = (cl + 1) % SCC_TXT_LINES
+            cc = 0
+            ln[cl] = 0
+            continue
+        if cc >= SCC_TXT_COLS:
+            continue
+        grid[cl][cc] = ch
+        cc += 1
+        ln[cl] = cc
+
+    def show(s: str) -> str:
+        out = []
+        for c in s:
+            b = ord(c)
+            if 97 <= b <= 122:
+                b -= 32
+            if not 32 <= b <= 126:
+                b = 32
+            out.append(chr(b))
+        return "".join(out)
+
+    rows = []
+    for i in range(SCC_TXT_LINES):
+        li = (cl + 1 + i) % SCC_TXT_LINES
+        rows.append(show("".join(grid[li][:ln[li]])).ljust(SCC_TXT_COLS))
+    rows.append(("NL %08X" % (nl & 0xFFFFFFFF)).ljust(SCC_TXT_COLS))
+    return rows
+
+
+def read_scc_text(path: Path, mac_w: int = 640) -> list[str]:
+    """Decode the SCC-A text rows from a screendump at scc_geometry (ASCII glyphs, 6x10 cells)."""
+    w, h, px = read_ppm(path)
+    x0, y0 = scc_geometry(w, h, mac_w)
+    shapes = {}
+    for c in reversed(ASCII_CHARS):
+        shapes[tuple(tuple((r >> (4 - x)) & 1 for x in range(5)) for r in ascii_glyph_rows(c))] = c
+
+    def cell(row: int, col: int) -> str:
+        bx, by = x0 + col * 6, y0 + row * SCC_TXT_ROW_H
+        bits = []
+        for gy in range(7):
+            line = []
+            for gx in range(5):
+                o = 3 * ((by + gy) * w + bx + gx)
+                line.append(1 if sum(px[o:o + 3]) > 3 * 64 else 0)
+            bits.append(tuple(line))
+        return shapes.get(tuple(bits), "?")
+
+    return ["".join(cell(r, c) for c in range(SCC_TXT_COLS)) for r in range(SCC_TXT_NROWS)]
+
+
 class TestHudUnit(unittest.TestCase):
     def test_font_and_geometry(self) -> None:
         self.assertEqual(len(font_words()), 2 * len(GLYPHS))
@@ -155,6 +234,56 @@ class TestHudUnit(unittest.TestCase):
         self.assertEqual(rec_geometry(1280, 600, 640), (1280 - 94 - 132, 20, 2))       # boot recorder
         self.assertEqual(rec_geometry(1280, 600, 1280), (1280 - 132 - 8, 20, 2))
         self.assertTrue(set("".join(REC_ROWS)) <= set(GLYPHS))
+
+    def test_scc_text_font_layout_and_model(self) -> None:
+        from quadra_stage2_bootrec import Q_BOOTREC, REC_SIZE
+        from quadra_stage2_common import (Q_GUEST_RAM_PA, Q_HUD_STATE, Q_USB_HID_PA, Q_USB_HID_SIZE,
+                                          Q_RESERVED)
+        from quadra_stage2_panel8 import P8_END, P8_STATE_PA
+
+        # full printable ASCII font: the HUD's own glyphs reused, shapes distinct (lowercase = uppercase)
+        self.assertEqual(len(ASCII_CHARS), 95)
+        self.assertEqual(len(ascii_font_words()), 2 * 95)
+        self.assertEqual(ASCII_GLYPH[" "], 0)
+        self.assertEqual(ASCII_GLYPH["A"], 0x41 - 0x20)
+        shapes = {tuple(ascii_glyph_rows(c)) for c in ASCII_CHARS if not c.islower()}
+        self.assertEqual(len(shapes), 95 - 26)
+        for c in GLYPHS:
+            if c in ASCII_FONT and c != " ":
+                self.assertEqual(ascii_glyph_rows(c), glyph_rows(c))
+        self.assertEqual(ASCII_FONT["a"], ASCII_FONT["A"])
+
+        # bounded state in CMS RAM, clear of the HUD/recorder/panel8 state and of guest RAM / USB DMA
+        for lo, hi in ((Q_HUD_STATE, Q_HUD_STATE + 0x1000), (Q_BOOTREC, Q_BOOTREC + REC_SIZE),
+                       (P8_STATE_PA, P8_END), (Q_GUEST_RAM_PA, Q_GUEST_RAM_PA + (64 << 20)),
+                       (Q_USB_HID_PA, Q_USB_HID_PA + Q_USB_HID_SIZE)):
+            self.assertTrue(SCC_TXT_BASE + SCC_TXT_SIZE <= lo or SCC_TXT_BASE >= hi, (hex(lo), hex(hi)))
+        self.assertTrue(Q_RESERVED <= SCC_TXT_BASE < SCC_TXT_BASE + SCC_TXT_SIZE <= 0x00C00000)
+        self.assertTrue(SCC_TXT_FONT < SCC_TXT_CELL < SCC_TXT_MODE < SCC_TXT_BASE + SCC_TXT_SIZE)
+        self.assertEqual(SCC_TXT_NROWS, SCC_TXT_LINES + 1)
+        self.assertTrue(32 <= SCC_TXT_COLS <= 48)
+
+        # VAIO 1280x600 with a 640x480 Mac: right border; emulator 800x600 and full-bleed: bottom-left
+        self.assertEqual(scc_geometry(1280, 600, 640), (1000, 265))
+        self.assertEqual(scc_geometry(1120, 600, 640), (880, 265))      # border exactly 240 px
+        self.assertEqual(scc_geometry(800, 600, 640), (8, 522))
+        self.assertEqual(scc_geometry(1280, 600, 1280), (8, 522))
+
+        # capture/display model: CR ignored, LF advances, lowercase uppercased, 40 cols, 6-line ring
+        self.assertEqual(scc_model(""), [" " * SCC_TXT_COLS] * SCC_TXT_LINES + ["NL 00000000".ljust(SCC_TXT_COLS)])
+        rows = scc_model('launcher: lists oscar-term\r\nlauncher: started "Notepad"\n')
+        self.assertEqual(rows[3].rstrip(), "LAUNCHER: LISTS OSCAR-TERM")
+        self.assertEqual(rows[4].rstrip(), 'LAUNCHER: STARTED "NOTEPAD"')
+        self.assertEqual(rows[5].rstrip(), "")
+        self.assertEqual(rows[6].rstrip(), "NL 00000002")
+        rows = scc_model("x" * 45 + "\n")
+        self.assertEqual(rows[4].rstrip(), "X" * 40)
+        rows = scc_model("".join(f"line{k}\n" for k in range(1, 9)))       # 8 lines: 5 kept + current
+        self.assertEqual([r.rstrip() for r in rows],
+                         ["LINE4", "LINE5", "LINE6", "LINE7", "LINE8", "", "NL 00000008"])
+        rows = scc_model("panic: restarting\r")
+        self.assertEqual(rows[5].rstrip(), "PANIC: RESTARTING")
+        self.assertEqual(rows[6].rstrip(), "NL 00000000")
 
     def test_hardware_config_sets_hud(self) -> None:
         from quadra_stage2_common import QCFG_F_BOOTREC, QCFG_F_HUD, QCFG_F_PS2, QCFG_F_TSC_CLOCK
@@ -257,6 +386,47 @@ class TestHudEmulator(unittest.TestCase):
             self.assertGreater(val["RL"], 0, msg)
             self.assertGreaterEqual(val["IT"], val["IL"], msg)
             self.assertEqual((val["SC"], val["S0"], val["PL"]), (0, 0, 0), msg)
+
+    def run_scc(self, text: str, max_insns: int = 600_000) -> tuple[list[str], dict[str, object]]:
+        """Program writes `text` byte by byte to ESCC-A data (0x5000C006), then spins with HUD on."""
+        from quadra_stage2_common import QCFG_F_HUD, QCFG_F_QEMU_EXIT, QCFG_F_TSC_CLOCK
+        from quadra_stage2_harness import make_test_rom, run_quadra_native
+        from test_quadra_stage2 import ORG, RESULTS, STACK, build_program
+
+        lines = ["main:", "    move.w  #0x2700,%sr", "    lea     0x5000C000,%a0"]
+        lines += [f"    move.b  #{b},6(%a0)" for b in text.encode()]
+        lines += ["    move.l  #0x5CC00001,(%a4)",
+                  # spin with a VIA1 read: leaves translated code so platform_poll (HUD refresh) runs
+                  "9:  move.b  0x1400(%a2),%d0", "    bra.s  9b"]
+        flags = QCFG_F_QEMU_EXIT | QCFG_F_HUD | QCFG_F_TSC_CLOCK
+        with tempfile.TemporaryDirectory(prefix="quadra-scc-") as td:
+            png = Path(td) / "scc.png"
+            nat = run_quadra_native(ram_init=build_program("\n".join(lines) + "\n"),
+                                    rom=make_test_rom(ORG, STACK), max_insns=max_insns,
+                                    dump=(RESULTS, 0x40), qflags=flags, screendump_png=png,
+                                    timeout_s=600.0, keep_ppm=Path(td) / "scc.ppm")
+            ppm = Path(td) / "scc.ppm"
+            self.assertTrue(ppm.exists(), nat["serial"][-2000:])
+            rows = read_scc_text(ppm)
+        return rows, nat
+
+    def test_scc_text(self) -> None:
+        lines = ["launcher: lists oscar-term oscar-notepad",
+                 "launcher: started oscar-notepad",
+                 'first window frame "Untitled - Notepad"',
+                 "0123456789012345678901234567890123456789EXTRA",
+                 "panic: restarting"]
+        text = "".join(x + "\r\n" for x in lines)
+        got, nat = self.run_scc(text)
+        want = scc_model(text)
+        self.assertEqual(got, want, "\n".join(got))
+        self.assertEqual(want[-1].rstrip(), "NL 00000005")
+        self.assertEqual(want[2].rstrip(), "FIRST WINDOW FRAME \"UNTITLED - NOTEPAD\"")
+        self.assertEqual(want[3].rstrip(), "0123456789012345678901234567890123456789")
+        rep = nat["report"]
+        self.assertIsNotNone(rep, nat["serial"][-2000:])
+        words = [struct.unpack_from(">I", rep["mem"], i)[0] for i in range(0, len(rep["mem"]), 4)]
+        self.assertIn(0x5CC00001, words)                # the 68k ran on after the HUD draws
 
 
 if __name__ == "__main__":
