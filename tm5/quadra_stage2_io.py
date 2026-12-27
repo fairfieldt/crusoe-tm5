@@ -154,8 +154,10 @@ from quadra_stage2_common import (
     Q_SHARED,
     QCFG_ADDR,
     QCFG_F_AUDIO,
+    QCFG_F_BOOTREC,
     QCFG_F_COM1_TRACE,
     QCFG_F_FB,
+    QCFG_F_HUD,
     QCFG_OFF,
     QDISK_EXTENTS,
     QDISK_IDE_MASTER,
@@ -5038,6 +5040,21 @@ def emit_asc(e: E) -> None:
 # SCC (quadra_periph.ESCC: Z85C30, q800 wiring, no chardev backends)
 # =============================================================================
 
+# SCC-A diagnostic text (drawn by quadra_stage2_hud.scc_draw).  ESCC channel A is Dross's q800
+# serial console; the physical VAIO has no serial port, so scc_wr records each TX byte in a
+# bounded u32 cell while QCFG_F_HUD or QCFG_F_BOOTREC is set, and the HUD shows the last lines.
+# CMS RAM in the integrator-reserved range (Q_RESERVED), clear of guest RAM and the USB HID DMA.
+SCC_TXT_BASE = 0x00B83000
+SCC_TXT_CL = SCC_TXT_BASE + 0x00        # line being filled (0..SCC_TXT_LINES-1)
+SCC_TXT_CC = SCC_TXT_BASE + 0x04        # column in it (0..SCC_TXT_COLS)
+SCC_TXT_NL = SCC_TXT_BASE + 0x08        # newline (0x0A) count (u32, wraps)
+SCC_TXT_BYTES = SCC_TXT_BASE + 0x0C     # TX bytes seen (0 = nothing to draw)
+SCC_TXT_LINES = 6                       # ring of lines displayed (oldest .. current)
+SCC_TXT_COLS = 40                       # 40 chars x 6 px = 240 px at the 6x10 HUD font
+SCC_TXT_GRID = SCC_TXT_BASE + 0x10      # u32 cell[SCC_TXT_LINES][SCC_TXT_COLS]
+SCC_TXT_LEN = SCC_TXT_GRID + 4 * SCC_TXT_LINES * SCC_TXT_COLS     # u32 length[lines] (0..COLS)
+assert SCC_TXT_LEN + 4 * SCC_TXT_LINES <= 0x00B84000
+
 
 def emit_scc(e: E) -> None:
     """chn[0] = channel B, chn[1] = channel A (QEMU order); offsets 0..7: bit 1 = channel,
@@ -5342,14 +5359,72 @@ def emit_scc(e: E) -> None:
         e.call(f"scc{c}_upd")
         e.st(f"scc{c}_tx", R_M0)
         if c == 1:
-            # Diagnostic only: with QCFG_F_COM1_TRACE, mirror ESCC channel A TX bytes to COM1.
-            # (ROM-free q800 Dross logs over ESCC A, which otherwise has no host backend.)
+            # Diagnostics for ESCC channel A TX (ROM-free q800 Dross logs over it; otherwise no
+            # host backend).  Both are gated by one flags load; R_M0 (the byte) and R_V0 (the
+            # flags) stay live across the text record for the COM1 test below.
             a.movl(R_V1, QCFG_ADDR)
             a.addi(R_TMP, R_V1, QCFG_OFF["flags"])
             a.ld32_phys(R_V0, R_TMP)
+            # QCFG_F_HUD | QCFG_F_BOOTREC: bounded per-char record for quadra_stage2_hud.scc_draw.
+            # One u32 cell, a column, the line length, a byte counter; always the same small work.
+            sct_t = e.uid("scc_txt")
+            a.testl(R_V0, QCFG_F_HUD | QCFG_F_BOOTREC)
+            e.bcc(CC_E, sct_t)
+            a.movl(R_TMP, SCC_TXT_BYTES)
+            a.ld32_cms(R_V1, R_TMP)
+            a.addi(R_V1, R_V1, 1)
+            a.st32_cms(R_TMP, R_V1)
+            sc_cr = e.uid("scc_cr")
+            a.cmpi(R_M0, 0x0D)                  # CR: ignored ("\r\n" counts one newline)
+            e.bcc(CC_E, sc_cr)
+            sc_nl = e.uid("scc_nl")
+            a.cmpi(R_M0, 0x0A)                  # LF: next line, newline count
+            e.bcc(CC_E, sc_nl)
+            a.movl(R_TMP, SCC_TXT_CC)
+            a.ld32_cms(R_V1, R_TMP)             # col
+            e.br_if(R_V1, ">=u", SCC_TXT_COLS, sc_cr)   # line full: byte dropped
+            a.movl(R_TMP, SCC_TXT_CL)
+            a.ld32_cms(R_V2, R_TMP)             # line
+            a.shli(R_A0, R_V2, 5)
+            a.shli(R_A1, R_V2, 3)
+            a.add(R_A0, R_A0, R_A1)             # line * 40
+            a.add(R_A0, R_A0, R_V1)             # + col
+            a.movl(R_A1, SCC_TXT_GRID)
+            a.shladd(R_A0, R_A0, R_A1, 2)
+            a.st32_cms(R_A0, R_M0)              # the byte (u32 cell, capitalised when drawn)
+            a.addi(R_V1, R_V1, 1)
+            a.movl(R_TMP, SCC_TXT_CC)
+            a.st32_cms(R_TMP, R_V1)
+            a.movl(R_TMP, SCC_TXT_LEN)
+            a.shladd(R_TMP, R_V2, R_TMP, 2)
+            a.st32_cms(R_TMP, R_V1)             # length[line] = col + 1
+            e.br(sc_cr)
+            a.label(sc_nl)
+            a.movl(R_TMP, SCC_TXT_NL)
+            a.ld32_cms(R_V1, R_TMP)
+            a.addi(R_V1, R_V1, 1)
+            a.st32_cms(R_TMP, R_V1)
+            a.movl(R_TMP, SCC_TXT_CL)
+            a.ld32_cms(R_V2, R_TMP)
+            a.addi(R_V2, R_V2, 1)
+            sc_cl = e.uid("scc_cl")
+            e.br_if(R_V2, "<u", SCC_TXT_LINES, sc_cl)
+            e.li(R_V2, 0)
+            a.label(sc_cl)
+            a.movl(R_TMP, SCC_TXT_CL)
+            a.st32_cms(R_TMP, R_V2)
+            a.movl(R_TMP, SCC_TXT_CC)
+            e.li(R_V3, 0)
+            a.st32_cms(R_TMP, R_V3)
+            a.movl(R_TMP, SCC_TXT_LEN)
+            a.shladd(R_TMP, R_V2, R_TMP, 2)
+            a.st32_cms(R_TMP, R_V3)             # length[new line] = 0
+            a.label(sc_cr)
+            a.label(sct_t)
+            # QCFG_F_COM1_TRACE: mirror the byte to COM1.
             a.testi(R_V0, QCFG_F_COM1_TRACE)
             sct = e.uid("sctrace")
-            a.br_cc(CC_E, sct)
+            e.bcc(CC_E, sct)
             a.mov(R_A0, R_M0)
             a.call("com1_putc")
             a.label(sct)

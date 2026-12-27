@@ -133,6 +133,19 @@ For diagnostics, when `QCFG_F_COM1_TRACE` is set, ESCC channel A TX bytes (Dross
 are mirrored to COM1 (`com1_putc`); with the flag clear the SCC still has no host backend, as
 before.  On physical VAIO builds `CFG_FLAG_QUIET_COM1` is set, so no COM1 port wait is emitted.
 
+With the existing debug HUD/boot-recorder flags (`QCFG_F_HUD`, or `QCFG_F_BOOTREC` in JIT builds;
+no new option) the same ESCC channel A TX bytes are also recorded in a bounded ring of
+`quadra_stage2_io.SCC_TXT_BASE` (reserved CMS RAM 0x00B83000, no guest-RAM or USB-DMA overlap):
+one u32 cell per character, `\r` ignored, `\n` starts the next of 6 lines (40 characters each,
+beyond that dropped) and increments the newline count.  `quadra_stage2_hud.scc_draw` shows the
+last 6 lines in uppercase ASCII at 6x10-pixel cells (5x7 font, full ASCII) plus a final
+`NL xxxxxxxx` row (newline count in hex): on a 1280x600 panel with a centered 640x480 Mac it is
+in the right border at (1000, 265), 240x70 px (the boot recorder's area); with a narrower border
+or full-bleed it is a bottom-left overlay (8, fb_height - 78).  It draws only cells whose glyph
+changed and only once a byte has been seen; read ESCC channel A data (GPA 0x5000C006 / 0x5000C026)
+writes for the text, e.g. `launcher: lists ...`, `launcher: started ...`, `first window frame`,
+`panic: restarting`.
+
 ## Verification (source-level / offline)
 
 - `tm5/test_vaio_q800_boot.py`: bootinfo/vector/initrd layout, host-layout disjointness below

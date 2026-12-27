@@ -35,6 +35,12 @@ Rows (all values hex; "a|b" = a in the upper 16 bits, b in the lower 16 bits):
   MT  ADB mouse Talk R0: total | with data     AP  autopoll EN<<28|BLK<<24|cmd<<16|mask
   SC  SCSI commands
   LD  x86 loader i8042 diag (phys 0x1FF04: st0 | cfg0<<8 | aux-ack<<16 | st1<<24)
+SCC-A text (also with QCFG_F_HUD or QCFG_F_BOOTREC; quadra_stage2_io.scc_wr records every ESCC
+channel A TX byte, Dross's q800 serial console): the last SCC_TXT_LINES (6) lines of up to
+SCC_TXT_COLS (40) characters, uppercase ASCII, in the right border when that is at least 240 px
+wide (VAIO 1280x600 with a 640x480 Mac: x0=1000, y0=265, 6x10-pixel cells; the boot recorder's
+column area, which it overlaps when the recorder is on too) or as a bottom-left overlay
+otherwise; the last row is "NL xxxxxxxx" (newline count, hex).  Drawn only once a TX byte exists.
 68040 JIT (zero in interpreter-only builds; "since refresh" = since the previous HUD refresh,
 16-bit fields saturate at FFFF, 24-bit at FFFFFF).  JP, JX and JI only exist in builds that count every
 exit ($M68K040_JIT_STATS=1, measurement builds) and in interpreter-only ones:
@@ -137,7 +143,19 @@ from quadra_stage2_common import (
     QCFG_F_TSC_CLOCK,
     SH_POLLS,
 )
-from quadra_stage2_io import E, Reg
+from quadra_stage2_io import (
+    E,
+    Reg,
+    SCC_TXT_BASE,
+    SCC_TXT_BYTES,
+    SCC_TXT_CC,
+    SCC_TXT_CL,
+    SCC_TXT_COLS,
+    SCC_TXT_GRID,
+    SCC_TXT_LEN,
+    SCC_TXT_LINES,
+    SCC_TXT_NL,
+)
 from quadra_stage2_sys import VIA1_BASE, VIA2_BASE, VB, VIER, VIFR, VSR, VA
 from quadra_stage2_sys import A as SYS
 
@@ -204,6 +222,107 @@ def font_words() -> list[int]:
         out.append(r[0] | r[1] << 8 | r[2] << 16 | r[3] << 24)
         out.append(r[4] | r[5] << 8 | r[6] << 16 | r[7] << 24)
     return out
+
+
+
+# ---------------------------------------------------------------------------
+# SCC-A diagnostic text: scc_wr (quadra_stage2_io) records ESCC channel A TX bytes (Dross's q800
+# console), scc_draw shows the last SCC_TXT_LINES lines of up to SCC_TXT_COLS chars plus the
+# newline count ("NL xxxxxxxx", hex).  Full ASCII needs more than the hex HUD's 32 glyphs: its 5x7
+# glyphs are reused and the missing uppercase letters and punctuation are added here (lowercase is
+# drawn as uppercase; non-printables as spaces).  The state follows the capture fields in CMS RAM.
+# ---------------------------------------------------------------------------
+_ASCII_EXTRA = {
+    "G": [" ### ", "#   #", "#    ", "# ###", "#   #", "#   #", " ### "],
+    "U": ["#   #", "#   #", "#   #", "#   #", "#   #", "#   #", " ### "],
+    "W": ["#   #", "#   #", "#   #", "# # #", "# # #", "## ##", "#   #"],
+    "Y": ["#   #", "#   #", " # # ", "  #  ", "  #  ", "  #  ", "  #  "],
+    "Z": ["#####", "    #", "   # ", "  #  ", " #   ", "#    ", "#####"],
+    "!": ["  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "     ", "  #  "],
+    '"': [" # # ", " # # ", "     ", "     ", "     ", "     ", "     "],
+    "#": [" # # ", " # # ", "#####", " # # ", "#####", " # # ", " # # "],
+    "$": ["  #  ", " ####", "# #  ", " ### ", "  # #", "#### ", "  #  "],
+    "%": ["##  #", "##  #", "   # ", "  #  ", " #   ", "#  ##", "#  ##"],
+    "&": [" ##  ", "#  # ", "#  # ", " ##  ", "# # #", "#  # ", " ## #"],
+    "'": ["  #  ", "  #  ", "     ", "     ", "     ", "     ", "     "],
+    "(": ["   # ", "  #  ", " #   ", " #   ", " #   ", "  #  ", "   # "],
+    ")": [" #   ", "  #  ", "   # ", "   # ", "   # ", "  #  ", " #   "],
+    "*": ["     ", "# # #", " ### ", "#####", " ### ", "# # #", "     "],
+    "+": ["     ", "  #  ", "  #  ", "#####", "  #  ", "  #  ", "     "],
+    ",": ["     ", "     ", "     ", "     ", "     ", "  #  ", " #   "],
+    "-": ["     ", "     ", "     ", "#####", "     ", "     ", "     "],
+    ".": ["     ", "     ", "     ", "     ", "     ", "     ", "  #  "],
+    "/": ["    #", "    #", "   # ", "  #  ", " #   ", "#    ", "#    "],
+    ":": ["     ", "  #  ", "     ", "     ", "     ", "  #  ", "     "],
+    ";": ["     ", "  #  ", "     ", "     ", "     ", "  #  ", " #   "],
+    "<": ["   # ", "  #  ", " #   ", "#    ", " #   ", "  #  ", "   # "],
+    "=": ["     ", "     ", "#####", "     ", "#####", "     ", "     "],
+    ">": [" #   ", "  #  ", "   # ", "    #", "   # ", "  #  ", " #   "],
+    "?": [" ### ", "#   #", "    #", "   # ", "  #  ", "     ", "  #  "],
+    "@": [" ### ", "#   #", "# ###", "# # #", "# ###", "#    ", " ### "],
+    "[": [" ### ", " #   ", " #   ", " #   ", " #   ", " #   ", " ### "],
+    "\\": ["#    ", "#    ", " #   ", "  #  ", "   # ", "    #", "    #"],
+    "]": [" ### ", "   # ", "   # ", "   # ", "   # ", "   # ", " ### "],
+    "^": ["  #  ", " # # ", "#   #", "     ", "     ", "     ", "     "],
+    "_": ["     ", "     ", "     ", "     ", "     ", "     ", "#####"],
+    "`": [" #   ", "  #  ", "     ", "     ", "     ", "     ", "     "],
+    "{": ["   # ", "  #  ", "  #  ", " #   ", "  #  ", "  #  ", "   # "],
+    "|": ["  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  "],
+    "}": [" #   ", "  #  ", "  #  ", "   # ", "  #  ", "  #  ", " #   "],
+    "~": ["     ", "     ", " ## #", "#  # ", "     ", "     ", "     "],
+}
+ASCII_CHARS = "".join(chr(c) for c in range(0x20, 0x7F))
+def _ascii_font_src(c: str) -> list[str]:
+    if c in _FONT_SRC:
+        return _FONT_SRC[c]
+    if c in _ASCII_EXTRA:
+        return _ASCII_EXTRA[c]
+    u = c.upper()                               # lowercase shares its uppercase glyph
+    return _FONT_SRC[u] if u in _FONT_SRC else _ASCII_EXTRA[u]
+
+
+ASCII_FONT = {c: _ascii_font_src(c) for c in ASCII_CHARS}
+ASCII_GLYPH = {c: i for i, c in enumerate(ASCII_CHARS)}
+assert len(ASCII_CHARS) == 95
+for _c, _rows in ASCII_FONT.items():
+    assert len(_rows) == 7 and all(len(_r) == 5 for _r in _rows), _c
+assert len({tuple(ASCII_FONT[c]) for c in ASCII_CHARS if not c.islower()}) == len(ASCII_CHARS) - 26
+
+
+def ascii_glyph_rows(c: str) -> list[int]:
+    """7 row bitmaps of one printable ASCII character, bit 4 = leftmost pixel."""
+    return [int(r.replace("#", "1").replace(" ", "0"), 2) for r in ASCII_FONT[c]]
+
+
+def ascii_font_words() -> list[int]:
+    """2 u32 per ASCII glyph (0x20..0x7E), packed like font_words()."""
+    out = []
+    for c in ASCII_CHARS:
+        r = ascii_glyph_rows(c) + [0]
+        out.append(r[0] | r[1] << 8 | r[2] << 16 | r[3] << 24)
+        out.append(r[4] | r[5] << 8 | r[6] << 16 | r[7] << 24)
+    return out
+
+
+SCC_TXT_ROW_H = 10
+SCC_TXT_NROWS = SCC_TXT_LINES + 1           # text lines + "NL xxxxxxxx"
+SCC_TXT_NCELLS = SCC_TXT_NROWS * SCC_TXT_COLS
+SCC_TXT_FONT = SCC_TXT_LEN + 4 * SCC_TXT_LINES              # u32 ascii_font_words()
+SCC_TXT_CELL = SCC_TXT_FONT + 4 * 2 * len(ASCII_CHARS)      # u32 shadow, row * COLS + col
+SCC_TXT_MODE = SCC_TXT_CELL + 4 * SCC_TXT_NCELLS            # dafb_drawn_mode last drawn (-1: redraw)
+SCC_TXT_END = SCC_TXT_MODE + 4
+SCC_TXT_SIZE = (SCC_TXT_END - SCC_TXT_BASE + 0xFF) & ~0xFF
+assert SCC_TXT_SIZE <= 0x1000 and SCC_TXT_BASE + SCC_TXT_SIZE <= 0x00B84000
+
+
+def scc_geometry(fb_w: int, fb_h: int, mac_w: int) -> tuple[int, int]:
+    """Python mirror of scc_draw's origin: the right border when SCC_TXT_COLS fit there (the boot
+    recorder's column area), else a bottom-left overlay of the screen."""
+    border = (fb_w - min(mac_w, fb_w)) // 2
+    w, h = SCC_TXT_COLS * 6, SCC_TXT_NROWS * SCC_TXT_ROW_H
+    if border >= w:
+        return fb_w - border + (border - w) // 2, max(0, (fb_h - h) // 2)
+    return 8, max(0, fb_h - h - 8)
 
 
 # HUD rows: (label, value source).  See the module docstring.
@@ -586,6 +705,214 @@ def _emit_time_pages(a, e, ldh, sth, ldabs, jaddr) -> None:
     e.leave()
 
 
+def emit_scc_draw(a, e) -> None:
+    """scc_draw: SCC-A diagnostic serial text (quadra_stage2_io.SCC_TXT_*), drawn with QCFG_F_HUD
+    or QCFG_F_BOOTREC once any TX byte has been recorded.  Shows the ring's last SCC_TXT_LINES
+    lines (uppercase ASCII, SCC_TXT_COLS chars each) and a row "NL xxxxxxxx" (newline count in
+    hex).  Origin: the right border when SCC_TXT_COLS fit there (the boot recorder's area, which
+    it overlaps if the recorder is also on), else a bottom-left overlay (scc_geometry).
+    Fixed 6x10 pixel cells at scale 1; only cells whose glyph changed are drawn (shadow in
+    SCC_TXT_CELL), so a refresh costs 280 shadow compares plus the changed glyphs.  Saves
+    T0..T5, M0..M5, F0..F3; clobbers V0..V5, A0..A2, TMP, TMP2, like hud_draw."""
+    saved = (R_T0, R_T1, R_T2, R_T3, R_T4, R_T5, R_M0, R_M1, R_M2, R_M3, R_M4, R_M5,
+             R_F0, R_F1, R_F2, R_F3)
+    w, h = SCC_TXT_COLS * 6, SCC_TXT_NROWS * SCC_TXT_ROW_H
+
+    a.label("scc_draw")
+    e.enter(*saved)
+    a.movl(R_TMP, SCC_TXT_BYTES)
+    a.ld32_cms(R_V0, R_TMP)
+    e.br_if(R_V0, "==", 0, "sd_ret")            # nothing written yet
+    e.ld(R_V0, "dafb_fb_phys")
+    e.br_if(R_V0, "==", 0, "sd_ret")
+    e.ld(R_A0, "dafb_drawn_mode")
+    e.br_if(R_A0, "<", 0, "sd_ret")
+    # invalidate the cell shadow on a mode change (the blit cleared the framebuffer)
+    a.movl(R_TMP, SCC_TXT_MODE)
+    a.ld32_cms(R_V1, R_TMP)
+    e.br_if(R_A0, "==", Reg(R_V1), "sd_geom")
+    a.movl(R_TMP, SCC_TXT_MODE)
+    a.st32_cms(R_TMP, R_A0)
+    a.movl(R_V0, SCC_TXT_CELL)
+    a.movl(R_V1, SCC_TXT_CELL + 4 * SCC_TXT_NCELLS)
+    e.li(R_V2, -1)
+    a.label("sd_inv")
+    a.st32_cms(R_V0, R_V2)
+    a.addi(R_V0, R_V0, 4)
+    e.br_if(R_V0, "<u", Reg(R_V1), "sd_inv")
+    a.label("sd_geom")
+    e.call("dafb_mode_params")                  # A0 = mode -> V0 depth, V1 Mac width
+    e.br_if(R_V0, "==", 0, "sd_ret")
+    e.ld(R_V2, "dafb_fb_w")
+    e.ld(R_V3, "dafb_fb_h")
+    e.ld(R_M3, "dafb_fb_stride")
+    e.br_if(R_V1, "<=u", Reg(R_V2), "sd_mw")
+    a.mov(R_V1, R_V2)
+    a.label("sd_mw")
+    a.sub(R_V4, R_V2, R_V1)
+    a.shri(R_V4, R_V4, 1)                       # border
+    e.li(R_V5, w)
+    e.br_if(R_V4, ">=u", Reg(R_V5), "sd_border")
+    # no room in the right border: bottom-left overlay
+    e.li(R_M0, 8)
+    e.li(R_V0, h + 8)
+    e.br_if(R_V3, ">=u", Reg(R_V0), "sd_yov")
+    e.li(R_M1, 0)
+    a.br("sd_go")
+    a.label("sd_yov")
+    a.sub(R_M1, R_V3, R_V0)
+    a.br("sd_go")
+    a.label("sd_border")
+    a.sub(R_V0, R_V4, R_V5)                     # border - w
+    a.shri(R_V0, R_V0, 1)
+    a.sub(R_V1, R_V2, R_V4)                     # fb_w - border
+    a.add(R_M0, R_V1, R_V0)
+    e.li(R_V0, h)
+    e.br_if(R_V3, ">=u", Reg(R_V0), "sd_ybc")
+    e.li(R_M1, 0)
+    a.br("sd_go")
+    a.label("sd_ybc")
+    a.sub(R_V0, R_V3, R_V0)
+    a.shri(R_M1, R_V0, 1)
+    a.label("sd_go")
+    # first displayed row is the oldest line after the current one: (CL + 1) % LINES
+    a.movl(R_TMP, SCC_TXT_CL)
+    a.ld32_cms(R_M4, R_TMP)
+    a.addi(R_M4, R_M4, 1)
+    e.br_if(R_M4, "<u", SCC_TXT_LINES, "sd_cl0")
+    e.li(R_M4, 0)
+    a.label("sd_cl0")
+    e.li(R_M2, 0)                               # display row 0..LINES-1, then LINES = count
+    a.label("sd_row")
+    e.br_if(R_M2, "==", SCC_TXT_LINES, "sd_nlrow")
+    a.movl(R_TMP, SCC_TXT_LEN)
+    a.shladd(R_TMP, R_M4, R_TMP, 2)
+    a.ld32_cms(R_T0, R_TMP)                     # T0 = length of this line
+    e.li(R_M5, 0)                               # col
+    a.label("sd_col")
+    e.li(R_A0, 0)
+    e.br_if(R_M5, ">=u", Reg(R_T0), "sd_cell")
+    a.shli(R_V0, R_M4, 5)
+    a.shli(R_V1, R_M4, 3)
+    a.add(R_V0, R_V0, R_V1)
+    a.add(R_V0, R_V0, R_M5)                     # line*40 + col
+    a.movl(R_V1, SCC_TXT_GRID)
+    a.shladd(R_V0, R_V0, R_V1, 2)
+    a.ld32_cms(R_V2, R_V0)                      # recorded byte
+    a.addi(R_V1, R_V2, -97)
+    e.br_if(R_V1, ">=u", 26, "sd_hi")
+    a.addi(R_V2, R_V2, -32)                     # lowercase -> uppercase
+    a.label("sd_hi")
+    a.addi(R_A0, R_V2, -32)
+    e.br_if(R_A0, "<u", len(ASCII_CHARS), "sd_cell")
+    e.li(R_A0, 0)                               # non-printable -> space
+    a.label("sd_cell")
+    a.mov(R_A1, R_M5)
+    a.movl(R_A2, COLOR_VALUE)
+    e.call("scc_cell")
+    a.addi(R_M5, R_M5, 1)
+    e.br_if(R_M5, "<u", SCC_TXT_COLS, "sd_col")
+    a.addi(R_M4, R_M4, 1)
+    e.br_if(R_M4, "<u", SCC_TXT_LINES, "sd_ln")
+    e.li(R_M4, 0)
+    a.label("sd_ln")
+    a.addi(R_M2, R_M2, 1)
+    a.br("sd_row")
+    # newline count row: "NL " + 8 hex digits, then blanks
+    a.label("sd_nlrow")
+    a.movl(R_TMP, SCC_TXT_NL)
+    a.ld32_cms(R_M4, R_TMP)
+    e.li(R_M5, 0)
+    a.label("sd_nlcol")
+    e.li(R_A0, 0)
+    a.movl(R_A2, COLOR_VALUE)
+    e.br_if(R_M5, "==", 0, "sd_nln")
+    e.br_if(R_M5, "==", 1, "sd_nll")
+    e.br_if(R_M5, "<u", 3, "sd_nlc")
+    e.br_if(R_M5, ">=u", 11, "sd_nlc")
+    a.shri(R_V0, R_M4, 28)
+    a.andi(R_V0, R_V0, 0xF)
+    a.addi(R_A0, R_V0, ASCII_GLYPH["0"])
+    a.shli(R_M4, R_M4, 4)
+    a.br("sd_nlc")
+    a.label("sd_nln")
+    e.li(R_A0, ASCII_GLYPH["N"])
+    a.movl(R_A2, COLOR_LABEL)
+    a.br("sd_nlc")
+    a.label("sd_nll")
+    e.li(R_A0, ASCII_GLYPH["L"])
+    a.movl(R_A2, COLOR_LABEL)
+    a.label("sd_nlc")
+    a.mov(R_A1, R_M5)
+    e.call("scc_cell")
+    a.addi(R_M5, R_M5, 1)
+    e.br_if(R_M5, "<u", SCC_TXT_COLS, "sd_nlcol")
+    a.label("sd_ret")
+    e.leave(*saved)
+
+    # scc_cell(A0 = ASCII glyph 0..94, A1 = col, A2 = color; M0 = x0, M1 = y0, M2 = row, M3 =
+    # fb stride): draw the 5x7 glyph at (x0 + col*6, y0 + row*10) if it differs from the shadow.
+    # T1/T2 = font rows, T3 = color, T4 = rows left, T5 = line offset, F1 = pixels left,
+    # F2 = bits, F3 = pixel offset.  Preserves T0, M0..M5 and A2's callers' state.
+    a.label("scc_cell")
+    a.shli(R_V0, R_M2, 5)
+    a.shli(R_V1, R_M2, 3)
+    a.add(R_V0, R_V0, R_V1)
+    a.add(R_V0, R_V0, R_A1)                     # idx = row*40 + col
+    a.movl(R_V1, SCC_TXT_CELL)
+    a.shladd(R_V1, R_V0, R_V1, 2)
+    a.ld32_cms(R_V2, R_V1)
+    e.br_if(R_V2, "!=", Reg(R_A0), "sc_draw")
+    a.ret()
+    a.label("sc_draw")
+    a.st32_cms(R_V1, R_A0)
+    e.enter()
+    a.mov(R_T3, R_A2)
+    a.movl(R_V1, SCC_TXT_FONT)
+    a.shladd(R_V1, R_A0, R_V1, 3)
+    a.ld32_cms(R_T1, R_V1)
+    a.addi(R_V1, R_V1, 4)
+    a.ld32_cms(R_T2, R_V1)
+    a.shli(R_V0, R_A1, 2)
+    a.shli(R_V1, R_A1, 1)
+    a.add(R_V0, R_V0, R_V1)
+    a.add(R_V0, R_V0, R_M0)                     # x
+    a.shli(R_T5, R_V0, 2)                       # 4*x
+    a.shli(R_V0, R_M2, 3)
+    a.shli(R_V1, R_M2, 1)
+    a.add(R_V0, R_V0, R_V1)                     # row*10
+    a.add(R_A0, R_V0, R_M1)                     # y
+    a.mov(R_A1, R_M3)
+    e.li(R_A2, 0)
+    e.call("hw_mul64")
+    a.add(R_T5, R_T5, R_V0)
+    e.li(R_T4, 7)
+    a.label("sc_row")
+    a.andl(R_F2, R_T1, 0xFF)
+    a.shri(R_T1, R_T1, 8)
+    a.shli(R_V0, R_T2, 24)
+    a.or_(R_T1, R_T1, R_V0)
+    a.shri(R_T2, R_T2, 8)
+    a.label("sc_srow")
+    a.mov(R_F3, R_T5)
+    e.li(R_F1, 5)
+    a.label("sc_px")
+    a.mov(R_A1, R_T3)
+    e.br_bits(R_F2, 0x10, "sc_on")
+    e.li(R_A1, 0)
+    a.label("sc_on")
+    a.shli(R_F2, R_F2, 1)
+    a.mov(R_A0, R_F3)
+    e.call("fb_store")
+    a.addi(R_F3, R_F3, 4)
+    a.addi(R_F1, R_F1, -1)
+    e.br_if(R_F1, "!=", 0, "sc_px")
+    a.add(R_T5, R_T5, R_M3)
+    a.addi(R_T4, R_T4, -1)
+    e.br_if(R_T4, "!=", 0, "sc_row")
+    e.leave()
+
+
 def emit_quadra_hud(a) -> None:
     e = E(a)
 
@@ -626,6 +953,23 @@ def emit_quadra_hud(a) -> None:
             sth("FONT", R_V0, i)
     e.li(R_V0, -1)
     sth("MODE", R_V0)
+    # SCC-A text state (quadra_stage2_io.SCC_TXT_BASE): zero ring/lines/cells, copy its ASCII
+    # font, mark the last drawn mode invalid so the first refresh draws everything.
+    a.movl(R_V0, SCC_TXT_BASE)
+    a.movl(R_V1, SCC_TXT_BASE + SCC_TXT_SIZE)
+    e.li(R_V2, 0)
+    a.label("hi_sz")
+    a.st32_cms(R_V0, R_V2)
+    a.addi(R_V0, R_V0, 4)
+    e.br_if(R_V0, "<u", Reg(R_V1), "hi_sz")
+    for i, w in enumerate(ascii_font_words()):
+        if w:
+            a.movl(R_V0, w)
+            a.movl(R_TMP, SCC_TXT_FONT + 4 * i)
+            a.st32_cms(R_TMP, R_V0)
+    e.li(R_V0, -1)
+    a.movl(R_TMP, SCC_TXT_MODE)
+    a.st32_cms(R_TMP, R_V0)
     a.label("hi_ret")
     e.leave()
 
@@ -644,7 +988,7 @@ def emit_quadra_hud(a) -> None:
     a.label("hp_cnt0")
     e.li(R_V1, HUD_POLLS)
     sth("CNT", R_V1)
-    a.br("hp_draw" if rec else "hud_draw")
+    a.br("hp_draw")
     a.label("hp_tsc")
     lds(R_V0, "NOW")
     lds(R_V1, "NOW", 1)
@@ -656,19 +1000,24 @@ def emit_quadra_hud(a) -> None:
     e.add64(R_V0, R_V1, R_V0, R_V1, R_V2, R_V3)
     sth("NEXT", R_V0)
     sth("NEXT", R_V1, 1)
-    a.br("hp_draw" if rec else "hud_draw")
+    a.br("hp_draw")
     a.label("hp_ret")
     a.ret()
+    # One refresh: the HUD (QCFG_F_HUD), the boot recorder (QCFG_F_BOOTREC, JIT builds), and
+    # the SCC-A serial text (drawn with either flag).
+    a.label("hp_draw")
+    lds(R_V0, "FLAGS")
+    e.enter()
+    e.br_bits(R_V0, QCFG_F_HUD, "hp_rec", set_=False)
+    e.call("hud_draw")                  # (clobbers V0..: reload the flags for the next test)
+    a.label("hp_rec")
     if rec:
-        a.label("hp_draw")
         lds(R_V0, "FLAGS")
-        e.br_bits(R_V0, QCFG_F_BOOTREC, "hud_draw", set_=False)
-        e.enter()
-        e.br_bits(R_V0, QCFG_F_HUD, "hp_rec", set_=False)
-        e.call("hud_draw")
-        a.label("hp_rec")
+        e.br_bits(R_V0, QCFG_F_BOOTREC, "hp_scc", set_=False)
         e.call("rec_draw")
-        e.leave()
+        a.label("hp_scc")
+    e.call("scc_draw")
+    e.leave()
 
     # ------------------------------------------------------------------ hud_draw
     # M0 = x0, M1 = y0, M2 = scale shift (0/1), M3 = fb stride, M4 = row, M5 = row value
@@ -1013,6 +1362,7 @@ def emit_quadra_hud(a) -> None:
         _emit_time_pages(a, e, ldh, sth, ldabs, jaddr)
     if rec:
         emit_bootrec_draw(a, e, N_ROWS, saved)
+    emit_scc_draw(a, e)
 
     # hud_row(M4 = row, M5 = value, T0 = label glyph ids): update the row's 11 cells
     a.label("hud_row")
