@@ -142,6 +142,17 @@ before.  On physical VAIO builds `CFG_FLAG_QUIET_COM1` is set, so no COM1 port w
   `boot.bundle` 30,285,824 B, `kernel.elf` 5,176,260 B) builds a 13,407,460 B ELF with the disk
   option (12.8 MiB, below the 24 MiB cap), `disk_blocks=524288` for a 256 MiB disposable ext4.
   Diagnostic compatibility check only; Dross source is not modified here.
+- ESP + disposable ext4: off-system `qemu-system-m68k -M q800` with the same managed compact image
+  and a fresh 256 MiB disposable `mke2fs` image (UUID `d0550000-0000-4000-8000-713830300001`,
+  label `dross-q800`, `/home` + `/settings`) reaches `q800-scsi: 524288 blocks`, `fsd: ext4
+  ready`, `init: wait fsready 60000: Ok("ready")`, `init: all checks passed`,
+  `oscar-windowd: first frame`, `oscar-launcher: started oscar-notepad`, and the Notepad window.
+  On the TM5800 runtime, a 68040 ESP test read 8/32/128-sector chunks (up to 64 KiB) from the
+  disposable image through `QDISK_IDE_SLAVE` successfully (D7=`0x600D`), and the same managed
+  image + disk reaches `q800-scsi: 524288 blocks` and `fsd: no GPT: the filesystem is the whole
+  disk` under the interpreted QEMU-TM5800 run; full desktop completion there is very slow under
+  TCG emulation (use `qemu-system-m68k` for fast full-desktop qualification, and real VAIO
+  silicon for the physical run).  The 2865 SYNCHRONIZE CACHE flush is included in the ESP model.
 
 ## Separate constraints (not solved by this boot prerequisite)
 
