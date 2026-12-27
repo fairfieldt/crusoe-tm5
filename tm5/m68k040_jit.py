@@ -85,8 +85,8 @@ CMS RAM (owned by the 68040 core)
 =================================
   0x00540000..0x0057FFFF  TB: 16384 x {host, vpc, code (0 = not translatable, <0x1000 = hit
                           count, else entry address), page generation}
-  0x00580000..0x0059FFFF  J_PAGES: 16384 host pages (host < 64 MiB) x {chunk mask, generation}
-  0x005A0000..0x0082FFFF  hot code (block bodies), bump allocated
+  0x00580000..0x005A7FFF  J_PAGES: 20480 host pages (host < 80 MiB) x {chunk mask, generation}
+  0x005A8000..0x0082FFFF  hot code (block bodies), bump allocated
   0x00830000..0x0085FFFF  buffers of the block optimiser (m68k040_jit_opt.py)
   0x00860000..0x00AEFFFF  cold code (side exits, split accesses, unpatched exits), bump allocated
   0x0051E000..0x0051FFFF  jump table
@@ -180,9 +180,10 @@ from tm5_jit_common import emit_rule7_publish_loop
 J_TB = 0x00540000
 J_TB_ENTRIES = 16384
 J_PAGES = 0x00580000
-J_PAGES_N = 16384
-J_HOST_MAX = J_PAGES_N << 12           # only host pages below 64 MiB are translated
-J_HOT = 0x005A0000
+J_PAGES_N = 20480
+J_HOST_MAX = J_PAGES_N << 12           # only host pages below 80 MiB are translated
+                                       # (16 MiB + 64 MiB guest RAM = 0x05000000)
+J_HOT = 0x005A8000
 J_HOT_END = 0x00830000                 # (behind it the optimiser's buffers: m68k040_jit_opt)
 J_COLD = 0x00860000
 J_COLD_END = 0x00AF0000

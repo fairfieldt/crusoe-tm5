@@ -83,9 +83,9 @@ _LINEAR = (("r_core", 0x00400000, "our blob (interpreter, compiler, platform)"),
            ("r_prof", 0x00B90000, "profile table"),
            ("r_ram0", 0x01000000, "guest RAM, bottom"),
            ("r_ram8", 0x01800000, "guest RAM + 8 MiB"),
-           ("r_rom", 0x03000000, "guest ROM"),
-           ("r_vram", 0x03100000, "guest VRAM"),
-           ("r_shad", 0x03500000, "blit shadow"))
+           ("r_rom", 0x00100000, "guest ROM"),
+           ("r_vram", 0x00200000, "guest VRAM"),
+           ("r_shad", 0x00600000, "blit shadow"))
 BENCH2: list[tuple[str, str]] = [
     *((f"j{k}", f"jump to a random 64-byte line of {k}, 1 molecule per line") for k, _ in _SIZES),
     *((f"l{k}", f"dependent load of a random 64-byte line of {k}") for k, _ in _SIZES),

@@ -1,0 +1,120 @@
+# VAIO ROM-free q800 Dross direct boot (runtime prerequisites)
+
+This documents the Crusoe Quadra runtime side needed to boot an external, ROM-free 68040 Dross
+`kernel.elf` + `boot.bundle` on the Sony VAIO PCG-C1MSX through the existing Multiboot1 /
+netboot agent / Stage-1 path.  Nothing here changes Dross, writes flash/CMS, touches
+`D:\dross\quadra.hda` or any Windows XP data.
+
+## Host DRAM map (64 MiB guest, all below VAIO ACPI)
+
+VAIO visible DRAM reaches 0x06EFFFFF (ACPI tables at 0x06EF0000; builders use 0x06E00000 as the
+safe ceiling; TOM 0x07000000).  The Quadra runtime now uses:
+
+| host physical range | use |
+|---|---|
+| `0x00010000..0x000100C0` | boot config (64 B Mac block + 64 B QCFG + QSYS) |
+| `0x00100000..0x00200000` | 1 MiB Quadra ROM (Mac boot) / reserved, unused for ROM-free q800 |
+| `0x00200000..0x00600000` | 4 MiB DAFB VRAM (guest PA `0xF9000000..0xF93FFFFF`) |
+| `0x00600000..0x00A00000` | 4 MiB IO framebuffer shadow for blit diffing |
+| `0x01000000..0x05000000` | **64 MiB guest RAM** (guest PA `0x00000000..0x03FFFFFF`) |
+| `0x05000000..0x06800000` | relocated x86 loader ELF (`ELF_LINK_ADDR`, 24 MiB upload cap) |
+| `0x06900000..0x06A00000` | high Stage-2 package slot (only when package > 0x7FFC0; else `0x00020000`) |
+
+Every range is checked pairwise disjoint and `<= 0x06E00000` by
+`vaio_quadra_boot._check_vaio_layout` at build time.  The loader's low regions (IVT, D: extent
+table 0x1F000, PCI snapshot 0x40000, optional audio ring 0x00060000) remain clear.  Note
+`Q_GUEST_RAM_MAX = 64 MiB`, replacing the old 32 MiB.
+
+The 68040 JIT page table was extended for the larger guest: `J_PAGES_N = 20480` host pages
+(`J_HOST_MAX = 0x05000000`, 80 MiB), `J_PAGES` at `0x00580000..0x005A7FFF`, and `J_HOT` moved to
+`0x005A8000` (hot cache remains ~2.5 MiB; cold/opt tables unchanged).  Host pages of guest RAM,
+the low ROM/VRAM/shadow and the DAFB blit are therefore all inside the JIT's translated range.
+
+## External kernel + bundle interface
+
+Python (`tm5/vaio_quadra_boot.py`):
+
+```python
+from vaio_quadra_boot import build_vaio_quadra_elf
+
+info = build_vaio_quadra_elf(
+    out_path=Path("/tmp/vaio-quadra-q800.elf"),
+    q800_kernel=Path("kernel.elf"),        # big-endian ELF32 EM_68K ET_EXEC (Dross shared kernel)
+    q800_bundle=Path("boot.bundle"),       # plain DROSSRV1 bundle
+    wdt_sec=90, hud=True,
+)
+```
+
+CLI:
+
+```sh
+PYTHONPATH=tm5 python3 tm5/vaio_quadra_boot.py \
+  --out /tmp/vaio-quadra-q800.elf \
+  --q800-kernel "$IMAGE/kernel.elf" --q800-bundle "$IMAGE/boot.bundle"
+```
+
+`q800_kernel` and `q800_bundle` must be given together; `--hda`/`hda_path` is rejected for q800
+mode (no Quadra ROM, no disk, no D:/dross/quadra.hda lookup is compiled into the loader in this
+mode).  Stage the resulting ELF through the existing netboot agent exactly as before; the
+24 MiB `VAIO_MAX_AGENT_UPLOAD` limit is enforced and never bypassed.
+
+What the builder does:
+
+1. Parses the kernel ELF's `PT_LOAD` segments (`parse_m68k_elf32`).
+2. Mirrors QEMU `hw/m68k/q800.c` direct boot (`build_q800_boot_image`):
+   - loads segments at their physical addresses and zero-fills `memsz - filesz`;
+   - writes the 68040 reset PC vector (big-endian) at guest PA 4 (SP at PA 0 stays 0; the Dross
+     entry code loads its own SP);
+   - writes big-endian `bi_record` bootinfo at the highest PT_LOAD end (`__bootinfo`, also
+     `records_guest_pa`): `BI_MACHTYPE=MACH_MAC`, `BI_CPUTYPE/FPUTYPE/MMUTYPE=68040`,
+     `BI_MAC_CPUID`, `BI_MAC_MODEL=MAC_MODEL_Q800(35)`, `BI_MAC_MEMSIZE=64`,
+     `BI_MEMCHUNK=(0,64 MiB)`, default macfb video records, `BI_MAC_SCCBASE=0x5000C020`,
+     `BI_RAMDISK=(base,size)`, `BI_LAST`;
+   - places the bundle at `(ram_size - len(bundle)) & ~0xFFF` (page aligned, top of guest RAM);
+     the kernel receives the plain `DROSSRV1` bundle as its initrd.
+3. Compresses the kernel RAM image (through the bootinfo page) and bundle with zlib RFC1950
+   (`compress_q800_payloads`).
+4. Emits a Multiboot1 ELF linked at `0x05000000` with the compressed streams as raw `.rodata`
+   (`.incbin`), `Q800_BOOT=1`, and QCFG flag **`QCFG_F_NO_ROM` (`1 << 8`)**.  The 64-byte QCFG
+   layout, `QCFG_OFF` and bits 0..7 are unchanged (bit 5 remains `QCFG_F_AUDIO`).
+
+The x86 loader (`vaio_warm_loader.c`) handles `Q800_BOOT` by zeroing all 64 MiB of guest RAM and
+inflating the two zlib streams directly into their final guest addresses with the freestanding
+decoder `vaio_inflate.h` (no temporary expanded copy; stored/fixed/dynamic blocks, Adler-32
+checked).  Any failure prints `Q800: ... inflate failed rc=N`, arms the 25 s watchdog and halts
+back to netboot.  `QCFG_F_NO_ROM` tells `quadra_stage2_sys.platform_init` not to overwrite
+guest RAM[0..7] with the (absent) Quadra ROM reset vectors; the Stage-2 core fetches the reset
+vectors from guest RAM.
+
+For diagnostics, when `QCFG_F_COM1_TRACE` is set, ESCC channel A TX bytes (Dross's q800 console)
+are mirrored to COM1 (`com1_putc`); with the flag clear the SCC still has no host backend, as
+before.  On physical VAIO builds `CFG_FLAG_QUIET_COM1` is set, so no COM1 port wait is emitted.
+
+## Verification (source-level / offline)
+
+- `tm5/test_vaio_q800_boot.py`: bootinfo/vector/initrd layout, host-layout disjointness below
+  ACPI, JIT geometry, QCFG NO_ROM bit, host-compiled `vaio_inflate.h` across zlib levels and
+  corrupt streams, compressed Multiboot ELF build, a synthetic ROM-free 64 MiB boot on
+  `qemu-system-tm5`, and (when a managed q800 image is present) an interpreter
+  (`M68K040_JIT=0`) boot of the real Dross shared kernel + `boot.bundle` at 64 MiB that reaches
+  the kernel banner and reports `RAM up to 0x4000000`.
+- Managed image inputs: `cargo xtask image q800 --out DIR` in Dross produces `kernel.elf` and
+  `boot.bundle`; the latest managed builds live under
+  `~/.local/state/dross/build/builds/q800/`.  Diagnostic compatibility check only; Dross source
+  is not modified here.
+
+## Separate constraints (not solved by this boot prerequisite)
+
+**Disk.**  This mode boots diskless (`QDISK_NONE`; the loader does not even resolve a D: file).
+Dross's q800 disk build expects the ESP SCSI controller with target 0; a separate ext4 image on
+the VAIO D: drive would need (a) a loader-side NTFS resolver for a new path (the existing
+`M68K_D_DRIVE_FILE` resolver is tied to the Mac `dross/quadra.hda`, which must not be overwritten
+or reused for Dross), (b) exposing it as `QDISK_EXTENTS` SCSI target 0 at 64 MiB, and (c) operator
+permission to provision that separate image on the VAIO.  Not exercised on hardware here.
+
+**Audio.**  `quadra_stage2_io` models the EASC/ASC registers/FIFO/timing and its timing/IRQ
+behaviour, but does not play generated samples (`QCFG_F_AUDIO` is ignored by the native Quadra
+IO path; the ALi M5451 init in the loader is only enabled for the Mac Plus build).  Dross's
+`q800-audio` driver therefore has no audible output on the VAIO until a separate runtime change
+wires EASC output to the ALi M5451 AC'97 (task #2866).  This prerequisite leaves
+`QCFG_F_AUDIO` / bit 5 and the QCFG word layout untouched.

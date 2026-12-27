@@ -123,8 +123,10 @@ def run_python(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
     import quadra
     from quadra_stage2_harness import NS_PER_INSN, make_test_rom
 
+    from quadra_stage2_common import Q_GUEST_RAM_MAX
+
     rom = make_test_rom(entry, STACK)
-    bus = quadra.QuadraBus(rom, ram_mb=32, ns_per_insn=NS_PER_INSN, rtc_time=RTC,
+    bus = quadra.QuadraBus(rom, ram_mb=Q_GUEST_RAM_MAX >> 20, ns_per_insn=NS_PER_INSN, rtc_time=RTC,
                            disk=bytearray(disk) if disk is not None else None,
                            width=screen[0], height=screen[1])
     bus.ram[8:len(ram_init)] = ram_init[8:]

@@ -94,7 +94,9 @@ class QuadraElf(unittest.TestCase):
         self.assertEqual(info["stage2_pkg_pa"], hex(qc.Q_STAGE2_PKG_HIGH_PA))
 
     def test_high_place_checked_against_the_loader(self) -> None:
-        with mock.patch.object(qc, "Q_STAGE2_PKG_HIGH_PA", 0x00100000):     # where the loader's ELF is
+        from vaio_quadra_boot import ELF_LINK_ADDR
+
+        with mock.patch.object(qc, "Q_STAGE2_PKG_HIGH_PA", ELF_LINK_ADDR):  # where the loader's ELF is
             with self.assertRaisesRegex(ValueError, "loader ELF"):
                 self._build(BIG)
 

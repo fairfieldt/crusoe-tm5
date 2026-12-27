@@ -168,7 +168,7 @@ from rv32_stage2_cms import CC_G, CC_GE, CC_L, CC_LE
 try:  # optional contract constant (added by the IO agent); fall back to the same value
     from quadra_stage2_common import Q_IO_FB_SHADOW_PA  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover
-    Q_IO_FB_SHADOW_PA = 0x03500000
+    Q_IO_FB_SHADOW_PA = 0x00600000
 
 Q_IO_STATE_END = 0x00B80000
 
@@ -5064,6 +5064,18 @@ def emit_scc(e: E) -> None:
         e.sti(f"scc{c}_txint", 0)
         e.call(f"scc{c}_upd")
         e.st(f"scc{c}_tx", R_M0)
+        if c == 1:
+            # Diagnostic only: with QCFG_F_COM1_TRACE, mirror ESCC channel A TX bytes to COM1.
+            # (ROM-free q800 Dross logs over ESCC A, which otherwise has no host backend.)
+            a.movl(R_V1, QCFG_ADDR)
+            a.addi(R_TMP, R_V1, QCFG_OFF["flags"])
+            a.ld32_phys(R_V0, R_TMP)
+            a.testi(R_V0, QCFG_F_COM1_TRACE)
+            sct = e.uid("sctrace")
+            a.br_cc(CC_E, sct)
+            a.mov(R_A0, R_M0)
+            a.call("com1_putc")
+            a.label(sct)
         ldw(R_V0, c, 5)
         e.br_bits(R_V0, 0x08, p + "dn", set_=False)
         ldw(R_V0, c, 14)

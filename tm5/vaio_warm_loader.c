@@ -20,6 +20,9 @@
 #include <stddef.h>
 
 #include "vaio_warm_payloads.h"
+#ifdef Q800_BOOT
+#include "vaio_inflate.h"
+#endif
 
 /* Where the Stage-2 descriptor + payload go before WRMSR 0x8086C0DF.  Builders define it only when the
  * package does not fit below the legacy VGA hole at 0xA0000 (cms_mod_loader.stage2_pkg_guest_pa). */
@@ -929,6 +932,33 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
                 halt_spin();
             }
             puts_both("  STAGE-1 TM5M LIVE! Loading RV32/Stage-2 pkg...\n");
+#ifdef Q800_BOOT
+            /* ROM-free q800 Dross direct boot: zero guest RAM and inflate the kernel image and
+             * boot.bundle directly into their final guest-RAM addresses (streaming, no copy of the
+             * compressed payload in guest RAM). */
+            puts_both("  Q800: zeroing guest RAM + inflating kernel/bundle...\n");
+            memset_zero((volatile uint8_t *)(uintptr_t)Q800_GUEST_RAM_HOST_PA, Q800_GUEST_RAM_SIZE);
+            {
+                int irc = vaio_inflate_zlib(q800_kernel_z_bin, Q800_KERNEL_Z_LEN,
+                                            (uint8_t *)(uintptr_t)Q800_KERNEL_HOST_PA,
+                                            Q800_KERNEL_RAW_LEN, 0);
+                if (irc != 0) {
+                    puts_both("  Q800: kernel inflate failed rc="); put_hex32((uint32_t)(-irc)); putc_both('\n');
+                    arm_ali_m7101_watchdog(0x59U);
+                    halt_spin();
+                }
+                irc = vaio_inflate_zlib(q800_bundle_z_bin, Q800_BUNDLE_Z_LEN,
+                                        (uint8_t *)(uintptr_t)Q800_BUNDLE_HOST_PA,
+                                        Q800_BUNDLE_RAW_LEN, 0);
+                if (irc != 0) {
+                    puts_both("  Q800: bundle inflate failed rc="); put_hex32((uint32_t)(-irc)); putc_both('\n');
+                    arm_ali_m7101_watchdog(0x59U);
+                    halt_spin();
+                }
+            }
+            memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_FDT_GUEST_PA,
+                         rv32_fdt_bin, RV32_FDT_LEN);
+#else
             if (RV32_KERNEL_LEN > 0) {
                 memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_KERNEL_GUEST_PA,
                              rv32_kernel_bin, RV32_KERNEL_LEN);
@@ -943,6 +973,7 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
                 memcpy_bytes((volatile uint8_t *)(uintptr_t)RV32_FDT_GUEST_PA,
                              rv32_fdt_bin, RV32_FDT_LEN);
             }
+#endif
 #ifdef M68K_SPARSE_DISK_BLOCKS
             {
                 const uint8_t *bm = m68k_sparse_disk_bin;

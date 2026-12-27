@@ -118,6 +118,7 @@ from quadra_stage2_common import (
     pram_addr32,
     QCFG_ADDR,
     QCFG_F_COM1_TRACE,
+    QCFG_F_NO_ROM,
     QCFG_F_PS2,
     QCFG_F_TSC_CLOCK,
     QCFG_MAGIC,
@@ -3308,6 +3309,11 @@ def _emit_init(a, *, addr32: bool = False) -> None:
     a.call("cb_1hz_arm")
     a.call("cb_60hz_arm")
     # q800 reset vector trick: RAM[0] = ROM[0], RAM[4] = MACROM_ADDR + ROM[4]
+    # (skipped for ROM-free direct boot, where guest RAM already carries the reset vectors)
+    ldv(a, R_V0, "FLAGS")
+    a.shri(R_V0, R_V0, 8)              # QCFG_F_NO_ROM = 1 << 8 (testi takes an 8-bit immediate)
+    a.testi(R_V0, (QCFG_F_NO_ROM >> 8) & 0xFF)
+    a.br_cc(CC_NE, "pi_no_rom_vectors")
     a.ld32_phys(R_V0, QR_ROM)
     a.st32_guest(QR_RAM, R_V0)
     a.addi(R_V1, QR_ROM, 4)
@@ -3318,6 +3324,7 @@ def _emit_init(a, *, addr32: bool = False) -> None:
     a.bswap32(R_V0, R_V0)
     a.addi(R_V1, QR_RAM, 4)
     a.st32_guest(R_V1, R_V0)
+    a.label("pi_no_rom_vectors")
     a.emit_com1_lit_str("Q:SYS RAM=")
     a.mov(R_A0, R_QRAMSZ)
     a.call("com1_hex32")

@@ -7,12 +7,22 @@ copies the payloads into DRAM, sets the Radeon M6 to 1280x600x32, resolves the S
 file on D: (NTFS, read-only resolver -> VaioExtentTable @ 0x0001F000), arms the ALi M7101 safety
 watchdog and fires WRMSR 0x8086C0DF into the Stage-2 68040 interpreter + native Quadra platform.
 
-Payload placement (see `quadra_stage2_common.py`):
-  guest RAM  (zeroed, 32 MiB)  -> Q_GUEST_RAM_PA  0x01000000   ("kernel" slot + bss)
-  Quadra ROM (1 MiB, F1ACAD13) -> Q_GUEST_ROM_PA  0x03000000   ("initrd" slot)
-  boot config (64 B Mac block + 64 B QCFG) -> 0x00010000       ("fdt" slot)
-  Stage-2 package (descriptor + code) -> 0x00020000, or Q_STAGE2_PKG_HIGH_PA 0x00E00000 when it would
-                                        reach the VGA hole at 0xA0000 (quadra_stage2_pkg_pa)
+Payload placement (see `quadra_stage2_common.py`; all host PAs below VAIO ACPI 0x06EF0000):
+  0x00010000  boot config (64 B Mac block + 64 B QCFG + QSYS)
+  0x00100000  Quadra ROM (1 MiB, F1ACAD13) / unused in ROM-free q800 boot
+  0x00200000  4 MiB DAFB VRAM
+  0x00600000  4 MiB IO framebuffer shadow
+  0x01000000  64 MiB guest RAM (zeroed; Q_GUEST_RAM_PA)
+  0x05000000  relocated x86 loader ELF (<= 24 MiB netboot agent cap, ends <= 0x06800000)
+  0x06900000  Q_STAGE2_PKG_HIGH_PA (<= 1 MiB) or 0x00020000 when the package fits below the VGA hole
+
+ROM-free q800 Dross direct boot (`--q800-kernel KERNEL.ELF --q800-bundle BOOT.BUNDLE`, Python API
+`build_vaio_quadra_elf(..., q800_kernel=..., q800_bundle=...)`):
+  embeds zlib-compressed kernel RAM image and boot.bundle; the x86 loader zeroes guest RAM and
+  inflates both directly to their final guest addresses (no double copy in guest RAM).  The
+  kernel gets QEMU `-M q800` bootinfo records at its __bootinfo (`BI_RAMDISK` points at the plain
+  DROSSRV1 bundle placed at `(ram_size - len) & ~0xFFF`), reset PC vector at guest PA 4, and no
+  Quadra ROM, no disk and no D:/dross/quadra.hda access.
 
 Stage on the VAIO netboot agent ONLY via:
   curl -fsS -X POST --data-binary @/tmp/vaio-quadra.elf \
@@ -42,15 +52,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from cms_mod_loader import (  # noqa: E402
+    LEGACY_HOLE,
+    LOADER_LOW_REGIONS,
     STAGE2_FLAG_TAKEOVER,
     STAGE2_PKG_LOW_PA,
     build_stage2_descriptor,
@@ -70,9 +84,13 @@ from quadra_stage2_common import (  # noqa: E402
     Q_GUEST_RAM_PA,
     Q_GUEST_ROM_PA,
     Q_GUEST_ROM_SIZE,
+    Q_GUEST_VRAM_PA,
+    Q_GUEST_VRAM_SIZE,
+    Q_IO_FB_SHADOW_PA,
     QCFG_F_FB,
     QCFG_F_BOOTREC,
     QCFG_F_HUD,
+    QCFG_F_NO_ROM,
     QCFG_F_PS2,
     QCFG_F_TSC_CLOCK,
     QDISK_EXTENTS,
@@ -103,7 +121,15 @@ DEFAULT_QUADRA_ROM = Path.home() / ".local/state/crusoe-tm5/roms/Quadra800-F1ACA
 QUADRA_ROM_CHECKSUM = 0xF1ACAD13
 DEFAULT_D_DRIVE_FILE = "dross/quadra.hda"
 DEFAULT_SCREEN = (VAIO_RADEON_WIDTH, VAIO_RADEON_HEIGHT)   # native panel, full-bleed
-ELF_LINK_ADDR = 0x00100000
+# The loader ELF is linked above the 64 MiB guest RAM (0x01000000..0x05000000) so the full 24 MiB
+# netboot agent upload limit can be used for compressed payloads: 0x05000000..0x06800000, still below
+# the Stage-2 high package slot (0x06900000) and VAIO ACPI tables (0x06EF0000, builders cap at 0x06E00000).
+ELF_LINK_ADDR = 0x05000000
+Q800_VIDEO_BASE = 0xF9000000
+Q800_DEFAULT_SCREEN = (800, 600)
+Q800_BOOTINFO_MAC_VADDR = Q800_VIDEO_BASE + 0xE00   # QEMU macfb default 800x600x8 mode offset
+Q800_BOOTINFO_MAC_VROW = 0x340
+Q800_BOOTINFO_SCCBASE = 0x5000C020
 
 
 def load_quadra_rom(path: Path) -> bytes:
@@ -159,6 +185,7 @@ def build_quadra_boot_config(
     ps2: bool = True,
     hud: bool = True,
     boot_rec: bool = False,
+    no_rom: bool = False,
 ) -> bytes:
     """128-byte boot config: the 64-byte Mac config block followed by the 64-byte QCFG block."""
     # The DAFB blit (quadra_stage2_io) centers the Mac screen inside fb_width x fb_height
@@ -174,7 +201,7 @@ def build_quadra_boot_config(
         fb_stride=VAIO_RADEON_STRIDE,
     )
     flags = QCFG_F_TSC_CLOCK | QCFG_F_FB | (QCFG_F_PS2 if ps2 else 0) | (QCFG_F_HUD if hud else 0) \
-        | (QCFG_F_BOOTREC if boot_rec else 0)
+        | (QCFG_F_BOOTREC if boot_rec else 0) | (QCFG_F_NO_ROM if no_rom else 0)
     qcfg = build_quadra_config(
         flags=flags,
         ram_size=ram_size,
@@ -192,11 +219,186 @@ def build_quadra_boot_config(
     return mac_cfg + qcfg
 
 
+def _align_up(value: int, align: int) -> int:
+    return (value + align - 1) & ~(align - 1)
+
+
+def parse_m68k_elf32(elf_bytes: bytes) -> tuple[int, list[tuple[int, int, int, int]], int]:
+    """Parse a big-endian ELF32/EM_68K executable's PT_LOAD segments.
+
+    Returns `(entry, [(paddr, filesz, memsz, file_offset), ...], high)` where `high` is the QEMU
+    `load_elf()` end of the highest PT_LOAD segment (paddr + memsz, zero-fill included)."""
+    if len(elf_bytes) < 52 or elf_bytes[:4] != b"\x7fELF":
+        raise ValueError("q800 kernel: not an ELF file")
+    if elf_bytes[4] != 1 or elf_bytes[5] != 2 or elf_bytes[6] != 1:
+        raise ValueError("q800 kernel: expected ELF32 big-endian (MSB) executable")
+    e_type, e_machine = struct.unpack_from(">HH", elf_bytes, 16)
+    if e_type != 2 or e_machine != 4:
+        raise ValueError(f"q800 kernel: expected ET_EXEC/EM_68K, got type={e_type} machine={e_machine}")
+    entry, phoff = struct.unpack_from(">II", elf_bytes, 24)
+    phentsize, phnum = struct.unpack_from(">HH", elf_bytes, 42)
+    if phentsize < 32 or phoff + phentsize * phnum > len(elf_bytes):
+        raise ValueError("q800 kernel: invalid ELF program header table")
+    segments: list[tuple[int, int, int, int]] = []
+    for i in range(phnum):
+        p_type, p_offset, _p_vaddr, p_paddr, p_filesz, p_memsz, _flags, _align = struct.unpack_from(
+            ">8I", elf_bytes, phoff + i * phentsize)
+        if p_type != 1 or p_memsz == 0:
+            continue
+        if p_filesz > p_memsz:
+            raise ValueError(f"q800 kernel: PT_LOAD {i} filesz {p_filesz:#x} > memsz {p_memsz:#x}")
+        if p_offset + p_filesz > len(elf_bytes):
+            raise ValueError(f"q800 kernel: PT_LOAD {i} extends past end of file")
+        if p_paddr + p_memsz < p_paddr:
+            raise ValueError(f"q800 kernel: PT_LOAD {i} address wraps")
+        segments.append((p_paddr, p_filesz, p_memsz, p_offset))
+    if not segments:
+        raise ValueError("q800 kernel: no PT_LOAD segments")
+    segments.sort()
+    prev_end = -1
+    for paddr, _filesz, memsz, _off in segments:
+        if paddr < prev_end:
+            raise ValueError("q800 kernel: overlapping PT_LOAD segments")
+        prev_end = paddr + memsz
+    high = max(paddr + memsz for paddr, _f, memsz, _o in segments)
+    return entry, segments, high
+
+
+def build_q800_bootinfo(*, ram_size: int, initrd_base: int, initrd_len: int) -> bytes:
+    """QEMU `-M q800 -kernel -initrd` bootinfo records (big-endian Linux/m68k `bi_record`s).
+
+    Dross's `quadra_boot()` checks BI_MACHTYPE/BI_CPUTYPE/BI_MMUTYPE/BI_MAC_MODEL/BI_MAC_SCCBASE/
+    BI_MEMCHUNK/BI_RAMDISK; the video records match QEMU's default 800x600x8 macfb mode."""
+    def rec(tag: int, *values: int) -> bytes:
+        return struct.pack(f">HH{len(values)}I", tag, 4 + 4 * len(values), *values)
+
+    return b"".join([
+        rec(0x0001, 3),                       # BI_MACHTYPE, MACH_MAC
+        rec(0x0002, 4),                       # BI_CPUTYPE, CPU_68040
+        rec(0x0003, 4),                       # BI_FPUTYPE, FPU_68040
+        rec(0x0004, 4),                       # BI_MMUTYPE, MMU_68040
+        rec(0x800A, 2),                       # BI_MAC_CPUID, CPUB_68040
+        rec(0x8000, 35),                      # BI_MAC_MODEL, MAC_MODEL_Q800
+        rec(0x8009, ram_size >> 20),          # BI_MAC_MEMSIZE (MiB)
+        rec(0x0005, 0, ram_size),             # BI_MEMCHUNK (address, size)
+        rec(0x8001, Q800_BOOTINFO_MAC_VADDR), # BI_MAC_VADDR
+        rec(0x8002, 8),                       # BI_MAC_VDEPTH (default 8 bpp mode)
+        rec(0x8004, (600 << 16) | 800),       # BI_MAC_VDIM (height << 16 | width)
+        rec(0x8003, Q800_BOOTINFO_MAC_VROW),  # BI_MAC_VROW
+        rec(0x8006, Q800_BOOTINFO_SCCBASE),   # BI_MAC_SCCBASE
+        rec(0x0006, initrd_base, initrd_len), # BI_RAMDISK (address, size)
+        struct.pack(">HH", 0, 4),             # BI_LAST
+    ])
+
+
+def build_q800_boot_image(
+    kernel_elf: bytes,
+    bundle: bytes,
+    *,
+    ram_size: int = Q_GUEST_RAM_MAX,
+) -> dict[str, object]:
+    """Lay out a ROM-free QEMU-q800-style direct boot image of `kernel_elf` + `bundle` in guest RAM.
+
+    Mirrors QEMU `hw/m68k/q800.c`: the ELF's PT_LOAD segments load at their physical addresses,
+    bootinfo records go at the highest PT_LOAD end (`__bootinfo`), PC is written to guest PA 4
+    (big-endian reset vector, SP at PA 0 stays 0; the Dross entry code sets its own SP), and the
+    initrd/bundle goes at `(ram_size - len(bundle)) & ~0xFFF`.  The kernel receives the bundle as
+    its BI_RAMDISK initrd; the outer VAIO loader inflates both into guest RAM."""
+    if ram_size <= 0 or ram_size > Q_GUEST_RAM_MAX or (ram_size & 0xFFF):
+        raise ValueError(f"q800: invalid guest RAM size {ram_size:#x}")
+    if not bundle:
+        raise ValueError("q800: boot bundle is empty")
+    entry, segments, high = parse_m68k_elf32(kernel_elf)
+    if entry >= ram_size:
+        raise ValueError(f"q800 kernel: entry {entry:#x} is outside {ram_size:#x} guest RAM")
+    for paddr, _filesz, memsz, _off in segments:
+        if paddr + memsz > ram_size:
+            raise ValueError(f"q800 kernel: PT_LOAD {paddr:#x}..{paddr + memsz:#x} exceeds guest RAM")
+    if len(bundle) > ram_size:
+        raise ValueError(f"q800: boot bundle {len(bundle):,} bytes exceeds guest RAM {ram_size:,}")
+    records_pa = (high + 1) & ~1
+    initrd_base = (ram_size - len(bundle)) & ~0xFFF
+    if initrd_base + len(bundle) > ram_size:
+        raise ValueError("q800: boot bundle does not fit in guest RAM")
+    if initrd_base < records_pa + 0x1000:
+        raise ValueError(
+            f"q800: boot bundle at {initrd_base:#x} overlaps kernel/bootinfo at {records_pa:#x} "
+            f"(needs more guest RAM)")
+    records = build_q800_bootinfo(ram_size=ram_size, initrd_base=initrd_base, initrd_len=len(bundle))
+    if len(records) > 0x1000:
+        raise ValueError("q800: bootinfo records exceed one page")
+    image_end = _align_up(records_pa + 0x1000, 0x1000)
+    if image_end > initrd_base:
+        raise ValueError(f"q800: kernel image end {image_end:#x} overlaps initrd at {initrd_base:#x}")
+    image = bytearray(image_end)
+    for paddr, filesz, _memsz, offset in segments:
+        image[paddr:paddr + filesz] = kernel_elf[offset:offset + filesz]
+    struct.pack_into(">I", image, 4, entry)        # 68040 reset PC vector (PA 4)
+    image[records_pa:records_pa + len(records)] = records
+    return {
+        "kernel_image": bytes(image),
+        "image_end": image_end,
+        "entry": entry,
+        "elf_high": high,
+        "records_guest_pa": records_pa,
+        "records": records,
+        "records_len": len(records),
+        "bundle": bytes(bundle),
+        "bundle_len": len(bundle),
+        "initrd_guest_pa": initrd_base,
+        "ram_size": ram_size,
+        "segments": segments,
+    }
+
+
+def q800_dense_ram_image(info: dict[str, object]) -> bytes:
+    """Dense guest RAM image (test/emulator helper): kernel image at 0, bundle at initrd_guest_pa."""
+    ram = bytearray(int(info["ram_size"]))
+    image = bytes(info["kernel_image"])
+    bundle = bytes(info["bundle"])
+    ram[:len(image)] = image
+    base = int(info["initrd_guest_pa"])
+    ram[base:base + len(bundle)] = bundle
+    return bytes(ram)
+
+
+def compress_q800_payloads(info: dict[str, object], *, level: int = 9) -> dict[str, bytes]:
+    """Compress the kernel RAM image and bundle as zlib (RFC1950) streams for the outer loader."""
+    kernel_z = zlib.compress(bytes(info["kernel_image"]), level)
+    bundle_z = zlib.compress(bytes(info["bundle"]), level)
+    if zlib.decompress(kernel_z) != bytes(info["kernel_image"]):
+        raise RuntimeError("q800 kernel compression round-trip failed")
+    if zlib.decompress(bundle_z) != bytes(info["bundle"]):
+        raise RuntimeError("q800 bundle compression round-trip failed")
+    return {"kernel_z": kernel_z, "bundle_z": bundle_z}
+
+
+def _check_vaio_layout(regions: dict[str, tuple[int, int]]) -> None:
+    """Every host-DRAM region must lie below the VAIO ACPI safe limit and be pairwise disjoint."""
+    items = list(regions.items())
+    for name, (lo, hi) in items:
+        if lo < 0 or hi > VAIO_ACPI_SAFE_LIMIT:
+            raise ValueError(
+                f"{name} 0x{lo:08X}..0x{hi:08X} is outside safe DRAM below 0x{VAIO_ACPI_SAFE_LIMIT:08X}")
+    for i in range(len(items)):
+        n1, (lo1, hi1) = items[i]
+        for j in range(i + 1, len(items)):
+            n2, (lo2, hi2) = items[j]
+            if lo1 < hi2 and lo2 < hi1:
+                raise ValueError(f"{n1} 0x{lo1:08X}..0x{hi1:08X} overlaps {n2} 0x{lo2:08X}..0x{hi2:08X}")
+
+
+def _as_bytes(value: bytes | bytearray | memoryview | Path | str) -> bytes:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    return Path(value).read_bytes()
+
+
 def build_vaio_quadra_elf(
     *,
     out_path: Path,
     rom_path: Path = DEFAULT_QUADRA_ROM,
-    hda_path: Path | None,
+    hda_path: Path | None = None,
     d_drive_file: str = DEFAULT_D_DRIVE_FILE,
     wdt_sec: int = DEFAULT_WDT_SEC,
     no_wdt: bool = False,
@@ -207,8 +409,16 @@ def build_vaio_quadra_elf(
     addr32: bool = True,
     panel8: bool = False,
     bare_metal: tuple[bytes, bytes] | None = None,
+    q800_kernel: bytes | Path | None = None,
+    q800_bundle: bytes | Path | None = None,
 ) -> dict[str, object]:
-    """`bare_metal`: (guest RAM image, ROM) to run instead of the Quadra ROM and disk (vaio_quadra_bench.py)."""
+    """Build the Multiboot1 ELF.
+
+    `bare_metal`: (guest RAM image, ROM) to run instead of the Quadra ROM and disk (vaio_quadra_bench.py).
+    `q800_kernel` / `q800_bundle`: ROM-free QEMU-q800-style direct boot of an external 68040 Dross
+    kernel ELF + boot.bundle (no Quadra ROM, no disk, no D:/dross/quadra.hda access).  Both images are
+    zlib-compressed in the ELF and inflated by the loader straight into final guest RAM; the kernel
+    sees plain DROSSRV1 through BI_RAMDISK and QEMU-compatible bootinfo records at __bootinfo."""
     from quadra_stage2_platform import build_quadra_stage2_binary
 
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=4)
@@ -227,17 +437,43 @@ def build_vaio_quadra_elf(
         arg1=0,
     )
 
-    if bare_metal:
+    q800_mode = q800_kernel is not None or q800_bundle is not None
+    q800_info: dict[str, object] | None = None
+    q800_comp: dict[str, bytes] | None = None
+    if q800_mode:
+        if q800_kernel is None or q800_bundle is None:
+            raise ValueError("q800 direct boot needs both q800_kernel (ELF) and q800_bundle (boot.bundle)")
+        if bare_metal is not None:
+            raise ValueError("q800 direct boot cannot be combined with bare_metal")
+        if hda_path is not None:
+            raise ValueError("q800 direct boot is ROM/disk-free; do not pass hda_path")
+        kernel_bytes = _as_bytes(q800_kernel)
+        bundle_bytes = _as_bytes(q800_bundle)
+        q800_info = build_q800_boot_image(kernel_bytes, bundle_bytes, ram_size=Q_GUEST_RAM_MAX)
+        q800_comp = compress_q800_payloads(q800_info)
+        ram_blob = b""
+        rom_blob = b""
+        disk_blocks = 0
+        mac_width, mac_height = Q800_DEFAULT_SCREEN
+        cfg_blob = build_quadra_boot_config(disk_blocks=0, mac_width=mac_width, mac_height=mac_height,
+                                            mac_depth=8, hud=hud, boot_rec=boot_rec, ram_size=Q_GUEST_RAM_MAX,
+                                            no_rom=True)
+    elif bare_metal:
         ram_blob, rom_blob = bare_metal
         disk_blocks = 0
+        cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
+                                            hud=hud, boot_rec=boot_rec)
     else:
+        if hda_path is None:
+            raise ValueError("hda_path is required for a Quadra Mac ROM boot (use q800_kernel/q800_bundle for ROM-free)")
         ram_blob = bytes(4096)  # non-empty so the loader copies it and zeroes the rest of guest RAM
         rom_blob = quadra_rom_for_screen(load_quadra_rom(rom_path), mac_width, mac_height)
         disk_blocks = hda_blocks(hda_path)
-    cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
-                                        hud=hud, boot_rec=boot_rec)
-    ram_bss = Q_GUEST_RAM_MAX - len(ram_blob)
-    pkg_pa = quadra_stage2_pkg_pa(len(stage2_pkg), len(cfg_blob), len(rom_blob))
+        cfg_blob = build_quadra_boot_config(disk_blocks=disk_blocks, mac_width=mac_width, mac_height=mac_height,
+                                            hud=hud, boot_rec=boot_rec)
+    ram_bss = 0 if q800_mode else Q_GUEST_RAM_MAX - len(ram_blob)
+    rom_reserved = len(rom_blob) or Q_GUEST_ROM_SIZE
+    pkg_pa = quadra_stage2_pkg_pa(len(stage2_pkg), len(cfg_blob), rom_reserved)
 
     wdt_regcc = 0 if no_wdt else wdt_regcc_for_seconds(wdt_sec)
     safe_rel = d_drive_file.replace("\\", "/").strip("/")
@@ -271,7 +507,21 @@ def build_vaio_quadra_elf(
         "#define RV32_PCI_PASSTHRU 0U",
         f"#define RV32_NO_WATCHDOG {1 if no_wdt else 0}U",
         f"#define RV32_WDT_REGCC 0x{wdt_regcc:02X}U",
-        f'#define M68K_D_DRIVE_FILE "{safe_rel}"',
+        *([] if q800_mode else [f'#define M68K_D_DRIVE_FILE "{safe_rel}"']),
+        *(
+            [
+                "#define Q800_BOOT 1",
+                f"#define Q800_GUEST_RAM_HOST_PA 0x{Q_GUEST_RAM_PA:08X}U",
+                f"#define Q800_GUEST_RAM_SIZE 0x{Q_GUEST_RAM_MAX:08X}U",
+                f"#define Q800_KERNEL_HOST_PA 0x{Q_GUEST_RAM_PA:08X}U",
+                f"#define Q800_KERNEL_Z_LEN {len(q800_comp['kernel_z'])}U",
+                f"#define Q800_KERNEL_RAW_LEN {len(q800_info['kernel_image'])}U",
+                f"#define Q800_BUNDLE_HOST_PA 0x{Q_GUEST_RAM_PA + int(q800_info['initrd_guest_pa']):08X}U",
+                f"#define Q800_BUNDLE_Z_LEN {len(q800_comp['bundle_z'])}U",
+                f"#define Q800_BUNDLE_RAW_LEN {len(q800_info['bundle'])}U",
+            ]
+            if q800_mode else []
+        ),
         "",
         _c_array("vliw_hello_p1_bin", vliw_hello_p1),
         _c_array("vliw_hello_hi_bin", vliw_hello_hi),
@@ -282,8 +532,11 @@ def build_vaio_quadra_elf(
         _c_array("stage2_pkg_bin", stage2_pkg),
         _c_array("rv32_entry_shim_bin", b""),
         _c_array("stage2_cms_bin", stage2_bin),
-        _c_array("rv32_kernel_bin", ram_blob),
-        _c_array("rv32_initrd_bin", rom_blob),
+        *(
+            ["extern const uint8_t q800_kernel_z_bin[];", "extern const uint8_t q800_bundle_z_bin[];"]
+            if q800_mode else
+            [_c_array("rv32_kernel_bin", ram_blob), _c_array("rv32_initrd_bin", rom_blob)]
+        ),
         _c_array("rv32_fdt_bin", cfg_blob),
     ]
 
@@ -296,10 +549,29 @@ def build_vaio_quadra_elf(
         (td_path / "vaio_warm_payloads.h").write_text("\n".join(header_lines), encoding="utf-8")
         ld_path = td_path / "linker.ld"
         ld_path.write_text(LINKER_SCRIPT_TMPL.format(link_addr=ELF_LINK_ADDR), encoding="utf-8")
+        extra_srcs: list[str] = []
+        if q800_mode:
+            assert q800_comp is not None
+            kz_path = td_path / "q800_kernel_z.bin"
+            bz_path = td_path / "q800_bundle_z.bin"
+            kz_path.write_bytes(q800_comp["kernel_z"])
+            bz_path.write_bytes(q800_comp["bundle_z"])
+            asm_path = td_path / "q800_payloads.S"
+            asm_path.write_text(
+                ".section .rodata\n.balign 16\n"
+                ".global q800_kernel_z_bin\nq800_kernel_z_bin:\n"
+                f'.incbin "{kz_path}"\n'
+                ".balign 16\n"
+                ".global q800_bundle_z_bin\nq800_bundle_z_bin:\n"
+                f'.incbin "{bz_path}"\n',
+                encoding="utf-8",
+            )
+            extra_srcs.append(str(asm_path))
         cmd = [
             zig, "cc", "-target", "x86-freestanding-none", "-mcpu=i586", "-O2", "-ffreestanding",
-            "-fno-pic", "-fno-pie", "-nostdlib", "-Wall", "-Wextra", f"-I{td_path}",
+            "-fno-pic", "-fno-pie", "-nostdlib", "-Wall", "-Wextra", f"-I{td_path}", f"-I{HERE}",
             f"-Wl,-T,{ld_path}", "-Wl,--build-id=none", str(HERE / "vaio_warm_loader.c"),
+            *extra_srcs,
             "-o", str(out_path),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
@@ -309,19 +581,28 @@ def build_vaio_quadra_elf(
     elf_bytes = out_path.stat().st_size
     if elf_bytes > VAIO_MAX_AGENT_UPLOAD:
         raise ValueError(f"ELF size {elf_bytes:,} exceeds the netboot agent limit {VAIO_MAX_AGENT_UPLOAD:,}")
-    if ELF_LINK_ADDR + elf_bytes >= Q_GUEST_RAM_PA:
-        raise ValueError(f"ELF end 0x{ELF_LINK_ADDR + elf_bytes:08X} overlaps guest RAM at 0x{Q_GUEST_RAM_PA:08X}")
+    elf_lo, elf_hi = elf_load_extent(out_path)
+    payload_regions = quadra_payload_regions(len(cfg_blob), rom_reserved)
+    _check_vaio_layout({
+        **{f"loader low: {name}": region for name, region in LOADER_LOW_REGIONS.items()},
+        "legacy VGA / BIOS hole": LEGACY_HOLE,
+        **payload_regions,
+        "Stage-2 package": (pkg_pa, pkg_pa + len(stage2_pkg)),
+        "x86 loader ELF": (elf_lo, elf_hi),
+    })
     # the package must survive until Stage-1 copies it: not in the hole, the payload slots or the loader itself
-    check_stage2_pkg_placement(pkg_pa, len(stage2_pkg), {**quadra_payload_regions(len(cfg_blob), len(rom_blob)),
-                                                         "x86 loader ELF": elf_load_extent(out_path)})
+    check_stage2_pkg_placement(pkg_pa, len(stage2_pkg), {**payload_regions,
+                                                         "x86 loader ELF": (elf_lo, elf_hi)})
     assert Q_GUEST_ROM_PA + Q_GUEST_ROM_SIZE < VAIO_ACPI_SAFE_LIMIT
-    return {
+    info: dict[str, object] = {
         "out": str(out_path),
         "bytes": elf_bytes,
         "sha256": hashlib.sha256(out_path.read_bytes()).hexdigest()[:16],
+        "elf_link_addr": hex(ELF_LINK_ADDR),
+        "elf_end": hex(elf_hi),
         "stage2_bytes": len(stage2_bin),
         "stage2_molecules": audit_stats.get("molecules") if isinstance(audit_stats, dict) else None,
-        "d_drive_file": safe_rel,
+        "d_drive_file": None if q800_mode else safe_rel,
         "disk_blocks": disk_blocks,
         "mac_screen": f"{mac_width}x{mac_height}x8",
         "rom_patched": is_panel_size(mac_width, mac_height),
@@ -332,13 +613,34 @@ def build_vaio_quadra_elf(
         "panel8": panel8,
         "stage2_pkg_pa": hex(pkg_pa),
     }
+    if q800_mode:
+        assert q800_info is not None and q800_comp is not None
+        info.update({
+            "q800": True,
+            "ram_mb": Q_GUEST_RAM_MAX >> 20,
+            "kernel_bytes": len(kernel_bytes),
+            "bundle_bytes": len(bundle_bytes),
+            "bundle_len": int(q800_info["bundle_len"]),
+            "kernel_image_bytes": len(q800_info["kernel_image"]),
+            "kernel_z_bytes": len(q800_comp["kernel_z"]),
+            "bundle_z_bytes": len(q800_comp["bundle_z"]),
+            "entry": hex(int(q800_info["entry"])),
+            "records_guest_pa": hex(int(q800_info["records_guest_pa"])),
+            "initrd_guest_pa": hex(int(q800_info["initrd_guest_pa"])),
+        })
+    return info
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--rom", type=Path, default=DEFAULT_QUADRA_ROM)
-    ap.add_argument("--hda", type=Path, required=True, help="local copy of the .hda staged on D: (for its size)")
+    ap.add_argument("--hda", type=Path, default=None,
+                    help="local copy of the .hda staged on D: (for its size; required for Mac ROM boot)")
+    ap.add_argument("--q800-kernel", type=Path, default=None,
+                    help="ROM-free q800 direct boot: external 68040 Dross kernel.elf")
+    ap.add_argument("--q800-bundle", type=Path, default=None,
+                    help="ROM-free q800 direct boot: external Dross boot.bundle (DROSSRV1)")
     ap.add_argument("--d-drive-file", default=DEFAULT_D_DRIVE_FILE)
     ap.add_argument("--wdt-sec", type=int, default=DEFAULT_WDT_SEC,
                     help="ALi M7101 watchdog: session length in seconds (<=63 exact, else rounded up to minutes)")
@@ -362,6 +664,13 @@ def main() -> int:
     ap.add_argument("--panel8", action="store_true",
                     help="switch the panel to 8 bpp while the Mac is at 8 bpp or below (quadra_stage2_panel8.py)")
     args = ap.parse_args()
+    q800 = args.q800_kernel is not None or args.q800_bundle is not None
+    if q800 and (args.q800_kernel is None or args.q800_bundle is None):
+        ap.error("--q800-kernel and --q800-bundle must be given together")
+    if q800 and args.hda is not None:
+        ap.error("--hda is for a Mac ROM boot; q800 direct boot is ROM/disk-free")
+    if not q800 and args.hda is None:
+        ap.error("--hda is required unless --q800-kernel and --q800-bundle are given")
     width, height = args.screen
     width = args.width or width
     height = args.height or height
@@ -369,6 +678,7 @@ def main() -> int:
         out_path=args.out, rom_path=args.rom, hda_path=args.hda, d_drive_file=args.d_drive_file,
         wdt_sec=args.wdt_sec, no_wdt=args.no_wdt, mac_width=width, mac_height=height, hud=not args.no_hud,
         boot_rec=args.boot_rec, addr32=not args.addr24, panel8=args.panel8,
+        q800_kernel=args.q800_kernel, q800_bundle=args.q800_bundle,
     )
     print(f"[vaio_quadra_boot] built {info}")
     return 0

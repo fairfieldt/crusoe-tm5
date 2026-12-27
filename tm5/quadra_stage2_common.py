@@ -29,35 +29,53 @@ import struct
 
 # ---------------------------------------------------------------------------
 # Host (x86-physical) memory layout — guest-visible memory lives in VAIO DRAM.
+#
+# VAIO usable DRAM below the ACPI tables (0x06EF0000; builders keep a safe margin at
+# 0x06E00000) is 0x00100000..0x06E00000 (109 MiB).  64 MiB of guest RAM at 0x01000000
+# leaves room for all host-side Quadra blobs with no overlap:
+#
+#   0x00010000..0x00010080  boot config (64 B Mac block + 64 B QCFG + QSYS)
+#   0x00100000..0x00200000  1 MiB Quadra ROM (Mac boot) / unused (ROM-free q800 boot)
+#   0x00200000..0x00600000  4 MiB DAFB VRAM (guest PA 0xF9000000..0xF93FFFFF)
+#   0x00600000..0x00A00000  4 MiB IO-owned FB shadow (blit diffing)
+#   0x01000000..0x05000000  64 MiB guest RAM (guest PA 0x00000000..0x03FFFFFF)
+#   0x05000000..0x06800000  relocated x86 loader ELF (agent upload limit 24 MiB)
+#   0x06900000..0x06A00000  Stage-2 package high slot (max 1 MiB; low slot 0x20000 when it fits)
+#
+# All of it is below 0x06E00000 (< VAIO ACPI tables at 0x06EF0000, TOM 0x07000000).
 # ---------------------------------------------------------------------------
 Q_GUEST_RAM_PA = 0x01000000      # guest RAM (big-endian byte order), up to Q_GUEST_RAM_MAX
-Q_GUEST_RAM_MAX = 32 << 20       # 32 MiB (guest PA 0x00000000..0x01FFFFFF)
-Q_GUEST_ROM_PA = 0x03000000      # 1 MiB Quadra ROM image (F1ACAD13), loaded by the loader
+Q_GUEST_RAM_MAX = 64 << 20       # 64 MiB (guest PA 0x00000000..0x03FFFFFF)
+Q_GUEST_ROM_PA = 0x00100000      # 1 MiB Quadra ROM image (F1ACAD13), loaded by the loader
 Q_GUEST_ROM_SIZE = 1 << 20
-Q_GUEST_VRAM_PA = 0x03100000     # 4 MiB DAFB VRAM (guest PA 0xF9000000..0xF93FFFFF)
+Q_GUEST_VRAM_PA = 0x00200000     # 4 MiB DAFB VRAM (guest PA 0xF9000000..0xF93FFFFF)
 Q_GUEST_VRAM_SIZE = 4 << 20
-Q_IO_FB_SHADOW_PA = 0x03500000   # 4 MiB IO-owned host DRAM: shadow of the displayed VRAM (blit diffing)
+Q_IO_FB_SHADOW_PA = 0x00600000   # 4 MiB IO-owned host DRAM: shadow of the displayed VRAM (blit diffing)
 # Stage-2 package (descriptor + code) as the loader leaves it for Stage-1: 0x00020000 while it fits below the
-# VGA hole at 0xA0000, else here (below guest RAM, above the x86 loader's ELF at 1 MiB).  Used by the VAIO
-# builders and the emulator harness alike (cms_mod_loader.stage2_pkg_guest_pa).
-Q_STAGE2_PKG_HIGH_PA = 0x00E00000
+# VGA hole at 0xA0000, else here (above the relocated x86 loader ELF at 0x05000000..0x06800000, below ACPI).
+# Used by the VAIO builders and the emulator harness alike (cms_mod_loader.stage2_pkg_guest_pa).
+Q_STAGE2_PKG_HIGH_PA = 0x06900000
 
 
-def quadra_stage2_pkg_pa(pkg_len: int, cfg_len: int, rom_len: int = Q_GUEST_ROM_SIZE) -> int:
+def quadra_stage2_pkg_pa(pkg_len: int, cfg_len: int, rom_len: int = Q_GUEST_ROM_SIZE,
+                         *, ram_size: int | None = None) -> int:
     """Guest PA for a Stage-2 package of `pkg_len` bytes, checked against the Quadra payload slots."""
     from cms_mod_loader import check_stage2_pkg_placement, stage2_pkg_guest_pa
 
     pa = stage2_pkg_guest_pa(pkg_len, Q_STAGE2_PKG_HIGH_PA)
-    check_stage2_pkg_placement(pa, pkg_len, quadra_payload_regions(cfg_len, rom_len))
+    check_stage2_pkg_placement(pa, pkg_len, quadra_payload_regions(cfg_len, rom_len, ram_size=ram_size))
     return pa
 
 
-def quadra_payload_regions(cfg_len: int, rom_len: int = Q_GUEST_ROM_SIZE) -> dict[str, tuple[int, int]]:
+def quadra_payload_regions(cfg_len: int, rom_len: int = Q_GUEST_ROM_SIZE,
+                           *, ram_size: int | None = None) -> dict[str, tuple[int, int]]:
+    size = Q_GUEST_RAM_MAX if ram_size is None else ram_size
     return {
         "boot config": (0x00010000, 0x00010000 + cfg_len),
-        "guest RAM": (Q_GUEST_RAM_PA, Q_GUEST_RAM_PA + Q_GUEST_RAM_MAX),
         "Quadra ROM": (Q_GUEST_ROM_PA, Q_GUEST_ROM_PA + rom_len),
         "VRAM": (Q_GUEST_VRAM_PA, Q_GUEST_VRAM_PA + Q_GUEST_VRAM_SIZE),
+        "FB shadow": (Q_IO_FB_SHADOW_PA, Q_IO_FB_SHADOW_PA + Q_GUEST_VRAM_SIZE),
+        "guest RAM": (Q_GUEST_RAM_PA, Q_GUEST_RAM_PA + size),
     }
 
 # ---------------------------------------------------------------------------
@@ -179,6 +197,8 @@ QCFG_F_AUDIO = 1 << 5            # play EASC output through the ALi M5451 (VAIO 
 QCFG_F_HUD = 1 << 6              # on-screen diagnostic HUD in the host framebuffer's left border
                                  # (quadra_stage2_hud.py; needs QCFG_F_FB)
 QCFG_F_BOOTREC = 1 << 7          # show the boot recorder (quadra_stage2_bootrec.py, JIT builds; needs QCFG_F_FB)
+QCFG_F_NO_ROM = 1 << 8           # ROM-free direct boot (q800 Dross): keep reset vectors from guest RAM;
+                                 # platform_init must not copy the (absent) ROM's vectors over RAM[0..7]
 
 # Parameter RAM preset for `build_quadra_stage2_binary(addr32=True)` (vaio_quadra_boot's default):
 # valid, with the settings the ROM writes when it finds PRAM empty, plus 32-bit addressing (byte
