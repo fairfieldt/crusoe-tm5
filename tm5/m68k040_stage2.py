@@ -211,6 +211,10 @@ R4_X1 = 16
 
 SKEY_SUPER = 0x800
 TLB_GEN_ONE, TLB_GEN_MASK = 0x008, 0x7F8   # soft-TLB generation in the tags (JIT builds)
+# Device pages (0x50000000-0x5FFFFFFF) have soft-TLB entries too: tag | TLB_DEV_R / TLB_DEV_W, addend = physical -
+# virtual.  No inline probe matches such a tag; the miss path takes the physical address from it (no table walk).
+# (W: bit 2 alone is JIT_WTAG_CODE; bits 0 and 1 alone could equal the alignment bits in a probe's key.)
+TLB_DEV_R, TLB_DEV_W = 4, 6
 
 # SSW bits (68040)
 SSW_ATC = 0x0400
@@ -390,7 +394,21 @@ def emit_040_memory(a: M68k040Asm) -> None:
                 a.bswap32(R_V0, R_A1)
                 a.st32_guest(R_V3, R_V0)
 
-        a.label(f"{name}_fill")
+        a.label(f"{name}_fill")            # (V0 = addend, V1 = tag wanted, V4 = tag: _tlb_lookup)
+        walk = a.uid("mfw")
+        a.xor(R_V4, R_V4, R_V1)
+        a.cmpi(R_V4, TLB_DEV_W if kind == "w" else TLB_DEV_R)
+        a.br_cc(CC_NE, walk)
+        if a.JIT:
+            emit_jit_count(a, "ST_DV")
+        a.mov(R4_FA, R_A0)                 # a bus error reports them (as in tlb_fill)
+        a.movl(R4_FSSW, (acc & 0x60) | SSW_TM_DATA | (0 if kind == "w" else SSW_RW))
+        a.shri(R_V4, R4_SKEY, 9)
+        a.andi(R_V4, R_V4, SSW_TM_SUPER)
+        a.or_(R4_FSSW, R4_FSSW, R_V4)
+        a.add(R_A0, R_A0, R_V0)
+        a.br(phys)
+        a.label(walk)
         a.push_lr(R_LR)
         if a.JIT and kind == "w":
             from m68k040_jit import emit_jit_wmiss_hook
@@ -726,7 +744,7 @@ def emit_040_mmu(a: M68k040Asm) -> None:
     a.shri(R_V5, R_M0, 10)
     a.andl(R_V5, R_V5, 0x3FFC)
     a.testi(R_V1, 1)
-    a.br_cc(CC_E, "tf_ins_w")
+    a.br_cc(CC_E, "tf_dev")
     a.testi(R_M1, ACC_CODE)
     a.br_cc(CC_NE, "tf_ins_i")
     a.add(R_TMP2, R_V5, R4_RTAG)
@@ -753,6 +771,30 @@ def emit_040_mmu(a: M68k040Asm) -> None:
     a.add(R_TMP2, R_V5, R4_WTAG)
     a.st32_cms(R_TMP2, R_V4)
     a.add(R_TMP2, R_V5, R4_WADD)
+    a.st32_cms(R_TMP2, R_V3)
+    a.br("tf_direct")
+    a.label("tf_dev")                  # no host page: a device page's translation is remembered
+    a.shri(R_TMP2, R_M2, 28)
+    a.cmpi(R_TMP2, 5)
+    a.br_cc(CC_NE, "tf_direct")
+    a.testi(R_M1, ACC_CODE)
+    a.br_cc(CC_NE, "tf_direct")
+    a.sub(R_V3, R_M2, R_M0)
+    a.testi(R_M1, ACC_WRITE)
+    a.br_cc(CC_E, "tf_dev_r")
+    a.cmpi(R_M3, 0)
+    a.br_cc(CC_E, "tf_direct")
+    a.ori(R_V4, R_V4, TLB_DEV_W)
+    a.add(R_TMP2, R_V5, R4_WTAG)
+    a.st32_cms(R_TMP2, R_V4)
+    a.add(R_TMP2, R_V5, R4_WADD)
+    a.st32_cms(R_TMP2, R_V3)
+    a.br("tf_direct")
+    a.label("tf_dev_r")
+    a.ori(R_V4, R_V4, TLB_DEV_R)
+    a.add(R_TMP2, R_V5, R4_RTAG)
+    a.st32_cms(R_TMP2, R_V4)
+    a.add(R_TMP2, R_V5, R4_RADD)
     a.st32_cms(R_TMP2, R_V3)
     a.label("tf_direct")
     # direct for this access: write -> (flags & 2) && wflag ; read/code -> flags & 1
@@ -1716,7 +1758,7 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
     a.cmpi(R_V0, 4)
     a.br_cc(CC_AE, "d4_47")
     a.cmpi(R_V0, 2)
-    a.br_cc(CC_E, "op_2")
+    a.br_cc(CC_E, "op_2j" if a.JIT else "op_2")
     a.br_cc(CC_A, "op_3")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "op_0")
@@ -1879,6 +1921,9 @@ def emit_040_entry_and_loop(a: M68k040Asm) -> None:
 
 
 def emit_040_flat_platform(a: M68k040Asm) -> None:
+    if a.JIT:
+        a.label("op_2j")               # (emit_jit_copy_run: for the Quadra's disk port)
+        a.br("op_2")
     a.label("hw_trap_report")          # (quadra_stage2_crash.py is part of the Quadra platform)
     a.br("qemu_halt_spin")
     # Optional second config block at MAC_CONFIG_GUEST_ADDR + 0x40:
@@ -3255,6 +3300,10 @@ def build_m68k040_binary(
     core_end = len(a.code)
     if platform_emit is not None:
         platform_emit(a)
+        if a.JIT:
+            from m68k040_jit import emit_jit_copy_run
+
+            emit_jit_copy_run(a)
     else:
         emit_040_flat_platform(a)
     if "cache_flush_hook" not in a._labels:

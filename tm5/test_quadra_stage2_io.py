@@ -139,13 +139,16 @@ def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
                poll_every: int = 1000, screendump_at: int = 0, screendump_ppm: Path | None = None,
                timeout_s: float = 600.0, screen: tuple[int, int] = (640, 480),
                vbe: tuple[int, int] | None = None, realtime_hz: int = 0,
-               panel8: bool = False) -> dict[str, object]:
+               panel8: bool = False, extents: tuple[int, ...] = ()) -> dict[str, object]:
     """Full native platform (SYS + IO) on qemu-system-tm5.  With `screendump_at`, a QMP screendump
     of the host framebuffer (`vbe`, default 800x600x32 VBE) is taken when the SYS trace prints its checkpoint at
     `screendump_at` retired instructions (the program must keep the screen static afterwards).
-    `realtime_hz`: platform clock from the TSC, taken to run at this rate, and a framebuffer."""
+    `realtime_hz`: platform clock from the TSC, taken to run at this rate, and a framebuffer.
+    `extents`: the disk is a file on the master drive as on the VAIO, in pieces of these many sectors (the rest: one
+    more), every other piece moved to the end."""
+    from m68k_stage2_bus import VAIO_EXTENT_TABLE_PA
     from m68k_stage2_cms import build_m68k_stage2_binary
-    from quadra_stage2_common import QDISK_IDE_SLAVE, QDISK_NONE
+    from quadra_stage2_common import QDISK_EXTENTS, QDISK_IDE_SLAVE, QDISK_NONE
     from quadra_stage2_harness import (VBE_H, VBE_W, build_quadra_boot_config, build_quadra_disk,
                                        make_test_rom, quadra_binary)
     from test_m68k040_stage2 import parse_040_report
@@ -156,11 +159,25 @@ def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
     fb = (vbe or (VBE_W, VBE_H)) if screendump_ppm is not None or realtime_hz else None
     with tempfile.TemporaryDirectory(prefix="qio-hda-") as td:
         hda = None
-        if disk is not None:
+        table, pieces = b"", []
+        if extents:
+            assert disk is not None
+            sizes = [*extents, len(disk) // 512 - sum(extents)]
+            at, far, src = 16384, 16384 + len(disk) // 512, 0
+            for i, n in enumerate(sizes):      # a moved piece leaves a gap of its size: its neighbours do not touch
+                pieces.append((far if i & 1 else at, n, src))
+                at, far, src = at + n, far + (n if i & 1 else 0), src + n
+            words = [0x4D414345, len(disk) // 512, len(pieces), 0]
+            for lba, n, _ in pieces:
+                words += [lba, n]
+            for w in words[:3] + words[4:]:
+                words[3] ^= w
+            table = struct.pack(f"<{len(words)}I", *words)
+        elif disk is not None:
             hda = Path(td) / "disk.hda"
             hda.write_bytes(bytes(disk))
         cfg = build_quadra_boot_config(max_insns=max_insns, poll_every=poll_every, qflags=QCFG_F_QEMU_EXIT | int(os.environ.get("QIO_QFLAGS", "0"), 0),
-                                       disk_mode=QDISK_IDE_SLAVE if hda else QDISK_NONE,
+                                       disk_mode=QDISK_EXTENTS if extents else QDISK_IDE_SLAVE if hda else QDISK_NONE,
                                        disk_blocks=len(disk) // 512 if disk is not None else 0, fb=fb,
                                        rtc_unix=RTC, trace_every=screendump_at, dump=(LOG, LOG_LEN),
                                        mac_screen=screen)
@@ -172,7 +189,14 @@ def run_native(ram_init: bytes, entry: int, *, max_insns: int, disk: bytearray |
                 v |= struct.unpack_from("<I", q, off)[0] if v else realtime_hz
                 struct.pack_into("<I", q, off, v)
             cfg = bytes(q)
-        img = build_quadra_disk(stage2_code=code, config_bytes=cfg, ram_init=ram_init, rom_bytes=rom, vbe=fb)
+        img = build_quadra_disk(stage2_code=code, config_bytes=cfg, ram_init=ram_init, rom_bytes=rom, vbe=fb,
+                                extra=((VAIO_EXTENT_TABLE_PA, table),) if extents else ())
+        if extents:
+            assert len(img) <= 16384 * 512
+            whole = bytearray(img) + bytes((16384 + 2 * (len(disk) // 512)) * 512 - len(img))
+            for lba, n, src in pieces:
+                whole[lba * 512:(lba + n) * 512] = disk[src * 512:(src + n) * 512]
+            img = bytes(whole)
         snap = ensure_vaio_mbr_snapshot(stage2_code=build_m68k_stage2_binary()[0])
         kw: dict[str, object] = {}
         if screendump_ppm is not None:
@@ -208,13 +232,13 @@ def differential(csrc: str, *, max_insns: int, disk: bytearray | None = None, po
                  screendump_at: int = 0, screendump_ppm: Path | None = None,
                  screen: tuple[int, int] = (640, 480),
                  vbe: tuple[int, int] | None = None,
-                 panel8: bool = False) -> tuple[dict, dict, list[str]]:
+                 panel8: bool = False, extents: tuple[int, ...] = ()) -> tuple[dict, dict, list[str]]:
     code, entry = compile_prog(csrc)
     ram = make_ram(code)
     py = run_python(ram, entry, max_insns=max_insns, disk=disk, screen=screen)
     nat = run_native(ram, entry, max_insns=max_insns, disk=disk, poll_every=poll_every,
                      screendump_at=screendump_at, screendump_ppm=screendump_ppm, screen=screen, vbe=vbe,
-                     panel8=panel8)
+                     panel8=panel8, extents=extents)
     return nat, py, diff_runs(nat, py)
 
 
@@ -282,6 +306,95 @@ static void status(void) {
     REG(3) = 0x12; wait_int();
 }
 static void dump_buf(u32 n) { u32 i; for (i = 0; i < n; i++) L(BUF[i]); }
+"""
+
+PROG_PDMA = SCSI_LIB + r"""
+static u8 cdb[10];
+static void rw(u32 op, u32 lba, u32 n) {
+    cdb[0] = op; cdb[3] = lba >> 16; cdb[4] = lba >> 8; cdb[5] = lba; cdb[7] = n >> 8; cdb[8] = n;
+    sel(0, cdb, 10, 0x42);
+}
+static void regs(void) { L(REG(0)); L(REG(1)); L(REG(14)); L(REG(4)); L(REG(6)); L(REG(7)); via2(); }
+static u32 sum;
+static void in4(u32 n) { while (n--) sum = (sum << 1 | sum >> 31) ^ PD32; }
+static void out4(u32 n) { while (n--) { sum = sum * 1664525 + 1013904223; PD32 = sum; } }
+int main(void) {
+    static const u8 tur[6] = {0x00, 0, 0, 0, 0, 0};
+    u32 i, j;
+    for (i = 0; i < 10; i++) cdb[i] = 0;
+    sel(0, tur, 6, 0x42); status();
+    /* write and read back, whole transfers */
+    rw(0x2a, 100, 3); dma_out(3 * 512, 4, 0x5678); status();
+    rw(0x28, 100, 3); dma_in(3 * 512, 4); dump_buf(32); status();
+    L(0xC0);
+    /* widths mixed at every alignment, registers in between */
+    rw(0x28, 99, 5);
+    set_tc(5 * 512); REG(3) = 0x90;
+    for (i = 0, j = 0; i + 12 <= 5 * 512; j++) {
+        u32 k = j & 7;
+        in4(1); i += 4;
+        if (k == 2 || k == 5) { sum += PD16; i += 2; }
+        if (k == 3 || k == 6) { sum += PD8; i++; }
+        if ((j & 15) == 9) { L(sum); regs(); }
+    }
+    for (; i < 5 * 512; i++) sum = (sum << 3 | sum >> 29) ^ PD8;
+    wait_int(); L32(sum); status();
+    L(0xC1);
+    rw(0x2a, 200, 4);
+    set_tc(4 * 512); REG(3) = 0x90;
+    for (i = 0, j = 0; i + 8 <= 4 * 512; j++) {
+        u32 k = j % 37;
+        out4(1); i += 4;
+        if (k == 11 || k == 30) { PD16 = sum >> 3; i += 2; }
+        if ((j & 15) == 9) regs();
+    }
+    for (; i < 4 * 512; i += 2) PD16 = i * 77;
+    wait_int(); status();
+    rw(0x28, 200, 4); dma_in(4 * 512, 4); dump_buf(16); status();
+    L(0xC2);
+    /* one command in several transfers, counters that are no multiple of 256 or of 4 */
+    rw(0x28, 300, 2);
+    set_tc(300); REG(3) = 0x90; in4(75); wait_int(); regs();
+    set_tc(2); REG(3) = 0x90; L(PD16); wait_int();
+    set_tc(722); REG(3) = 0x90; in4(180); L(PD16); wait_int(); L32(sum); status();
+    rw(0x2a, 310, 2);
+    set_tc(300); REG(3) = 0x90; out4(75); wait_int(); regs();
+    set_tc(724); REG(3) = 0x90; out4(181); wait_int(); status();
+    rw(0x28, 310, 2); dma_in(1024, 4); status();
+    /* longs from every offset, as a driver that aligns its own buffer reads them */
+    for (j = 1; j < 4; j++) {
+        rw(0x28, 320, 20);
+        set_tc(j); REG(3) = 0x90;              /* (the FIFO starts again at its first slot after this) */
+        for (i = 0; i < j; i++) sum += PD8;
+        wait_int();
+        set_tc(20 * 512 - 104 - j); REG(3) = 0x90; /* (the counter's low byte is not 0 between sectors) */
+        in4(20 * 128 - 26 - 1);
+        for (; i < 4; i++) sum = (sum << 3 | sum >> 29) ^ PD8;
+        wait_int();
+        set_tc(104); REG(3) = 0x90; in4(26); wait_int(); L32(sum); status();
+    }
+    /* a sector written that a read command had brought along */
+    rw(0x28, 340, 8);
+    set_tc(8 * 512); REG(3) = 0x90; in4(40);
+    REG(3) = 0x02; regs();
+    sel(0, tur, 6, 0x42); status();
+    rw(0x2a, 343, 1); dma_out(512, 4, 0x9ABC); status();
+    rw(0x28, 341, 6); dma_in(6 * 512, 4); status();
+    rw(0x28, 338, 7); dma_in(7 * 512, 2); status();
+    L(0xC3);
+    /* the FIFO read through its register in the middle, then a bus reset */
+    rw(0x28, 101, 1);
+    set_tc(512); REG(3) = 0x90; in4(9); regs();
+    for (i = 0; i < 5; i++) L(REG(2));
+    regs(); in4(3); L32(sum); regs();
+    REG(3) = 0x02; regs();
+    L(0xC4);
+    /* longer than one chunk of the disk emulation (128 KiB) */
+    sel(0, tur, 6, 0x42); status();
+    rw(0x28, 400, 260);
+    set_tc(260 * 512UL); REG(3) = 0x90; in4(260 * 128); wait_int(); L32(sum); status();
+    return 0x9D3A;
+}
 """
 
 PROG_SCSI = SCSI_LIB + r"""
@@ -410,6 +523,36 @@ int main(void) {
     L(0xE0);
     for (n = 0; n < 2000000; n++) __asm__ volatile("");
     return 0xB117;
+}
+"""
+
+# Colours that change under a picture: a blit after a palette write redraws only the pixels of the colours that differ
+# (and those that changed themselves).
+PROG_DAFB_COLOURS = DAFB_LIB + r"""
+static void colour(u32 i, u32 rg, u32 b) {
+    DAFB(0x200) = i; DAFB(0x210) = rg; DAFB(0x210) = rg ^ 0x3C; DAFB(0x210) = b;
+}
+static void blit(void) { u32 n; for (n = 0; n < 250000; n++) __asm__ volatile(""); }
+int main(void) {
+    u32 i, x, y;
+    for (i = 0; i < 256; i++) colour(i, (i * 5) & 0xFF, 255 - i);
+    for (y = 0; y < 480; y++)
+        for (x = 0; x < 640; x += 4)
+            *(volatile u32 *)(VRAM + 0x1000 + y * 0x400 + x) =
+                ((x + y) & 0xFF) << 24 | ((x ^ y) & 0xFF) << 16 | (y & 0xFF) << 8 | ((x >> 2) & 0xFF);
+    blit();
+    for (i = 3; i < 256; i += 7) colour(i, 200 - (i >> 1), i);
+    for (y = 50; y < 90; y++)                /* in the same blit: pixels to and from those colours */
+        for (x = y & 7; x < 640; x += 5) VRAM[0x1000 + y * 0x400 + x] = (x & 1) ? 3 + 7 * (x & 31) : x;
+    blit();
+    for (i = 3; i < 256; i += 14) colour(i, (i * 5) & 0xFF, 255 - i);      /* some go back */
+    colour(9, 9 * 5, 255 - 9);               /* written, not changed */
+    blit();
+    for (y = 300; y < 310; y++) for (x = 0; x < 640; x++) VRAM[0x1000 + y * 0x400 + x] = x;
+    colour(17, 1, 2);
+    L(0xE2);
+    for (i = 0; i < 6; i++) blit();
+    return 0xC010;
 }
 """
 
@@ -777,6 +920,23 @@ int main(void) {
         self.assertEqual(py["d"][7], 0x600D, py["reason"])
         self.check(nat, py, diffs)
 
+    def test_pseudo_dma_words(self) -> None:
+        """Four-byte pseudo-DMA (the core has a fast path for it in the middle of a transfer) mixed with everything
+        that must leave that path or see its effects."""
+        disk = make_disk(4096)
+        nat, py, diffs = differential(PROG_PDMA, max_insns=1_500_000, disk=disk)
+        self.assertEqual(py["d"][7], 0x9D3A, py["reason"])
+        self.assertFalse(any(py["mem"][-64:]), "log too long")
+        self.check(nat, py, diffs)
+
+    def test_disk_in_pieces(self) -> None:
+        """The same on a disk image that is a fragmented file (VAIO): a read command must stop where a piece ends."""
+        disk = make_disk(4096)
+        pieces = (99, 1, 1, 1, 98, 5, 119, 2, 5, 3, 1, 5, 2, 60, 7)
+        nat, py, diffs = differential(PROG_PDMA, max_insns=1_500_000, disk=disk, extents=pieces)
+        self.assertEqual(py["d"][7], 0x9D3A, py["reason"])
+        self.check(nat, py, diffs)
+
     def test_dafb_regs_vbl(self) -> None:
         nat, py, diffs = differential(PROG_DAFB_REGS, max_insns=5_000_000)
         self.assertEqual(py["d"][7], 0xDAFB, py["reason"])
@@ -819,6 +979,26 @@ int main(void) {
                       f"python={rgb[3 * bad:3 * bad + 3].hex()}")
         border = img.crop((0, 0, 800, y0)).tobytes()
         self.assertEqual(border, bytes(len(border)))
+
+    @unittest.skipUnless(HAVE_PIL, "PIL missing")
+    def test_dafb_colours_change(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="qio-png-") as td:
+            ppm = Path(td) / "screen.ppm"
+            nat, py, diffs = differential(PROG_DAFB_COLOURS, max_insns=9_000_000, screendump_at=6_000_000,
+                                          screendump_ppm=ppm)
+            self.assertEqual(py["d"][7], 0xC010, py["reason"])
+            self.check(nat, py, diffs)
+            self.assertTrue(ppm.exists(), "no screendump")
+            img = Image.open(ppm).convert("RGB")
+        w, h, rgb = py["bus"].macfb.render_rgb()
+        x0, y0 = (800 - w) // 2, (600 - h) // 2
+        got = img.crop((x0, y0, x0 + w, y0 + h)).tobytes()
+        if got != rgb:
+            bad = next(i for i in range(0, len(rgb), 3) if got[i:i + 3] != rgb[i:i + 3]) // 3
+            self.fail(f"pixel ({bad % w},{bad // w}): native={got[3 * bad:3 * bad + 3].hex()} "
+                      f"python={rgb[3 * bad:3 * bad + 3].hex()}")
 
     @unittest.skipUnless(HAVE_PIL, "PIL missing")
     def test_dafb_one_page_between_blits(self) -> None:

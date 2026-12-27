@@ -47,9 +47,9 @@ QCFG disk_mode selects the backing store of the scsi-hd at ID 0 (QDISK_NONE: no 
 selection times out): 512-byte sectors through `ide_rw_sector` (IDE PIO, slave 0xF0 /
 master 0xE0) or through `extent_translate_lba` (VAIO D: file, drive 0xE0).  Disk size =
 QCFG disk_blocks.  QEMU's SCSI_DMA_BUF_SIZE (128 KiB) chunking is kept exactly (it is visible
-to the ESP state machine), but the chunk buffer is virtual: sectors are read on demand into a
-one-sector cache when the FIFO needs their bytes and written back as soon as the guest has
-supplied a whole sector (same guest-visible result, 1 KiB of buffers instead of 128 KiB).
+to the ESP state machine), but the chunk buffer is virtual: sectors are read, up to SECBUF_N of the
+request with one command, when the FIFO needs their bytes and written back as soon as the guest has
+supplied a whole sector (same guest-visible result, 8.5 KiB of buffers instead of 128 KiB).
 
 Framebuffer blit (QCFG_F_FB)
 ============================
@@ -202,6 +202,9 @@ class IOLayout:
         return self.f[name]
 
 
+SECBUF_N = 16                          # sectors that one disk command reads at most
+
+
 def build_layout() -> IOLayout:
     L = IOLayout()
     F = L.field
@@ -245,12 +248,14 @@ def build_layout() -> IOLayout:
               "present", "blocks", "mode", "drive", "sc_lba", "sc_valid"):
         F(f"dev_{n}")
     F("ebuf", 1024, align=64)          # 4 KiB emulated-command data buffer (packed LE)
-    F("secbuf", 128, align=64)         # one-sector cache (packed LE)
+    F("secbuf", 128 * SECBUF_N, align=64)  # sectors dev_sc_lba .. + dev_sc_valid - 1 (packed LE)
     F("wsecbuf", 128, align=64)        # sector being written (packed LE)
     # ---- DAFB ----
     F("dafb_regs", 128)
     F("pal", 768)                      # color_palette[] u32 per byte
     F("pal_xrgb", 256)                 # derived XRGB8888 per CLUT index
+    F("pal_drawn", 256)                # the same as of the last blit
+    F("pal_chg", 256)                  # what differs between them at this one
     for n in ("pal_cur", "mode", "type", "irq", "pal_ver", "drawn_ver", "drawn_mode",
               "fb_phys", "fb_stride", "fb_w", "fb_h"):
         F(f"dafb_{n}")
@@ -825,7 +830,13 @@ def emit_esp(e: E) -> None:
     a.label("esp_fifo_push_raw")
     e.ld(R_V1, "esp_fifo_num")
     e.br_if(R_V1, ">=u", 16, "efpr_ret")
+    e.li(R_V0, 0)                      # an empty FIFO starts again at slot 0 (_emit_pdma_fast wants it aligned)
+    e.br_if(R_V1, "==", 0, "efpr_0")
     e.ld(R_V0, "esp_fifo_head")
+    a.br("efpr_1")
+    a.label("efpr_0")
+    e.st("esp_fifo_head", R_V0)
+    a.label("efpr_1")
     a.add(R_V2, R_V0, R_V1)
     a.andi(R_V2, R_V2, 15)
     a.andl(R_V0, R_A0, 0xFF)
@@ -1824,8 +1835,8 @@ def emit_esp(e: E) -> None:
     a.mov(R_V0, R_M0)
     e.leave(R_M0, R_M1)
 
-    a.label("pdma_rd")
-    e.br_if(R_A2, "!=", 4, "pdma_rd16")
+    _emit_pdma_fast(a)
+    a.label("pdma_rd_4")                # (pdma_rd: _emit_pdma_fast)
     e.enter(R_M0)
     e.li(R_A2, 2)
     e.call("pdma_rd16")
@@ -1850,8 +1861,7 @@ def emit_esp(e: E) -> None:
     e.call("esp_do_dma")
     e.leave(R_M0, R_M1)
 
-    a.label("pdma_wr")
-    e.br_if(R_A2, "!=", 4, "pdma_wr16")
+    a.label("pdma_wr_4")                # (pdma_wr: _emit_pdma_fast)
     e.enter(R_M0)
     a.mov(R_M0, R_A1)
     a.shri(R_A1, R_M0, 16)
@@ -1861,6 +1871,141 @@ def emit_esp(e: E) -> None:
     e.li(R_A2, 2)
     e.call("pdma_wr16")
     e.leave(R_M0)
+
+
+def _emit_pdma_fast(a) -> None:
+    """pdma_rd / pdma_wr: four bytes in the middle of a DMA transfer between the disk's sector buffer and the FIFO.
+
+    Two 16-bit accesses there change nothing but the FIFO's head and contents, async_off, async_len, ti_size and
+    the low byte of the transfer counter.  Every other case (first and last bytes, a borrow out of the counter's
+    low byte, a sector to be read or written, another phase or command, two-byte accesses) takes the general path.
+    Clobbers what that path does: V0-V5, TMP*, A0, A2."""
+    from m68k040_pack import PackAsm
+
+    L = LAYOUT
+    p = PackAsm(a)
+    S, OFF, HEAD, TC, LEN, TI, T, U, X, Y = R_V0, R_V1, R_V2, R_V3, R_V4, R_V5, R_TMP, R_TMP2, R_A0, R_A2
+
+    def ld(d: int, name: str, idx: int = 0) -> None:
+        p.movl(d, L[name] + 4 * idx)
+        p.ld32_cms(d, d)
+
+    for rd in (True, False):
+        k = "rd" if rd else "wr"
+        general = f"pdma_{k}_4"
+        p.entry(f"pdma_{k}")
+        p.cmpi(R_A2, 4)
+        p.br_cc(CC_NE, f"pdma_{k}16", ext=True)
+        ld(S, "esp_rregs", ESP_CMD)
+        ld(U, "esp_rregs", ESP_RSTAT)
+        ld(T, "esp_fifo_num")
+        ld(OFF, "esp_async_off")
+        ld(HEAD, "esp_fifo_head")
+        ld(TC, "esp_rregs", ESP_TCLO)
+        ld(LEN, "esp_async_len")
+        ld(TI, "esp_ti_size")
+        p.addl(S, S, -(CMD_TI | CMD_DMA) & 0xFFFFFFFF)
+        p.andi(U, U, 7)
+        p.addi(U, U, -(STAT_DI if rd else STAT_DO))
+        p.mov(Y, HEAD if rd else OFF)
+        p.addi(T, T, -16 if rd else 0)
+        p.or_(S, S, U)
+        p.andi(Y, Y, 3)
+        p.or_(S, S, T)
+        p.or_(S, S, Y)
+        p.cmpi(S, 0)                       # TI with DMA, data phase; FIFO full and aligned / empty, buffer aligned
+        p.br_cc(CC_NE, f"{k}_no")
+        ld(S, "esp_dma")                   # (flags: 0 or 1)
+        ld(T, "esp_drq_state")
+        ld(U, "esp_cur_req")
+        ld(Y, "ab_kind")
+        p.cmpi(LEN, 4)
+        p.br_cc(CC_BE, f"{k}_no")
+        p.cmpi(TC, 4)
+        p.br_cc(CC_BE, f"{k}_no")
+        p.and_(S, S, T)
+        p.and_(U, U, Y)
+        p.and_(S, S, U)
+        p.cmpi(S, 0)
+        p.br_cc(CC_E, f"{k}_no")
+        if rd:
+            ld(S, "ab_sector")
+            ld(T, "dev_sc_lba")
+            ld(Y, "dev_sc_valid")
+            p.shri(U, OFF, 9)
+            p.add(S, S, U)
+            p.sub(S, S, T)                 # which sector of secbuf (none of them: far beyond Y)
+            p.andl(X, OFF, 511)
+            p.cmp(S, Y)
+            p.br_cc(CC_AE, f"{k}_no")
+            p.shli(S, S, 9)
+            p.shli(Y, Y, 9)
+            p.or_(X, X, S)                 # the byte there; the driver aligns its own buffer, not this
+            p.addi(S, X, 4)
+            p.cmp(S, Y)
+            p.br_cc(CC_A, f"{k}_no")
+        else:
+            p.addi(S, OFF, 4)
+            p.andl(S, S, 511)
+            p.cmpi(S, 0)                   # the sector's last word: it goes to the disk
+            p.br_cc(CC_E, f"{k}_no")
+            p.andl(X, OFF, 508)
+            p.addl(X, X, L["wsecbuf"])
+        if rd:
+            p.addl(Y, X, L["secbuf"])      # the next four bytes from the disk
+            p.andi(X, X, 3)
+            p.sub(Y, Y, X)
+            p.shli(X, X, 3)
+            p.addi(U, Y, 4)
+            p.ld32_cms(S, Y)
+            p.ld32_cms(U, U)
+            p.addi(Y, 63, 31)
+            p.sub(Y, Y, X)
+            p.srl(S, S, X)
+            p.shli(U, U, 1)
+            p.sll(U, U, Y)
+            p.or_(X, S, U)
+            p.shli(Y, HEAD, 2)
+            p.addl(Y, Y, L["esp_fifo"])
+            p.addi(T, Y, 4)
+            p.addi(U, Y, 8)
+            p.ld32_cms(S, Y)
+            p.ld32_cms(T, T)
+            p.ld32_cms(U, U)
+            p.shli(S, S, 8)
+            p.or_(S, S, T)
+            p.addi(T, Y, 12)
+            p.ld32_cms(T, T)
+            p.shli(S, S, 8)
+            p.or_(S, S, U)
+            p.shli(S, S, 8)
+            p.or_(S, S, T)
+            for i in range(4):             # they take the place of the four that S holds now
+                p.shri(U, X, 8 * i)
+                p.andl(U, U, 0xFF)
+                p.addi(T, Y, 4 * i)
+                p.st32_cms(T, U)
+        else:
+            p.roli(S, R_A1, 8)
+            p.andl(T, R_A1, 0x00FF00FF)
+            p.andl(S, S, 0x00FF00FF)
+            p.roli(T, T, 24)
+            p.or_(S, S, T)
+            p.st32_cms(X, S)
+        p.addi(HEAD, HEAD, 4)
+        p.addi(OFF, OFF, 4)
+        p.addi(LEN, LEN, -4)
+        p.addi(TC, TC, -4)
+        p.addi(TI, TI, -4 if rd else 4)
+        p.andi(HEAD, HEAD, 15)
+        for t, name, v, i in ((T, "esp_fifo_head", HEAD, 0), (U, "esp_async_off", OFF, 0), (X, "esp_async_len", LEN, 0),
+                              (Y, "esp_rregs", TC, ESP_TCLO), (T, "esp_ti_size", TI, 0)):
+            p.movl(t, L[name] + 4 * i)
+            p.st32_cms(t, v)
+        p.ret(drain=True)
+        p.label(f"{k}_no")
+        p.br(general, ext=True)
+    p.finish()
 
 
 # ----------------------------------------------------------------------------- SCSI target
@@ -1972,12 +2117,34 @@ def emit_scsi(e: E) -> None:
             a.mov(d, R_V0)
 
     # ------------------------------------------------------------------ disk backend
-    # disk_read_sector(R_A0 = lba) -> secbuf, dev_sc_lba/valid
-    a.label("disk_read_sector")
-    e.enter(R_M4, R_M5)
+    # disk_read_sectors(R_A0 = lba, R_A1 = how many are wanted from there on, at least 1) -> secbuf, dev_sc_lba, dev_sc_valid
+    # One command for up to SECBUF_N of them: on the VAIO a command costs 200 us, a sector 58 us (2026-12-26).
+    a.label("disk_read_sectors")
+    e.enter(R_M0, R_M1, R_M2, R_M3, R_M4, R_M5)
     a.mov(R_M5, R_A0)
+    a.mov(R_M1, R_A1)
+    e.sti("dev_sc_valid", 0)
     e.call("disk_select")              # R_A0 = physical lba or -1, R_M4 = drive
+    a.mov(R_M0, R_A0)
     e.br_if(R_A0, "==", -1, "drs_zero")
+    e.br_if(R_M1, "<=u", SECBUF_N, "drs_n")
+    e.li(R_M1, SECBUF_N)
+    a.label("drs_n")
+    e.li(R_M2, 1)                      # as many as follow each other on the drive too (extents of a file)
+    a.label("drs_ext")
+    e.br_if(R_M2, ">=u", Reg(R_M1), "drs_run")
+    a.add(R_A0, R_M5, R_M2)
+    e.call("disk_select")
+    a.add(R_V0, R_M0, R_M2)
+    e.br_if(R_A0, "!=", Reg(R_V0), "drs_run")
+    a.addi(R_M2, R_M2, 1)
+    a.br("drs_ext")
+    a.label("drs_run")                 # R_M2 sectors from R_M0
+    e.br_if(R_M2, "==", 1, "drs_one")
+    e.call("ide_read_run")
+    e.br_if(R_V0, "!=", 0, "drs_done")
+    a.label("drs_one")                 # (also the first sector of a run that the drive reports an error for)
+    a.mov(R_A0, R_M0)
     e.li(R_A1, 0)
     e.call("ide_rw_sector")
     a.addl(R_V0, R_STATE, OFF_IDE_BUF)
@@ -1990,6 +2157,7 @@ def emit_scsi(e: E) -> None:
     a.addi(R_V1, R_V1, 4)
     a.addi(R_V2, R_V2, -1)
     e.br_if(R_V2, "!=", 0, "drs_cp")
+    e.li(R_V0, 1)
     a.br("drs_done")
     a.label("drs_zero")
     a.movl(R_V1, L["secbuf"])
@@ -2000,18 +2168,90 @@ def emit_scsi(e: E) -> None:
     a.addi(R_V1, R_V1, 4)
     a.addi(R_V2, R_V2, -1)
     e.br_if(R_V2, "!=", 0, "drs_z")
-    a.label("drs_done")
+    e.li(R_V0, 1)
+    a.label("drs_done")                # R_V0 = sectors read
     e.st("dev_sc_lba", R_M5)
-    e.sti("dev_sc_valid", 1)
-    e.leave(R_M4, R_M5)
+    e.st("dev_sc_valid", R_V0)
+    e.leave(R_M0, R_M1, R_M2, R_M3, R_M4, R_M5)
+
+    # ide_read_run(R_M0 = physical lba, R_M2 = 2..SECBUF_N sectors, R_M4 = drive) -> secbuf, R_V0 = sectors that came
+    # without an error; clobbers R_M1, R_M3.  READ SECTORS, programmed I/O, the steps of ide_rw_sector
+    # (m68k_stage2_bus.py) with a data block for each sector.
+    a.label("ide_read_run")
+    a.push_lr(R_LR)
+    e.call("ide_wait_not_bsy")
+
+    def out8(port: int) -> None:
+        a.movl(R_A0, port)
+        e.call("port_out8_sync")
+
+    def settle() -> None:              # 400 ns: four reads of the alternate status
+        a.movl(R_A2, 0x03F6)
+        for _ in range(4):
+            a.in8_r0_r40()
+            a.nop()
+            a.nop()
+
+    e.li(R_A1, 2)                      # nIEN
+    out8(0x03F6)
+    a.shri(R_A1, R_M0, 24)
+    a.andi(R_A1, R_A1, 0x0F)
+    a.or_(R_A1, R_A1, R_M4)
+    out8(0x01F6)
+    settle()
+    a.mov(R_A1, R_M2)
+    out8(0x01F2)
+    a.andl(R_A1, R_M0, 0xFF)
+    out8(0x01F3)
+    a.shri(R_A1, R_M0, 8)
+    a.andl(R_A1, R_A1, 0xFF)
+    out8(0x01F4)
+    a.shri(R_A1, R_M0, 16)
+    a.andl(R_A1, R_A1, 0xFF)
+    out8(0x01F5)
+    e.li(R_A1, 0x20)
+    out8(0x01F7)
+    a.movl(R_M3, L["secbuf"])
+    e.li(R_M1, 0)                      # sectors read
+    a.label("irr_sec")
+    settle()
+    e.call("ide_wait_drq")
+    a.testi(0, 0x21)                   # ERR or DF: the command has ended there
+    a.br_cc(CC_NE, "irr_end")
+    a.movl(R_A0, 0x01F0)
+    a.movl(R_A2, 0x01F4)
+    e.li(R_V2, 128)
+    a.label("irr_lp")
+    a.in16_r0(R_A0, R_A2)
+    a.andl(R_V0, 0, 0xFFFF)
+    a.in16_r0(R_A0, R_A2)
+    a.shli(R_V1, 0, 16)
+    a.or_(R_V0, R_V0, R_V1)
+    a.st32_cms(R_M3, R_V0)
+    a.addi(R_M3, R_M3, 4)
+    a.addi(R_V2, R_V2, -1)
+    a.cmpi(R_V2, 0)
+    a.br_cc(CC_NE, "irr_lp")
+    a.addi(R_M1, R_M1, 1)
+    e.br_if(R_M1, "!=", Reg(R_M2), "irr_sec")
+    a.label("irr_end")
+    a.movl(R_A2, 0x01F7)               # clear the drive's status latch
+    a.in8_r0_r40()
+    a.nop()
+    a.nop()
+    e.call("ide_wait_not_bsy")
+    a.mov(R_V0, R_M1)
+    a.pop_lr_ret()
 
     # disk_write_sector(R_A0 = lba) <- wsecbuf
     a.label("disk_write_sector")
     e.enter(R_M4, R_M5)
     a.mov(R_M5, R_A0)
     e.ld(R_V0, "dev_sc_lba")
-    e.br_if(R_V0, "!=", Reg(R_M5), "dws_keep")
-    e.sti("dev_sc_valid", 0)
+    e.ld(R_V1, "dev_sc_valid")
+    a.sub(R_V0, R_M5, R_V0)
+    e.br_if(R_V0, ">=u", Reg(R_V1), "dws_keep")
+    e.sti("dev_sc_valid", 0)           # it is in secbuf
     a.label("dws_keep")
     e.call("disk_select")
     e.br_if(R_A0, "==", -1, "dws_ret")
@@ -2057,20 +2297,26 @@ def emit_scsi(e: E) -> None:
     a.add(R_V1, R_V1, R_V2)            # sector
     e.ld(R_V2, "dev_sc_valid")
     e.ld(R_V3, "dev_sc_lba")
-    e.br_if(R_V2, "==", 0, "agb_miss")
-    e.br_if(R_V3, "==", Reg(R_V1), "agb_hit")
-    a.label("agb_miss")
+    a.sub(R_V3, R_V1, R_V3)
+    e.br_if(R_V3, "<u", Reg(R_V2), "agb_hit")
     e.enter(R_M0)
     a.mov(R_M0, R_A0)
     a.mov(R_A0, R_V1)
-    e.call("disk_read_sector")
+    e.ld(R_V2, "rq_sector")            # (dma_read_data: behind the current chunk)
+    e.ld(R_V3, "rq_count")
+    a.add(R_A1, R_V2, R_V3)
+    a.sub(R_A1, R_A1, R_A0)            # to the end of the request
+    e.call("disk_read_sectors")
     a.mov(R_A0, R_M0)
+    e.li(R_V3, 0)
     e.call("agb_hit")
     e.leave(R_M0)
-    a.label("agb_hit")                 # leaf: byte (R_A0 & 511) of secbuf
-    a.shri(R_V1, R_A0, 2)
-    a.andi(R_V1, R_V1, 127)
-    e.ldx(R_V0, "secbuf", R_V1)
+    a.label("agb_hit")                 # leaf: byte (R_A0 & 511) of sector R_V3 of secbuf
+    a.andl(R_V1, R_A0, 508)
+    a.shli(R_V3, R_V3, 9)
+    a.addl(R_V1, R_V1, L["secbuf"])
+    a.add(R_V1, R_V1, R_V3)
+    a.ld32_cms(R_V0, R_V1)
     a.andi(R_V1, R_A0, 3)
     a.shli(R_V1, R_V1, 3)
     a.srl(R_V0, R_V0, R_V1)
@@ -3185,13 +3431,15 @@ def emit_scsi(e: E) -> None:
     e.enter(R_M0, R_M1, R_M2, R_M3)
     e.ld(R_M0, "dev_blocks")
     e.li(R_A0, 0)
-    e.call("disk_read_sector")
+    e.li(R_A1, 1)
+    e.call("disk_read_sectors")
 
     def sb(d: int, off: int, reg: int | None = None) -> None:
         if reg is None:
             e.li(R_A0, off)
         else:
             a.addi(R_A0, reg, off)
+        e.li(R_V3, 0)
         e.call("agb_hit")
         if d != R_V0:
             a.mov(d, R_V0)
@@ -3728,6 +3976,7 @@ def emit_blit(e: E) -> None:
     #   V3 (JIT builds) = old ^ new word, shifted like F1: only changed pixels are stored (a store
     #   into the VAIO's framebuffer takes ~130 cycles); all ones for a full redraw
     changed_only = getattr(a, "JIT", False)
+    by_colour = changed_only and not panel8     # after a palette change: only the pixels whose colour is another one now
     a.label("dafb_blit")
     e.enter(R_T0, R_T1, R_T2, R_T3, R_T4, R_T5, R_M0, R_M1, R_M2, R_M3, R_M4, R_M5,
             R_F0, R_F1, R_F2, R_F3)
@@ -3791,7 +4040,25 @@ def emit_blit(e: E) -> None:
     e.ld(R_V1, "dafb_drawn_ver")
     e.br_if(R_V0, "==", Reg(R_V1), "dbl_geom")
     e.st("dafb_drawn_ver", R_V0)
-    e.li(R_T5, 1)
+    if by_colour:                       # T5 = 2: the pixels of these colours; at 24 bpp there are none
+        a.movl(R_V0, e.L["pal_xrgb"])
+        e.li(R_V1, 256)
+        a.label("dbl_pal")
+        a.ld32_cms(R_V2, R_V0)
+        a.addl(R_V4, R_V0, e.L["pal_drawn"] - e.L["pal_xrgb"])
+        a.addl(R_V5, R_V0, e.L["pal_chg"] - e.L["pal_xrgb"])
+        a.ld32_cms(R_V3, R_V4)
+        a.st32_cms(R_V4, R_V2)
+        a.xor(R_V3, R_V3, R_V2)
+        a.st32_cms(R_V5, R_V3)
+        a.addi(R_V0, R_V0, 4)
+        a.addi(R_V1, R_V1, -1)
+        e.br_if(R_V1, "!=", 0, "dbl_pal")
+        e.br_if(R_T5, "!=", 0, "dbl_geom")
+        e.br_if(R_M0, "==", 24, "dbl_geom")
+        e.li(R_T5, 2)
+    else:
+        e.li(R_T5, 1)
     a.label("dbl_geom")
     # clip/center: rows = min(h, fb_h); x0/y0 centering; visible width = min(w, fb_w)
     e.ld(R_V0, "dafb_fb_h")
@@ -3879,11 +4146,13 @@ def emit_blit(e: E) -> None:
     a.ld32_phys(R_F1, R_V4)
     if changed_only:
         e.li(R_V3, -1)
-    e.br_if(R_T5, "!=", 0, "dbl_dirty")
+    e.br_if(R_T5, "==" if by_colour else "!=", 1 if by_colour else 0, "dbl_dirty")
     a.ld32_phys(R_V0, R_V5)
     if changed_only:
         a.xor(R_V3, R_V0, R_F1)
         a.bswap32(R_V3, R_V3)
+    if by_colour:
+        e.br_if(R_T5, "!=", 0, "dbl_dirty")
     e.br_if(R_V0, "!=", Reg(R_F1), "dbl_dirty")
     a.add(R_M4, R_M4, R_F2)
     a.br("dbl_word_next")
@@ -3905,12 +4174,25 @@ def emit_blit(e: E) -> None:
     e.br_if(R_M4, ">=u", Reg(R_M1), "dbl_skip_rest")
     e.li(R_V2, 32)
     a.sub(R_V2, R_V2, R_M0)
-    if changed_only:
-        a.srl(R_V0, R_V3, R_V2)
+    if by_colour:
+        a.srl(R_V1, R_V3, R_V2)
         a.sll(R_V3, R_V3, R_M0)
-        e.br_if(R_V0, "==", 0, "dbl_px_next")
-    a.srl(R_V0, R_F1, R_V2)             # index = word_be >> (32 - depth)
-    a.shli(R_V0, R_V0, 2)
+        a.srl(R_V0, R_F1, R_V2)
+        a.shli(R_V0, R_V0, 2)
+        e.br_if(R_V1, "!=", 0, "dbl_px_put")
+        e.br_if(R_T5, "!=", 2, "dbl_px_next")
+        a.movl(R_V2, e.L["pal_chg"])
+        a.add(R_V2, R_V2, R_V0)
+        a.ld32_cms(R_V1, R_V2)
+        e.br_if(R_V1, "==", 0, "dbl_px_next")
+        a.label("dbl_px_put")
+    else:
+        if changed_only:
+            a.srl(R_V0, R_V3, R_V2)
+            a.sll(R_V3, R_V3, R_M0)
+            e.br_if(R_V0, "==", 0, "dbl_px_next")
+        a.srl(R_V0, R_F1, R_V2)         # index = word_be >> (32 - depth)
+        a.shli(R_V0, R_V0, 2)
     a.movl(R_V2, e.L["pal_xrgb"])
     a.add(R_V2, R_V2, R_V0)
     a.ld32_cms(R_V1, R_V2)

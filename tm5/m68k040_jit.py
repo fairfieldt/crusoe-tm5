@@ -3570,6 +3570,155 @@ def emit_jit_chain(a: M68k040Asm) -> None:
     a.br("ml_exec")
 
 
+def emit_jit_copy_run(a: M68k040Asm) -> None:
+    """`op_2j`, in front of the interpreter's MOVE.L: MOVE.L (An),(Am)+ from the disk controller's pseudo-DMA port and
+    MOVE.L (Am)+,(An) to it.  Drivers move all disk data with unrolled runs of these, so the same instruction
+    is repeated here for as long as it follows itself.  The rest (first access to a page, translated code in the
+    destination, another device, an odd address) goes to `op_2`.  Nothing here can fault: the port answers every
+    access and both translations are in the soft TLB."""
+    from m68k040_pack import PackAsm
+    from m68k_stage2_bus import OFF_A0
+    from m68k040_stage2 import TLB_DEV_R, TLB_DEV_W
+    from quadra_stage2_common import IO_ESP_PDMA
+
+    a.label("op_2j")
+    a.andl(R_V0, R_INSN, 0xF1F8)
+    a.cmpl(R_V0, 0x20D0)
+    a.br_cc(CC_E, "jcr_rd")
+    a.cmpl(R_V0, 0x2098)
+    a.br_cc(CC_E, "jcr_wr")
+    a.br("op_2")
+    p = PackAsm(a)
+    PA, VA, HA, RAW, FX = R_T0, R_T1, R_T2, R_T3, R_T4      # &A[m], A[m], its host address, opcode as fetched, A[n]
+    for rd in (True, False):
+        k = "jcr_rd" if rd else "jcr_wr"
+        p.entry(k)
+        lo, hi = R_V0, R_V1
+        p.shli(lo, R_INSN, 2)
+        p.shri(hi, R_INSN, 7)
+        p.andi(lo, lo, 0x1C)
+        p.andi(hi, hi, 0x1C)
+        p.cmp(lo, hi)
+        p.br_cc(CC_E, "op_2", ext=True)
+        fx, inc = (lo, hi) if rd else (hi, lo)
+        p.add(fx, fx, R_STATE)
+        p.add(PA, inc, R_STATE)
+        p.addi(fx, fx, OFF_A0)
+        p.addi(PA, PA, OFF_A0)
+        p.ld32_cms(FX, fx)
+        p.shri(R_V2, R_INSN, 8)
+        p.andl(RAW, R_INSN, 0xFF)
+        p.shli(RAW, RAW, 8)
+        p.or_(RAW, RAW, R_V2)
+        # the port: a device page's entry in the soft TLB, physical address 0x5[0-3]xxxxxx with IO_ESP_PDMA in the low 18 bits
+        p.shri(R_V2, FX, 10)
+        p.andl(R_V1, FX, 0xFFFFF003)
+        p.andl(R_V2, R_V2, 0x3FFC)
+        p.or_(R_V1, R_V1, R4_SKEY)
+        p.add(R_V3, R_V2, R4_RTAG if rd else R4_WTAG)
+        p.add(R_V2, R_V2, R4_RADD if rd else R4_WADD)
+        p.ld32_cms(R_V3, R_V3)
+        p.ld32_cms(R_V2, R_V2)
+        p.xor(R_V3, R_V3, R_V1)
+        p.cmpi(R_V3, TLB_DEV_R if rd else TLB_DEV_W)
+        p.add(R_V2, R_V2, FX)
+        p.br_cc(CC_NE, "op_2", ext=True)
+        p.andl(R_V2, R_V2, 0xFC03FFFF)
+        p.cmpl(R_V2, 0x50000000 | IO_ESP_PDMA)
+        p.br_cc(CC_NE, "op_2", ext=True)
+        p.testi(FX, 3)
+        p.br_cc(CC_NE, "op_2", ext=True)
+        # the memory side
+        p.label(f"{k}_pg", loop=True)
+        p.ld32_cms(VA, PA)
+        p.shri(R_V2, VA, 10)
+        p.addi(R_V1, VA, 2)                    # (the page of the second word)
+        p.andl(R_V2, R_V2, 0x3FFC)
+        p.andl(R_V1, R_V1, 0xFFFFF001)
+        p.add(R_V3, R_V2, R4_WTAG if rd else R4_RTAG)
+        p.add(R_V2, R_V2, R4_WADD if rd else R4_RADD)
+        p.or_(R_V1, R_V1, R4_SKEY)
+        p.ld32_cms(R_V3, R_V3)
+        p.ld32_cms(R_V2, R_V2)
+        p.cmp(R_V3, R_V1)
+        p.add(HA, VA, R_V2)
+        p.br_cc(CC_NE, "op_2", ext=True)
+        p.label(f"{k}_lp", loop=True)
+        p.testi(HA, 2)
+        if rd:
+            p.addi(R_A2, 63, 4)
+            p.call("pdma_rd")
+            p.testi(HA, 2)
+            p.mov(R_A0, R_V0)
+            p.addi(R_V4, HA, 2)
+        else:
+            p.addi(R_V4, HA, 2)
+            p.br_cc(CC_NE, f"{k}_h")
+            p.ld32_phys(R_A0, HA)
+            p.br(f"{k}_got")
+            p.label(f"{k}_h")
+            p.ld16_raw(R_V2, HA)
+            p.ld16_raw(R_V3, R_V4)
+            p.andl(R_V2, R_V2, 0xFFFF)
+            p.shli(R_V3, R_V3, 16)
+            p.or_(R_A0, R_V2, R_V3)
+            p.label(f"{k}_got")
+        p.roli(R_V2, R_A0, 8)
+        p.andl(R_V3, R_A0, 0x00FF00FF)
+        p.andl(R_V2, R_V2, 0x00FF00FF)
+        p.roli(R_V3, R_V3, 24)
+        p.or_(R_V2, R_V2, R_V3)
+        if rd:
+            p.br_cc(CC_NE, f"{k}_h")
+            p.st32_guest(HA, R_V2)
+            p.br(f"{k}_put")
+            p.label(f"{k}_h")
+            p.shri(R_V3, R_V2, 16)
+            p.st16_guest(HA, R_V2)
+            p.st16_guest(R_V4, R_V3)
+            p.label(f"{k}_put")
+            VAL = R_A0
+        else:
+            p.mov(R_T5, R_V2)
+            p.mov(R_A1, R_V2)
+            p.addi(R_A2, 63, 4)
+            p.call("pdma_wr")
+            VAL = R_T5
+        p.addi(VA, VA, 4)
+        p.addi(HA, HA, 4)
+        p.st32_cms(PA, VA)
+        p.shri(R_V0, VAL, 28)                  # NZVC of a move
+        p.andl(R_SR, R_SR, 0xFFF0)
+        p.andi(R_V0, R_V0, 8)
+        p.cmpi(VAL, 0)
+        p.or_(R_SR, R_SR, R_V0)
+        p.br_cc(CC_NE, f"{k}_nz")
+        p.ori(R_SR, R_SR, 4)
+        p.label(f"{k}_nz")
+        # the same once more?  (main_loop's countdown, ml_exec_i's bookkeeping)
+        p.andl(R_V1, R_PC, 0xFFFFF000)
+        p.add(R_V0, R_PC, R4_FADD)
+        p.mov(R4_IPC, R_PC)                    # (at the exit: the dispatcher looks PC up)
+        p.cmpi(R_TICK, 1)
+        p.br_cc(CC_LE, "main_loop", ext=True)
+        p.cmp(R_V1, R4_FKEY)
+        p.br_cc(CC_NE, "main_loop", ext=True)
+        p.ld16_raw(R_V0, R_V0)
+        p.andl(R_V0, R_V0, 0xFFFF)
+        p.cmp(R_V0, RAW)
+        p.br_cc(CC_NE, "main_loop", ext=True)
+        p.addi(R_TICK, R_TICK, -1)
+        p.addi(R_RET_LO, R_RET_LO, 1)
+        p.addi(R_PC, R_PC, 2)
+        p.mov(R4_SR0, R_SR)
+        p.addi(R_V1, VA, 2)
+        p.andl(R_V1, R_V1, 0xFFC)              # a new page (or a word on each side of one): look it up
+        p.cmpi(R_V1, 0)
+        p.br_cc(CC_NE, f"{k}_lp")
+        p.br(f"{k}_pg")
+    p.finish()
+
+
 def emit_jit_dispatch(a: M68k040Asm) -> None:
     """`ml_exec` front end (R_TICK > 0, countdown already stepped): run a translation for PC if one exists (else count / compile).
 

@@ -258,6 +258,24 @@ later uses read that one. System 7 stopped with a bomb; no benchmark and no rand
 | next 50 M | 24 % | conversion of screen pixels |
 | last 52 M, from disk | 6 % | the SCSI chip's model 15 %, byte by byte |
 
+Three things came of this (68040, `vaio_quadra_boot.py`); the dialog now comes after 12.5 s instead of 15.5 to 15.75 s:
+
+- *Fewer instructions for the interpreter.* A-line traps, `RTE` and bit fields (except `BFFFO`) are translated. An instruction
+  that is not translated no longer keeps the interpreter running after it, which also made Mandelbrot 1.57 times as fast.
+  The translation table has 4 ways, so that blocks do not evict each other before they are hot enough to be translated.
+- *Device addresses in the soft TLB.* Entries for `$5xxxxxxx` have a bit in their tag that only the miss path looks at
+  (`TLB_DEV_R`, `TLB_DEV_W`), so memory accesses cost nothing extra and a device access needs no table walk.
+- *The disk.* `MOVE.L (An),(Am)+` and the reverse on the SCSI chip's pseudo-DMA port are copied as a run (`emit_jit_copy_run`),
+  four bytes at a time (`_emit_pdma_fast`). A read command of the VAIO's disk takes about 0.2 ms however long it is, so up to 16 sectors
+  are read at once (`ide_read_run`): 1958 commands up to the dialog instead of 7152. Reading ahead of what the Mac asked for
+  did not clearly help and was left out.
+
+A change of the palette now redraws only the pixels whose colour changed.
+
+**Where new code goes in the translator.** The translators of the line-E instructions fall through into each other. The one for bit fields first
+stood in the middle of the register shifts; a shift by a `MOVEQ` count in D4 to D7 became a bit field (in D0 to D3 it was only slow). The
+benchmark's checksums found it, the test of constant shifts did not, because it counted in D2 only. It now uses D2, D4 and D5.
+
 Judge changes by software like this, not by the benchmarks alone. The seven kernels hardly show the cost of translating, of devices or
 of the screen. In them, a 68k instruction costs 1.4 to 2.4 times what an RV32 instruction does (Sieve: 0.6 times), while the
 number of instructions is about the same except in CoreMark (1.7 times as many) and Sieve (2.2 times).

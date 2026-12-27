@@ -18,6 +18,9 @@ less than 1 %.
 
 FPU test 317/317 in all runs. Mandelbrot lost 1.3 % against the first round.
 
+With traps, bit fields and faster device and disk access (same day, two runs): Mandelbrot 10.39 / 10.39 (1.57x), everything else within
+1 % of the column "with the new optimiser".
+
 ## System 7.5.3 start (`vaio_quadra_boot.py`, filmed at 4 frames/s)
 
 Seconds from the first Mac screen to the dialog "This computer may not have been shut down properly":
@@ -26,9 +29,10 @@ Seconds from the first Mac screen to the dialog "This computer may not have been
 |---|---:|---:|
 | before (`d6812258`) | 14.0 | 16.5 |
 | new optimiser on every block (never delivered) | 19.5 | 24.0 |
-| two stages, as delivered | 13.5 | 15.75 |
+| two stages (`0c080c54`) | 13.25 / 13.5 | 15.5 / 15.75 |
+| traps, bit fields, device and disk access | 10.5 / 10.5 | 12.5 / 12.5 |
 
-The last row is two runs with the same times. With the JIT's timers built in, the first two took 17.0 and 24.75 s; the translator took
+The last two rows are two runs each. With the JIT's timers built in, the first two took 17.0 and 24.75 s; the translator took
 2.0 and 8.2 s of that.
 
 ## 68000 (`vaio_m68k_boot.py --target bench --jit`)

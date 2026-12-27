@@ -2480,15 +2480,17 @@ def _emit_bus(a) -> None:
 
     # ---- slow reads: A0 = pa, A2 = size ----
     a.label("phys_rd_slow")
+    a.shri(R_V1, R_A0, 28)
+    a.cmpi(R_V1, 5)
+    a.br_cc(CC_E, "rs_5")
     a.movl(R_V0, 0x40000000)
     a.cmp(R_A0, R_V0)
     a.br_cc(CC_AE, "rs_hi")
     a.addi(R_V0, 63, 0)                # ramio above installed RAM
     a.ret()
     a.label("rs_hi")
-    a.shri(R_V1, R_A0, 28)
     a.cmpi(R_V1, 4)
-    a.br_cc(CC_NE, "rs_5")
+    a.br_cc(CC_NE, "rs_f")
     a.movl(R_V4, 0x100000)
     a.movl(R_V2, 0x40800000)
     a.sub(R_V2, R_A0, R_V2)
@@ -2502,8 +2504,6 @@ def _emit_bus(a) -> None:
     a.add(R_V3, QR_ROM, R_V2)
     a.br("hload")
     a.label("rs_5")
-    a.cmpi(R_V1, 5)
-    a.br_cc(CC_NE, "rs_f")
     a.movl(R_V2, 0x54000000)
     a.cmp(R_A0, R_V2)
     a.br_cc(CC_B, "io_rd")
@@ -2539,14 +2539,16 @@ def _emit_bus(a) -> None:
 
     # ---- slow writes: A0 = pa, A1 = value (size-masked), A2 = size ----
     a.label("phys_wr_slow")
+    a.shri(R_V1, R_A0, 28)
+    a.cmpi(R_V1, 5)
+    a.br_cc(CC_E, "ws_5")
     a.movl(R_V0, 0x40000000)
     a.cmp(R_A0, R_V0)
     a.br_cc(CC_AE, "ws_hi")
     a.ret()                            # ramio: ignored
     a.label("ws_hi")
-    a.shri(R_V1, R_A0, 28)
     a.cmpi(R_V1, 4)
-    a.br_cc(CC_NE, "ws_5")
+    a.br_cc(CC_NE, "ws_f")
     a.movl(R_V4, 0x100000)
     a.movl(R_V2, 0x40800000)
     a.sub(R_V2, R_A0, R_V2)
@@ -2559,8 +2561,6 @@ def _emit_bus(a) -> None:
     a.label("ws_ign")
     a.ret()                            # ROM: writes discarded
     a.label("ws_5")
-    a.cmpi(R_V1, 5)
-    a.br_cc(CC_NE, "ws_f")
     a.movl(R_V2, 0x54000000)
     a.cmp(R_A0, R_V2)
     a.br_cc(CC_B, "io_wr")
@@ -2632,6 +2632,14 @@ def _emit_bus(a) -> None:
             (0x10100, f"{p}_esp"), (0x10104, f"{p}_pdma"), (0x14000, f"{p}_be"), (0x16000, f"{p}_asc"),
             (0x18000, f"{p}_be"), (0x1A000, f"{p}_iosb"), (0x1E000, f"{p}_be"),
         ]
+        a.movl(R_V0, 0x10000)              # the busiest first: disk data, disk controller
+        a.sub(R_V1, R_V5, R_V0)
+        a.cmpl(R_V1, 0x104)
+        a.br_cc(CC_AE, f"{p}_tab")
+        a.cmpl(R_V1, 0x100)
+        a.br_cc(CC_AE, f"{p}_pdma")
+        a.br(f"{p}_esp")
+        a.label(f"{p}_tab")
         for lim, lbl in table:
             a.movl(R_V0, lim)
             a.cmp(R_V5, R_V0)
