@@ -6199,8 +6199,8 @@ if __name__ == "__main__":
         asm = _A()
     except Exception as exc:  # pragma: no cover
         raise SystemExit(f"cannot create assembler: {exc}")
-    for lab in ("plat_now", "glue_set_irq", "via2_set_in", "ide_rw_sector", "extent_translate_lba",
-                "com1_putc", "com1_hex32", "port_out16_sync"):
+    for lab in ("plat_now", "glue_set_irq", "via2_set_in", "ide_rw_sector", "ide_flush_cache",
+                "extent_translate_lba", "com1_putc", "com1_hex32", "port_out16_sync"):
         asm.label(lab)
         asm.ret()
     emit_quadra_io(asm)
