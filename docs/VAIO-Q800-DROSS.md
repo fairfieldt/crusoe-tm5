@@ -198,9 +198,15 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   work then reads the two OHCI BAR0s from PCI config (`00:0f.0`, `00:14.0`; they are
   BIOS/Linux-assigned, never fixed — e.g. `0x40103000`/`0x000E0000` in a Linux boot, and an
   absent controller or invalid memory BAR aborts with `S4:abort-ohci`), stops both ALi M5237
-  OHCI controllers (interrupt disable/clear, root-hub power off, USBRESET/HCR, HCCA/head
-  pointers zeroed), reads the ALi M5451 I/O BAR0 from config, stops its AC'97 audio
-  DMA/channels and clears its PCI bus-master bit, quiets the pointing stick/keyboard, programs and reads back
+  OHCI controllers with verified readback: interrupts disabled, root-hub power off,
+  HcControl HCFS/list/IE/IR cleared (RWC preserved), bounded wait for HcCommandStatus.HCR
+  self-clear, HCCA/control/bulk head pointers and periodic start re-read as zero, MIE clear;
+  then clear and verify PCI command BUS_MASTER for each controller.  A missing ID or invalid
+  memory BAR, or a stuck HCR/HCFS or BUS_MASTER readback, aborts `S4:abort-ohci`.  It reads
+  the ALi M5451 I/O BAR0 from config, stops its AC'97 audio DMA/channels, and clears/verifies
+  PCI BUS_MASTER; a truly absent function (ID `0xFFFFFFFF`) is skipped, while a present device
+  with an unexpected ID or invalid/out-of-range I/O BAR aborts `S4:abort-audio`.  Then it
+  quiets the pointing stick/keyboard, programs and reads back
   the CMOS RTC alarm 8 s ahead (including day register `0x0D` bits 0-5, with day `0` when the
   alarm crosses midnight; BCD/binary and 12/24-hour formats supported), clears PM1 RTC/wake
   status and enables/verifies `RTC_EVENT`, performs the Sony ALi M7101 PMU GP14/S4 prep plus
@@ -211,7 +217,8 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   it is not `0xFFFF` and has `SCI_EN` (bit 0), and only falls back to `0x8086` when that is the
   valid one; otherwise it aborts without power-off.
 - **Abort vs. emergency.**  Any failed proof (flush, OHCI config, RTC readback/UIP timeout,
-  no valid `PM1_CNT`/`SCI_EN`, RTC wake-enable readback, PMU GP14/S4 readback) records a status
+  no valid `PM1_CNT`/`SCI_EN`, OHCI/audio config or stop proof, RTC wake-enable readback, PMU
+  GP14/S4 readback) records a status
   and spins **without** writing `SLP_EN`; the loader watchdog is then the only emergency bound.
   If the S4 write itself does not switch the machine off within 3 s, the runtime arms the ALi
   M7101 watchdog for 3 s and records `S4_ST_EMERGENCY`, never clean completion.
@@ -222,6 +229,7 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   Progress lines in the retained SCC-A text are `S4:q` (after io quiesce), `S4:usb` (OHCI/audio),
   `S4:rtc`, `S4:pm1`, `S4:pmu`, `S4:ec`; a failure immediately appends and redraws
   `S4:abort-ohci`, `S4:abort-flush`, `S4:abort-rtc`, `S4:abort-pm1`, `S4:abort-pmu`,
+  `S4:abort-audio`,
   `S4:timeout`, or `S4:emergency`.  Thus a frozen last frame followed by the watchdog no longer
   hides which check failed.  The guest q800 kernel's compiled `SYSTEM_EXIT` path writes
   `DDRB`/`PRB` at `0x50002400`/`0x50002000` and then executes `stop #0x2700`; native Stage-2
@@ -254,7 +262,9 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   abort-flush/abort-ohci/abort-rtc/abort-pm1/abort-pmu/emergency/clean-late.  The same events are appended
   to the SCC-A diagnostic text ring shown by the HUD/camera (`S4:clean`, `S4:clean-deadline`,
   `S4:deadline`, `S4:timeout`, `S4:abort-flush`, `S4:abort-ohci`, `S4:abort-rtc`,
-  `S4:abort-pm1`, `S4:abort-pmu`, `S4:emergency`, `S4:clean-late`, plus progress lines above).
+  `S4:abort-pm1`, `S4:abort-pmu`, `S4:abort-audio`, `S4:emergency`, `S4:clean-late`, plus
+  progress lines above).  `s4_redraw` only calls `plat_now` + `hud_force_draw`; tests assert
+  it does not alter `S4_STATE`/`S4_STATUS`/deadline/grace or the `S4_WORK` scratch array.
 - **Offline tests.**  `tm5/test_quadra_stage2_s4.py` executes the generated Stage-2 binary on
   the TM5800 interpreter with device models for CMOS/PM1/PMU/PCI/KBC/OHCI/M5451/SCC and asserts
   exact register writes, ordering, all abort paths, deadline injection/grace timeout and the
