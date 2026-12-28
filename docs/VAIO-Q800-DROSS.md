@@ -197,7 +197,15 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   checks BSY/status.  A failed or timed-out flush aborts before any power-off decision.  Major
   work then reads the two OHCI BAR0s from PCI config (`00:0f.0`, `00:14.0`; they are
   BIOS/Linux-assigned, never fixed — e.g. `0x40103000`/`0x000E0000` in a Linux boot, and an
-  absent controller or invalid memory BAR aborts with `S4:abort-ohci`), stops both ALi M5237
+  absent controller or invalid memory BAR aborts with `S4:abort-ohci`).  Before any OHCI
+  register write it probes HcRevision (offset 0) via `ld32_mmio` (`#86a`) at the raw config
+  BAR and accepts only `0x10`/`0x11`; if that fails and the BAR is in the `0xE8000000` bus
+  window it probes the CPU-window translation `BAR-0xA8000000` (e.g. `0xE8103000` ->
+  `0x40103000`) with the same required value.  Both probe results and the chosen access base
+  are recorded and printed (`OHCI R1=... R2=... A=...`); if neither probe returns a valid
+  OHCI revision it aborts with `CHK=4` and no register writes occur.  `s4_mmio_read32` uses
+  the address register directly (`ld32_mmio(R_V0, R_A0)`), matching the proven inline
+  Radeon/Virtual read style instead of routing through `R_TMP`.  It then stops both ALi M5237
   OHCI controllers with verified readback: interrupts disabled, root-hub power off, HcControl
   HCFS/list/IE/IR cleared (RWC preserved), bounded wait for HcCommandStatus.HCR self-clear;
   because HCR leaves OHCI in SUSPEND with HcInterruptEnable.MIE set, interrupts are disabled
@@ -205,7 +213,8 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   HcControl is re-asserted to USBRESET/RWC and re-read, then HCCA/control/bulk head pointers
   and periodic start are re-read as zero and MIE is verified clear.  HcFmInterval is never
   written (ALi M5237 quirk).  Then clear and verify PCI command BUS_MASTER for each controller.
-  A missing ID or invalid memory BAR aborts `S4:abort-ohci`.  If the full stop proof fails
+  A missing ID, invalid memory BAR, or failed HcRevision probe at both candidate bases
+  (CHK=4) aborts `S4:abort-ohci`.  If the full stop proof fails
   twice (for example a stuck HCR/HCFS/DMA pointer or unclearable MIE), a bounded fallback
   issues HcControl reset, root-hub power-off and DMA-zero writes and then requires hard
   independent proof: PCI BUS_MASTER reads 0, and either HcInterruptEnable.MIE reads 0 or

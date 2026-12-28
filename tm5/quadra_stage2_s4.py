@@ -200,7 +200,10 @@ W_OHCI_BAR = 21
 W_OHCI_CHK = 22
 W_OHCI_V1 = 23
 W_OHCI_V2 = 24
-S4_WORK_WORDS = 28
+W_OHCI_ADDR = 25        # chosen MMIO access base (config BAR or translated CPU address)
+W_OHCI_REV_BUS = 26     # HcRevision probe at the config BAR value
+W_OHCI_REV_ALT = 27     # HcRevision probe at BAR-0xA8000000 (CPU window translation)
+S4_WORK_WORDS = 32
 
 
 def _ldv(a, r: int, name: str, idx: int = 0) -> None:
@@ -286,9 +289,8 @@ def _emit_low_io(a) -> None:
     a.ret()
 
     # Uncached 32-bit PCI/VGA MMIO (OHCI BARs)
-    a.label("s4_mmio_read32")          # R_A0=phys -> R_V0
-    a.mov(R_TMP, R_A0)
-    a.ld32_mmio(R_V0, R_TMP)
+    a.label("s4_mmio_read32")          # R_A0=phys -> R_V0 (address used directly, like Radeon reads)
+    a.ld32_mmio(R_V0, R_A0)
     a.nop()
     a.nop()
     a.ret()
@@ -1133,6 +1135,19 @@ def _emit_ohci_audio(a) -> None:
     # Print the per-controller OHCI diagnostic recorded in S4_WORK (failure or fallback).
     a.label("s4_ohci_diag")
     a.push_lr(R_LR)
+    _status_text(a, "OHCI R1=")
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_REV_BUS)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex32")
+    _status_text(a, " R2=")
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_REV_ALT)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex32")
+    _status_text(a, " A=")
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_ADDR)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex32")
+    _status_text(a, "\nOHCI ")
     _ldv(a, R_V0, "S4_WORK", W_OHCI_BDF)
     _status_text(a, "OHCI BDF=")
     a.mov(R_A0, R_V0)
@@ -1240,6 +1255,9 @@ def _emit_ohci_audio(a) -> None:
         _stvi(a, "S4_WORK", 0, idx=W_OHCI_CHK)
         _stvi(a, "S4_WORK", 0, idx=W_OHCI_V1)
         _stvi(a, "S4_WORK", 0, idx=W_OHCI_V2)
+        _stvi(a, "S4_WORK", 0, idx=W_OHCI_ADDR)
+        _stvi(a, "S4_WORK", 0, idx=W_OHCI_REV_BUS)
+        _stvi(a, "S4_WORK", 0, idx=W_OHCI_REV_ALT)
         a.movl(R_A0, bdf)
         a.call("s4_pci_read32")
         a.cmpl(R_V0, OHCI_ID)
@@ -1271,6 +1289,48 @@ def _emit_ohci_audio(a) -> None:
         a.br("s4oh_fail")
         a.label(notfff)
         a.mov(R_M0, R_V0)
+        # Probe HcRevision (offset 0) before any register writes.  Standard OHCI 1.0/1.1
+        # reports 0x10/0x11.  If the raw config BAR value does not read as OHCI at all,
+        # try the CPU-window translation BAR-0xA8000000 (raw BAR is the PCI bus address;
+        # CPU PA 0x40000000..0x402FFFFF maps to bus 0xE8000000..0xE82FFFFF).  Only a probe
+        # returning 0x10/0x11 is accepted; anything else aborts with CHK=4.
+        a.mov(R_A0, R_M0)
+        a.call("s4_mmio_read32")
+        _stv(a, "S4_WORK", R_V0, idx=W_OHCI_REV_BUS)
+        bus_ok = a.uid("oh_busok")
+        a.cmpi(R_V0, 0x10)
+        a.br_cc(CC_E, bus_ok)
+        a.cmpi(R_V0, 0x11)
+        a.br_cc(CC_E, bus_ok)
+        probe_fail = a.uid("oh_prfail")
+        a.cmpl(R_M0, 0xA8000000)
+        a.br_cc(CC_BE, probe_fail)
+        a.cmpl(R_M0, 0xF0000000)
+        a.br_cc(CC_AE, probe_fail)
+        a.addl(R_M1, R_M0, (-0xA8000000) & 0xFFFFFFFF)
+        a.mov(R_A0, R_M1)
+        a.call("s4_mmio_read32")
+        _stv(a, "S4_WORK", R_V0, idx=W_OHCI_REV_ALT)
+        alt_ok = a.uid("oh_altok")
+        a.cmpi(R_V0, 0x10)
+        a.br_cc(CC_E, alt_ok)
+        a.cmpi(R_V0, 0x11)
+        a.br_cc(CC_E, alt_ok)
+        a.label(probe_fail)
+        _stvi(a, "S4_WORK", 4, idx=W_OHCI_CHK)
+        _ldv(a, R_V1, "S4_WORK", W_OHCI_REV_BUS)
+        _ldv(a, R_V2, "S4_WORK", W_OHCI_REV_ALT)
+        _stv(a, "S4_WORK", R_V1, idx=W_OHCI_V1)
+        _stv(a, "S4_WORK", R_V2, idx=W_OHCI_V2)
+        a.br("s4oh_fail")
+        a.label(bus_ok)
+        _stv(a, "S4_WORK", R_M0, idx=W_OHCI_ADDR)
+        probed = a.uid("oh_probed")
+        a.br(probed)
+        a.label(alt_ok)
+        _stv(a, "S4_WORK", R_M1, idx=W_OHCI_ADDR)
+        a.mov(R_M0, R_M1)
+        a.label(probed)
         a.mov(R_A0, R_M0)
         a.call("s4_ohci_stop")
         stop_ok = a.uid("oh_stopok")
