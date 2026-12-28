@@ -1265,21 +1265,47 @@ class QuiesceTests(unittest.TestCase):
                             for xx in range(gx, gx + sc):
                                 exp2[yy * stride + xx * 4] = FG if on else BG
         self.assertEqual(fb, exp2)
-        # No framebuffer -> fallback to hud_force_draw, no pixel stores.
-        self._write(c, qio.LAYOUT["dafb_fb_phys"], struct.pack("<I", 0))
-        fb2 = []
-        c.csrs[tm5.LINK] = SENT
-        c.pc = syms["s4_screen_draw"]
-        c.steps = 0
-        while c.pc != SENT and c.steps < 2000:
-            if c.pc == syms["hud_force_draw"]:
-                fb2.append("hud")
-                c.pc = c.read_link(); c.steps += 1; continue
-            if c.pc == syms["fb_store"]:
-                fb2.append("fb")
-                c.pc = c.read_link(); c.steps += 1; continue
-            c.step()
-        self.assertEqual(fb2, ["hud"])
+        # Guard/fallback matrix: no fb_phys, banked kind, undrawn mode, no HUD flag.
+        self._write(c, A("FLAGS"), struct.pack("<I", QCFG_F_FB))
+        self._write(c, qio.LAYOUT["dafb_fb_phys"], struct.pack("<I", 0x100000))
+        self._write(c, qio.LAYOUT["dafb_fb_kind"], struct.pack("<I", 0))
+        self._write(c, qio.LAYOUT["dafb_drawn_mode"], struct.pack("<I", 0))
+        fallback_cases = [
+            ("no flag", lambda: None),
+            ("no phys", lambda: self._write(c, qio.LAYOUT["dafb_fb_phys"], struct.pack("<I", 0))),
+            ("banked", lambda: self._write(c, qio.LAYOUT["dafb_fb_kind"], struct.pack("<I", 1))),
+            ("undrawn", lambda: self._write(c, qio.LAYOUT["dafb_drawn_mode"], struct.pack("<I", 0xFFFFFFFF))),
+        ]
+        for label, mutate in fallback_cases:
+            with self.subTest(fallback=label):
+                if label == "no flag":
+                    self._write(c, A("FLAGS"), struct.pack("<I", QCFG_F_FB))
+                elif label == "no phys":
+                    self._write(c, A("FLAGS"), struct.pack("<I", QCFG_F_HUD))
+                    self._write(c, qio.LAYOUT["dafb_fb_kind"], struct.pack("<I", 0))
+                    self._write(c, qio.LAYOUT["dafb_drawn_mode"], struct.pack("<I", 0))
+                    mutate()
+                elif label == "banked":
+                    self._write(c, qio.LAYOUT["dafb_fb_phys"], struct.pack("<I", 0x100000))
+                    mutate()
+                elif label == "undrawn":
+                    self._write(c, qio.LAYOUT["dafb_fb_kind"], struct.pack("<I", 0))
+                    mutate()
+                if label != "no flag":
+                    self._write(c, qio.LAYOUT["dafb_fb_phys"], struct.pack("<I", 0x100000)) if False else None
+                fb2 = []
+                c.csrs[tm5.LINK] = SENT
+                c.pc = syms["s4_screen_draw"]
+                c.steps = 0
+                while c.pc != SENT and c.steps < 4000:
+                    if c.pc == syms["hud_force_draw"]:
+                        fb2.append("hud")
+                        c.pc = c.read_link(); c.steps += 1; continue
+                    if c.pc == syms["fb_store"]:
+                        fb2.append("fb")
+                        c.pc = c.read_link(); c.steps += 1; continue
+                    c.step()
+                self.assertEqual(fb2, ["hud"], label)
 
     def test_hud_force_draw_dispatches_hud_and_scc(self):
         c, syms = self._cpu()
