@@ -192,53 +192,46 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   the kernel writes VIA2 (the q800 kernel/init side is a separate Dross task; a failed drain or
   panic never writes VIA2).  On emulator builds (`CFG_FLAG_QUIET_COM1` clear) the old
   `Q:SHUTDOWN`/qemu_exit path is unchanged; VAIO builds branch to the S4 path.
-- **Quiesce and S4 order.**  `io_quiesce` cancels pending ESP work, resets ESP and drops its
-  IRQ/DRQ, lowers emulated ASC/SONIC IRQs, then issues a bounded ATA FLUSH CACHE (`0xE7`) and
-  checks BSY/status.  A failed or timed-out flush aborts before any power-off decision.  Major
-  work then reads the two OHCI BAR0s from PCI config (`00:0f.0`, `00:14.0`; they are
-  BIOS/Linux-assigned, never fixed — e.g. `0x40103000`/`0x000E0000` in a Linux boot, and an
-  absent controller or invalid memory BAR aborts with `S4:abort-ohci`).  Before any OHCI
-  register write it probes HcRevision (offset 0) via `ld32_mmio` (`#86a`) at the raw config
-  BAR and accepts only `0x10`/`0x11`; if that fails and the BAR is inside the documented PCI
-  memory window `0xE8000000..0xE8300000` (CPU `0x40000000..0x40300000`) it probes the
-  CPU-window translation `BAR-0xA8000000` (e.g. `0xE8103000` -> `0x40103000`) with the same
-  required value.  No other address range is translated.  Both probe results and the chosen
-  access base are recorded and printed (`OHCI R1=... R2=... A=...`); if neither probe returns
-  a valid OHCI revision it aborts with `CHK=4` and no register writes occur.  `s4_mmio_read32`
-  keeps the original `mov R_TMP,R_A0; ld32_mmio(R_V0,R_TMP); nop; nop; ret` wrapper: native
-  instruction tests execute both wrappers for real and confirm arguments/results are not
-  clobbered, so a direct-`R_A0` variant was reverted as speculative.  The physical
-  `CHK=9 V1=F0002D5C` read is not an OHCI control value; if a load did not take effect, `R_V0`
-  would still hold the raw TSC low 32 bits left by `s4_delay_us`, so that value alone does not
-  identify a register bit pattern.  The subsequent physical probe run returned `R1=R2=FFFFFFFF`
-  and `A=00000000`, aborting `CHK=4` before any register write.  Stock CMS/ISA identify
-  `op=0x40 x=17` as a ROM/flash-context load (`ld.rom`, used for the `0xFFFFFE00` bank footer),
-  not a proven native PCI MMIO read; the Python/QEMU models map it to ROM/emulated MMIO and
-  therefore cannot validate PCI reachability.  The probe is retained only as a fail-closed
-  guard; no further #86a address probes should be added.  It then stops both ALi M5237
-  OHCI controllers with verified readback: interrupts disabled, root-hub power off, HcControl
-  HCFS/list/IE/IR cleared (RWC preserved), bounded wait for HcCommandStatus.HCR self-clear;
-  because HCR leaves OHCI in SUSPEND with HcInterruptEnable.MIE set, interrupts are disabled
-  again (HcInterruptDisable, not a write of 0 to the write-1-to-set Enable register) and
-  HcControl is re-asserted to USBRESET/RWC and re-read, then HCCA/control/bulk head pointers
-  and periodic start are re-read as zero and MIE is verified clear.  HcFmInterval is never
-  written (ALi M5237 quirk).  Then clear and verify PCI command BUS_MASTER for each controller.
-  A missing ID, invalid memory BAR, failed HcRevision probe at both candidate bases (CHK=4),
-  stuck HCR/HCFS/DMA/MIE or BUS_MASTER readback aborts `S4:abort-ohci`; diagnostics are
-  emitted only on failure as three SCC-A/HUD lines: `OHCI R1=xxxxxxxx R2=xxxxxxxx A=xxxxxxxx`,
-  `OHCI BDF=xxxxxxxx BAR=xxxxxxxx` and `CHK=xxxxxxxx V1=xxxxxxxx V2=xxxxxxxx`, with
-  CHK codes 1=ID, 2=BAR not memory, 3=BAR zero/all-ones, 4=HcRevision probe failed (V1=raw
-  BAR read, V2=translated read), 5=HCR timeout, 6=DMA readback,
-  7=MIE still set, 8=BUS_MASTER readback, 9=post-HCR HcControl state (V1=readback,
-  V2=expected/offset).  It reads
-  the ALi M5451 I/O BAR0 from config, stops its AC'97 audio DMA/channels, and clears/verifies
-  PCI BUS_MASTER; a truly absent function (ID `0xFFFFFFFF`) is skipped, while a present device
-  with an unexpected ID or invalid/out-of-range I/O BAR aborts `S4:abort-audio`.  Then it
-  quiets the pointing stick/keyboard, programs and reads back
-  the CMOS RTC alarm 8 s ahead (including day register `0x0D` bits 0-5, with day `0` when the
-  alarm crosses midnight; BCD/binary and 12/24-hour formats supported), clears PM1 RTC/wake
-  status and enables/verifies `RTC_EVENT`, performs the Sony ALi M7101 PMU GP14/S4 prep plus
-  H8S EC handshake, and writes `SLP_TYP=4` then `SLP_EN`.
+- **Quiesce and S4 order (config-space proof).**  `io_quiesce` cancels pending ESP work,
+  resets ESP and drops its IRQ/DRQ, lowers emulated ASC/SONIC IRQs, then issues a bounded ATA
+  FLUSH CACHE (`0xE7`) and checks BSY/status.  A failed or timed-out flush aborts before any
+  power-off decision.  Device quiesce then uses only established paths: PCI config via
+  `local6[0x0B/0x13/0x1B]` and the proven `#86a d=25` open-loop MMIO store.  (There is no
+  `#86a x=17` load: stock CMS/ISA identify it as a ROM/flash-context load `ld.rom` /
+  `0xFFFFFE00` bank footer, and physical probes returned `0xFFFFFFFF` at both OHCI bases.
+  Device-model tests intercept `s4_mmio_*` labels and the unhooked wrapper test runs on the
+  interpreter's ROM-space x=17 model; neither proves physical PCI reachability.)
+  - Validate both ALi M5237 OHCI functions (`00:0f.0`, `00:14.0`) from config with no writes:
+    ID `0x5237` AMD/ALi `10B9`, BAR0 masked `0xFFFFFFF0` non-zero/not all-ones, BAR inside a
+    documented store window (`0xE8000000..0xE8300000` bus identity, CPU
+    `0x40000000..0x40300000` + `0xA8000000`, or legacy `0x000C0000..0x000E1000` identity),
+    and command bit1 memory decode set.  Any failure aborts `S4:abort-ohci` with no stores.
+  - Historical open-loop open stores (the physical RV32 S4 proof did not read OHCI back):
+    root-hub ClearGlobalPower `+0x50=1`, ClearPortPower `+0x54/+0x58/+0x5C=0x200`,
+    settle 50 ms, `HcControl(+0x04)=0` (USBRESET), `HcCommandStatus(+0x08)=1` (HCR), then
+    20 ms + 200 ms settle.  Each store polls `sr8` and ends with `FLUSHB; FENCE`, draining the
+    posted write.  `HcFmInterval` is never written.
+  - Verified config-space quiesce gate after the stores: read PCI command/status at config
+    `+0x04`; write only the low 16 bits (`local6[0x13]=0xB3`, byte enables `0x3`; the upper
+    16-bit status W1C half is never written) with `(cmd & 0xFFF8) | 0x0400` — clears I/O
+    decode (bit0), memory decode (bit1), BUS_MASTER (bit2), preserves other command bits and
+    sets Interrupt Disable (bit10) — then read back and require exact equal.  Any stuck
+    decode/BUS_MASTER/INTx bit aborts `S4:abort-ohci` without power-off.  This proves config
+    quiesce only: no OHCI bus-master DMA, no BAR decode, INTx disabled.  It does NOT verify
+    HcControl/HCR completion, root-hub power state, or VBUS cut.
+  - The ALi M5451 (`00:06.0`) follows the same gate: absent function (`ID 0xFFFFFFFF`) is
+    skipped; a present function must have the expected ID and a valid 16-bit I/O BAR, stops
+    channels while I/O decode is enabled (`0x84/0xA4/0x98/0xB0`), then writes/verifies the
+    same low-16 command gate; stuck bits or invalid BAR abort `S4:abort-audio`.  Diagnostics
+    are emitted only on failure: `OHCI|AUDIO BDF=xxxxxxxx BAR=xxxxxxxx` and
+    `CHK=xxxxxxxx V1=xxxxxxxx V2=xxxxxxxx` with CHK codes: 1=ID mismatch, 2=invalid BAR,
+    3=BAR outside documented windows, 4=memory decode off before stores, 5=command-gate
+    readback mismatch (V1=readback low16, V2=expected).
+  - It then quiets the pointing stick/keyboard, programs and reads back the CMOS RTC alarm
+    8 s ahead (including day register `0x0D` bits 0-5, with day `0` when the alarm crosses
+    midnight; BCD/binary and 12/24-hour formats supported), clears PM1 RTC/wake status and
+    enables/verifies `RTC_EVENT`, performs the Sony ALi M7101 PMU GP14/S4 prep plus H8S EC
+    handshake, and writes `SLP_TYP=4` then `SLP_EN`.
 - **PM1 control port.**  Under Stage-2 takeover (SMM off) the real ALi M7101 `PM1_CNT` is I/O
   port `0x8004`; the Sony FADT `0x8086` is an SMM trap that floats `0xFFFF` when SMM is off
   (`docs/TM5800-REAL-SILICON-QUIRKS.md` §4.2).  The S4 code probes both, prefers `0x8004` when
@@ -254,7 +247,8 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   and does not return once it starts the S4 sequence, so the periodic HUD stops.  The runtime
   therefore force-redraws the HUD and the SCC-A text (`hud_force_draw`, independent of the
   250 ms cadence) at S4 entry, after each completed phase and on every abort/timeout/emergency.
-  Progress lines in the retained SCC-A text are `S4:q` (after io quiesce), `S4:usb` (OHCI/audio),
+  Progress lines in the retained SCC-A text are `S4:q` (after io quiesce),
+  `S4:cfg-quiesced` (OHCI/audio config-space quiesce gate passed),
   `S4:rtc`, `S4:pm1`, `S4:pmu`, `S4:ec`; a failure immediately appends and redraws
   `S4:abort-ohci`, `S4:abort-flush`, `S4:abort-rtc`, `S4:abort-pm1`, `S4:abort-pmu`,
   `S4:abort-audio`,

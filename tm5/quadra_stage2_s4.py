@@ -86,6 +86,10 @@ PM1_EN = 0x8002
 PM1_CNT_REAL = 0x8004       # ALi M7101 real PM1_CNT (SMM off under Stage-2)
 PM1_CNT_FADT = 0x8086       # Sony FADT PM1a_CNT, SMM proxy/trap; floats 0xFFFF with s49=0
 PM1_RTC_EVENT = 0x0400
+# TM5800 northbridge local6 PCI config engine control bytes: 0xA0|be read, 0xB0|be write.
+PCI_CFG_READ_CTRL = 0xA0 | 0x0F      # 32-bit read
+PCI_CFG_WRITE_CTRL = 0xB0 | 0x0F     # 32-bit write
+PCI_CFG_WRITE16_CTRL = 0xB0 | 0x03   # low-16 write only (status high16 W1C untouched)
 PM1_WAKE_STATUS = 0x8000
 PM1_SLEEP_TYPE_SHIFT = 10
 PM1_SLEEP_TYPE_MASK = 7 << PM1_SLEEP_TYPE_SHIFT
@@ -163,8 +167,8 @@ S4_ST_ABORT_PM1 = 7         # no valid PM1_CNT (SCI_EN) or RTC wake enable did n
 S4_ST_ABORT_PMU = 8         # ALi M7101 S4 prep did not read back
 S4_ST_EMERGENCY = 9         # S4 write did not power off; 3 s emergency watchdog armed
 S4_ST_CLEAN_LATE = 10       # guest VIA2 arrived after grace timeout; clean S4 accepted
-S4_ST_ABORT_OHCI = 11       # OHCI config/invalid BAR or verified stop failed
-S4_ST_ABORT_AUDIO = 12      # present audio device had invalid BAR or stop proof failed
+S4_ST_ABORT_OHCI = 11       # OHCI config-space quiesce gate failed (not HC reset verified)
+S4_ST_ABORT_AUDIO = 12      # audio config-space quiesce gate failed (present device)
 
 # S4_STATE (machine flow, distinct from S4_STATUS)
 S4_S_IDLE = 0
@@ -199,10 +203,7 @@ W_OHCI_BAR = 21
 W_OHCI_CHK = 22
 W_OHCI_V1 = 23
 W_OHCI_V2 = 24
-W_OHCI_ADDR = 25        # chosen MMIO access base (config BAR or translated CPU address)
-W_OHCI_REV_BUS = 26     # HcRevision probe at the config BAR value
-W_OHCI_REV_ALT = 27     # HcRevision probe at BAR-0xA8000000 (CPU window translation)
-S4_WORK_WORDS = 32
+S4_WORK_WORDS = 28
 
 
 def _ldv(a, r: int, name: str, idx: int = 0) -> None:
@@ -287,17 +288,9 @@ def _emit_low_io(a) -> None:
     a.fence()
     a.ret()
 
-    # 32-bit MMIO-style helpers.  write32 uses the proven #86a d=25 PCI store; read32 uses
-    # op=0x40 x=17, which is a ROM/flash-context load (stock ld.rom), NOT a proven PCI MMIO
-    # read on physical hardware (it returned 0xFFFFFFFF at both OHCI bases); QEMU/Python map
-    # it to ROM/emulated MMIO.  Keep read32 only as a fail-closed probe.
-    a.label("s4_mmio_read32")          # R_A0=phys -> R_V0
-    a.mov(R_TMP, R_A0)
-    a.ld32_mmio(R_V0, R_TMP)
-    a.nop()
-    a.nop()
-    a.ret()
-
+    # Open-loop #86a d=25 PCI store (the proven MMIO write used by the historical RV32 S4
+    # quiesce).  No op=0x40 x=17 load exists here: it is a ROM/flash-context load, not a
+    # verified PCI MMIO read.  Poll sr8 + FLUSHB + FENCE drains each posted write.
     a.label("s4_mmio_write32")         # R_A0=phys, R_A1=val
     a.mov(R_TMP, R_A0)
     w = a.uid("s4mw")
@@ -334,7 +327,7 @@ def _emit_low_io(a) -> None:
 
     a.label("s4_pci_read32")           # R_A0=cfg -> R_V0
     emit_sel(R_A0)
-    a.movl(R_TMP, 0xAF)
+    a.movl(R_TMP, PCI_CFG_READ_CTRL)
     a.st_local6(0x13, R_TMP, commit=False)
     a.st_local6(0x0B, R_V3, commit=False)
     a.ld_local6(R_V0, 0x1B, commit=False)
@@ -342,9 +335,18 @@ def _emit_low_io(a) -> None:
     a.nop()
     a.ret()
 
-    a.label("s4_pci_write32")          # R_A0=cfg, R_A1=val
+    a.label("s4_pci_write32")          # R_A0=cfg, R_A1=val (full dword)
     emit_sel(R_A0)
-    a.movl(R_TMP, 0xBF)
+    a.movl(R_TMP, PCI_CFG_WRITE_CTRL)
+    a.st_local6(0x13, R_TMP, commit=False)
+    a.st_local6(0x0B, R_V3, commit=False)
+    a.st_local6(0x1B, R_A1, commit=True)
+    a.fence()
+    a.ret()
+
+    a.label("s4_pci_write16lo")        # R_A0=cfg, R_A1=low16; byte enables 0x3 only (status high16 untouched)
+    emit_sel(R_A0)
+    a.movl(R_TMP, PCI_CFG_WRITE16_CTRL)
     a.st_local6(0x13, R_TMP, commit=False)
     a.st_local6(0x0B, R_V3, commit=False)
     a.st_local6(0x1B, R_A1, commit=True)
@@ -1011,314 +1013,242 @@ def _emit_ohci_audio(a) -> None:
         elif v2_imm is not None:
             _stvi(a, "S4_WORK", v2_imm, idx=W_OHCI_V2)
 
-    # Stop one OHCI controller: R_A0 = validated BAR0 -> R_V0 = 1 verified / 0 failed.
-    # Mirrors usb_controller_stop (vaio_usb_hid.h) plus root-hub power-off and HCR, with
-    # readback proof after HCR (HCR may leave HCFS=SUSPEND and MIE set on OHCI).
-    a.label("s4_ohci_stop")
-    a.push_lr(R_LR)
-    for r in (R_M0, R_M1, R_M2):
-        a.push(r)
-    a.mov(R_M0, R_A0)
+    def diag(label: str, tag: str) -> None:
+        a.label(label)
+        a.push_lr(R_LR)
+        _status_text(a, tag + " BDF=")
+        _ldv(a, R_V0, "S4_WORK", W_OHCI_BDF)
+        a.mov(R_A0, R_V0)
+        a.call("s4_status_hex32")
+        _status_text(a, " BAR=")
+        _ldv(a, R_V0, "S4_WORK", W_OHCI_BAR)
+        a.mov(R_A0, R_V0)
+        a.call("s4_status_hex32")
+        _status_text(a, "\nCHK=")
+        _ldv(a, R_V0, "S4_WORK", W_OHCI_CHK)
+        a.mov(R_A0, R_V0)
+        a.call("s4_status_hex32")
+        _status_text(a, " V1=")
+        _ldv(a, R_V0, "S4_WORK", W_OHCI_V1)
+        a.mov(R_A0, R_V0)
+        a.call("s4_status_hex32")
+        _status_text(a, " V2=")
+        _ldv(a, R_V0, "S4_WORK", W_OHCI_V2)
+        a.mov(R_A0, R_V0)
+        a.call("s4_status_hex32")
+        _status_text(a, "\n")
+        a.pop_lr_ret()
 
-    # Interrupts off and clear pending status before touching the lists.
-    for off, val in ((0x14, 0xFFFFFFFF), (0x0C, 0xFFFFFFFF), (0x10, 0)):
-        a.addi(R_A0, R_M0, off)
-        if val == 0:
-            a.addi(R_A1, 63, 0)
-        else:
-            a.movl(R_A1, val)
-        a.call("s4_mmio_write32")
-    # Root hub: ClearGlobalPower / ClearPortPower for up to three ports.
-    a.addi(R_A0, R_M0, 0x50)
-    a.addi(R_A1, 63, 1)
-    a.call("s4_mmio_write32")
-    for off in (0x54, 0x58, 0x5C):
-        a.addi(R_A0, R_M0, off)
-        a.movl(R_A1, 0x200)
-        a.call("s4_mmio_write32")
-    a.movl(R_A0, 50000)
-    a.call("s4_delay_us")
-
-    # HCFS=USBRESET plus list/IE/IR clears, preserving only RWC bit 9.
-    a.addi(R_A0, R_M0, 0x04)
-    a.call("s4_mmio_read32")
-    a.andl(R_V0, R_V0, 0x200)
-    a.mov(R_M1, R_V0)
-    a.addi(R_A0, R_M0, 0x04)
-    a.mov(R_A1, R_M1)
-    a.call("s4_mmio_write32")
-    # HostControllerReset (HcCommandStatus bit 0), bounded wait for self-clear.
-    a.addi(R_A0, R_M0, 0x08)
-    a.addi(R_A1, 63, 1)
-    a.call("s4_mmio_write32")
-    a.movl(R_M2, 200)                   # 200 ms ceiling (HCR completes in ~10 us)
-    a.label("s4ohs_wh")
-    a.addi(R_A0, R_M0, 0x08)
-    a.call("s4_mmio_read32")
-    a.testi(R_V0, 1)
-    a.br_cc(CC_E, "s4ohs_hcr_ok")
-    a.movl(R_A0, 1000)
-    a.call("s4_delay_us")
-    a.addi(R_M2, R_M2, -1)
-    a.cmpi(R_M2, 0)
-    a.br_cc(CC_NE, "s4ohs_wh")
-    # Timeout: reload final HcCommandStatus for the diagnostic and fail.
-    a.addi(R_A0, R_M0, 0x08)
-    a.call("s4_mmio_read32")
-    chk_fail(5, R_V0, v2_imm=0)
-    a.br("s4ohs_fail")
-    a.label("s4ohs_hcr_ok")
-    a.movl(R_A0, 3000)
-    a.call("s4_delay_us")
-
-    # HCR may reset HcInterruptEnable to MIE=1 and HcControl to SUSPEND; disable interrupts
-    # and re-assert HCFS=USBRESET (RWC only) after HCR, then verify.
-    a.addi(R_A0, R_M0, 0x14)
-    a.movl(R_A1, 0xFFFFFFFF)
-    a.call("s4_mmio_write32")
-    a.addi(R_A0, R_M0, 0x10)
-    a.addi(R_A1, 63, 0)
-    a.call("s4_mmio_write32")
-    a.addi(R_A0, R_M0, 0x04)
-    a.mov(R_A1, R_M1)
-    a.call("s4_mmio_write32")
-    a.movl(R_A0, 3000)
-    a.call("s4_delay_us")
-    a.addi(R_A0, R_M0, 0x04)
-    a.call("s4_mmio_read32")
-    a.andl(R_V1, R_V0, 0x5FF)
-    a.cmpi(R_V1, 0)
-    hc_ok = a.uid("s4ohs_hcok")
-    a.br_cc(CC_E, hc_ok)
-    chk_fail(9, R_V0, R_M1)
-    a.br("s4ohs_fail")
-    a.label(hc_ok)
-
-    # No HCCA / list head / periodic schedule DMA: zero and verify each readback.
-    for off in (0x18, 0x20, 0x28, 0x40):
-        a.addi(R_A0, R_M0, off)
-        a.addi(R_A1, 63, 0)
-        a.call("s4_mmio_write32")
-    for off in (0x18, 0x20, 0x28, 0x40):
-        a.addi(R_A0, R_M0, off)
-        a.call("s4_mmio_read32")
-        ok = a.uid("s4ohs_dmaok")
-        a.cmpi(R_V0, 0)
-        a.br_cc(CC_E, ok)
-        chk_fail(6, R_V0, v2_imm=off)
-        a.br("s4ohs_fail")
-        a.label(ok)
-    # Clear interrupt status once more and verify MIE is off in HcInterruptEnable.
-    a.addi(R_A0, R_M0, 0x0C)
-    a.movl(R_A1, 0xFFFFFFFF)
-    a.call("s4_mmio_write32")
-    a.addi(R_A0, R_M0, 0x14)
-    a.movl(R_A1, 0xFFFFFFFF)
-    a.call("s4_mmio_write32")
-    a.addi(R_A0, R_M0, 0x10)
-    a.addi(R_A1, 63, 0)
-    a.call("s4_mmio_write32")
-    a.addi(R_A0, R_M0, 0x10)
-    a.call("s4_mmio_read32")
-    a.testl(R_V0, 0x80000000)
-    mie_ok = a.uid("s4ohs_mieok")
-    a.br_cc(CC_E, mie_ok)
-    chk_fail(7, R_V0, v2_imm=0)
-    a.br("s4ohs_fail")
-    a.label(mie_ok)
+    # Translate a validated config-space OHCI BAR to the PCI bus address used by the proven
+    # open-loop #86a d=25 stores (historical RV32 S4 called mmio_write with 0x40103000 and
+    # the bridge added 0xA8000000 -> 0xE8103000).  R_A0 = masked raw BAR -> R_V0 ok, R_V1 addr.
+    a.label("s4_ohci_xlate")
+    fail = a.uid("ohx_fail")
+    cpu = a.uid("ohx_cpu")
+    low = a.uid("ohx_low")
+    direct = a.uid("ohx_direct")
+    cpu_ok = a.uid("ohx_cpuok")
+    a.cmpl(R_A0, 0xE8000000)
+    a.br_cc(CC_B, cpu)
+    a.cmpl(R_A0, 0xE8300000)
+    a.br_cc(CC_B, direct)
+    a.br(fail)
+    a.label(cpu)
+    a.cmpl(R_A0, 0x40000000)
+    a.br_cc(CC_B, low)
+    a.cmpl(R_A0, 0x40300000)
+    a.br_cc(CC_B, cpu_ok)
+    a.br(fail)
+    a.label(cpu_ok)
+    a.addl(R_V1, R_A0, 0xA8000000)
     a.addi(R_V0, 63, 1)
-    a.br("s4ohs_ret")
-    a.label("s4ohs_fail")
+    a.ret()
+    a.label(low)
+    # 00:14.0 is parked at 000E0000 in the legacy window (docs/HARDWARE.md).
+    a.cmpl(R_A0, 0x000C0000)
+    a.br_cc(CC_B, fail)
+    a.cmpl(R_A0, 0x00100000)
+    a.br_cc(CC_B, direct)
+    a.br(fail)
+    a.label(direct)
+    a.mov(R_V1, R_A0)
+    a.addi(R_V0, 63, 1)
+    a.ret()
+    a.label(fail)
     a.addi(R_V0, 63, 0)
-    a.label("s4ohs_ret")
-    for r in (R_M2, R_M1, R_M0):
-        a.pop(r)
-    a.pop_lr_ret()
+    a.mov(R_V1, 63)
+    a.ret()
 
-    # Read each OHCI BAR0 from PCI config, validate the controller ID/BAR, verify the stop
-    # (HCFS reset, HCR clear, DMA pointers zero, interrupts off), then clear PCI BUS_MASTER
-    # and verify it.  Returns R_V0 = 1 if both controllers passed, 0 otherwise; on failure
-    # emits "OHCI BDF=... BAR=... CHK=... V1=... V2=..." through the existing HUD/SCC ring.
+    def read_bar_mask(bdf: int, mask: int) -> None:
+        a.movl(R_A0, bdf | 0x10)
+        a.call("s4_pci_read32")
+        a.andl(R_V0, R_V0, mask)
+        _stv(a, "S4_WORK", R_V0, idx=W_OHCI_BAR)
+
+    # Validate both OHCI controllers from config BEFORE any MMIO store.  Then issue the
+    # historical S4 open-loop stores (root-hub power off, HcControl=0, HcCommandStatus=HCR)
+    # while memory decode is still enabled, then quiesce PCI command low16 (decode+BM off,
+    # Interrupt Disable on) with readback.  No #86a/x17 read is used; this proves config-space
+    # quiesce (no DMA, no BAR decode, no INTx), NOT HC reset completion.
     a.label("s4_ohci_quiesce")
     a.push_lr(R_LR)
     a.push(R_M0)
     a.push(R_M1)
+
+    # --- Pass A: validate both controllers (no stores yet) ---
     for bdf in OHCI_BDFS:
         _stvi(a, "S4_WORK", bdf, idx=W_OHCI_BDF)
         _stvi(a, "S4_WORK", 0, idx=W_OHCI_BAR)
         _stvi(a, "S4_WORK", 0, idx=W_OHCI_CHK)
         _stvi(a, "S4_WORK", 0, idx=W_OHCI_V1)
         _stvi(a, "S4_WORK", 0, idx=W_OHCI_V2)
-        _stvi(a, "S4_WORK", 0, idx=W_OHCI_ADDR)
-        _stvi(a, "S4_WORK", 0, idx=W_OHCI_REV_BUS)
-        _stvi(a, "S4_WORK", 0, idx=W_OHCI_REV_ALT)
         a.movl(R_A0, bdf)
         a.call("s4_pci_read32")
+        ok = a.uid("oh_idok")
         a.cmpl(R_V0, OHCI_ID)
-        id_ok = a.uid("oh_idok")
-        a.br_cc(CC_E, id_ok)
+        a.br_cc(CC_E, ok)
         chk_fail(1, R_V0, v2_imm=OHCI_ID)
         a.br("s4oh_fail")
-        a.label(id_ok)
-        a.movl(R_A0, bdf | 0x10)
-        a.call("s4_pci_read32")
-        _stv(a, "S4_WORK", R_V0, idx=W_OHCI_BAR)
-        a.testi(R_V0, 1)               # memory BAR (not I/O)
-        mem_ok = a.uid("oh_memok")
-        a.br_cc(CC_E, mem_ok)
-        chk_fail(2, R_V0, v2_imm=0)
+        a.label(ok)
+        read_bar_mask(bdf, 0xFFFFFFF0)
+        _ldv(a, R_V1, "S4_WORK", W_OHCI_BAR)
+        ok = a.uid("oh_barok")
+        a.cmpi(R_V1, 0)
+        a.br_cc(CC_NE, ok)
+        chk_fail(2, R_V1, v2_imm=0)
         a.br("s4oh_fail")
-        a.label(mem_ok)
-        a.andl(R_V0, R_V0, 0xFFFFFFF0)
-        nz = a.uid("oh_nz")
-        a.cmpi(R_V0, 0)
-        a.br_cc(CC_NE, nz)
-        chk_fail(3, R_V0, v2_imm=0)
+        a.label(ok)
+        ok = a.uid("oh_barnotff")
+        a.cmpl(R_V1, 0xFFFFFFF0)
+        a.br_cc(CC_NE, ok)
+        chk_fail(2, R_V1, v2_imm=0)
         a.br("s4oh_fail")
-        a.label(nz)
-        notfff = a.uid("oh_notfff")
-        a.cmpl(R_V0, 0xFFFFFFF0)
-        a.br_cc(CC_NE, notfff)
-        chk_fail(3, R_V0, v2_imm=0)
+        a.label(ok)
+        _ldv(a, R_V1, "S4_WORK", W_OHCI_BAR)
+        a.mov(R_A0, R_V1)
+        a.call("s4_ohci_xlate")
+        ok = a.uid("oh_xok")
+        a.testi(R_V0, 1)
+        a.br_cc(CC_NE, ok)
+        _ldv(a, R_V1, "S4_WORK", W_OHCI_BAR)
+        chk_fail(3, R_V1, v2_imm=0)
         a.br("s4oh_fail")
-        a.label(notfff)
-        a.mov(R_M0, R_V0)
-        # Fail-closed HcRevision probe before any register writes.  NOTE: physical VAIO
-        # returned 0xFFFFFFFF at both raw and translated bases because x=17 is a ROM/flash
-        # load context, not a proven PCI read; do not add more address probes.  Standard OHCI 1.0/1.1
-        # reports 0x10/0x11.  If the raw config BAR value does not read as OHCI at all,
-        # try the documented CPU-window translation BAR-0xA8000000, only for BARs inside
-        # the PCI MMIO window 0xE8000000..0xE82FFFFF (CPU 0x40000000..0x402FFFFF).  Only a
-        # probe returning 0x10/0x11 is accepted; anything else aborts with CHK=4.
-        a.mov(R_A0, R_M0)
-        a.call("s4_mmio_read32")
-        _stv(a, "S4_WORK", R_V0, idx=W_OHCI_REV_BUS)
-        bus_ok = a.uid("oh_busok")
-        a.cmpi(R_V0, 0x10)
-        a.br_cc(CC_E, bus_ok)
-        a.cmpi(R_V0, 0x11)
-        a.br_cc(CC_E, bus_ok)
-        probe_fail = a.uid("oh_prfail")
-        # Only the documented PCI memory window E8000000..E82FFFFF (upper bound E8300000)
-        # may be translated by -0xA8000000 to CPU 40000000..402FFFFF.
-        a.cmpl(R_M0, 0xE8000000)
-        a.br_cc(CC_B, probe_fail)
-        a.cmpl(R_M0, 0xE8300000)
-        a.br_cc(CC_AE, probe_fail)
-        a.addl(R_M1, R_M0, (-0xA8000000) & 0xFFFFFFFF)
-        a.mov(R_A0, R_M1)
-        a.call("s4_mmio_read32")
-        _stv(a, "S4_WORK", R_V0, idx=W_OHCI_REV_ALT)
-        alt_ok = a.uid("oh_altok")
-        a.cmpi(R_V0, 0x10)
-        a.br_cc(CC_E, alt_ok)
-        a.cmpi(R_V0, 0x11)
-        a.br_cc(CC_E, alt_ok)
-        a.label(probe_fail)
-        _stvi(a, "S4_WORK", 4, idx=W_OHCI_CHK)
-        _ldv(a, R_V1, "S4_WORK", W_OHCI_REV_BUS)
-        _ldv(a, R_V2, "S4_WORK", W_OHCI_REV_ALT)
-        _stv(a, "S4_WORK", R_V1, idx=W_OHCI_V1)
-        _stv(a, "S4_WORK", R_V2, idx=W_OHCI_V2)
-        a.br("s4oh_fail")
-        a.label(bus_ok)
-        _stv(a, "S4_WORK", R_M0, idx=W_OHCI_ADDR)
-        probed = a.uid("oh_probed")
-        a.br(probed)
-        a.label(alt_ok)
-        _stv(a, "S4_WORK", R_M1, idx=W_OHCI_ADDR)
-        a.mov(R_M0, R_M1)
-        a.label(probed)
-        a.mov(R_A0, R_M0)
-        a.call("s4_ohci_stop")
-        stop_ok = a.uid("oh_stopok")
-        a.cmpi(R_V0, 0)
-        a.br_cc(CC_NE, stop_ok)
-        a.br("s4oh_fail")
-        a.label(stop_ok)
-        # Clear and verify PCI command BUS_MASTER (bit 2), preserving other command bits.
+        a.label(ok)
         a.movl(R_A0, bdf | 0x04)
         a.call("s4_pci_read32")
-        a.andl(R_V0, R_V0, ~0x00000004 & 0xFFFFFFFF)
-        a.mov(R_M1, R_V0)
-        a.movl(R_A0, bdf | 0x04)
-        a.mov(R_A1, R_M1)
-        a.call("s4_pci_write32")
+        ok = a.uid("oh_dec_ok")
+        a.testi(R_V0, 0x0002)              # memory decode must be enabled for stop stores
+        a.br_cc(CC_NE, ok)
+        a.andl(R_V1, R_V0, 0xFFFF)
+        chk_fail(4, R_V1, v2_imm=0x0002)
+        a.br("s4oh_fail")
+        a.label(ok)
+
+    # --- Pass B: historical open-loop OHCI stores while decode is enabled ---
+    for bdf in OHCI_BDFS:
+        _stvi(a, "S4_WORK", bdf, idx=W_OHCI_BDF)
+        read_bar_mask(bdf, 0xFFFFFFF0)
+        _ldv(a, R_A0, "S4_WORK", W_OHCI_BAR)
+        a.call("s4_ohci_xlate")
+        a.mov(R_M0, R_V1)                  # PCI bus address for #86a d=25 stores
+        for off, val in ((0x50, 1), (0x54, 0x200), (0x58, 0x200), (0x5C, 0x200)):
+            a.addi(R_A0, R_M0, off)
+            a.movl(R_A1, val)
+            a.call("s4_mmio_write32")
+        a.movl(R_A0, 50000)
+        a.call("s4_delay_us")
+        a.addi(R_A0, R_M0, 0x04)           # HcControl
+        a.addi(R_A1, 63, 0)                # USBRESET (historical open-loop value)
+        a.call("s4_mmio_write32")
+        a.addi(R_A0, R_M0, 0x08)           # HcCommandStatus
+        a.addi(R_A1, 63, 1)                # HCR
+        a.call("s4_mmio_write32")
+        a.movl(R_A0, 20000)
+        a.call("s4_delay_us")
+    a.movl(R_A0, 200000)                   # historical settle after both controllers
+    a.call("s4_delay_us")
+
+    # --- Pass C: verified PCI config-space quiesce (command low16 only; status W1C untouched) ---
+    for bdf in OHCI_BDFS:
+        _stvi(a, "S4_WORK", bdf, idx=W_OHCI_BDF)
+        read_bar_mask(bdf, 0xFFFFFFF0)
         a.movl(R_A0, bdf | 0x04)
         a.call("s4_pci_read32")
-        a.testl(R_V0, 0x00000004)
-        bm_ok = a.uid("oh_bmok")
-        a.br_cc(CC_E, bm_ok)
-        chk_fail(8, R_V0, v2_imm=0)
+        a.andl(R_V1, R_V0, 0xFFFF)         # command low16
+        a.andl(R_V2, R_V1, 0xFFF8)         # preserve bits 3..15, clear decode/BUS_MASTER
+        a.orl(R_V2, R_V2, 0x0400)          # Interrupt Disable (bit10)
+        a.mov(R_M0, R_V2)
+        a.movl(R_A0, bdf | 0x04)
+        a.mov(R_A1, R_V2)
+        a.call("s4_pci_write16lo")
+        a.movl(R_A0, bdf | 0x04)
+        a.call("s4_pci_read32")
+        a.andl(R_V1, R_V0, 0xFFFF)
+        ok = a.uid("oh_cmd_ok")
+        a.cmp(R_V1, R_M0)
+        a.br_cc(CC_E, ok)
+        chk_fail(5, R_V1, R_M0)
         a.br("s4oh_fail")
-        a.label(bm_ok)
+        a.label(ok)
+
     a.addi(R_V0, 63, 1)
     a.br("s4oh_ret")
+    diag("s4_ohci_diag", "OHCI")
     a.label("s4oh_fail")
-    _status_text(a, "OHCI R1=")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_REV_BUS)
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, " R2=")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_REV_ALT)
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, " A=")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_ADDR)
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, "\nOHCI ")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_BDF)
-    _status_text(a, "BDF=")
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_BAR)
-    _status_text(a, " BAR=")
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, "\nCHK=")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_CHK)
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, " V1=")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_V1)
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, " V2=")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_V2)
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, "\n")
+    a.call("s4_ohci_diag")
     a.addi(R_V0, 63, 0)
     a.label("s4oh_ret")
     a.pop(R_M1)
     a.pop(R_M0)
     a.pop_lr_ret()
 
-    # Stop ALi M5451 AC'97 audio DMA and interrupts (I/O BAR0 read from PCI config), clear
-    # and verify PCI BUS_MASTER.  A truly absent function (ID 0xFFFFFFFF) is skipped; an
-    # unexpected ID or an invalid I/O BAR is a quiesce failure (R_V0 = 0).
+    # ALi M5451 AC'97 audio: present function must validate its I/O BAR, stop channels while
+    # I/O decode is enabled, then pass the same verified config-space quiesce gate (decode and
+    # BUS_MASTER clear, Interrupt Disable set, low16 readback).  Truly absent (ID 0xFFFFFFFF)
+    # is skipped; unexpected ID or invalid BAR is a failure.
     a.label("s4_audio_stop")
     a.push_lr(R_LR)
     a.push(R_M0)
     a.push(R_M1)
+    _stvi(a, "S4_WORK", AUDIO_BDF, idx=W_OHCI_BDF)
+    _stvi(a, "S4_WORK", 0, idx=W_OHCI_BAR)
+    _stvi(a, "S4_WORK", 0, idx=W_OHCI_CHK)
+    _stvi(a, "S4_WORK", 0, idx=W_OHCI_V1)
+    _stvi(a, "S4_WORK", 0, idx=W_OHCI_V2)
     a.movl(R_A0, AUDIO_BDF)
     a.call("s4_pci_read32")
+    absent = a.uid("aud_absent")
     a.cmpl(R_V0, 0xFFFFFFFF)
-    a.br_cc(CC_E, "s4aud_ok")
+    a.br_cc(CC_E, absent)
+    ok = a.uid("aud_idok")
     a.cmpl(R_V0, AUDIO_ID)
-    a.br_cc(CC_NE, "s4aud_fail")
+    a.br_cc(CC_E, ok)
+    chk_fail(1, R_V0, v2_imm=AUDIO_ID)
+    a.br("s4aud_fail")
+    a.label(ok)
     a.movl(R_A0, AUDIO_BDF | 0x10)
     a.call("s4_pci_read32")
-    a.testi(R_V0, 1)                   # I/O BAR
-    a.br_cc(CC_E, "s4aud_fail")
-    a.andl(R_V0, R_V0, 0xFFFFFFFC)
-    a.cmpi(R_V0, 0)
-    a.br_cc(CC_E, "s4aud_fail")
-    a.cmpl(R_V0, 0x10000)              # 16-bit I/O port range
-    a.br_cc(CC_AE, "s4aud_fail")
-    a.mov(R_M1, R_V0)
-
+    a.andl(R_V1, R_V0, 0xFFFFFFFC)
+    _stv(a, "S4_WORK", R_V1, idx=W_OHCI_BAR)
+    ok = a.uid("aud_iobar")
+    a.testi(R_V0, 1)
+    a.br_cc(CC_NE, ok)
+    chk_fail(2, R_V1, v2_imm=0)
+    a.br("s4aud_fail")
+    a.label(ok)
+    ok = a.uid("aud_nz")
+    a.cmpi(R_V1, 0)
+    a.br_cc(CC_NE, ok)
+    chk_fail(2, R_V1, v2_imm=0)
+    a.br("s4aud_fail")
+    a.label(ok)
+    ok = a.uid("aud_range")
+    a.cmpl(R_V1, 0x10000)
+    a.br_cc(CC_B, ok)
+    chk_fail(2, R_V1, v2_imm=0)
+    a.br("s4aud_fail")
+    a.label(ok)
+    a.mov(R_M1, R_V1)
     for off, val in ((0x84, 0xFFFFFFFF), (0xA4, 0), (0x98, 0xFFFFFFFF), (0xB0, 0x00008C00)):
         a.mov(R_A0, R_M1)
         a.movl(R_A2, off)
@@ -1328,23 +1258,33 @@ def _emit_ohci_audio(a) -> None:
         else:
             a.movl(R_A1, val)
         a.call("s4_out32")
-
-    # Clear and verify PCI command BUS_MASTER (bit 2), preserving other command bits.
+    a.movl(R_A0, 5000)                  # bounded drain before decode/BM off
+    a.call("s4_delay_us")
+    # Same config-space gate, only after the channel-stop I/O writes.
     a.movl(R_A0, AUDIO_BDF | 0x04)
     a.call("s4_pci_read32")
-    a.andl(R_V0, R_V0, ~0x00000004 & 0xFFFFFFFF)
-    a.mov(R_M0, R_V0)
+    a.andl(R_V1, R_V0, 0xFFFF)
+    a.andl(R_V2, R_V1, 0xFFF8)
+    a.orl(R_V2, R_V2, 0x0400)
+    a.mov(R_M0, R_V2)
     a.movl(R_A0, AUDIO_BDF | 0x04)
-    a.mov(R_A1, R_M0)
-    a.call("s4_pci_write32")
+    a.mov(R_A1, R_V2)
+    a.call("s4_pci_write16lo")
     a.movl(R_A0, AUDIO_BDF | 0x04)
     a.call("s4_pci_read32")
-    a.testl(R_V0, 0x00000004)
-    a.br_cc(CC_NE, "s4aud_fail")
-    a.label("s4aud_ok")
+    a.andl(R_V1, R_V0, 0xFFFF)
+    ok = a.uid("aud_cmdok")
+    a.cmp(R_V1, R_M0)
+    a.br_cc(CC_E, ok)
+    chk_fail(5, R_V1, R_M0)
+    a.br("s4aud_fail")
+    a.label(ok)
+    a.label(absent)
     a.addi(R_V0, 63, 1)
     a.br("s4aud_ret")
+    diag("s4_audio_diag", "AUDIO")
     a.label("s4aud_fail")
+    a.call("s4_audio_diag")
     a.addi(R_V0, 63, 0)
     a.label("s4aud_ret")
     a.pop(R_M1)
@@ -1481,7 +1421,7 @@ def _emit_flow(a, deadline_s: int) -> None:
     a.call("s4_audio_stop")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "s4_abort_audio")
-    progress("S4:usb\n")
+    progress("S4:cfg-quiesced\n")
     # 3. Quiet keyboard/stick.
     a.call("s4_quiet_kbd_stick")
     # 4. RTC alarm + day-of-month, verified by readback.
