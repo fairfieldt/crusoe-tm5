@@ -181,6 +181,58 @@ the measured TCG runs ranged from about 50,000 to 300,000 guest instructions
 per second, and the runs stopped at their instruction budgets. The same
 image and disk mounted ext4 and drew Notepad on `qemu-system-m68k`.
 
+## Shutdown, restart and the probe deadline (runtime side)
+
+Quadra builds end a run through the VAIO's ACPI S4 + RTC alarm cold cycle, never by relying on the
+ALi M7101 watchdog's warm reset (which stops POST at BIOS `0211`/F1 after USB use).  The code is
+in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stage2_io.py`.
+
+- **Guest handshake.**  The q800 VIA2 power-off bit (`PRB` bit 2 clear with `DDRB` bit 2 output)
+  is the only clean guest-shutdown signal.  Dross init must finish its filesystem drain before
+  the kernel writes VIA2 (the q800 kernel/init side is a separate Dross task; a failed drain or
+  panic never writes VIA2).  On emulator builds (`CFG_FLAG_QUIET_COM1` clear) the old
+  `Q:SHUTDOWN`/qemu_exit path is unchanged; VAIO builds branch to the S4 path.
+- **Quiesce and S4 order.**  `io_quiesce` cancels pending ESP work, resets ESP and drops its
+  IRQ/DRQ, lowers emulated ASC/SONIC IRQs, then issues a bounded ATA FLUSH CACHE (`0xE7`) and
+  checks BSY/status.  A failed or timed-out flush aborts before any power-off decision.  Major
+  work then stops both ALi M5237 OHCI controllers (interrupt disable/clear, root-hub power off,
+  USBRESET/HCR, HCCA/head pointers zeroed), stops the ALi M5451 AC'97 audio DMA/channels and
+  clears its PCI bus-master bit, quiets the pointing stick/keyboard, programs and reads back
+  the CMOS RTC alarm 8 s ahead (including day register `0x0D` bits 0-5, with day `0` when the
+  alarm crosses midnight; BCD/binary and 12/24-hour formats supported), clears PM1 RTC/wake
+  status and enables/verifies `RTC_EVENT`, performs the Sony ALi M7101 PMU GP14/S4 prep plus
+  H8S EC handshake, and writes `SLP_TYP=4` then `SLP_EN`.
+- **PM1 control port.**  Under Stage-2 takeover (SMM off) the real ALi M7101 `PM1_CNT` is I/O
+  port `0x8004`; the Sony FADT `0x8086` is an SMM trap that floats `0xFFFF` when SMM is off
+  (`docs/TM5800-REAL-SILICON-QUIRKS.md` §4.2).  The S4 code probes both, prefers `0x8004` when
+  it is not `0xFFFF` and has `SCI_EN` (bit 0), and only falls back to `0x8086` when that is the
+  valid one; otherwise it aborts without power-off.
+- **Abort vs. emergency.**  Any failed proof (flush, RTC readback/UIP timeout, no valid
+  `PM1_CNT`/`SCI_EN`, RTC wake-enable readback, PMU GP14/S4 readback) records a status and
+  spins **without** writing `SLP_EN`; the loader watchdog is then the only emergency bound.  If
+  the S4 write itself does not switch the machine off within 3 s, the runtime arms the ALi
+  M7101 watchdog for 3 s and records `S4_ST_EMERGENCY`, never clean completion.
+- **Probe deadline.**  The ELF builder derives the deadline from `--wdt-sec`: actual watchdog
+  seconds minus a 30 s shutdown-request grace (covering Dross init's 20 s `DRAIN_NS` plus
+  service/graphics stop) and a 5 s margin.  For `--wdt-sec 300` (reg `0xCC=0x85`, 300 s) the
+  deadline fires at 265 s; for `--no-wdt` or a watchdog too short for grace+margin, no deadline
+  is emitted.  At the deadline Stage-2 injects the ordinary `shutdown\r` command one byte at a
+  time into SCC-A RX (the guest's `q800-console` service calls its initctl power-off path).  It
+  waits up to the 30 s grace for the guest's VIA2 power-off; if that arrives, the S4 sequence
+  runs as `S4_ST_CLEAN_DEADLINE`; if the grace expires first, the runtime records
+  `S4_ST_TIMEOUT`/`S4:timeout`, does **not** force an unclean S4, and leaves the watchdog as the
+  only emergency fallback.
+- **Status.**  `S4_STATUS` in SYS state records idle/request/clean/clean-deadline/timeout/
+  abort-flush/abort-rtc/abort-pm1/abort-pmu/emergency.  The same events are appended to the
+  SCC-A diagnostic text ring shown by the HUD/camera (`S4:clean`, `S4:clean-deadline`,
+  `S4:deadline`, `S4:timeout`, `S4:abort-flush`, `S4:abort-rtc`, `S4:abort-pm1`,
+  `S4:abort-pmu`, `S4:emergency`).
+- **Offline tests.**  `tm5/test_quadra_stage2_s4.py` executes the generated Stage-2 binary on
+  the TM5800 interpreter with device models for CMOS/PM1/PMU/PCI/KBC/OHCI/M5451/SCC and asserts
+  exact register writes, ordering, all abort paths, deadline injection/grace timeout and the
+  bounded ATA flush; `tm5/test_vaio_q800_boot.py` checks the deadline policy.  No physical VAIO
+  run is part of this branch.
+
 ## Checking a physical run
 
 Use the netboot agent's S4 cold cycle, not a warm reboot from XP. If a new

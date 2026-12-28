@@ -30,7 +30,10 @@ ROM-free q800 Dross direct boot (`--q800-kernel KERNEL.ELF --q800-bundle BOOT.BU
 Stage on the VAIO netboot agent ONLY via:
   curl -fsS -X POST --data-binary @/tmp/vaio-quadra.elf \
     "http://192.168.77.2:8099/stage-cycle?once=2&next=netboot&args=mode=stage1-install"
-The watchdog bounds the session (--wdt-sec, default DEFAULT_WDT_SEC); when it fires the VAIO returns to netboot.
+The watchdog is the emergency bound (--wdt-sec, default DEFAULT_WDT_SEC).  Before it fires the
+runtime asks the guest's SCC-A init console to shut down (30 s grace), then runs the validated
+ACPI S4 + RTC alarm power cycle once the guest writes the q800 VIA2 power-off bit; the
+watchdog itself is only the emergency fallback (a warm reset stops at BIOS 0211/F1).
 
 Screen: `--screen WxH`, default 1280x600 = the panel's native size, drawn full-bleed.  The Quadra
 ROM has no such DAFB mode, so the loaded copy is patched at build time
@@ -201,6 +204,27 @@ def wdt_regcc_for_seconds(sec: int) -> int:
     if sec <= 63:
         return 0x40 | sec
     return 0x80 | min(-(-sec // 60), 63)
+
+
+def wdt_seconds_from_regcc(regcc: int) -> int:
+    """Actual seconds represented by a `wdt_regcc_for_seconds()` value."""
+    n = regcc & 0x3F
+    return n * 60 if (regcc & 0x80) else n
+
+
+def s4_deadline_for_wdt_seconds(wdt_real_sec: int) -> int:
+    """Seconds after Stage-2 entry at which the runtime asks the guest to shut down.
+
+    Dross init's storage drain budget is 20 s (`storage_shutdown::DRAIN_NS`) plus service and
+    graphics stop, so the serial-A `shutdown` request is sent `S4_GRACE_SECONDS` (30 s) before
+    the loader watchdog, leaving `S4_WATCHDOG_MARGIN_SECONDS` after the grace window.  If the
+    commanded window is not positive the deadline is disabled and the watchdog stays the only
+    (emergency) bound.
+    """
+    from quadra_stage2_s4 import S4_GRACE_SECONDS, S4_WATCHDOG_MARGIN_SECONDS
+
+    deadline = int(wdt_real_sec) - int(S4_GRACE_SECONDS) - int(S4_WATCHDOG_MARGIN_SECONDS)
+    return deadline if deadline > 0 else 0
 
 
 def build_quadra_boot_config(
@@ -457,7 +481,10 @@ def build_vaio_quadra_elf(
     vliw_hello_p1, vliw_hello_hi, vliw_hello_s4 = build_vliw_hello_payload(hop_limit=4)
     stage1_install_p1, stage1_install_hi, stage1_install_s4 = build_stage1_install_payload()
 
-    stage2_bin, syms = build_quadra_stage2_binary(addr32=addr32, panel8=panel8)
+    wdt_regcc = 0 if no_wdt else wdt_regcc_for_seconds(wdt_sec)
+    s4_deadline_s = 0 if no_wdt else s4_deadline_for_wdt_seconds(wdt_seconds_from_regcc(wdt_regcc))
+    stage2_bin, syms = build_quadra_stage2_binary(addr32=addr32, panel8=panel8,
+                                                   s4_deadline_s=s4_deadline_s)
     if len(stage2_bin) & 7:
         stage2_bin += bytes(8 - (len(stage2_bin) & 7))
     audit_stats = _audit_stage2_blob("quadra-040", stage2_bin)
@@ -519,7 +546,6 @@ def build_vaio_quadra_elf(
     rom_reserved = len(rom_blob) or Q_GUEST_ROM_SIZE
     pkg_pa = quadra_stage2_pkg_pa(len(stage2_pkg), len(cfg_blob), rom_reserved)
 
-    wdt_regcc = 0 if no_wdt else wdt_regcc_for_seconds(wdt_sec)
     safe_rel = d_drive_file.replace("\\", "/").strip("/")
 
     header_lines = [
@@ -663,6 +689,7 @@ def build_vaio_quadra_elf(
         "mac_screen": f"{mac_width}x{mac_height}x8",
         "rom_patched": is_panel_size(mac_width, mac_height),
         "wdt_regcc": hex(wdt_regcc),
+        "s4_deadline_s": s4_deadline_s,
         "hud": hud,
         "boot_rec": boot_rec,
         "addr32": addr32,
@@ -708,7 +735,8 @@ def main() -> int:
                     help="local copy of the q800 D: data image, used for its size (or pass --hda)")
     ap.add_argument("--d-drive-file", default=DEFAULT_D_DRIVE_FILE)
     ap.add_argument("--wdt-sec", type=int, default=DEFAULT_WDT_SEC,
-                    help="ALi M7101 watchdog: session length in seconds (<=63 exact, else rounded up to minutes)")
+                    help="ALi M7101 watchdog emergency bound in seconds (<=63 exact, else rounded up "
+                         "to minutes); the runtime asks the guest to shut down 30 s earlier + 5 s margin")
     ap.add_argument("--no-wdt", action="store_true",
                     help="leave the ALi M7101 watchdog disarmed (for interactive desktop sessions)")
     ap.add_argument("--screen", type=parse_screen, default=DEFAULT_SCREEN,
