@@ -21,8 +21,9 @@ import quadra_stage2_io as qio  # noqa: E402
 import quadra_stage2_s4 as s4  # noqa: E402
 import tm5  # noqa: E402
 from m68k_stage2_bus import (  # noqa: E402
-    CFG_FLAG_QUIET_COM1, OFF_CFG_FLAGS, R_A0, R_A1, R_SP, R_STATE, R_V0, R_V1,
-    STAGE2_STACK_TOP, STAGE2_STATE_BASE,
+    CFG_FLAG_QUIET_COM1, OFF_CFG_FLAGS, R_A0, R_A1, R_A2, R_LR, R_M0, R_M1, R_M2,
+    R_M3, R_M4, R_M5, R_SP, R_STATE, R_TMP, R_TMP2, R_V0, R_V1, R_V2, R_V3, R_V4,
+    R_V5, STAGE2_STACK_TOP, STAGE2_STATE_BASE,
 )
 from quadra_stage2_common import (  # noqa: E402
     QCFG_ADDR, QCFG_F_FB, QCFG_F_HUD, QCFG_F_TSC_CLOCK, QCFG_OFF,
@@ -246,18 +247,22 @@ class Vaio:
 
 def run(c, dev: Vaio, syms: dict[str, int], entry: str, *, tsc: int | None = None,
         max_steps: int = 500_000, stop_on_off: bool = True, stop_at: set[int] | None = None,
-        injected_by_step=None) -> str:
-    """Execute from `entry` until return/off/spin or budget; intercept hardware labels."""
+        injected_by_step=None, real_status: bool = False) -> str:
+    """Execute from `entry` until return/off/spin or budget; intercept hardware labels.
+    With `real_status=True` the real `scc_status_byte` runs instead of the test text hook."""
     if tsc is not None:
         c.csrs[(0x4E0, 62)] = tsc & 0xFFFFFFFF
         c.csrs[(0x4E0, 63)] = tsc >> 32
     c.csrs[tm5.LINK] = SENT
     c.pc = syms[entry]
-    hooks = {syms[k]: k for k in (
+    hook_names = [
         "s4_out8", "s4_in8", "s4_out16", "s4_in16", "s4_out32",
         "s4_mmio_read32", "s4_mmio_write32", "s4_pci_read32", "s4_pci_write32",
         "s4_delay_us", "scc_status_byte", "scc_a_inject", "io_quiesce",
-        "hud_force_draw")}
+        "hud_force_draw"]
+    if real_status:
+        hook_names.remove("scc_status_byte")
+    hooks = {syms[k]: k for k in hook_names}
     if stop_at:
         for n in stop_at:
             hooks[syms[n]] = n
@@ -473,6 +478,49 @@ class S4SequenceTests(unittest.TestCase):
         self.assertIn("CHK=00000004 V1=F0002D5C V2=F0002D5C", dev.status_text)
         self.assertIn("OHCI R1=F0002D5C R2=F0002D5C A=00000000", dev.status_text)
         self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
+
+    def test_ohci_revision_probe_translation_only_in_documented_window(self):
+        for bar, alt in ((0xD0000000, 0x28000000), (0xE8300000, 0x40300000)):
+            with self.subTest(bar=hex(bar)):
+                dev = Vaio()
+                dev.pci[s4.OHCI_BDFS[0] | 0x10] = bar
+                dev.ohci_alt_only = True
+                dev.ohci_rev_junk = True
+                how, dev, c = self.run_clean(dev)
+                self.assertEqual(how, "spin")
+                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+                self.assertFalse(dev.powered_off)
+                self.assertFalse(any(a == alt for a, _ in dev.mmio_reads),
+                                 "translated window must not be probed outside E8000000..E82FFFFF")
+                self.assertIn("CHK=00000004 V1=F0002D5C V2=00000000", dev.status_text)
+
+    def test_ohci_diag_real_status_text_preserves_values(self):
+        # Execute the real scc_status_byte / s4_status_hex32 path (no test hook) and decode
+        # the SCC text ring: BDF/BAR/CHK/V1/V2/R1/R2/A must print exactly as stored even
+        # though scc_status_byte clobbers V3/TMP/TMP2/scratch.
+        c, syms = make_cpu(0)
+        dev = Vaio()
+        dev.pci[s4.OHCI_BDFS[0] | 0x10] = 0xE8103000
+        dev.ohci_alt_only = True
+        dev.ohci_rev_junk = True
+        init_cpu(c, syms, tsc=5 << 30)
+        off = QCFG_ADDR + QCFG_OFF["flags"]
+        c.guest_ram[off:off + 4] = struct.pack("<I", QCFG_F_HUD)
+        how = run(c, dev, syms, "s4_guest_shutdown", tsc=5 << 30, real_status=True)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+        rows = []
+        for line in range(qio.SCC_TXT_LINES):
+            n = struct.unpack("<I", c.mem.read(tm5.RAM, qio.SCC_TXT_LEN + 4 * line, 4))[0]
+            n = min(n, qio.SCC_TXT_COLS)
+            raw = c.mem.read(tm5.RAM, qio.SCC_TXT_GRID + 4 * qio.SCC_TXT_COLS * line, 4 * n)
+            cells = struct.unpack(f"<{n}I", raw) if n else ()
+            rows.append("".join(chr(x & 0xFF) for x in cells))
+        text = "\\n".join(rows)
+        self.assertIn("OHCI R1=F0002D5C R2=F0002D5C A=00000000", text)
+        self.assertIn("OHCI BDF=80007800 BAR=E8103000", text)
+        self.assertIn("CHK=00000004 V1=F0002D5C V2=F0002D5C", text)
+        self.assertIn("S4:abort-ohci", text)
 
     def test_ohci_bars_come_from_pci_config(self):
         dev = Vaio()
@@ -896,6 +944,72 @@ class QuiesceTests(unittest.TestCase):
     @staticmethod
     def _read(c, addr: int, n: int) -> bytes:
         return c.mem.read(tm5.RAM, addr, n)
+
+    def _run_leaf(self, label: str, regs: dict[int, int]) -> Stage2TestCPU:
+        c, syms = self._cpu()
+        c.csrs[(0x460, 8)] = 8          # sr8: PCI posted-write FIFO ready
+        c.csrs[tm5.LINK] = SENT
+        for r, v in regs.items():
+            c.regs[r] = v
+        c.pc = syms[label]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 2000:
+            c.step()
+        self.assertEqual(c.pc, SENT, f"{label} did not return (pc={c.pc:#x})")
+        return c
+
+    def test_mmio_wrappers_native_instructions_preserve_args_and_result(self):
+        # Execute the real generated VLIW instructions (mov/fence/nop/LD x=17,
+        # sr8/ST d=25/FLUSHB/fence/ret) with no label interception.  The interpreter's
+        # #p80/#86a load reads the ROM space, which we map with known data.
+        mmio = 0xE8103000
+        vals = {0x10: 0x11223344, 0x14: 0xDEADBEEF, 0x20: 0xCAFEBABE}
+        markers = {R_M0: 0x11110000, R_M1: 0x22220000, R_M2: 0x33330000,
+                   R_M3: 0x44440000, R_M4: 0x55550000, R_M5: 0x66660000,
+                   R_A1: 0xA71A71A7, R_A2: 0xA2A2A2A2, R_V1: 0x0BADF00D,
+                   R_V2: 0x13572468, R_TMP2: 0x77770000}
+        for off, want in vals.items():
+            c, syms = self._cpu()
+            rom = [0] * 16
+            for o, v in vals.items():
+                rom[o // 4] = v
+            c.mem.map(tm5.ROM, mmio, struct.pack("<16I", *rom))
+            c.csrs[(0x460, 8)] = 8
+            c.csrs[tm5.LINK] = SENT
+            for r, v in markers.items():
+                c.regs[r] = v
+            c.regs[R_A0] = mmio + off
+            c.pc = syms["s4_mmio_read32"]
+            c.steps = 0
+            while c.pc != SENT and c.steps < 2000:
+                c.step()
+            self.assertEqual(c.pc, SENT)
+            self.assertEqual(c.regs[R_V0], want, f"read32 at +{off:#x}")
+            # A0/A1/A2, M0..M5 and V1..V5 are preserved; only V0 result and TMP scratch change.
+            self.assertEqual(c.regs[R_A0], mmio + off)
+            for r in (R_A1, R_A2, R_M0, R_M1, R_M2, R_M3, R_M4, R_M5,
+                      R_V1, R_V2, R_TMP2):
+                self.assertEqual(c.regs[r], markers.get(r, 0), f"reg {r} clobbered by read32")
+            self.assertEqual(c.regs[R_TMP], mmio + off)
+        # write32: leaves A0/A1/A2/M*/V* unchanged and records one #86a 32-bit store of A1
+        c, syms = self._cpu()
+        c.csrs[(0x460, 8)] = 8
+        c.csrs[tm5.LINK] = SENT
+        c.vram_writes.clear()
+        for r, v in markers.items():
+            c.regs[r] = v
+        c.regs[R_A0] = mmio + 0x28
+        c.regs[R_A1] = 0xA5A5A5A5
+        c.pc = syms["s4_mmio_write32"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 2000:
+            c.step()
+        self.assertEqual(c.pc, SENT)
+        self.assertEqual(c.vram_writes, [(mmio + 0x28, 4, 0xA5A5A5A5)])
+        for r in (R_M0, R_M1, R_M2, R_M3, R_M4, R_M5, R_A2, R_V1, R_V2):
+            self.assertEqual(c.regs[r], markers[r], f"reg {r} clobbered by write32")
+        self.assertEqual(c.regs[R_A0], mmio + 0x28)
+        self.assertEqual(c.regs[R_A1], 0xA5A5A5A5)
 
     def test_s4_redraw_preserves_s4_state_and_work_scratch(self):
         c, syms = make_cpu(0)
