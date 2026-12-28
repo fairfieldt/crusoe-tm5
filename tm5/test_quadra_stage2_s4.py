@@ -806,6 +806,12 @@ class S4SequenceTests(unittest.TestCase):
                 self.assertEqual(status(c), s4.S4_ST_ABORT_PM1)
                 self.assertEqual(dev.off_writes, [])
                 self.assertIn("S4:abort-pm1", dev.status_text)
+                # Exact diagnostic: both CNT candidates and STS are printed; EN fields are
+                # EEEE (not reached) because the CNT/SCI_EN gate failed first.
+                c4 = f"{real:04X}"
+                c6 = f"{fadt:04X}"
+                self.assertIn(f"P CNT 8004={c4} 8086={c6} STS=EEEE", dev.status_text)
+                self.assertIn("P EN b=EEEE w=EEEE a=EEEE a2=EEEE P=EEEE", dev.status_text)
 
     def test_pm1_wake_enable_readback_failure_aborts(self):
         # Model that ignores PM1_EN RTC_EN write
@@ -820,6 +826,37 @@ class S4SequenceTests(unittest.TestCase):
         self.assertEqual(how, "spin")
         self.assertEqual(status(c), s4.S4_ST_ABORT_PM1)
         self.assertEqual(dev.off_writes, [])
+        # Diagnostic shows both CNT candidates, STS readback after clear, and EN before/
+        # written/immediate-after/delayed-after plus the selected port.
+        self.assertIn("P CNT 8004=0001 8086=FFFF STS=0000", dev.status_text)
+        self.assertIn("P EN b=0020 w=0420 a=0020 a2=0020 P=8004", dev.status_text)
+        self.assertIn("S4:abort-pm1", dev.redraw_text[-1])
+
+    def test_pm1_delayed_enable_readback_accepted(self):
+        # Model where PM1_EN only reflects RTC_EN on the second (1 ms delayed) read.
+        class SlowWake(Vaio):
+            def __init__(self):
+                super().__init__()
+                self.pending = None
+                self.reads = 0
+            def out16(self, port, val):
+                if port == s4.PM1_EN:
+                    self.writes.append(("out16", port, val & 0xFFFF))
+                    self.pending = val & 0xFFFF
+                    return
+                super().out16(port, val)
+            def in16(self, port):
+                if port == s4.PM1_EN:
+                    self.reads += 1
+                    if self.reads == 3 and self.pending is not None:
+                        self.pm[port] = self.pending
+                    return self.pm[port] & 0xFFFF
+                return super().in16(port)
+        dev = SlowWake()
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "off")
+        self.assertEqual(dev.off_writes, [(0x8004, 0x3001)])
+        self.assertEqual(dev.reads, 3)
 
     def test_pmu_prep_failure_aborts(self):
         class BadPmu(Vaio):

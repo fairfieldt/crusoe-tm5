@@ -211,7 +211,17 @@ W_OHCI_V1 = 23
 W_OHCI_V2 = 24
 W_PIC_M = 25            # PIC master IMR readback
 W_PIC_S = 26            # PIC slave IMR readback
-S4_WORK_WORDS = 28
+# PM1 failure diagnostics: CNT reads at both candidate ports, STS after clear, EN before/write/
+# immediate-after/delayed-after, and the selected PM1_CNT port.
+W_PM_C4 = 27
+W_PM_C6 = 28
+W_PM_STS = 29
+W_PM_B = 30
+W_PM_W = 31
+W_PM_A = 32
+W_PM_A2 = 33
+W_PM_PORT = 34
+S4_WORK_WORDS = 36
 
 
 def _ldv(a, r: int, name: str, idx: int = 0) -> None:
@@ -362,6 +372,31 @@ def _emit_low_io(a) -> None:
     a.ret()
 
     # Append 8 uppercase hex digits of R_A0 to the SCC-A status text (diagnostic helper).
+    # Append 4 uppercase hex digits of R_A0 low16 to the SCC-A status text.
+    a.label("s4_status_hex16")
+    a.push_lr(R_LR)
+    a.push(R_M5)
+    a.push(R_M4)
+    a.shli(R_M5, R_A0, 16)
+    a.movl(R_M4, 4)
+    a.label("s4sh16_lp")
+    a.shri(R_A0, R_M5, 28)
+    a.cmpi(R_A0, 10)
+    a.br_cc(CC_B, "s4sh16_dig")
+    a.addi(R_A0, R_A0, 0x37)
+    a.br("s4sh16_emit")
+    a.label("s4sh16_dig")
+    a.addi(R_A0, R_A0, 0x30)
+    a.label("s4sh16_emit")
+    a.call("scc_status_byte")
+    a.shli(R_M5, R_M5, 4)
+    a.addi(R_M4, R_M4, -1)
+    a.cmpi(R_M4, 0)
+    a.br_cc(CC_NE, "s4sh16_lp")
+    a.pop(R_M4)
+    a.pop(R_M5)
+    a.pop_lr_ret()
+
     a.label("s4_status_hex32")
     a.push_lr(R_LR)
     a.push(R_M5)
@@ -859,46 +894,99 @@ def _emit_pm1_pmu(a) -> None:
     a.push_lr(R_LR)
     for r in (R_M0, R_M1):
         a.push(r)
+    for i in (W_PM_C4, W_PM_C6, W_PM_STS, W_PM_B, W_PM_W, W_PM_A, W_PM_A2, W_PM_PORT):
+        _stvi(a, "S4_WORK", 0xEEEE, idx=i)   # EEEE = not reached
 
     a.movl(R_A0, PM1_CNT_REAL)
     a.call("s4_in16")
     a.mov(R_M0, R_V0)
-    a.cmpl(R_M0, 0xFFFF)
-    a.br_cc(CC_E, "s4pm_tryfadt")
-    a.testl(R_M0, 1)
-    a.br_cc(CC_E, "s4pm_tryfadt")
-    a.movl(R_M1, PM1_CNT_REAL)
-    a.br("s4pm_chosen")
-    a.label("s4pm_tryfadt")
+    _stv(a, "S4_WORK", R_M0, W_PM_C4)
     a.movl(R_A0, PM1_CNT_FADT)
     a.call("s4_in16")
-    a.mov(R_M0, R_V0)
+    a.mov(R_M1, R_V0)
+    _stv(a, "S4_WORK", R_M1, W_PM_C6)
     a.cmpl(R_M0, 0xFFFF)
-    a.br_cc(CC_E, "s4pm_fail")
+    a.br_cc(CC_E, "s4pm_tryfadt")
     a.testl(R_M0, 1)
+    a.br_cc(CC_E, "s4pm_tryfadt")
+    _stvi(a, "S4_WORK", PM1_CNT_REAL, idx=W_PM_PORT)
+    a.br("s4pm_chosen")
+    a.label("s4pm_tryfadt")
+    a.cmpl(R_M1, 0xFFFF)
     a.br_cc(CC_E, "s4pm_fail")
-    a.movl(R_M1, PM1_CNT_FADT)
+    a.testl(R_M1, 1)
+    a.br_cc(CC_E, "s4pm_fail")
+    _stvi(a, "S4_WORK", PM1_CNT_FADT, idx=W_PM_PORT)
     a.label("s4pm_chosen")
-    _stv(a, "S4_WORK", R_M1, W_PM1_PORT)
-    _stv(a, "S4_WORK", R_M0, W_PM1_CNT)
 
-    # Clear RTC wake status (write 1 to clear), enable RTC_EVENT, read back.
+    # Clear RTC wake status (write 1 to clear), read STS back, enable RTC_EVENT, read back.
     a.movl(R_A0, PM1_STS)
     a.movl(R_A1, PM1_WAKE_STATUS | PM1_RTC_EVENT)
     a.call("s4_out16")
+    a.movl(R_A0, PM1_STS)
+    a.call("s4_in16")
+    _stv(a, "S4_WORK", R_V0, W_PM_STS)
     a.movl(R_A0, PM1_EN)
     a.call("s4_in16")
+    a.mov(R_M1, R_V0)                  # EN before
+    _stv(a, "S4_WORK", R_M1, W_PM_B)
     a.orl(R_V0, R_V0, PM1_RTC_EVENT)
+    a.mov(R_M0, R_V0)                  # EN written
+    _stv(a, "S4_WORK", R_M0, W_PM_W)
     a.movl(R_A0, PM1_EN)
-    a.mov(R_A1, R_V0)
+    a.mov(R_A1, R_M0)
     a.call("s4_out16")
     a.movl(R_A0, PM1_EN)
     a.call("s4_in16")
+    a.mov(R_M1, R_V0)                  # EN immediate readback
+    _stv(a, "S4_WORK", R_M1, W_PM_A)
+    a.testl(R_M1, PM1_RTC_EVENT)
+    a.br_cc(CC_NE, "s4pm_ok")
+    a.movl(R_A0, 1000)                 # settle 1 ms and read once more
+    a.call("s4_delay_us")
+    a.movl(R_A0, PM1_EN)
+    a.call("s4_in16")
+    _stv(a, "S4_WORK", R_V0, W_PM_A2)
     a.testl(R_V0, PM1_RTC_EVENT)
     a.br_cc(CC_E, "s4pm_fail")
+    a.label("s4pm_ok")
     a.addi(R_V0, 63, 1)
     a.br("s4pm_ret")
     a.label("s4pm_fail")
+    # Two compact 40-column diagnostic lines; the caller appends S4:ABORT-PM1.
+    _status_text(a, "P CNT 8004=")
+    _ldv(a, R_V0, "S4_WORK", W_PM_C4)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex16")
+    _status_text(a, " 8086=")
+    _ldv(a, R_V0, "S4_WORK", W_PM_C6)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex16")
+    _status_text(a, " STS=")
+    _ldv(a, R_V0, "S4_WORK", W_PM_STS)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex16")
+    _status_text(a, "\nP EN b=")
+    _ldv(a, R_V0, "S4_WORK", W_PM_B)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex16")
+    _status_text(a, " w=")
+    _ldv(a, R_V0, "S4_WORK", W_PM_W)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex16")
+    _status_text(a, " a=")
+    _ldv(a, R_V0, "S4_WORK", W_PM_A)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex16")
+    _status_text(a, " a2=")
+    _ldv(a, R_V0, "S4_WORK", W_PM_A2)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex16")
+    _status_text(a, " P=")
+    _ldv(a, R_V0, "S4_WORK", W_PM_PORT)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex16")
+    _status_text(a, "\n")
     a.addi(R_V0, 63, 0)
     a.label("s4pm_ret")
     a.pop(R_M1)
@@ -980,8 +1068,10 @@ def _emit_pm1_pmu(a) -> None:
     a.push_lr(R_LR)
     for r in (R_M0, R_M1):
         a.push(r)
-    _ldv(a, R_M0, "S4_WORK", W_PM1_PORT)
-    _ldv(a, R_M1, "S4_WORK", W_PM1_CNT)
+    _ldv(a, R_M0, "S4_WORK", W_PM_PORT)
+    a.mov(R_A0, R_M0)
+    a.call("s4_in16")
+    a.mov(R_M1, R_V0)
     a.andl(R_M1, R_M1, ~(PM1_SLEEP_TYPE_MASK | PM1_SLEEP_ENABLE) & 0xFFFF)
     a.mov(R_A0, R_M0)
     a.orl(R_A1, R_M1, PM1_S4_TYPE << PM1_SLEEP_TYPE_SHIFT)

@@ -249,6 +249,29 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   (`docs/TM5800-REAL-SILICON-QUIRKS.md` §4.2).  The S4 code probes both, prefers `0x8004` when
   it is not `0xFFFF` and has `SCI_EN` (bit 0), and only falls back to `0x8086` when that is the
   valid one; otherwise it aborts without power-off.
+- **PM1 wake gate and its evidence.**  The gate is the same as the proven paths, with the
+  register addresses of the Sony FADT/DSDT (`PM1_STS` `0x8000`, `PM1_EN` `0x8002` 16-bit,
+  `PM1_CNT` `0x8004` real / `0x8086` FADT trap, `RTC_EN`/`RTC_STS` bit 10 = `0x0400`,
+  `WAK_STS` bit 15 = `0x8000`, `SLP_TYP` bits 10-12, `SLP_EN` bit 13).  Evidence:
+  `vaio/xp-restart/drossrst.c` (native x86 `inw/outw` under stock CMS) wrote
+  `outw(0x8002, inw(0x8002) | 0x400)` and read bit 10 back; round-trip-7's frame
+  (`results/vaio-c1msx-unattended-20261212/round-trip-7-frames/00214.jpg`) shows all three
+  lock lights on, i.e. Caps (driver ran), Num (alarm read back) and Scroll (wake enable read
+  back), so the PM1_EN readback works on this hardware when the 16-bit port access works.
+  The RV32 Stage-2's own S4 cycle (`rv32_stage2_s4.emit_s4_cycle`, checked on the VAIO)
+  used the same 16-bit `#io` atom pair (`op=0x50/0x58` in with `port`/`port+4`; `op=0x54/0x5C`
+  out with `port`/`port+4`; `sr8` poll + `FLUSHB` + `FENCE`) and the same gate; the Quadra
+  Stage-2 `s4_in16`/`s4_out16` wrap the identical assembler helpers (`rv32_stage2_cms.py`)
+  with the same pairing, differing only in which registers hold the port numbers.
+  The physical Quadra run on `0bb00059`/e73ac2c8 reached `S4:ABORT-PM1` after the RTC gate
+  passed; the exact failing check was not visible then.  The runtime now prints on any PM1
+  failure (two 40-column lines, into the SCC ring and the full-screen diagnostic):
+  `P CNT 8004=xxxx 8086=xxxx STS=xxxx` (both PM1_CNT candidate reads and PM1_STS after the
+  write-1-to-clear) and `P EN b=xxxx w=xxxx a=xxxx a2=xxxx P=xxxx` (PM1_EN before, the value
+  written, the immediate readback, a readback after a 1 ms settle, and the selected port;
+  `EEEE` marks fields not reached because the CNT gate failed first).  The PM1_EN readback
+  is accepted on either the immediate or the 1 ms-delayed read; a missing bit after both is
+  the failure.  No `#86a`/x17 PCI read and no alternative wake proof is used.
 - **Abort vs. emergency.**  Any failed proof (flush, OHCI config, RTC readback/UIP timeout,
   no valid `PM1_CNT`/`SCI_EN`, OHCI/audio config or stop proof, RTC wake-enable readback, PMU
   GP14/S4 readback) records a status
@@ -314,6 +337,7 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   abort-flush/abort-irq/abort-ohci/abort-rtc/abort-pm1/abort-pmu/emergency/clean-late.  The same events are appended
   to the SCC-A diagnostic text ring shown by the HUD/camera (`S4:clean`, `S4:clean-deadline`,
   `S4:deadline`, `S4:timeout`, `S4:abort-flush`, `S4:abort-irq`, `S4:abort-ohci`, `S4:abort-rtc`,
+  `P CNT ...`/`P EN ...` PM1 failure diagnostics,
   `S4:abort-pm1`, `S4:abort-pmu`, `S4:abort-audio`, `S4:emergency`, `S4:clean-late`, plus
   progress lines above).  `s4_redraw` only calls `plat_now` + `hud_force_draw`; tests assert
   it does not alter `S4_STATE`/`S4_STATUS`/deadline/grace or the `S4_WORK` scratch array.
