@@ -159,19 +159,42 @@ class Vaio:
     def mmio_write(self, addr: int, val: int) -> None:
         val &= 0xFFFFFFFF
         self.writes.append(("mmio", addr, val))
-        stored = val
+        base = addr & ~0xFFF
         off = addr & 0xFFF
-        if (addr & ~0xFFF) in self._ohci_bases():
-            if off == 0x08 and (val & 1) and not self.ohci_stuck_hcr:
-                stored = val & ~1        # HostControllerReset self-clears
-            elif off == 0x04 and self.ohci_stuck_hcs:
-                stored = val | 0x80      # model a controller stuck operational
-            elif off in (0x18, 0x20, 0x28, 0x40) and val == 0 and self.ohci_stuck_dma:
-                stored = 0x12345000      # model a DMA pointer that will not clear
-        self.mmio[addr] = stored
+        if base not in self._ohci_bases():
+            self.mmio[addr] = val
+            return
+        if off == 0x04:                  # HcControl
+            self.mmio[base + 0x04] = val | (0x80 if self.ohci_stuck_hcs else 0)
+        elif off == 0x08:                # HcCommandStatus
+            if (val & 1) and not self.ohci_stuck_hcr:
+                # HCR completes: status clears, controller enters SUSPEND and MIE becomes set.
+                self.mmio[base + 0x08] = 0
+                self.mmio[base + 0x04] = (self.mmio.get(base + 0x04, 0) & 0x100) | 0xC0
+                self.mmio[base + 0x0C] = 0
+                self.mmio[base + 0x10] = 0x80000000
+                for o in (0x18, 0x20, 0x24, 0x28, 0x2C, 0x40):
+                    self.mmio[base + o] = 0
+            else:
+                self.mmio[base + 0x08] = self.mmio.get(base + 0x08, 0) | val
+        elif off == 0x0C:                # HcInterruptStatus (W1C)
+            self.mmio[base + 0x0C] = self.mmio.get(base + 0x0C, 0) & ~val
+        elif off == 0x10:                # HcInterruptEnable (write-1-to-set)
+            self.mmio[base + 0x10] = self.mmio.get(base + 0x10, 0) | val
+        elif off == 0x14:                # HcInterruptDisable (write-1-to-clear)
+            self.mmio[base + 0x10] = self.mmio.get(base + 0x10, 0) & ~val
+        elif off in (0x18, 0x20, 0x28, 0x40):
+            self.mmio[base + off] = (0x12345000 if self.ohci_stuck_dma and val == 0 else val)
+        else:
+            self.mmio[addr] = val
 
     def mmio_read(self, addr: int) -> int:
-        val = self.mmio.get(addr, 0)
+        base = addr & ~0xFFF
+        off = addr & 0xFFF
+        if base in self._ohci_bases() and off in (0x10, 0x14):
+            val = self.mmio.get(base + 0x10, 0)
+        else:
+            val = self.mmio.get(addr, 0)
         self.mmio_reads.append((addr, val))
         return val
 
@@ -343,10 +366,13 @@ class S4SequenceTests(unittest.TestCase):
                           (0x18B0, 0x00008C00)):
             self.assertIn(("out32", port, val), log)
         self.assertIn(("pci", s4.AUDIO_BDF | 4, 0x00000001), log)
-        # Both OHCI controllers had BUS_MASTER cleared and verified.
-        for bdf in s4.OHCI_BDFS:
+        # Both OHCI controllers had BUS_MASTER cleared and verified, and final HCR/HCFS/MIE
+        # state is reset (model implements HCR -> SUSPEND + MIE set, as OHCI does).
+        for bdf, bar in zip(s4.OHCI_BDFS, (0x40103000, 0x000E0000)):
             self.assertIn(("pci", bdf | 4, 0x00000013), log)
             self.assertFalse(any(e[0] == "pci" and e[1] == (bdf | 4) and (e[2] & 4) for e in log))
+            self.assertEqual(dev.mmio[bar + 0x04] & 0x5FF, 0)
+            self.assertEqual(dev.mmio[bar + 0x10] & 0x80000000, 0)
         # 4. RTC alarm: seconds/minutes/hours/day + alarm-on, verified
         cmos = [e for e in log if e[0] == "cmos"]
         self.assertEqual(cmos, [
@@ -423,6 +449,35 @@ class S4SequenceTests(unittest.TestCase):
                 self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
                 self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG
                                      for e in dev.writes))
+
+    def test_ohci_diagnostics_report_bdf_bar_check_and_values(self):
+        cases = [
+            ("id", {s4.OHCI_BDFS[0] | 0x00: 0xFFFFFFFF}, None,
+             "OHCI BDF=80007800 BAR=00000000\nCHK=00000001 V1=FFFFFFFF V2=523710B9\n"),
+            ("bar io", {s4.OHCI_BDFS[0] | 0x10: 0x00000001}, None,
+             "OHCI BDF=80007800 BAR=00000001\nCHK=00000002 V1=00000001 V2=00000000\n"),
+            ("bar zero", {s4.OHCI_BDFS[0] | 0x10: 0x00000000}, None,
+             "OHCI BDF=80007800 BAR=00000000\nCHK=00000003 V1=00000000 V2=00000000\n"),
+            ("hcr", {}, "ohci_stuck_hcr",
+             "OHCI BDF=80007800 BAR=40103000\nCHK=00000005 V1=00000001 V2=00000000\n"),
+            ("dma", {}, "ohci_stuck_dma",
+             "OHCI BDF=80007800 BAR=40103000\nCHK=00000006 V1=12345000 V2=00000018\n"),
+            ("hcs", {}, "ohci_stuck_hcs",
+             "OHCI BDF=80007800 BAR=40103000\nCHK=00000009 V1=00000080 V2=00000000\n"),
+            ("busmaster", {}, "ohci_stuck_bm",
+             "OHCI BDF=80007800 BAR=40103000\nCHK=00000008 V1=00000017 V2=00000000\n"),
+        ]
+        for label, overrides, flag, expected in cases:
+            with self.subTest(label=label):
+                dev = Vaio()
+                dev.pci.update(overrides)
+                if flag:
+                    setattr(dev, flag, True)
+                how, dev, c = self.run_clean(dev)
+                self.assertEqual(how, "spin")
+                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+                self.assertIn(expected, dev.status_text)
+                self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
 
     def test_present_audio_invalid_bar_or_id_aborts(self):
         for label, key, value in (
@@ -782,7 +837,7 @@ class QuiesceTests(unittest.TestCase):
         for name, val in fields.items():
             self._write(c, A(name), struct.pack("<I", val))
         work = [0x11110000 + i for i in range(s4.S4_WORK_WORDS)]
-        self._write(c, A("S4_WORK"), struct.pack("<20I", *work))
+        self._write(c, A("S4_WORK"), struct.pack(f"<{s4.S4_WORK_WORDS}I", *work))
         before = {name: self._read(c, A(name), 4) for name in fields}
         before_work = self._read(c, A("S4_WORK"), 4 * s4.S4_WORK_WORDS)
         how = run(c, dev, syms, "s4_redraw", tsc=5 << 30)
