@@ -95,7 +95,9 @@ class Vaio:
         self.ohci_stuck_hcs = False     # HcControl.HCFS stays non-reset
         self.ohci_stuck_bm = False      # PCI BUS_MASTER bit does not clear
         self.stuck_decode = False       # PCI I/O/MEM decode bits do not clear
-        self.stuck_intx = False         # PCI Interrupt Disable bit10 does not set
+        self.pic_imr = {0x21: 0x00, 0xA1: 0x00}   # start unmasked to prove the mask write
+        self.pic_stuck = False           # master IMR bit0 cannot be set
+        self.pic_reads: list[tuple[int, int]] = []
         self.stuck_devices: set[int] | None = None  # limit stuck flags to these cfg addrs
         self.status_w1c_writes = []     # full-dword config writes touching status
 
@@ -115,6 +117,13 @@ class Vaio:
             self.kbc_aux_next = val == 0xD4
             self.writes.append(("kbc_cmd", val))
             return
+        if port in (0x21, 0xA1):
+            stored = val
+            if self.pic_stuck and port == 0x21:
+                stored &= ~0x01
+            self.pic_imr[port] = stored
+            self.writes.append(("out8", port, val))
+            return
         if port == s4.KBC_DATA:
             self.writes.append(("kbc_data", val))
             if self.kbc_aux_next:
@@ -129,6 +138,10 @@ class Vaio:
         self.writes.append(("out8", port, val))
 
     def in8(self, port: int) -> int:
+        if port in (0x21, 0xA1):
+            val = self.pic_imr.get(port, 0)
+            self.pic_reads.append((port, val))
+            return val
         if port == s4.CMOS_DAT:
             return self.cmos.get(self.cmos_idx, 0)
         if port == s4.KBC_CMD:
@@ -243,8 +256,6 @@ class Vaio:
                 cmd |= cur & 0x3
             if active and self.ohci_stuck_bm:
                 cmd |= 0x4
-            if active and self.stuck_intx:
-                cmd &= ~0x400
         self.pci[cfg] = (cur & 0xFFFF0000) | cmd
 
     def pci_read(self, cfg: int) -> int:
@@ -399,8 +410,13 @@ class S4SequenceTests(unittest.TestCase):
         log = dev.writes
         self.assertEqual(log[0], ("io_quiesce", 1))
         self.assertIn("S4:cfg-quiesced", dev.status_text)
+        # 1b. Chipset interrupt guarantee: both 8259 IMRs written 0xFF and read back 0xFF.
+        self.assertEqual(log[1:3], [("out8", 0x21, 0xFF), ("out8", 0xA1, 0xFF)])
+        self.assertEqual(dev.pic_imr, {0x21: 0xFF, 0xA1: 0xFF})
+        self.assertEqual(dev.pic_reads, [(0x21, 0xFF), (0xA1, 0xFF)])
         # 2. Historical open-loop OHCI stop stores at the documented store addresses,
-        #    RootHub power-off + HcControl=USBRESET + HcCommandStatus=HCR.  No MMIO reads.
+        #    HcInterruptDisable + RootHub power-off + HcControl=USBRESET + HcCommandStatus=HCR.
+        self.assertIn(("mmio", 0xE8103014, 0xFFFFFFFF), log)
         self.assertIn(("mmio", 0xE8103050, 1), log)
         self.assertIn(("mmio", 0xE8103054, 0x200), log)
         self.assertIn(("mmio", 0xE8103058, 0x200), log)
@@ -411,32 +427,29 @@ class S4SequenceTests(unittest.TestCase):
         self.assertIn(("mmio", 0x000E0004, 0), log)
         self.assertIn(("mmio", 0x000E0008, 1), log)
         self.assertFalse(any(e[0] == "mmio" for e in log if e[1] not in
-                             (0xE8103050, 0xE8103054, 0xE8103058, 0xE810305C,
-                              0xE8103004, 0xE8103008, 0x000E0050, 0x000E0054,
+                             (0xE8103014, 0xE8103050, 0xE8103054, 0xE8103058, 0xE810305C,
+                              0xE8103004, 0xE8103008, 0x000E0014, 0x000E0050, 0x000E0054,
                               0x000E0058, 0x000E005C, 0x000E0004, 0x000E0008)))
         # Stop stores happen while memory decode is still enabled (model ignores stores
         # once MEM decode is off): all listed stores above were effective.
         self.assertEqual(dev.mmio[0xE8103008] & 0, 0)  # HCR self-cleared in model
         self.assertEqual(dev.mmio[0xE8103004] & 0x5FF, 0xC0)  # model HCR leaves SUSPEND
         # 3. Config-space quiesce gate for both OHCI: low16 write only, decode/BM clear,
-        #    INTx disable set, verified by readback, high16 status never written.
+        #    other command bits preserved, verified by readback, high16 status never written.
         for bdf in s4.OHCI_BDFS:
-            self.assertIn(("pci16", bdf | 4, 0x0410), log)   # 0x17&0xFFF8 | INTx=0x410
-            cmd = dev.pci[bdf | 4]
-            self.assertEqual(cmd & 0x0007, 0)
-            self.assertTrue(cmd & 0x0400)
-            self.assertEqual(cmd >> 16, 0x0210)  # status unchanged
+            self.assertIn(("pci16", bdf | 4, 0x0010), log)   # 0x0017 & ~7
+            self.assertEqual(dev.pci[bdf | 4] & 0xFFFF, 0x0010)
+            self.assertEqual(dev.pci[bdf | 4] >> 16, 0x0210)  # status unchanged
         self.assertEqual(dev.status_w1c_writes, [])
         # 4. ALi M5451 audio: stop channels while I/O decode enabled, then same config gate.
         for port, val in ((0x1884, 0xFFFFFFFF), (0x18A4, 0), (0x1898, 0xFFFFFFFF),
                           (0x18B0, 0x00008C00)):
             self.assertIn(("out32", port, val), log)
-        self.assertIn(("pci16", s4.AUDIO_BDF | 4, 0x0400), log)
-        self.assertEqual(dev.pci[s4.AUDIO_BDF | 4] & 0x0007, 0)
-        self.assertTrue(dev.pci[s4.AUDIO_BDF | 4] & 0x0400)
+        self.assertIn(("pci16", s4.AUDIO_BDF | 4, 0x0000), log)   # 0x0005 & ~7
+        self.assertEqual(dev.pci[s4.AUDIO_BDF | 4] & 0xFFFF, 0x0000)
         # Bounded drain (delay_us >= 5000) sits between last audio store and its cmd gate.
         last_out32 = max(i for i, e in enumerate(log) if e[0] == "out32")
-        aud_cmd = log.index(("pci16", s4.AUDIO_BDF | 4, 0x0400))
+        aud_cmd = log.index(("pci16", s4.AUDIO_BDF | 4, 0x0000))
         self.assertTrue(any(e[0] == "delay_us" and e[1] >= 5000
                             for e in log[last_out32 + 1:aud_cmd]))
         # OHCI stores were each followed by a bounded drain via s4_mmio_write32 itself
@@ -462,6 +475,7 @@ class S4SequenceTests(unittest.TestCase):
         # cmd gate < RTC alarm < PM1 wake < PMU < EC < S4 entry.
         order = [
             log.index(("io_quiesce", 1)),
+            log.index(("out8", 0x21, 0xFF)),
             log.index(("mmio", 0xE8103050, 1)),
             min(i for i, e in enumerate(log) if e[0] == "pci16" and
                 e[1] == (s4.OHCI_BDFS[0] | 4)),
@@ -517,16 +531,17 @@ class S4SequenceTests(unittest.TestCase):
         dev.pci[s4.OHCI_BDFS[1] | 4] = 0x00000017
         how, dev, c = self.run_clean(dev)
         self.assertEqual(how, "off")
-        # 0x0157 & 0xFFF8 | 0x0400 = 0x0550 (IO/MEM/BM cleared, SERR/parity etc kept)
-        self.assertEqual(dev.pci[s4.OHCI_BDFS[0] | 4] & 0xFFFF, 0x0550)
+        # 0x0157 & ~7 = 0x0150 (IO/MEM/BM cleared, SERR/parity etc kept, no bit10 demand)
+        self.assertEqual(dev.pci[s4.OHCI_BDFS[0] | 4] & 0xFFFF, 0x0150)
         self.assertEqual(dev.pci[s4.OHCI_BDFS[0] | 4] >> 16, 0x0291)
-        self.assertEqual(dev.pci[s4.OHCI_BDFS[1] | 4] & 0xFFFF, 0x0410)
+        self.assertEqual(dev.pci[s4.OHCI_BDFS[1] | 4] & 0xFFFF, 0x0010)
+        self.assertFalse(any(e[2] & 0x400 for e in dev.writes if e[0] == "pci16"))
         self.assertEqual(dev.status_w1c_writes, [])
         self.assertTrue(all(e[0] != "pci" for e in dev.writes if e[1] in
                             (s4.OHCI_BDFS[0] | 4, s4.OHCI_BDFS[1] | 4)))
 
-    def test_ohci_stuck_decode_busmaster_or_intx_aborts_without_poweroff(self):
-        for attr in ("stuck_decode", "ohci_stuck_bm", "stuck_intx"):
+    def test_ohci_stuck_decode_or_busmaster_aborts_without_poweroff(self):
+        for attr in ("stuck_decode", "ohci_stuck_bm"):
             with self.subTest(attr=attr):
                 dev = Vaio()
                 setattr(dev, attr, True)
@@ -581,11 +596,9 @@ class S4SequenceTests(unittest.TestCase):
             ("decode off", {s4.OHCI_BDFS[0] | 4: 0x02100015}, (), "abort",
              "OHCI BDF=80007800 BAR=E8103000\nCHK=00000004 V1=00000015 V2=00000002\n"),
             ("stuck decode", {}, ("stuck_decode",), "abort",
-             "OHCI BDF=80007800 BAR=E8103000\nCHK=00000005 V1=00000413 V2=00000410\n"),
+             "OHCI BDF=80007800 BAR=E8103000\nCHK=00000005 V1=00000013 V2=00000010\n"),
             ("stuck bm", {}, ("ohci_stuck_bm",), "abort",
-             "OHCI BDF=80007800 BAR=E8103000\nCHK=00000005 V1=00000414 V2=00000410\n"),
-            ("stuck intx", {}, ("stuck_intx",), "abort",
-             "OHCI BDF=80007800 BAR=E8103000\nCHK=00000005 V1=00000010 V2=00000410\n"),
+             "OHCI BDF=80007800 BAR=E8103000\nCHK=00000005 V1=00000014 V2=00000010\n"),
         ]
         for label, overrides, flags, outcome, expected in cases:
             with self.subTest(label=label):
@@ -645,7 +658,7 @@ class S4SequenceTests(unittest.TestCase):
                                      for e in dev.writes))
 
     def test_audio_stuck_decode_busmaster_or_intx_aborts(self):
-        for attr in ("stuck_decode", "ohci_stuck_bm", "stuck_intx"):
+        for attr in ("stuck_decode", "ohci_stuck_bm"):
             with self.subTest(attr=attr):
                 dev = Vaio()
                 dev.stuck_devices = {s4.AUDIO_BDF | 4}   # OHCI gate passes; audio gate fails
@@ -672,7 +685,7 @@ class S4SequenceTests(unittest.TestCase):
                           (0x1AB0, 0x00008C00)):
             self.assertIn(("out32", port, val), dev.writes)
         self.assertNotIn(("out32", 0x1884, 0xFFFFFFFF), dev.writes)
-        self.assertTrue(dev.pci[s4.AUDIO_BDF | 4] & 0x400)
+        self.assertEqual(dev.pci[s4.AUDIO_BDF | 4] & 0xFFFF, 0)  # decode+BM cleared
 
     def test_audio_absent_is_not_fatal(self):
         class NoAudio(Vaio):
@@ -685,6 +698,22 @@ class S4SequenceTests(unittest.TestCase):
         self.assertFalse(any(e[0] == "out32" for e in dev.writes))
         self.assertFalse(any(e[0] == "pci16" and e[1] == (s4.AUDIO_BDF | 4)
                              for e in dev.writes))
+
+    def test_pic_mask_stuck_or_unreadable_aborts_without_poweroff(self):
+        dev = Vaio()
+        dev.pic_stuck = True
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_IRQ)
+        self.assertFalse(dev.powered_off)
+        self.assertEqual(dev.off_writes, [])
+        self.assertIn("PIC M=000000FE S=000000FF", dev.status_text)
+        self.assertIn("S4:abort-irq", dev.redraw_text[-1])
+        # PIC gate precedes any OHCI/audio/MMIO/RTC work.
+        self.assertFalse(any(e[0] in ("mmio", "pci16", "cmos", "out32") for e in dev.writes))
+        self.assertFalse(any(e[0] == "out16" and e[1] in
+                             (s4.PM1_STS, s4.PM1_EN, s4.PM1_CNT_REAL,
+                              s4.PM1_CNT_FADT) for e in dev.writes))
 
     def test_alarm_carries_and_midnight_zeroes_day(self):
         # cmos_values() is (seconds, minutes, hours, day-alarm) alarm bytes.

@@ -86,6 +86,11 @@ PM1_EN = 0x8002
 PM1_CNT_REAL = 0x8004       # ALi M7101 real PM1_CNT (SMM off under Stage-2)
 PM1_CNT_FADT = 0x8086       # Sony FADT PM1a_CNT, SMM proxy/trap; floats 0xFFFF with s49=0
 PM1_RTC_EVENT = 0x0400
+# 8259A pair (docs/HARDWARE.md: two 8259s, no APIC, one line for all of PCI).  The
+# loader masks both IMRs at boot; we re-assert and verify the mask before S4.
+PIC_MASTER_IMR = 0x21
+PIC_SLAVE_IMR = 0xA1
+PIC_IMR_MASK_ALL = 0xFF
 # TM5800 northbridge local6 PCI config engine control bytes: 0xA0|be read, 0xB0|be write.
 PCI_CFG_READ_CTRL = 0xA0 | 0x0F      # 32-bit read
 PCI_CFG_WRITE_CTRL = 0xB0 | 0x0F     # 32-bit write
@@ -169,6 +174,7 @@ S4_ST_EMERGENCY = 9         # S4 write did not power off; 3 s emergency watchdog
 S4_ST_CLEAN_LATE = 10       # guest VIA2 arrived after grace timeout; clean S4 accepted
 S4_ST_ABORT_OHCI = 11       # OHCI config-space quiesce gate failed (not HC reset verified)
 S4_ST_ABORT_AUDIO = 12      # audio config-space quiesce gate failed (present device)
+S4_ST_ABORT_IRQ = 13        # 8259 PIC IMR mask-all readback failed
 
 # S4_STATE (machine flow, distinct from S4_STATUS)
 S4_S_IDLE = 0
@@ -203,6 +209,8 @@ W_OHCI_BAR = 21
 W_OHCI_CHK = 22
 W_OHCI_V1 = 23
 W_OHCI_V2 = 24
+W_PIC_M = 25            # PIC master IMR readback
+W_PIC_S = 26            # PIC slave IMR readback
 S4_WORK_WORDS = 28
 
 
@@ -1085,11 +1093,53 @@ def _emit_ohci_audio(a) -> None:
         a.andl(R_V0, R_V0, mask)
         _stv(a, "S4_WORK", R_V0, idx=W_OHCI_BAR)
 
+    # Mask all 8259A IRQ lines (master+slave IMR = 0xFF) and verify readback.  This is the
+    # chipset-level interrupt guarantee: this VAIO has two 8259s, no APIC, and every PCI
+    # function is on the shared IRQ line (docs/HARDWARE.md), so a verified all-masked IMR means
+    # no IRQ (OHCI, audio, or any other) can be delivered to the CPU while S4 runs.  Proven
+    # 8-bit #io path (same as CMOS/KBC; the loader also masked 0x21/0xA1=0xFF at boot).
+    # S4 is a cold power cycle: BIOS reinitializes the 8259 pair on wake, so masking does not
+    # persist.  -> R_V0 = 1 verified / 0 failed.
+    a.label("s4_pic_mask")
+    a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
+    a.movl(R_A0, PIC_MASTER_IMR)
+    a.movl(R_A1, PIC_IMR_MASK_ALL)
+    a.call("s4_out8")
+    a.movl(R_A0, PIC_SLAVE_IMR)
+    a.movl(R_A1, PIC_IMR_MASK_ALL)
+    a.call("s4_out8")
+    a.movl(R_A0, PIC_MASTER_IMR)
+    a.call("s4_in8")
+    a.mov(R_M0, R_V0)
+    _stv(a, "S4_WORK", R_M0, idx=W_PIC_M)
+    a.movl(R_A0, PIC_SLAVE_IMR)
+    a.call("s4_in8")
+    a.mov(R_M1, R_V0)
+    _stv(a, "S4_WORK", R_M1, idx=W_PIC_S)
+    a.movl(R_V2, PIC_IMR_MASK_ALL)
+    a.cmp(R_M0, R_V2)
+    a.br_cc(CC_NE, "s4pic_fail")
+    a.cmp(R_M1, R_V2)
+    a.br_cc(CC_NE, "s4pic_fail")
+    a.addi(R_V0, 63, 1)
+    a.br("s4pic_ret")
+    a.label("s4pic_fail")
+    a.addi(R_V0, 63, 0)
+    a.label("s4pic_ret")
+    a.pop(R_M1)
+    a.pop(R_M0)
+    a.pop_lr_ret()
+
     # Validate both OHCI controllers from config BEFORE any MMIO store.  Then issue the
-    # historical S4 open-loop stores (root-hub power off, HcControl=0, HcCommandStatus=HCR)
-    # while memory decode is still enabled, then quiesce PCI command low16 (decode+BM off,
-    # Interrupt Disable on) with readback.  No #86a/x17 read is used; this proves config-space
-    # quiesce (no DMA, no BAR decode, no INTx), NOT HC reset completion.
+    # historical S4 open-loop stores (interrupt disable, root-hub power off, HcControl=0,
+    # HcCommandStatus=HCR) while memory decode is still enabled, then quiesce PCI command
+    # low16 (IO/MEM decode and BUS_MASTER off, other bits preserved) with readback.  Legacy
+    # PCI 2.2 devices do not implement Interrupt Disable bit10 (physical readback 0x0010 vs
+    # written 0x0410); the interrupt guarantee comes from the verified 8259 IMR mask instead.
+    # No #86a/x17 read is used; this proves config-space quiesce (no DMA, no BAR decode) and
+    # the chipset IRQ mask, NOT HC reset completion.
     a.label("s4_ohci_quiesce")
     a.push_lr(R_LR)
     a.push(R_M0)
@@ -1151,7 +1201,8 @@ def _emit_ohci_audio(a) -> None:
         _ldv(a, R_A0, "S4_WORK", W_OHCI_BAR)
         a.call("s4_ohci_xlate")
         a.mov(R_M0, R_V1)                  # PCI bus address for #86a d=25 stores
-        for off, val in ((0x50, 1), (0x54, 0x200), (0x58, 0x200), (0x5C, 0x200)):
+        for off, val in ((0x14, 0xFFFFFFFF), (0x50, 1), (0x54, 0x200), (0x58, 0x200),
+                         (0x5C, 0x200)):
             a.addi(R_A0, R_M0, off)
             a.movl(R_A1, val)
             a.call("s4_mmio_write32")
@@ -1175,8 +1226,7 @@ def _emit_ohci_audio(a) -> None:
         a.movl(R_A0, bdf | 0x04)
         a.call("s4_pci_read32")
         a.andl(R_V1, R_V0, 0xFFFF)         # command low16
-        a.andl(R_V2, R_V1, 0xFFF8)         # preserve bits 3..15, clear decode/BUS_MASTER
-        a.orl(R_V2, R_V2, 0x0400)          # Interrupt Disable (bit10)
+        a.andl(R_V2, R_V1, 0xFFF8)         # clear IO/MEM decode + BUS_MASTER, keep rest
         a.mov(R_M0, R_V2)
         a.movl(R_A0, bdf | 0x04)
         a.mov(R_A1, R_V2)
@@ -1264,8 +1314,7 @@ def _emit_ohci_audio(a) -> None:
     a.movl(R_A0, AUDIO_BDF | 0x04)
     a.call("s4_pci_read32")
     a.andl(R_V1, R_V0, 0xFFFF)
-    a.andl(R_V2, R_V1, 0xFFF8)
-    a.orl(R_V2, R_V2, 0x0400)
+    a.andl(R_V2, R_V1, 0xFFF8)         # clear IO decode + BUS_MASTER, keep rest
     a.mov(R_M0, R_V2)
     a.movl(R_A0, AUDIO_BDF | 0x04)
     a.mov(R_A1, R_V2)
@@ -1414,6 +1463,10 @@ def _emit_flow(a, deadline_s: int) -> None:
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "s4_abort_flush")
     progress("S4:q\n")
+    # 1b. Chipset interrupt guarantee: mask both 8259 IMRs and verify readback.
+    a.call("s4_pic_mask")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "s4_abort_irq")
     # 2. Host USB OHCI DMA/IRQs (BAR0 from config) and AC'97 audio DMA/IRQs.
     a.call("s4_ohci_quiesce")
     a.cmpi(R_V0, 0)
@@ -1461,9 +1514,20 @@ def _emit_flow(a, deadline_s: int) -> None:
         ("s4_abort_rtc", S4_ST_ABORT_RTC, "S4:abort-rtc\n"),
         ("s4_abort_pm1", S4_ST_ABORT_PM1, "S4:abort-pm1\n"),
         ("s4_abort_pmu", S4_ST_ABORT_PMU, "S4:abort-pmu\n"),
+        ("s4_abort_irq", S4_ST_ABORT_IRQ, "S4:abort-irq\n"),
     ):
         a.label(label)
         _stvi(a, "S4_STATUS", code)
+        if label == "s4_abort_irq":
+            _status_text(a, "PIC M=")
+            _ldv(a, R_V0, "S4_WORK", W_PIC_M)
+            a.mov(R_A0, R_V0)
+            a.call("s4_status_hex32")
+            _status_text(a, " S=")
+            _ldv(a, R_V0, "S4_WORK", W_PIC_S)
+            a.mov(R_A0, R_V0)
+            a.call("s4_status_hex32")
+            _status_text(a, "\n")
         progress(text)
         a.br("s4_spin")
     a.label("s4_spin")
