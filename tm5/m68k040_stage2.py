@@ -654,23 +654,63 @@ def emit_040_mmu(a: M68k040Asm) -> None:
         a.st_st(OFF4_TLB_FLUSHES, R_V1)
         a.ret()
 
-    # --- tlb_flush_page(R_A0 = va) — invalidates both S keys of va's page in all 3 tables ---
-    a.label("tlb_flush_page")
-    if a.JIT:
-        a.push_lr(R_LR)
-    a.movl(R4_FKEY, TLB_INVALID)
+    # --- tlb_flush_4k(R_A0 = va, R_A1 = mode mask) — one 4K page in all 3 tables ---
+    # mask bit 0 = user (S=0), bit 1 = supervisor (S=1); 3 = both (undefined DFC fallback).
+    # Only a matching valid tag is cleared; the current fetch page is dropped only for a supervisor
+    # flush of that page.  Preserves A0/A1/V4/V5; clobbers V0..V3, TMP, TMP2.
+    a.label("tlb_flush_4k")
     a.shri(R_V2, R_A0, 10)
     a.andl(R_V2, R_V2, 0x3FFC)
     a.movl(R_V0, TLB_INVALID)
     for tag_reg in (R4_ITAG, R4_RTAG, R4_WTAG):
+        ld, sk = a.uid("tfl"), a.uid("tfs")
         a.add(R_V3, R_V2, tag_reg)
+        a.cmpi(R_A1, 3)
+        a.br_cc(CC_NE, ld)
         a.st32_cms(R_V3, R_V0)
+        a.br(sk)
+        a.label(ld)
+        a.ld32_cms(R_V1, R_V3)
+        a.cmp(R_V1, R_V0)
+        a.br_cc(CC_E, sk)
+        a.andl(R_TMP, R_V1, 0xFFFFF000)
+        a.andl(R_TMP2, R_A0, 0xFFFFF000)
+        a.cmp(R_TMP, R_TMP2)
+        a.br_cc(CC_NE, sk)             # colliding page: leave it alone
+        a.andl(R_V1, R_V1, SKEY_SUPER)
+        a.andi(R_TMP, R_A1, 2)
+        a.shli(R_TMP, R_TMP, 10)
+        a.cmp(R_V1, R_TMP)
+        a.br_cc(CC_NE, sk)
+        a.st32_cms(R_V3, R_V0)
+        a.label(sk)
+    fk = a.uid("tfk")
+    a.testi(R_A1, 2)                   # supervisor target may have the cached fetch page
+    a.br_cc(CC_E, fk)
+    a.andl(R_TMP, R_A0, 0xFFFFF000)
+    a.cmp(R4_FKEY, R_TMP)
+    a.br_cc(CC_NE, fk)
+    a.movl(R4_FKEY, TLB_INVALID)
+    a.label(fk)
+    a.ret()
+
+    # --- tlb_flush_page(R_A0 = va, R_A1 = mode mask) — 68040 PFLUSH (An) ---
+    # DFC-qualified 4K or 8K invalidation; one JIT mapping change and one hardware-TLB sync per
+    # instruction even when an 8K page spans two 4K soft-TLB entries.
+    a.label("tlb_flush_page")
+    a.push_lr(R_LR)
+    a.ld_st(R_V5, OFF4_TC)
+    a.call("tlb_flush_4k")
+    a.testl(R_V5, 0x4000)
+    a.br_cc(CC_E, "tfp_one")
+    a.movl(R_V4, 0x1000)
+    a.xor(R_A0, R_A0, R_V4)            # other 4K half of the 8K page
+    a.call("tlb_flush_4k")
+    a.label("tfp_one")
     if a.JIT:
         emit_jit_mapping_change(a)
         a.call("hwt_sync")
-        a.pop_lr_ret()
-    else:
-        a.ret()
+    a.pop_lr_ret()
 
     # --- tlb_fill(R_A0 = va, R_A1 = ssw size bits | ACC_*) -> R_V0 = pa, R_V1 = host page, R_V2 = direct ---
     a.label("tlb_fill")
@@ -3092,9 +3132,19 @@ def emit_040_op_f_nonfpu(a: M68k040Asm) -> None:
     a.andi(R_V1, R_INSN, 7)
     a.read_a(R_T1, R_V1)
     a.mov(R_A0, R_T1)
-    a.call("tlb_flush_page")
-    a.movl(R_V0, 0x1000)
-    a.xor(R_A0, R_T1, R_V0)            # other 4K half of an 8K page
+    a.ld_st(R_V1, OFF4_DFC)
+    a.andi(R_V2, R_V1, 3)
+    a.cmpi(R_V2, 0)                    # DFC 0/3/4/7 are undefined for PFLUSH: flush both modes
+    a.br_cc(CC_E, "fp_both")
+    a.cmpi(R_V2, 3)
+    a.br_cc(CC_E, "fp_both")
+    a.andi(R_V1, R_V1, 4)              # 1/2 user, 5/6 supervisor
+    a.shri(R_V1, R_V1, 2)
+    a.addi(R_A1, R_V1, 1)
+    a.br("fp_go")
+    a.label("fp_both")
+    a.addi(R_A1, 63, 3)
+    a.label("fp_go")
     a.call("tlb_flush_page")
     a.br("main_loop")
     a.label("f_ptest")

@@ -914,7 +914,509 @@ vectors:
     .long h_trap0
 """
 
+def prog_pflush_dfc_4k():
+    """4K-page PFLUSH(An): DFC 1/2 user, 5/6 supervisor, 0/3/4/7 conservative both-mode fallback,
+    and no 4K neighbor invalidation.  Returns (source, expected 32-bit log words)."""
+    exp = []
+    body = []
+    def log(reg="%d1"):
+        body.append(f"    move.l {reg},(%a6)+")
+    def set_dfc(v):
+        body.append(f"    moveq #{v},%d0")
+        body.append("    movec %d0,%dfc")
+    def super_read(va, reg="%d1"):
+        body.append(f"    lea {va:#x},%a0")
+        body.append(f"    move.l (%a0),{reg}")
+    def user_read(va=0x100000, reg="%d1"):
+        body.append(f"    lea {va:#x},%a0")
+        body.append("    moves.l (%a0),%d1")
+        if reg != "%d1":
+            body.append(f"    move.l %d1,{reg}")
+    def pflush(va=0x100000):
+        body.append(f"    lea {va:#x},%a0")
+        body.append("    pflush (%a0)")
+    def set_spte(off, pa):
+        body.append(f"    move.l #{pa | 1:#x},PG_S+{off}")
+
+    body += ["    moveq #1,%d0", "    movec %d0,%sfc"]
+    set_dfc(5)
+    user_read(); log(); exp.append(0x11111111)
+    body.append("    move.l #0x202001,PG_U")      # remap user X -> 0x202000, no user flush
+    pflush()
+    user_read(); log(); exp.append(0x11111111)   # supervisor PFLUSH leaves user ATC alone
+    set_dfc(1)
+    pflush(); user_read(); log(); exp.append(0x22222222)
+    body.append("    move.l #0x204001,PG_U")
+    set_dfc(2); pflush(); user_read(); log(); exp.append(0x44444444)
+
+    set_dfc(5)
+    super_read(0x100000); log(); exp.append(0x11111111)
+    set_spte(0, 0x203000)
+    set_dfc(1); pflush(); super_read(0x100000); log(); exp.append(0x11111111)
+    set_dfc(5); pflush(); super_read(0x100000); log(); exp.append(0x33333333)
+    set_spte(0, 0x205000)
+    set_dfc(6); pflush(); super_read(0x100000); log(); exp.append(0x55555555)
+
+    for d in (0, 3, 4, 7):                        # undefined DFCs flush both modes
+        user_read(); log(); exp.append(0x44444444)
+        body.append("    move.l #0x202001,PG_U")
+        set_dfc(d); pflush(); user_read(); log(); exp.append(0x22222222)
+        super_read(0x100000); log(); exp.append(0x55555555)
+        set_spte(0, 0x203000)
+        set_dfc(d); pflush(); super_read(0x100000); log(); exp.append(0x33333333)
+        body.append("    move.l #0x204001,PG_U")
+        set_spte(0, 0x205000)
+
+    set_dfc(5)
+    set_spte(0, 0x200000)
+    set_spte(4, 0x201000)
+    body.append("    pflusha")
+    super_read(0x100000); log(); exp.append(0x11111111)
+    super_read(0x101000); log(); exp.append(0x12121212)
+    set_spte(0, 0x203000)
+    set_spte(4, 0x205000)
+    pflush(0x100000)
+    super_read(0x100000); log(); exp.append(0x33333333)
+    super_read(0x101000); log(); exp.append(0x12121212)  # other 4K page preserved
+    pflush(0x101000)
+    super_read(0x101000); log(); exp.append(0x55555555)
+
+    src = f"""
+    .text
+    .globl _start
+    .equ ROOT_S, 0x30000
+    .equ PTR_S,  0x30200
+    .equ PG_ID,  0x30400
+    .equ PG_S,   0x30500
+    .equ ROOT_U, 0x30600
+    .equ PTR_U,  0x30800
+    .equ PG_U,   0x30A00
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a6
+    move.l #0x11111111,0x200000:l
+    move.l #0x12121212,0x201000:l
+    move.l #0x22222222,0x202000:l
+    move.l #0x33333333,0x203000:l
+    move.l #0x44444444,0x204000:l
+    move.l #0x55555555,0x205000:l
+    move.l #{0x30200+2:#x},ROOT_S
+    move.l #{0x30400+2:#x},PTR_S
+    move.l #{0x30500+2:#x},PTR_S+0x10
+    move.l #{0x30800+2:#x},ROOT_U
+    move.l #{0x30A00+2:#x},PTR_U+0x10
+    lea PG_ID,%a0
+    moveq #0,%d0
+    moveq #63,%d1
+1:  move.l %d0,%d2
+    ori.l #1,%d2
+    move.l %d2,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,1b
+    move.l #0x200001,PG_S
+    move.l #0x201001,PG_S+4
+    move.l #0x200001,PG_U
+    move.l #ROOT_S,%d0
+    movec %d0,%srp
+    move.l #ROOT_U,%d0
+    movec %d0,%urp
+    pflusha
+    move.l #0x8000,%d0
+    movec %d0,%tc
+{chr(10).join(body)}
+    moveq #0,%d0
+    movec %d0,%tc
+    stop #0x2700
+"""
+    return src, exp
+
+
+def prog_pflush_8k():
+    """8K-page PFLUSH(An): both 4K soft-TLB halves must be invalidated after an 8K remap."""
+    exp = []
+    body = []
+    def log(reg="%d1"):
+        body.append(f"    move.l {reg},(%a6)+")
+    def set_dfc(v):
+        body.append(f"    moveq #{v},%d0")
+        body.append("    movec %d0,%dfc")
+    def super_read(va, reg="%d1"):
+        body.append(f"    lea {va:#x},%a0")
+        body.append(f"    move.l (%a0),{reg}")
+    def user_read(va, reg="%d1"):
+        body.append(f"    lea {va:#x},%a0")
+        body.append("    moves.l (%a0),%d1")
+        if reg != "%d1":
+            body.append(f"    move.l %d1,{reg}")
+    def pflush(va):
+        body.append(f"    lea {va:#x},%a0")
+        body.append("    pflush (%a0)")
+    A, B = 0x100000, 0x101000
+    set_dfc(5)
+    super_read(A); log(); exp.append(0x11111111)
+    super_read(B); log(); exp.append(0x12121212)
+    body.append("    move.l #0x204001,PG_S")
+    pflush(A)
+    super_read(A); log(); exp.append(0x44444444)
+    super_read(B); log(); exp.append(0x45454545)
+
+    body += ["    moveq #1,%d0", "    movec %d0,%sfc"]
+    set_dfc(1)
+    user_read(A); log(); exp.append(0x88888888)
+    user_read(B); log(); exp.append(0x89898989)
+    body.append("    move.l #0x20C001,PG_U")
+    pflush(A)
+    user_read(A); log(); exp.append(0xCCCCCCCC)
+    user_read(B); log(); exp.append(0xCDCDCDCD)
+
+    src = f"""
+    .text
+    .globl _start
+    .equ ROOT_S, 0x30000
+    .equ PTR_S,  0x30200
+    .equ PG_ID,  0x30400
+    .equ PG_S,   0x30500
+    .equ ROOT_U, 0x30600
+    .equ PTR_U,  0x30800
+    .equ PG_U,   0x30A00
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a6
+    move.l #0x11111111,0x200000:l
+    move.l #0x12121212,0x201000:l
+    move.l #0x44444444,0x204000:l
+    move.l #0x45454545,0x205000:l
+    move.l #0x88888888,0x208000:l
+    move.l #0x89898989,0x209000:l
+    move.l #0xCCCCCCCC,0x20C000:l
+    move.l #0xCDCDCDCD,0x20D000:l
+    move.l #{0x30200+2:#x},ROOT_S
+    move.l #{0x30400+2:#x},PTR_S
+    move.l #{0x30500+2:#x},PTR_S+0x10
+    move.l #{0x30800+2:#x},ROOT_U
+    move.l #{0x30A00+2:#x},PTR_U+0x10
+    lea PG_ID,%a0
+    moveq #0,%d0
+    moveq #31,%d1
+1:  move.l %d0,%d2
+    ori.l #1,%d2
+    move.l %d2,(%a0)+
+    add.l #0x2000,%d0
+    dbra %d1,1b
+    move.l #0x200001,PG_S
+    move.l #0x208001,PG_U
+    move.l #ROOT_S,%d0
+    movec %d0,%srp
+    move.l #ROOT_U,%d0
+    movec %d0,%urp
+    pflusha
+    move.l #0xC000,%d0
+    movec %d0,%tc
+{chr(10).join(body)}
+    moveq #0,%d0
+    movec %d0,%tc
+    stop #0x2700
+"""
+    return src, exp
+
+
+def prog_pflush_code_remap():
+    """Supervisor code page remapped between two compiled functions with PFLUSH(An); user-only
+    flush must not corrupt the shared physical supervisor mapping/translated blocks."""
+    body = []
+    def set_dfc(v):
+        body.append(f"    moveq #{v},%d0")
+        body.append("    movec %d0,%dfc")
+    def pflush(va):
+        body.append(f"    lea {va:#x},%a0")
+        body.append("    pflush (%a0)")
+    def calls(label):
+        body.append("    moveq #19,%d7")
+        body.append(f"{label}:")
+        body.append("    jsr 0x100000")
+        body.append("    add.l %d0,%d2")
+        body.append(f"    dbra %d7,{label}")
+        body.append("    move.l %d2,(%a6)+")
+    calls("L1")
+    body.append("    move.l #0x201001,PG_S")
+    set_dfc(5); pflush(0x100000); calls("L2")
+    body.append("    move.l #0x200001,PG_S")
+    body.append("    move.l #0x200001,PG_U")
+    set_dfc(5); pflush(0x100000); calls("L3")
+    body.append("    move.l #0x201001,PG_U")
+    set_dfc(1); pflush(0x100000); calls("L4")
+    body.append("    move.l #0x201001,PG_S")
+    set_dfc(5); pflush(0x100000); calls("L5")
+    src = f"""
+    .text
+    .globl _start
+    .equ ROOT_S, 0x30000
+    .equ PTR_S,  0x30200
+    .equ PG_ID,  0x30400
+    .equ PG_S,   0x30500
+    .equ ROOT_U, 0x30600
+    .equ PTR_U,  0x30800
+    .equ PG_U,   0x30A00
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a6
+    lea funcA,%a0
+    lea 0x200000,%a1
+    move.w #((funcA_end-funcA)/2-1),%d1
+1:  move.w (%a0)+,(%a1)+
+    dbra %d1,1b
+    lea funcB,%a0
+    lea 0x201000,%a1
+    move.w #((funcB_end-funcB)/2-1),%d1
+2:  move.w (%a0)+,(%a1)+
+    dbra %d1,2b
+    move.l #{0x30200+2:#x},ROOT_S
+    move.l #{0x30400+2:#x},PTR_S
+    move.l #{0x30500+2:#x},PTR_S+0x10
+    move.l #{0x30800+2:#x},ROOT_U
+    move.l #{0x30A00+2:#x},PTR_U+0x10
+    lea PG_ID,%a0
+    moveq #0,%d0
+    moveq #63,%d1
+3:  move.l %d0,%d2
+    ori.l #1,%d2
+    move.l %d2,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,3b
+    move.l #0x200001,PG_S
+    move.l #0x200001,PG_U
+    move.l #ROOT_S,%d0
+    movec %d0,%srp
+    move.l #ROOT_U,%d0
+    movec %d0,%urp
+    pflusha
+    move.l #0x8000,%d0
+    movec %d0,%tc
+    moveq #0,%d2
+{chr(10).join(body)}
+    moveq #0,%d0
+    movec %d0,%tc
+    stop #0x2700
+funcA:
+    move.l #0x11111111,%d0
+    rts
+funcA_end:
+funcB:
+    move.l #0x22222222,%d0
+    rts
+funcB_end:
+"""
+    a = 0x11111111 * 20 & 0xFFFFFFFF
+    exp = [a, (a + 0x22222222 * 20) & 0xFFFFFFFF]
+    exp.append((exp[-1] + 0x11111111 * 20) & 0xFFFFFFFF)
+    exp.append((exp[-1] + 0x11111111 * 20) & 0xFFFFFFFF)
+    exp.append((exp[-1] + 0x22222222 * 20) & 0xFFFFFFFF)
+    return src, exp
+
+
+def prog_pflush_self_page():
+    """PFLUSH(An) on the currently executing supervisor code page must drop R4_FKEY so the next
+    sequential fetch uses the new physical mapping.  Returns (source, expected D0)."""
+    src = f"""
+    .text
+    .globl _start
+    .equ ROOT_S, 0x30000
+    .equ PTR_S,  0x30200
+    .equ PG_ID,  0x30400
+    .equ PG_S,   0x30500
+    .equ ROOT_U, 0x30600
+    .equ PTR_U,  0x30800
+    .equ PG_U,   0x30A00
+_start:
+    lea 0x8000,%sp
+    lea 0x20000,%a6
+    lea codeA,%a0
+    lea 0x200000,%a1
+    move.w #((codeA_end-codeA)/2-1),%d1
+1:  move.w (%a0)+,(%a1)+
+    dbra %d1,1b
+    lea codeB,%a0
+    lea 0x201000,%a1
+    move.w #((codeB_end-codeB)/2-1),%d1
+2:  move.w (%a0)+,(%a1)+
+    dbra %d1,2b
+    move.l #{0x30200+2:#x},ROOT_S
+    move.l #{0x30400+2:#x},PTR_S
+    move.l #{0x30500+2:#x},PTR_S+0x10
+    move.l #{0x30800+2:#x},ROOT_U
+    move.l #{0x30A00+2:#x},PTR_U+0x10
+    lea PG_ID,%a0
+    moveq #0,%d0
+    moveq #63,%d1
+3:  move.l %d0,%d2
+    ori.l #1,%d2
+    move.l %d2,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,3b
+    move.l #0x200001,PG_S
+    move.l #ROOT_S,%d0
+    movec %d0,%srp
+    move.l #ROOT_U,%d0
+    movec %d0,%urp
+    pflusha
+    move.l #0x8000,%d0
+    movec %d0,%tc
+    moveq #5,%d0
+    movec %d0,%dfc
+    moveq #0,%d0
+    jsr 0x100000                | cache page mapping PA 0x200000
+    move.l #0x201001,PG_S       | remap without flushing
+    lea 0x100000,%a0
+    move.l #0x12345678,%d0
+    jsr 0x100100                | executes PFLUSH on its own page from cache
+    move.l %d0,(%a6)+
+    moveq #0,%d0
+    movec %d0,%tc
+    stop #0x2700
+codeA:
+    rts
+    .space 254
+    pflush (%a0)
+    move.l #0x11111111,%d0
+    rts
+codeA_end:
+codeB:
+    rts
+    .space 256
+    move.l #0x22222222,%d0
+    rts
+codeB_end:
+"""
+    return src, 0x22222222
+
+
+def prog_pflush_alias_copy(calls=999):
+    """Representative alias + syscall + compiler-copy model workload: TRAP #0 handler
+    remaps a supervisor alias page, PFLUSH(An) with DFC=5, then runs a compiler-style
+    4-byte memcpy or memset loop with MOVE CCR save/restore every 4 bytes."""
+    src = f"""
+    .text
+    .globl _start
+    .equ ROOT_S, 0x30000
+    .equ PTR_S,  0x30200
+    .equ PG_ID,  0x30400
+    .equ PG_S,   0x30500
+    .equ ROOT_U, 0x30600
+    .equ PTR_U,  0x30800
+    .equ PG_U,   0x30A00
+_start:
+    lea 0x8000,%sp
+    lea vectors,%a0
+    movec %a0,%vbr
+    lea 0x24000,%a6
+    lea 0x22000,%a2
+    move.l #0x13579BDF,%d5
+    move.w #63,%d7
+fill:
+    move.l %d5,(%a2)+
+    add.l #0x01030507,%d5
+    dbra %d7,fill
+    move.l #{0x30200+2:#x},ROOT_S
+    move.l #{0x30400+2:#x},PTR_S
+    move.l #{0x30500+2:#x},PTR_S+0x10
+    move.l #{0x30800+2:#x},ROOT_U
+    move.l #{0x30A00+2:#x},PTR_U+0x10
+    lea PG_ID,%a0
+    moveq #0,%d0
+    moveq #63,%d1
+1:  move.l %d0,%d2
+    ori.l #1,%d2
+    move.l %d2,(%a0)+
+    add.l #0x1000,%d0
+    dbra %d1,1b
+    move.l #0x200001,PG_S
+    move.l #ROOT_S,%d0
+    movec %d0,%srp
+    move.l #ROOT_U,%d0
+    movec %d0,%urp
+    pflusha
+    move.l #0x8000,%d0
+    movec %d0,%tc
+    moveq #5,%d0
+    movec %d0,%dfc
+    move.w #{calls-1 & 0xffff:#x},%d7
+sys_loop:
+    move.l %d7,%d0
+    trap #0
+    move.l %d0,(%a6)+
+    dbra %d7,sys_loop
+    moveq #0,%d0
+    movec %d0,%tc
+    stop #0x2700
+
+h_trap:
+    move.l %d0,%d1
+    andi.l #1,%d1
+    tst.l %d1
+    bne.s map_b
+    move.l #0x200001,PG_S
+    bra.s map_done
+map_b:
+    move.l #0x201001,PG_S
+map_done:
+    lea 0x100000,%a0
+    pflush (%a0)
+    tst.l %d1
+    bne.s do_memset
+    lea 0x22000,%a1
+    lea 0x100000,%a0
+    move.l #0x100100,%d3
+mem_cpy_loop:
+    move.l (%a1),(%a0)
+    move.l %a1,%d0
+    add.l #4,%d0
+    move.l %a0,%d2
+    add.l #4,%d2
+    move.l %d2,%d4
+    sub.l %d3,%d4
+    move.w %ccr,%d4
+    movea.l %d2,%a0
+    move.w %d4,%ccr
+    move.w %ccr,%d2
+    movea.l %d0,%a1
+    move.w %d2,%ccr
+    bcs.s mem_cpy_loop
+    move.l 0x1000FC,%d0
+    rte
+do_memset:
+    move.l #0x5A5A5A5A,%d5
+    lea 0x100000,%a1
+    move.l #0x100100,%d3
+    move.l %a1,%d4
+    movea.l %d4,%a0
+mem_set_loop:
+    move.l %d5,(%a0)
+    move.l %a0,%d4
+    add.l #4,%d4
+    move.l %d4,%d6
+    sub.l %d3,%d6
+    move.w %ccr,%d6
+    movea.l %d4,%a0
+    move.w %d6,%ccr
+    bcs.s mem_set_loop
+    move.l 0x1000FC,%d0
+    rte
+vectors:
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long h_trap,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+"""
+    last = (0x13579BDF + 63 * 0x01030507) & 0xFFFFFFFF
+    vals = [0x5A5A5A5A if (d7 & 1) else last for d7 in range(calls - 1, -1, -1)]
+    return src, vals
+
+
 PROG_IRQ = r"""    .text
+
+
     .globl _start
 _start:
     lea 0x8000,%sp
@@ -1676,6 +2178,20 @@ class TestM68k040Stage2(unittest.TestCase):
         TLB misses M-bit updates, DTTx-write flushes and indirect-descriptor U updates)."""
         self.compare("mmu", make_image(assemble(PROG_MMU)), oracles=("ref",),
                      ctrl=("usp", "isp", "vbr", "sfc", "dfc", "tc", "mmusr"))
+
+    def test_pflush_dfc_4k_8k_and_undefined(self) -> None:
+        """PFLUSH(An): DFC 1/2 user-only, 5/6 supervisor-only, undefined DFC fallback both;
+        4K only one half, 8K both 4K soft-TLB halves.  Model expectation is 68040 manual semantics
+        (QEMU/Python references clear the whole ATC and cannot be the oracle for selective keeps)."""
+        for name, gen in (("pflush_4k", prog_pflush_dfc_4k), ("pflush_8k", prog_pflush_8k)):
+            src, exp = gen()
+            tm5, res = run_tm5_040(make_image(assemble(src)), dump=(0x20000, 4 * len(exp)))
+            self.assertIsNotNone(tm5, f"{name}: {res['serial'][-2000:]}")
+            assert tm5 is not None
+            vals = list(struct.unpack_from(">" + str(len(exp)) + "I", tm5["mem"]))
+            self.assertEqual(vals, exp, f"{name}: {vals} != {exp}\n{res['serial'][-2000:]}")
+            self.assertEqual(tm5["kind"], "STOP")
+            print(f"  [040 {name:22s}] OK in {res['elapsed_s']:.2f}s ({len(exp)} log words)")
 
     def test_interrupts_msp_throwaway_stop(self) -> None:
         """Autovectored level-3 flat timer: IPL masking, M=1 -> format $0 on MSP + $1 throwaway on
