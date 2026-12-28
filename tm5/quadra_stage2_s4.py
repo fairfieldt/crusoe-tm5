@@ -287,7 +287,10 @@ def _emit_low_io(a) -> None:
     a.fence()
     a.ret()
 
-    # Uncached 32-bit PCI/VGA MMIO (OHCI BARs)
+    # 32-bit MMIO-style helpers.  write32 uses the proven #86a d=25 PCI store; read32 uses
+    # op=0x40 x=17, which is a ROM/flash-context load (stock ld.rom), NOT a proven PCI MMIO
+    # read on physical hardware (it returned 0xFFFFFFFF at both OHCI bases); QEMU/Python map
+    # it to ROM/emulated MMIO.  Keep read32 only as a fail-closed probe.
     a.label("s4_mmio_read32")          # R_A0=phys -> R_V0
     a.mov(R_TMP, R_A0)
     a.ld32_mmio(R_V0, R_TMP)
@@ -1180,7 +1183,9 @@ def _emit_ohci_audio(a) -> None:
         a.br("s4oh_fail")
         a.label(notfff)
         a.mov(R_M0, R_V0)
-        # Probe HcRevision (offset 0) before any register writes.  Standard OHCI 1.0/1.1
+        # Fail-closed HcRevision probe before any register writes.  NOTE: physical VAIO
+        # returned 0xFFFFFFFF at both raw and translated bases because x=17 is a ROM/flash
+        # load context, not a proven PCI read; do not add more address probes.  Standard OHCI 1.0/1.1
         # reports 0x10/0x11.  If the raw config BAR value does not read as OHCI at all,
         # try the documented CPU-window translation BAR-0xA8000000, only for BARs inside
         # the PCI MMIO window 0xE8000000..0xE82FFFFF (CPU 0x40000000..0x402FFFFF).  Only a
