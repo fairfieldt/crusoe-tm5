@@ -214,19 +214,32 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   M7101 watchdog for 3 s and records `S4_ST_EMERGENCY`, never clean completion.
 - **Probe deadline.**  The ELF builder derives the deadline from `--wdt-sec`: actual watchdog
   seconds minus a 30 s shutdown-request grace (covering Dross init's 20 s `DRAIN_NS` plus
-  service/graphics stop) and a 5 s margin.  For `--wdt-sec 300` (reg `0xCC=0x85`, 300 s) the
-  deadline fires at 265 s; for `--no-wdt` or a watchdog too short for grace+margin, no deadline
-  is emitted.  At the deadline Stage-2 injects the ordinary `shutdown\r` command one byte at a
-  time into SCC-A RX (the guest's `q800-console` service calls its initctl power-off path).  It
-  waits up to the 30 s grace for the guest's VIA2 power-off; if that arrives, the S4 sequence
-  runs as `S4_ST_CLEAN_DEADLINE`; if the grace expires first, the runtime records
+  service/graphics stop) and a 10 s margin for the S4 sequence/emergency status.  For
+  `--wdt-sec 300` (reg `0xCC=0x85`, 300 s) the deadline fires at 260 s; for `--no-wdt` or a
+  watchdog too short for grace+margin, no deadline is emitted.  `vaio_warm_loader.c` reloads
+  the watchdog with the configured value immediately before the Stage-2 `WRMSR` handoff (the
+  earlier arm still catches a hang in framebuffer/audio/NTFS-resolve work), so the full window
+  starts at Stage-2 entry instead of being silently eaten by loader work.  At the deadline
+  Stage-2 injects the ordinary `shutdown\r` command one byte at a time into SCC-A RX (the
+  guest's `q800-console` service calls its initctl power-off path).  It waits up to the 30 s
+  grace for the guest's VIA2 power-off; if that arrives, the S4 sequence runs as
+  `S4_ST_CLEAN_DEADLINE`; if the grace expires first, the runtime records
   `S4_ST_TIMEOUT`/`S4:timeout`, does **not** force an unclean S4, and leaves the watchdog as the
-  only emergency fallback.
+  only emergency fallback.  A guest VIA2 power-off arriving after the grace timeout is still
+  accepted as `S4_ST_CLEAN_LATE`/`S4:clean-late`, but only after the same flush proof passes.
+- **Clock accounting.**  The deadline uses the TM5800 hardware TSC (`CSR 4e0:62/63`) at the
+  fixed nominal 860.05 MHz (same as the proven RV32 S4 code and platform clock), not emulated
+  instruction time.  The runtime does not dynamically calibrate it; physical Dross guest logs
+  calibrating TSC against the 8254 read 860.033-860.086 MHz (~0.02% spread, under 0.1 s over
+  300 s).  `s4_init` captures the start once and every poll compares modular unsigned elapsed
+  ticks (`now - start` mod 2^32) against the remaining/grace limits, so crossing the low-32
+  boundary of TSC>>20 (about 60.6 days after TSC zero if firmware did not reset it) cannot
+  invert the comparison.
 - **Status.**  `S4_STATUS` in SYS state records idle/request/clean/clean-deadline/timeout/
-  abort-flush/abort-rtc/abort-pm1/abort-pmu/emergency.  The same events are appended to the
-  SCC-A diagnostic text ring shown by the HUD/camera (`S4:clean`, `S4:clean-deadline`,
+  abort-flush/abort-rtc/abort-pm1/abort-pmu/emergency/clean-late.  The same events are appended
+  to the SCC-A diagnostic text ring shown by the HUD/camera (`S4:clean`, `S4:clean-deadline`,
   `S4:deadline`, `S4:timeout`, `S4:abort-flush`, `S4:abort-rtc`, `S4:abort-pm1`,
-  `S4:abort-pmu`, `S4:emergency`).
+  `S4:abort-pmu`, `S4:emergency`, `S4:clean-late`).
 - **Offline tests.**  `tm5/test_quadra_stage2_s4.py` executes the generated Stage-2 binary on
   the TM5800 interpreter with device models for CMOS/PM1/PMU/PCI/KBC/OHCI/M5451/SCC and asserts
   exact register writes, ordering, all abort paths, deadline injection/grace timeout and the
