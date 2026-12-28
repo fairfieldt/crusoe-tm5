@@ -52,7 +52,7 @@ typedef struct {
     uint32_t next_addr;
 } usb_hc_t;
 
-static uint32_t usb_hid_count, usb_hid_devices, usb_hid_hcs_running;
+static uint32_t usb_hid_count, usb_hid_devices, usb_hid_hcs_running, usb_hid_init_resets;
 static uint32_t usb_lost; /* a device that is there did not answer: worth another start of the controller */
 static uint32_t usb_notes, usb_note[8][3]; /* the first failed control transfers: device and request, value, end state */
 
@@ -114,6 +114,7 @@ static void usb_hid_endpoint(usb_hc_t *h, uint32_t type, uint32_t addr, uint32_t
     uint32_t k = usb_hid_count;
     if (k >= USB_HID_EPS || mps == 0U || mps > USB_HID_BUF || ep == 0U || ep > 15U) return;
     if (type != USB_HID_KBD && type != USB_HID_MOUSE) return;
+    if (mps < 8U) mps = 8U; /* OHCI full-speed ED MPS minimum, as dross/user/usbd open()/retarget() clamp it */
     uint32_t ed_pa = h->pa + USB_HID_ED0 + 0x20U * k;
     uint32_t td = h->pa + USB_HID_TD0 + 16U * USB_HID_TDS * k;
     uint32_t buf = h->pa + USB_HID_BUF0 + USB_HID_BUF * USB_HID_TDS * k;
@@ -293,15 +294,34 @@ static void usb_controller(vu32 *op, uint32_t pa, uint32_t hc) {
     op[0x04 >> 2] = op[0x04 >> 2] & 0x200U; /* USBRESET */
     (void)op[0x04 >> 2];
     io_delay_ms(50);
-    op[0x08 >> 2] = 1U; /* software reset: 10 us, and then operational within 2 ms */
-    for (uint32_t i = 0; i < 1000U && (op[0x08 >> 2] & 1U); i++) {
+    /* Linux OHCI_QUIRK_INITRESET, which the VAIO's ALi M5237 (10b9:5237) needs: after one software reset it
+     * ignores HcFmInterval/HcPeriodicStart, leaving frame timing/periodic IN polling broken (control transfers
+     * still work through the control list).  Read them back and repeat HCR once when they did not take, exactly
+     * as dross/user/usbd/src/ohci/engine.rs run(). */
+    uint32_t init_reset = 0U;
+    for (;;) {
+        op[0x08 >> 2] = 1U; /* software reset: 10 us, and then operational within 2 ms */
+        for (uint32_t i = 0; i < 1000U; i++) {
+            if ((op[0x08 >> 2] & 1U) == 0U) break;
+            io_delay_ms(1);
+        }
+        if (init_reset) {
+            op[0x04 >> 2] = op[0x04 >> 2] & 0x200U; /* reset state, keep RWC */
+            (void)op[0x04 >> 2];
+        }
+        op[0x20 >> 2] = (uint32_t)(uintptr_t)h.ctl;
+        op[0x28 >> 2] = 0U;
+        op[0x18 >> 2] = h.hcca;
+        op[0x34 >> 2] = ((op[0x34 >> 2] ^ 0x80000000U) & 0x80000000U)
+                      | (((6U * (0x2EDFU - 210U)) / 7U) << 16) | 0x2EDFU;
+        op[0x40 >> 2] = (9U * 0x2EDFU) / 10U;
+        if ((op[0x34 >> 2] & 0x3FFF0000U) != 0U && op[0x40 >> 2] != 0U) break;
+        if (init_reset) break; /* still not taking: do not loop forever */
+        init_reset = 1U;
+        usb_hid_init_resets++;
     }
-    op[0x20 >> 2] = (uint32_t)(uintptr_t)h.ctl;
-    op[0x28 >> 2] = 0U;
-    op[0x18 >> 2] = h.hcca;
-    op[0x34 >> 2] = ((op[0x34 >> 2] ^ 0x80000000U) & 0x80000000U) | (((6U * (0x2EDFU - 210U)) / 7U) << 16) | 0x2EDFU;
-    op[0x40 >> 2] = (9U * 0x2EDFU) / 10U;
     op[0x04 >> 2] = (op[0x04 >> 2] & 0x200U) | 0x97U; /* operational, periodic and control lists */
+    op[0x0C >> 2] = 0xFFFFFFFFU;                       /* clear stale interrupt status */
     uint32_t a = (op[0x48 >> 2] & ~0x1000U) | 0x800U, ports = a & 15U, good = 2U * (a >> 24);
     op[0x48 >> 2] = a;
     op[0x50 >> 2] = 0x00010000U; /* global power on */
@@ -323,7 +343,7 @@ static void usb_controller(vu32 *op, uint32_t pa, uint32_t hc) {
 /* All controllers; returns the number of keyboards and mice found (at most USB_HID_EPS). */
 static uint32_t usb_hid_setup(uint32_t pa) {
     uint32_t hc = 0;
-    usb_hid_count = usb_hid_devices = usb_hid_hcs_running = usb_notes = 0;
+    usb_hid_count = usb_hid_devices = usb_hid_hcs_running = usb_hid_init_resets = usb_notes = 0;
     /* The loader owns one bounded, 256-byte-aligned region below the VAIO's ACPI-safe DRAM limit. */
     if ((pa & 0xFFU) != 0U || pa < 0x00010000U || pa > 0x06E00000U - USB_HID_SIZE) return 0U;
     usb_zero(pa, USB_HID_SIZE);

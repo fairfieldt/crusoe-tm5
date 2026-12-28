@@ -1033,6 +1033,8 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             put_hex16((uint16_t)usb_hid_devices);
             puts_both(" hcs: ");
             put_hex16((uint16_t)usb_hid_hcs_running);
+            puts_both(" ir: ");
+            put_hex16((uint16_t)usb_hid_init_resets);
             puts_both("\n");
             for (uint32_t i = 0; i < usb_notes; i++) {
                 puts_both("  USB request failed:");

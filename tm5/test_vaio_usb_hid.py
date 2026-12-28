@@ -56,7 +56,11 @@ static void print_hc(void) {
         if ((pci_read32(0, d, 0, 0x00) & 0xFFFFU) == 0xFFFFU) continue;
         if ((pci_read32(0, d, 0, 0x08) >> 8) != 0x0C0310U) continue;
         uint32_t bar = pci_read32(0, d, 0, 0x10) & ~0xFU;
-        ps("HCTL "); ph(d); ph(bar ? *(volatile uint32_t *)(uintptr_t)(bar + 4U) : 0U); ps("\n");
+        ps("HCTL "); ph(d);
+        ph(bar ? *(volatile uint32_t *)(uintptr_t)(bar + 4U) : 0U);
+        ph(bar ? *(volatile uint32_t *)(uintptr_t)(bar + 0x34U) : 0U);
+        ph(bar ? *(volatile uint32_t *)(uintptr_t)(bar + 0x40U) : 0U);
+        ps("\n");
     }
 }
 #include "vaio_usb_hid.h"
@@ -172,6 +176,12 @@ class TestVaioUsbHid(unittest.TestCase):
                 self.assertEqual(len(hctls), ncs, text)
                 self.assertEqual(sum(1 for v in hctls if v & 0xC0 == 0x80), active, [hex(v) for v in hctls])
                 self.assertEqual(sum(1 for v in hctls if v & 0xC0 == 0), ncs - active, [hex(v) for v in hctls])
+                for line in text.splitlines():
+                    if line.startswith("HCTL ") and int(line.split()[2], 16) & 0xC0 == 0x80:
+                        fmi, pstart = (int(v, 16) for v in line.split()[3:5])
+                        self.assertEqual((fmi >> 16) & 0x3FFF, 0x2778, line)
+                        self.assertEqual(fmi & 0x3FFF, 0x2EDF, line)
+                        self.assertEqual(pstart & 0x3FFF, 0x2A2F, line)
                 self.assertNotIn("HALTED", text)
                 lines = [x.split()[1:] for x in text.splitlines() if x.startswith("R ")]
                 self.assertEqual([x[1] for x in lines if x[0] == "00000001"],
@@ -186,6 +196,13 @@ class TestVaioUsbHid(unittest.TestCase):
         hctls = [int(x.split()[2], 16) for x in text.splitlines() if x.startswith("HCTL ")]
         self.assertEqual(len(hctls), 1, text)
         self.assertEqual(hctls[0] & 0xC0, 0, hex(hctls[0]))
+
+    def test_m5237_init_reset_quirk_present(self) -> None:
+        """The ALi M5237 needs OHCI_QUIRK_INITRESET: read back HcFmInterval/HcPeriodicStart and retry HCR once."""
+        src = (HERE / "vaio_usb_hid.h").read_text(encoding="utf-8")
+        self.assertIn("OHCI_QUIRK_INITRESET", src)
+        self.assertIn("0x3FFF0000U", src)
+        self.assertIn("usb_hid_init_resets", src)
 
 
 if __name__ == "__main__":
