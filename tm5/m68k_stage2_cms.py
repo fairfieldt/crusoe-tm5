@@ -2105,6 +2105,10 @@ def emit_m68k_opcodes(a: M68kStage2Asm) -> None:
     a.label("op4_to_ccr")
     a.cmpl(R_T0, 0x44C0)
     a.br_cc(CC_NE, "op4_to_sr")
+    if cpu040:
+        a.andi(R_T1, R_INSN, 0x38)
+        a.cmpi(R_T1, 8)                # An direct is not a legal source EA
+        a.br_cc(CC_E, "illegal_abort")
     a.addi(R_A0, 63, 2)
     a.call("ea_decode_low")
     a.addi(R_A0, 63, 2)

@@ -21,6 +21,7 @@ import random
 import re
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -101,6 +102,11 @@ def audit_translated(mem: bytes, *, hot: int | None = None, cold: int | None = N
 def jit_stats(serial: str) -> dict[str, int]:
     m = re.search(r"M68K:JIT((?: [A-Z]+=[0-9A-F]{8})+)", serial)
     return {k: int(v, 16) for k, v in re.findall(r"([A-Z]+)=([0-9A-F]{8})", m.group(1))} if m else {}
+
+
+def jit_bails(serial: str) -> dict[str, int]:
+    m = re.search(r"M68K:JITBAIL((?: [0-9A-F]+=[0-9A-F]{8})+)", serial)
+    return {k: int(v, 16) for k, v in re.findall(r"([0-9A-F]+)=([0-9A-F]{8})", m.group(1))} if m else {}
 
 
 # ----------------------------------------------------------------------------- programs
@@ -779,6 +785,393 @@ vectors:
     .long h_trap,0,0,0,0,0,0,0
 """
 
+# MOVE from CCR (42C0) / MOVE to CCR (44C0): every legal EA form, masking, upper SR bits,
+# destination Dn upper word, zero-extended memory destination, and flag preservation.
+PROG_JIT_CCR_FORMS = r"""
+    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea 0x24000,%a4
+    moveq #2,%d1
+    move.w #0xFFF1,0x21000:l
+    move.w #0xFFE2,0x21002:l
+    move.w #0xFFD3,0x21010:l
+    move.w #0xFFC4,0x21012:l
+    move.w #0xFFB5,0x21020:l
+    move.w #0xFFA6,0x21022:l
+    move.w #0xFF97,0x21024:l
+    move.w #0xFFE5,0x21030:l
+    move.w #0xFF97,0x4002:l
+    move.l #0x21030,0x23100:l
+    move.l #0x22060,0x23110:l
+    move.w #8,%d7
+loop:
+    lea 0x20040,%a0
+    lea 0x22040,%a1
+    lea 0x21000,%a2
+    lea 0x21020,%a3
+    | MOVE CCR,<ea>: Dn, (An), (An)+, -(An), d16(An), (d8,An,Xn), abs.L, abs.W, full format
+    move.w #0x2315,%sr
+    move.l #0xDEADBEEF,%d0
+    move.w %ccr,%d0
+    move.l %d0,(%a4)+
+    move.w %ccr,(%a0)
+    move.w %ccr,(%a0)+
+    move.w %ccr,-(%a1)
+    move.w %ccr,8(%a0)
+    move.w %ccr,4(%a0,%d1.w)
+    move.w %ccr,0x23002:l
+    move.w %ccr,(0x4000).w
+    move.w %ccr,([0x23110:l])
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.l %a0,(%a4)+
+    move.l %a1,(%a4)+
+    | flags must stay intact through a MOVE from CCR
+    move.w #0x270A,%sr
+    move.w %ccr,(%a0)
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    | MOVE <ea>,CCR: Dn, (An), (An)+, -(An), d16(An), (d8,An,Xn), abs.L, abs.W,
+    | d16(PC), (d8,PC,Xn), #imm, full format; source high bits ignored
+    move.w #0x2710,%sr
+    move.w #0xFFE9,%d2
+    move.w %d2,%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.w (%a2),%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.w (%a2)+,%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.l %a2,(%a4)+
+    move.w -(%a2),%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.l %a2,(%a4)+
+    move.w 16(%a2),%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.w (%a3,%d1.w),%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.w 0x21020:l,%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.w (0x4002).w,%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.w ptab(%pc),%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.w ptab(%pc,%d1.w),%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.w #0xFFE7,%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    move.w ([0x23100:l]),%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    | only CCR bits 4..0 change, S/IPL preserved
+    move.w #0x2315,%sr
+    move.w #0xFFFF,%ccr
+    move.w %sr,%d3
+    move.w %d3,(%a4)+
+    dbra %d7,loop
+    move.w 0x20040:l,%d3
+    move.w %d3,(%a4)+
+    move.w 0x20042:l,%d3
+    move.w %d3,(%a4)+
+    move.w 0x20044:l,%d3
+    move.w %d3,(%a4)+
+    move.w 0x2004a:l,%d3
+    move.w %d3,(%a4)+
+    move.w 0x2004c:l,%d3
+    move.w %d3,(%a4)+
+    move.w 0x2203e:l,%d3
+    move.w %d3,(%a4)+
+    move.w 0x22060:l,%d3
+    move.w %d3,(%a4)+
+    move.w 0x4000:l,%d3
+    move.w %d3,(%a4)+
+    move.w 0x23002:l,%d3
+    move.w %d3,(%a4)+
+    stop #0x2700
+    .align 2
+ptab: .word 0xFFC8,0xFFD9
+"""
+
+# Both MOVE CCR forms are unprivileged on the 68040 and preserve S/IPL in user mode.  The
+# privileged MOVE from SR still traps (vector 8), and its saved SR shows S=0 and the flags.
+PROG_JIT_CCR_USER = r"""
+    .text
+    .globl _start
+    .equ privcount, 0x24000
+_start:
+    lea 0x8000,%sp
+    lea vectors,%a0
+    movec %a0,%vbr
+    lea 0x20000,%a6
+    lea 0x7000,%a0
+    movec %a0,%msp
+    lea 0x6000,%a0
+    move.l %a0,%usp
+    pea user
+    clr.w -(%sp)
+    rte
+user:
+    lea 0x20200,%a0
+    lea 0x21000,%a1
+    move.w #0xFFE5,0x21000:l
+    move.w #0xFF97,0x4002:l
+    move.w #6,%d7
+uloop:
+    move.l #0xDEADBEEF,%d0
+    move.l #0x12345678,%d2
+    move.w %ccr,%d0
+    move.l %d0,(%a6)+
+    move.w #0xFFFF,%ccr
+    move.w %ccr,%d1
+    move.w %d1,(%a6)+
+    move.w (0x4002).w,%ccr
+    move.w %ccr,(%a0)+
+    move.w (%a1)+,%ccr
+    move.w %ccr,-(%a0)
+    move.w %sr,%d2
+    move.l %d2,(%a6)+
+    move.l privcount,(%a6)+
+    dbra %d7,uloop
+    trap #0
+    stop #0x2700
+h_priv:
+    addq.l #1,privcount
+    move.w (%sp),%d3
+    move.w %d3,(%a6)+
+    addq.l #2,2(%sp)
+    rte
+h_trap0:
+    move.w (%sp),%d3
+    move.w %d3,(%a6)+
+    move.l %d2,(%a6)+
+    move.l %a1,(%a6)+
+    move.l %a0,(%a6)+
+    move.w 0x20200:l,%d3
+    move.w 0x201fe:l,%d4
+    move.l %d3,(%a6)+
+    move.l %d4,(%a6)+
+    stop #0x2700
+    .align 4
+vectors:
+    .long 0,0,0,0,0,0,0,0
+    .long h_priv,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long h_trap0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+"""
+
+# Illegal EA encodings (An direct for both forms) fall back to the interpreter and raise the
+# illegal-instruction exception without corrupting the rest of the hot loop or its flags.
+PROG_JIT_CCR_ILLEGAL = r"""
+    .text
+    .globl _start
+    .equ illcount, 0x24000
+_start:
+    lea 0x8000,%sp
+    suba.l %a0,%a0
+    lea vectors,%a0
+    movec %a0,%vbr
+    lea 0x20000,%a6
+    moveq #0,%d2
+    move.w #9,%d7
+loop:
+    move.l #0x12345678,%d0
+    move.w #0x2715,%sr
+    .word 0x42c8
+    .word 0x44c8
+    move.w %ccr,%d1
+    move.w %d1,(%a6)+
+    addq.l #1,%d2
+    dbra %d7,loop
+    move.l illcount,(%a6)+
+    move.l %d2,(%a6)+
+    move.l %d0,(%a6)+
+    move.w %sr,(%a6)+
+    stop #0x2700
+h_ill:
+    addq.l #1,illcount
+    addq.l #2,2(%sp)
+    rte
+    .align 4
+vectors:
+    .long 0,0,0,0,h_ill,0,0,0
+    .long 0,0,0,0,0,0,0,0
+"""
+
+# Register-only loop for exact translated-instruction accounting: 5 instructions per iteration.
+PROG_JIT_CCR_LOOP = r"""
+    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    move.w #0x15,%ccr
+    move.w #100,%d7
+loop:
+    move.w %ccr,%d0
+    move.w %d0,%ccr
+    move.w %ccr,%d1
+    move.w %d1,%ccr
+    dbra %d7,loop
+    stop #0x2700
+"""
+
+# Tight compiler-generated memcpy/memset hot loops (compiler_builtins disassembly pattern):
+# 4-byte copies/stores with MOVE CCR save/restore around every pointer increment.
+PROG_JIT_CCR_COPY = r"""
+    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea 0x24000,%a6
+    lea 0x22000,%a2
+    move.l #0x13579BDF,%d5
+    move.w #1023,%d7
+fill:
+    move.l %d5,(%a2)+
+    add.l #0x01030507,%d5
+    dbra %d7,fill
+    | memset-style compiler loop: 4-byte stores, CCR saved/restored each iteration
+    move.l #0x5A5A5A5A,%d5
+    lea 0x21000,%a1
+    lea 0x22000,%a2
+    move.l %a1,%d4
+    move.l %a2,%d3
+    movea.l %d4,%a0
+mem_set_loop:
+    move.l %d5,(%a0)
+    move.l %a0,%d4
+    add.l #4,%d4
+    move.l %d4,%d6
+    sub.l %d3,%d6
+    move.w %ccr,%d6
+    movea.l %d4,%a0
+    move.w %d6,%ccr
+    bcs.s mem_set_loop
+    | memcpy-style compiler loop: 4-byte copies, CCR saved/restored each iteration
+    lea 0x22000,%a1
+    lea 0x23000,%a0
+    move.l #0x24000,%d3
+mem_cpy_loop:
+    move.l (%a1),(%a0)
+    move.l %a1,%d0
+    add.l #4,%d0
+    move.l %a0,%d2
+    add.l #4,%d2
+    move.l %d2,%d4
+    sub.l %d3,%d4
+    move.w %ccr,%d4
+    movea.l %d2,%a0
+    move.w %d4,%ccr
+    move.w %ccr,%d2
+    movea.l %d0,%a1
+    move.w %d2,%ccr
+    bcs.s mem_cpy_loop
+    lea 0x21000,%a0
+    moveq #0,%d0
+    move.w #1023,%d7
+1:  add.l (%a0)+,%d0
+    rol.l #3,%d0
+    dbra %d7,1b
+    move.l %d0,(%a6)+
+    lea 0x23000,%a0
+    move.w #1023,%d7
+2:  add.l (%a0)+,%d0
+    rol.l #3,%d0
+    dbra %d7,2b
+    move.l %d0,(%a6)+
+    move.l %a0,(%a6)+
+    move.l %a1,(%a6)+
+    stop #0x2700
+"""
+
+# Model-only end-to-end benchmark: 1000 trap syscalls alternating the same compiler-style
+# 256-byte memcpy/memset loops.  Timing is the QEMU TM5800 model's host wall time, not VAIO speed.
+PROG_JIT_CCR_BENCH = r"""
+    .text
+    .globl _start
+_start:
+    lea 0x8000,%sp
+    lea vectors,%a0
+    movec %a0,%vbr
+    lea 0x24000,%a6
+    lea 0x22000,%a2
+    move.l #0x13579BDF,%d5
+    move.w #63,%d7
+fill:
+    move.l %d5,(%a2)+
+    add.l #0x01030507,%d5
+    dbra %d7,fill
+    move.w #999,%d7
+sys_loop:
+    move.l %d7,%d0
+    andi.l #1,%d0
+    trap #0
+    add.l 0x21000:l,%d0
+    add.l %d0,(%a6)+
+    dbra %d7,sys_loop
+    stop #0x2700
+h_syscall:
+    tst.l %d0
+    beq.s do_memset
+    lea 0x22000,%a1
+    lea 0x23000,%a0
+    move.l #0x23100,%d3
+mem_cpy_loop:
+    move.l (%a1),(%a0)
+    move.l %a1,%d0
+    add.l #4,%d0
+    move.l %a0,%d2
+    add.l #4,%d2
+    move.l %d2,%d4
+    sub.l %d3,%d4
+    move.w %ccr,%d4
+    movea.l %d2,%a0
+    move.w %d4,%ccr
+    move.w %ccr,%d2
+    movea.l %d0,%a1
+    move.w %d2,%ccr
+    bcs.s mem_cpy_loop
+    rte
+do_memset:
+    move.l #0x5A5A5A5A,%d5
+    lea 0x21000,%a1
+    move.l #0x21100,%d3
+    move.l %a1,%d4
+    movea.l %d4,%a0
+mem_set_loop:
+    move.l %d5,(%a0)
+    move.l %a0,%d4
+    add.l #4,%d4
+    move.l %d4,%d6
+    sub.l %d3,%d6
+    move.w %ccr,%d6
+    movea.l %d4,%a0
+    move.w %d6,%ccr
+    bcs.s mem_set_loop
+    rte
+    .align 4
+vectors:
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+    .long h_syscall,0,0,0,0,0,0,0
+    .long 0,0,0,0,0,0,0,0
+"""
+
 PROG_JIT_CHAIN = r"""    .text
     .globl _start
 _start:
@@ -973,7 +1366,8 @@ FLAG_WRITES = (
     "lsl.l #3,%d0", "lsl.w #3,%d0", "lsl.b #8,%d0", "lsr.l #1,%d0", "lsr.w #2,%d0", "lsr.b #3,%d0",
     "asl.l #2,%d0", "asl.w #1,%d0", "asl.b #4,%d0", "asr.l #2,%d0", "asr.w #8,%d0", "asr.b #1,%d0",
     "rol.l #5,%d0", "rol.w #8,%d0", "rol.b #3,%d0", "ror.l #2,%d0", "ror.w #8,%d0", "ror.b #7,%d0",
-    "lsl.l %d4,%d0", "asr.l %d1,%d0", "move.l %d1,%d2; lsr.l #7,%d2", "moveq #17,%d2; ror.l %d2,%d0")
+    "lsl.l %d4,%d0", "asr.l %d1,%d0", "move.l %d1,%d2; lsr.l #7,%d2", "moveq #17,%d2; ror.l %d2,%d0",
+    "move.w %d1,%ccr")
 
 
 def dropped_flag_faults() -> tuple[str, ...]:
@@ -1700,9 +2094,12 @@ class TestM68k040Jit(unittest.TestCase):
             st = jit_stats(s1)
             if th == 1:
                 self.assertGreaterEqual(st.get("BLK", 0), min_blocks, f"{name}/th{th}: too few translations\n{s1[-2000:]}")
-            stats = st if th == thresholds[0] else stats
+            if th == thresholds[0]:
+                stats = st
+                self.last_serial = s1
             print(f"  [jit {name:14s} th={th}] identical to the interpreter: RET={got['ret']} "
                   f"BLK={st.get('BLK')} INS={st.get('INS')} SMC={st.get('SMC')} NOJ={st.get('NOJ')} CHN={st.get('CHN')}")
+        self.last_report = base
         if ref:
             q = run_ref_040(img, dump=dump)
             if q is not None:
@@ -1806,6 +2203,85 @@ class TestM68k040Jit(unittest.TestCase):
         img = make_image(assemble(PROG_JIT_SR))
         for poll, timer in ((1000, (0, 0)), (37, (3, 3)), (5, (3, 7)), (1, (3, 40))):
             self.check(f"sr{poll}", img, poll_every=poll, timer=timer, ref=False)
+
+    def test_move_ccr_all_forms(self) -> None:
+        """MOVE CCR/MOVE to CCR: every legal EA form, immediates, flags and SR upper bits."""
+        st = self.check("moveccr", make_image(assemble(PROG_JIT_CCR_FORMS)), dump=(0x20000, 0x5000))
+        bail = jit_bails(self.last_serial)
+        self.assertGreaterEqual(st.get("BLK", 0), 2)
+        self.assertGreaterEqual(st.get("INS", 0), 80)
+        self.assertLess(st.get("XI", 0), 100, "legal MOVE CCR forms side-exit too much")
+        self.assertLessEqual(bail.get("4", 0), 3, "line-4 MOVE CCR instructions still bail")
+
+    def test_move_ccr_user_mode(self) -> None:
+        """Both MOVE CCR forms are unprivileged and keep S/IPL in user mode; MOVE SR still traps."""
+        st = self.check("moveccruser", make_image(assemble(PROG_JIT_CCR_USER)), dump=(0x20000, 0x300))
+        mem = self.last_report["mem"]
+        self.assertEqual(mem[:4], bytes.fromhex("dead0000"))
+        self.assertGreaterEqual(st.get("BLK", 0), 1)
+        self.assertGreater(st.get("JR", 0), 50)
+        bail = jit_bails(self.last_serial)
+        self.assertLessEqual(bail.get("4", 0), 20)
+
+    def test_move_ccr_illegal_ea_fallback(self) -> None:
+        """An-direct EAs are illegal for both forms; fallback raises vector 4 and keeps looping."""
+        st = self.check("moveccrill", make_image(assemble(PROG_JIT_CCR_ILLEGAL)), dump=(0x20000, 0x100))
+        mem = self.last_report["mem"]
+        self.assertEqual(mem[:20], b"\x00\x15" * 10)
+        self.assertEqual(struct.unpack_from(">III", mem, 20), (20, 10, 0x12345678))
+        self.assertEqual(struct.unpack_from(">H", mem, 32)[0], 0x2700)
+        self.assertGreaterEqual(st.get("BLK", 0), 1)
+        self.assertGreater(st.get("XI", 0), 10)
+
+    def test_move_ccr_jit_instruction_accounting(self) -> None:
+        """A register-only hot loop retires exactly 5 translated instructions per iteration."""
+        st = self.check("moveccrloop", make_image(assemble(PROG_JIT_CCR_LOOP)), dump=(0x20000, 0))
+        self.assertEqual(st.get("INS"), 5)
+        self.assertEqual(st.get("BLK"), 1)
+        self.assertEqual(st.get("JR"), 500)
+        self.assertEqual(st.get("XI"), 0)
+        self.assertEqual(jit_bails(self.last_serial).get("4"), 1)
+
+    def test_move_ccr_compiler_copy_loops(self) -> None:
+        """Tight compiled memcpy/memset 4-byte loops save/restore CCR every iteration."""
+        st = self.check("moveccrcopy", make_image(assemble(PROG_JIT_CCR_COPY)), dump=(0x21000, 0x3400))
+        mem = self.last_report["mem"]
+        self.assertEqual(mem[:0x1000], b"\x5a" * 0x1000)
+        self.assertEqual(mem[0x1000:0x2000], mem[0x2000:0x3000])
+        self.assertNotEqual(mem[0x3000:0x3008], b"\x00" * 8)
+        self.assertLessEqual(st.get("XI", 0), 4, "compiler copy loops leave translated code")
+        self.assertGreater(st.get("JR", 0), 20000)
+        self.assertGreaterEqual(st.get("BLK", 0), 4)
+        self.assertLessEqual(jit_bails(self.last_serial).get("4", 0), 4)
+
+    def test_move_ccr_syscall_copy_model_benchmark(self) -> None:
+        """Model-only end-to-end benchmark: 1000 trap syscalls alternating 256-byte compiler-style
+        memcpy/memset loops.  Times are QEMU TM5800-model host wall times, NOT physical VAIO speed."""
+        img = make_image(assemble(PROG_JIT_CCR_BENCH))
+        dump = (0x21000, 0x4000)
+        t0 = time.monotonic()
+        base, s0 = run_flat(img, jit=False, dump=dump, timeout_s=240)
+        t_interp = time.monotonic() - t0
+        self.assertIsNotNone(base, f"benchmark interpreter gave no report\n{s0[-2000:]}")
+        assert base is not None
+        t0 = time.monotonic()
+        got, s1 = run_flat(img, jit=True, thresh=1, dump=dump, timeout_s=240)
+        t_jit = time.monotonic() - t0
+        self.assertIsNotNone(got, f"benchmark JIT gave no report\n{s1[-2000:]}")
+        assert got is not None
+        for k in sorted(set(base) | set(got)):
+            if k != "tlbm":
+                self.assertEqual(got.get(k), base.get(k), f"benchmark: {k} differs")
+        mem = base["mem"]
+        self.assertEqual(mem[:0x100], b"\x5a" * 0x100)
+        self.assertEqual(mem[0x1000:0x1100], mem[0x2000:0x2100])
+        st = jit_stats(s1)
+        self.assertGreater(st.get("JR", 0), 500000)
+        self.assertLessEqual(st.get("XI", 0), 8)
+        self.assertGreaterEqual(st.get("BLK", 0), 5)
+        print(f"  [MODEL-ONLY move-ccr syscall/memcpy benchmark; QEMU TM5800 model, not physical speed] "
+              f"interpreter={t_interp:.3f}s jit={t_jit:.3f}s model-ratio={t_interp / max(t_jit, 1e-9):.2f}x "
+              f"RET={got['ret']} JR={st.get('JR')} XI={st.get('XI')} BLK={st.get('BLK')}")
 
     def test_random_flag_sequences(self) -> None:
         """Randomised ALU / shift / bit / Scc / MUL / MOVEM sequences with random CCR inputs."""

@@ -1180,6 +1180,20 @@ def _define_templates() -> None:
             a.movl(R_V5, p.v)
             {"and": a.and_, "or": a.or_, "eor": a.xor}[nm](p.d, R_SR, R_V5)
 
+    # MOVE to CCR (44C0): only CCR bits 4..0 change; S/T/IPL/M and every other SR bit stay.
+    @template("tccr", "r:s")
+    def _(a, p):
+        a.andl(R_V5, p.s, 0x1F)
+        a.andl(R_SR, R_SR, 0xFFFFFFE0)
+        a.or_(R_SR, R_SR, R_V5)
+        a.shri(XFB, R_V5, 4)
+        a.addi(XFA, 63, 0)
+
+    # MOVE from CCR (42C0): XV = CCR (the low five SR bits, upper bits zero).
+    @template("ldccr")
+    def _(a, p):
+        a.andl(XV, R_SR, 0x1F)
+
     @template("odd", "r:s b:t")
     def _(a, p):
         a.testi(p.s, 1)
@@ -5189,7 +5203,8 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.label("j4_a")
     a.andl(R_V0, C_OP, 0xFFC0)
     _chain(a, R_V0, [(0x4E80, "j4_jsr"), (0x4EC0, "j4_jmp"), (0x4840, "j4_pea"),
-                     (0x40C0, "j4_fsr"), (0x46C0, "j4_tsr")], "j4_b")
+                     (0x40C0, "j4_fsr"), (0x42C0, "j4_fccr"), (0x44C0, "j4_tccr"),
+                     (0x46C0, "j4_tsr")], "j4_b")
     a.label("j4_b")
     a.andl(R_V0, C_OP, 0xFFF8)
     _chain(a, R_V0, [(0x4E50, "j4_link"), (0x4E58, "j4_unlk"), (0x4880, "j4_extw"), (0x48C0, "j4_extl"),
@@ -5257,6 +5272,67 @@ def _emit_handlers(a: M68k040Asm) -> None:
     a.br("jc_next")
     a.label("j4_ext2")
     a.call("em_extbl")
+    a.br("jc_next")
+
+    # MOVE CCR,<ea> (42C0), unprivileged: data-alterable destination, word zero-extended.
+    # Materialise the lazy flags first (including X), then read the low five SR bits.
+    a.label("j4_fccr")
+    a.andl(C_X, C_OP, 0x3F)
+    _ea_check(a, C_X, EA_DALT)
+    a.mov(R_A0, C_X)
+    a.addi(R_A1, 63, 2)
+    a.addi(R_A2, 63, XA)
+    a.call("jc_ea")
+    cst(a, "DK", R_V0)
+    cst(a, "DV", R_V1)
+    a.call("jc_mat_hot")
+    a.call("em_xout")
+    T(a, "ldccr")
+    cld(a, R_V0, "DK")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "j4fc_reg")
+    a.cmpi(R_V0, 1)
+    a.br_cc(CC_NE, "jc_bail")
+    cld(a, R_A0, "DV")
+    a.addi(R_A1, 63, XV)
+    a.addi(R_A2, 63, 2)
+    a.call("jc_wr")
+    a.call("jc_apply_pend")
+    a.br("jc_next")
+    a.label("j4fc_reg")
+    cld(a, R_A0, "DV")
+    a.addi(R_A1, 63, XV)
+    a.addi(R_A2, 63, 2)
+    a.call("jc_wreg")
+    a.br("jc_next")
+
+    # MOVE <ea>,CCR (44C0), unprivileged: data source (no An), only CCR bits 4..0 change.
+    a.label("j4_tccr")
+    a.andl(C_X, C_OP, 0x3F)
+    _ea_check(a, C_X, EA_DATA)
+    a.mov(R_A0, C_X)
+    a.addi(R_A1, 63, 2)
+    a.addi(R_A2, 63, XA)
+    a.call("jc_ea")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "j4tc_reg")
+    a.cmpi(R_V0, 2)
+    a.br_cc(CC_E, "j4tc_imm")
+    a.mov(R_A0, R_V1)
+    a.addi(R_A1, 63, 1)
+    a.addi(R_A2, 63, 2)
+    a.call("jc_rd")
+    a.br("j4tc_got")
+    a.label("j4tc_reg")
+    T(a, "mov", XV, Rg(R_V1))
+    a.br("j4tc_got")
+    a.label("j4tc_imm")
+    T(a, "li", XV, Rg(R_V1))
+    a.label("j4tc_got")
+    a.call("jc_apply_pend")
+    T(a, "tccr", XV)
+    a.addi(C_KIND, 63, K_NONE)
+    a.movl(C_KREG, 0xFF)
     a.br("jc_next")
 
     # MOVE SR,Dn / MOVE SR,-(SP)
