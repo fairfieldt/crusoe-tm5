@@ -284,8 +284,10 @@ static int usb_controller_stop(vu32 *op) {
     return (state & 0xC0U) == 0U && (op[0x10 >> 2] & 0x80000000U) == 0U;
 }
 
-/* One start of a controller and a look at all its ports. */
-static void usb_controller(vu32 *op, uint32_t pa, uint32_t hc) {
+/* One start of a controller and a look at all its ports.  `initreset` is Linux's OHCI_QUIRK_INITRESET:
+ * the VAIO's ALi M5237 (10b9:5237) is statically known to need it (ohci-pci.c), and any controller whose
+ * HcFmInterval/HcPeriodicStart read back bogus gets it as a retry too (ohci-hcd.c). */
+static void usb_controller(vu32 *op, uint32_t pa, uint32_t hc, uint32_t initreset) {
     usb_hc_t h = {op, pa, pa + 0x100U * hc, (vu32 *)(uintptr_t)(pa + 0x300U + 0x20U * hc), 1U};
     h.ctl[0] = 0x4000U;
     h.ctl[1] = h.ctl[2] = pa + 0x400U;
@@ -294,20 +296,24 @@ static void usb_controller(vu32 *op, uint32_t pa, uint32_t hc) {
     op[0x04 >> 2] = op[0x04 >> 2] & 0x200U; /* USBRESET */
     (void)op[0x04 >> 2];
     io_delay_ms(50);
-    /* Linux OHCI_QUIRK_INITRESET, which the VAIO's ALi M5237 (10b9:5237) needs: after one software reset it
-     * ignores HcFmInterval/HcPeriodicStart, leaving frame timing/periodic IN polling broken (control transfers
-     * still work through the control list).  Read them back and repeat HCR once when they did not take, exactly
-     * as dross/user/usbd/src/ohci/engine.rs run(). */
-    uint32_t init_reset = 0U;
+    /* Linux OHCI_QUIRK_INITRESET: write HcControl's reset state after HCR, before the frame registers.  The
+     * M5237 needs this on its first attempt, not only after a failed readback (as dross usbd engine run() does
+     * with its dynamic check). */
+    uint32_t quirk = initreset ? 1U : 0U;
+    uint32_t counted = 0U;
     for (;;) {
         op[0x08 >> 2] = 1U; /* software reset: 10 us, and then operational within 2 ms */
         for (uint32_t i = 0; i < 1000U; i++) {
             if ((op[0x08 >> 2] & 1U) == 0U) break;
             io_delay_ms(1);
         }
-        if (init_reset) {
+        if (quirk) {
             op[0x04 >> 2] = op[0x04 >> 2] & 0x200U; /* reset state, keep RWC */
             (void)op[0x04 >> 2];
+            if (!counted) {
+                usb_hid_init_resets++;
+                counted = 1U;
+            }
         }
         op[0x20 >> 2] = (uint32_t)(uintptr_t)h.ctl;
         op[0x28 >> 2] = 0U;
@@ -316,9 +322,8 @@ static void usb_controller(vu32 *op, uint32_t pa, uint32_t hc) {
                       | (((6U * (0x2EDFU - 210U)) / 7U) << 16) | 0x2EDFU;
         op[0x40 >> 2] = (9U * 0x2EDFU) / 10U;
         if ((op[0x34 >> 2] & 0x3FFF0000U) != 0U && op[0x40 >> 2] != 0U) break;
-        if (init_reset) break; /* still not taking: do not loop forever */
-        init_reset = 1U;
-        usb_hid_init_resets++;
+        if (quirk) break; /* still not taking after the quirk reset: do not loop forever */
+        quirk = 1U;       /* bogus readback: enable the quirk and retry once, as ohci-hcd.c does */
     }
     op[0x04 >> 2] = (op[0x04 >> 2] & 0x200U) | 0x97U; /* operational, periodic and control lists */
     op[0x0C >> 2] = 0xFFFFFFFFU;                       /* clear stale interrupt status */
@@ -348,7 +353,9 @@ static uint32_t usb_hid_setup(uint32_t pa) {
     if ((pa & 0xFFU) != 0U || pa < 0x00010000U || pa > 0x06E00000U - USB_HID_SIZE) return 0U;
     usb_zero(pa, USB_HID_SIZE);
     for (uint8_t dev = 0; dev < 32U && hc < 2U; dev++) {
-        if ((pci_read32(0, dev, 0, 0x00) & 0xFFFFU) == 0xFFFFU || (pci_read32(0, dev, 0, 0x08) >> 8) != 0x0C0310U) continue;
+        uint32_t id = pci_read32(0, dev, 0, 0x00);
+        if ((id & 0xFFFFU) == 0xFFFFU || (pci_read32(0, dev, 0, 0x08) >> 8) != 0x0C0310U) continue;
+        uint32_t m5237 = ((id & 0xFFFFU) == 0x10B9U && (id >> 16) == 0x5237U) ? 1U : 0U;
         uint32_t bar = pci_read32(0, dev, 0, 0x10) & ~0xFU;
         if (bar == 0U) continue;
         pci_write16(0, dev, 0, 0x04, (uint16_t)(pci_read16(0, dev, 0, 0x04) | 6U)); /* memory, bus master */
@@ -356,7 +363,7 @@ static uint32_t usb_hid_setup(uint32_t pa) {
         vu32 *op = (vu32 *)(uintptr_t)bar;
         for (uint32_t tries = 0; tries < 3U; tries++) {
             usb_lost = 0U;
-            usb_controller(op, pa, hc);
+            usb_controller(op, pa, hc, m5237);
             if (usb_hid_count != before) break; /* reports are queued: this controller stays running */
             (void)usb_controller_stop(op);       /* nothing to serve here: leave it quiet */
             if (usb_lost == 0U) break;

@@ -198,10 +198,12 @@ class TestVaioUsbHid(unittest.TestCase):
         self.assertEqual(hctls[0] & 0xC0, 0, hex(hctls[0]))
 
     def test_m5237_init_reset_quirk_present(self) -> None:
-        """The ALi M5237 needs OHCI_QUIRK_INITRESET: read back HcFmInterval/HcPeriodicStart and retry HCR once."""
+        """The ALi M5237 needs OHCI_QUIRK_INITRESET statically; bogus frame-register readback retries once."""
         src = (HERE / "vaio_usb_hid.h").read_text(encoding="utf-8")
         self.assertIn("OHCI_QUIRK_INITRESET", src)
         self.assertIn("0x3FFF0000U", src)
+        self.assertIn("0x5237U", src)
+        self.assertIn("0x10B9U", src)
         self.assertIn("usb_hid_init_resets", src)
 
 
