@@ -1096,6 +1096,14 @@ void kmain(uint32_t magic, const mb_info_t *mbi) {
             }
             __asm__ volatile("cli");
             wbinvd();
+            /* Reload the watchdog immediately before handoff.  The earlier arm still catches
+             * hangs in the framebuffer/audio/NTFS work between the two arms, but the Stage-2
+             * S4 deadline is measured from Stage-2 init and must not lose its grace+margin to
+             * slow loader work.  Writing reg 0xCC restarts the ALi M7101 countdown (Linux
+             * alim1535_wdt keepalive does the same). */
+            if (!RV32_NO_WATCHDOG) {
+                arm_ali_m7101_watchdog((uint8_t)RV32_WDT_REGCC);
+            }
             /* Fire WRMSR 0x8086C0DF (CALL or TAKEOVER into Stage-2!) */
             uint32_t rlo = STAGE2_PKG_GUEST_PA, rhi = 0U;
             wrmsr_ret(0x8086C0DFU, &rlo, &rhi);

@@ -148,15 +148,16 @@ class DeadlinePolicy(unittest.TestCase):
         # Dross init's storage drain budget is 20 s; the serial-A grace must cover it.
         self.assertGreaterEqual(S4_GRACE_SECONDS, 20)
         self.assertEqual(S4_GRACE_SECONDS, 30)
-        self.assertEqual(S4_WATCHDOG_MARGIN_SECONDS, 5)
-        # 300 s rounds up to 5 min in reg 0xCC (0x85), so the deadline is 300-30-5 = 265 s.
+        self.assertEqual(S4_WATCHDOG_MARGIN_SECONDS, 10)
+        # 300 s rounds up to 5 min in reg 0xCC (0x85), so the deadline is 300-30-10 = 260 s.
         regcc = vqb.wdt_regcc_for_seconds(300)
         self.assertEqual(regcc, 0x85)
         self.assertEqual(vqb.wdt_seconds_from_regcc(regcc), 300)
-        self.assertEqual(vqb.s4_deadline_for_wdt_seconds(300), 265)
-        self.assertEqual(vqb.s4_deadline_for_wdt_seconds(90), 55)
+        self.assertEqual(vqb.s4_deadline_for_wdt_seconds(300), 260)
+        self.assertEqual(vqb.s4_deadline_for_wdt_seconds(90), 50)
         # Too short to fit grace + margin: deadline disabled, watchdog remains emergency-only.
-        self.assertEqual(vqb.s4_deadline_for_wdt_seconds(35), 0)
+        self.assertEqual(vqb.s4_deadline_for_wdt_seconds(40), 0)
+        self.assertEqual(vqb.s4_deadline_for_wdt_seconds(41), 1)
         self.assertEqual(vqb.s4_deadline_for_wdt_seconds(0), 0)
 
 

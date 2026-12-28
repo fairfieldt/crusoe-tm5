@@ -177,7 +177,6 @@ def run(c, dev: Vaio, syms: dict[str, int], entry: str, *, tsc: int | None = Non
         for n in stop_at:
             hooks[syms[n]] = n
     hooks.setdefault(syms["s4_spin"], "s4_spin")
-    hooks.setdefault(syms["s4_failed_halt"], "s4_failed_halt")
     start = c.steps
     inject_cb = None
     while c.steps - start < max_steps:
@@ -503,21 +502,25 @@ class DeadlineTests(unittest.TestCase):
         how = run(c, dev, syms, "s4_poll", tsc=tsc, max_steps=50_000)
         self.assertEqual(how, "ret")
 
+    @staticmethod
+    def at(start_ticks: int, delta_ticks: int) -> int:
+        """Raw 64-bit TSC whose >>20 low word is start_ticks+delta (mod 2^32)."""
+        return ((start_ticks + delta_ticks) & 0xFFFFFFFF) << 20
+
+    START_TICKS = (5 << 30) >> 20
+
     def test_before_deadline_is_silent(self):
         c, syms, dev = self._cpu(5)
-        start = 5 << 30
-        deadline_now = start >> 20
-        before = (deadline_now - 10) << 20
-        self.poll(c, syms, dev, before)
+        start = self.START_TICKS
+        self.poll(c, syms, dev, self.at(start, s4.deadline_ticks(5) - 10))
         self.assertEqual(state(c), s4.S4_S_IDLE)
         self.assertEqual(dev.injected, [])
         self.assertEqual(dev.writes, [])
 
     def test_deadline_injects_serial_shutdown_then_waits_for_via2(self):
         c, syms, dev = self._cpu(5)
-        start = 5 << 30
-        deadline_ticks = (start >> 20) + int(5 * s4.DEADLINE_HZ)
-        t = (deadline_ticks + 1) << 20
+        start = self.START_TICKS
+        t = self.at(start, s4.deadline_ticks(5) + 1)
         self.poll(c, syms, dev, t)
         self.assertEqual(state(c), s4.S4_S_REQ)
         self.assertEqual(status(c), s4.S4_ST_DEADLINE_REQ)
@@ -539,9 +542,8 @@ class DeadlineTests(unittest.TestCase):
 
     def test_busy_receiver_does_not_advance_command_index(self):
         c, syms, dev = self._cpu(5)
-        start = 5 << 30
-        deadline_ticks = (start >> 20) + int(5 * s4.DEADLINE_HZ)
-        t = (deadline_ticks + 1) << 20
+        start = self.START_TICKS
+        t = self.at(start, s4.deadline_ticks(5) + 1)
         dev.accept_inject = False
         self.poll(c, syms, dev, t)
         for _ in range(5):
@@ -550,27 +552,71 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(rtc_value(c), 0)
         self.assertEqual(status(c), s4.S4_ST_DEADLINE_REQ)
 
-    def test_grace_timeout_marks_failure_without_s4_and_no_poweroff(self):
+    def test_grace_timeout_marks_failure_and_late_clean_is_accepted(self):
         c, syms, dev = self._cpu(5)
-        start = 5 << 30
-        deadline_ticks = (start >> 20) + int(5 * s4.DEADLINE_HZ)
-        t = (deadline_ticks + 1) << 20
+        start = self.START_TICKS
+        t = self.at(start, s4.deadline_ticks(5) + 1)
         self.poll(c, syms, dev, t)
         for _ in range(10):
             self.poll(c, syms, dev, t)
         self.assertEqual(bytes(dev.injected), s4.SERIAL_SHUTDOWN_CMD)
-        after_grace = (deadline_ticks + int(s4.S4_GRACE_SECONDS * s4.DEADLINE_HZ) + 2) << 20
+        after_grace = self.at(start, s4.deadline_ticks(5) + s4.deadline_ticks(s4.S4_GRACE_SECONDS) + 2)
         self.poll(c, syms, dev, after_grace)
         self.assertEqual(state(c), s4.S4_S_FAILED)
         self.assertEqual(status(c), s4.S4_ST_TIMEOUT)
         self.assertFalse(dev.powered_off)
         self.assertNotIn(("io_quiesce", 1), dev.writes)
         self.assertIn("S4:timeout", dev.status_text)
-        # A late VIA2 write cannot become a forced/S4 exit after the grace failure.
+        # No forced/unclean S4 on timeout, but a later clean VIA2 is accepted as late clean
+        # and still has to pass the flush proof before any S4 entry.
         how = run(c, dev, syms, "s4_guest_shutdown", tsc=after_grace)
-        self.assertEqual(how, "failed_halt")
-        self.assertFalse(dev.powered_off)
+        self.assertEqual(how, "off")
+        self.assertTrue(dev.powered_off)
+        self.assertEqual(status(c), s4.S4_ST_CLEAN_LATE)
+        self.assertIn(("io_quiesce", 1), dev.writes)
+        self.assertIn("S4:clean-late", dev.status_text)
+        self.assertEqual(dev.off_writes, [(s4.PM1_CNT_REAL, 0x3001)])
+
+    def test_late_clean_flush_failure_aborts_without_poweroff(self):
+        c, syms, dev = self._cpu(5)
+        start = self.START_TICKS
+        self.poll(c, syms, dev, self.at(start, s4.deadline_ticks(5) + 1))
+        t = self.at(start, s4.deadline_ticks(5) + s4.deadline_ticks(s4.S4_GRACE_SECONDS) + 2)
+        self.poll(c, syms, dev, t)
         self.assertEqual(status(c), s4.S4_ST_TIMEOUT)
+        dev.quiesce_rc = 0
+        how = run(c, dev, syms, "s4_guest_shutdown", tsc=t)
+        self.assertEqual(how, "spin")
+        self.assertFalse(dev.powered_off)
+        self.assertEqual(dev.off_writes, [])
+        self.assertEqual(status(c), s4.S4_ST_ABORT_FLUSH)
+        self.assertIn("S4:clean-late", dev.status_text)
+        self.assertIn("S4:abort-flush", dev.status_text)
+
+    def test_deadline_and_grace_survive_tsc20_32bit_wrap(self):
+        start_ticks = 0xFFFFFFE0
+        self.assertGreater(start_ticks + s4.deadline_ticks(5) + s4.deadline_ticks(30), 0xFFFFFFFF)
+        c, syms = make_cpu(5)
+        dev = Vaio()
+        init_cpu(c, syms, tsc=start_ticks << 20)
+        # 10 ticks before the deadline, after the low-32 wrap has occurred.
+        self.poll(c, syms, dev, self.at(start_ticks, s4.deadline_ticks(5) - 10))
+        self.assertEqual(state(c), s4.S4_S_IDLE)
+        self.assertEqual(dev.injected, [])
+        # Crossing the deadline succeeds modulo 2^32.
+        t = self.at(start_ticks, s4.deadline_ticks(5) + 1)
+        self.poll(c, syms, dev, t)
+        self.assertEqual(state(c), s4.S4_S_REQ)
+        self.assertEqual(status(c), s4.S4_ST_DEADLINE_REQ)
+        self.assertEqual(dev.injected, [ord("s")])
+        # Grace still counts elapsed, not absolute wrapped "now < grace".
+        self.poll(c, syms, dev, self.at(start_ticks, s4.deadline_ticks(5) + 100))
+        self.assertEqual(state(c), s4.S4_S_REQ)
+        self.poll(c, syms, dev, self.at(
+            start_ticks, s4.deadline_ticks(5) + s4.deadline_ticks(30) + 2))
+        self.assertEqual(state(c), s4.S4_S_FAILED)
+        self.assertEqual(status(c), s4.S4_ST_TIMEOUT)
+        self.assertFalse(dev.powered_off)
 
     def test_no_deadline_build_is_disabled(self):
         c, syms, dev = self._cpu(0)

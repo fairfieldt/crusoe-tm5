@@ -16,7 +16,8 @@ Two entry points end the Quadra runtime on a physical VAIO:
     after the guest drains its filesystems and clears the VIA2 power-off bit do we run the
     S4 sequence.  If the guest does not confirm within the grace window, we record a timeout
     failure and leave the machine running for the watchdog (emergency fallback), never a
-    forced/unclean S4.
+    forced/unclean S4.  A later guest-initiated clean VIA2 power-off is still accepted as a
+    "late clean" S4 (the flush proof is still required), with its own status/text marker.
 
 Hardware sequence (physical VAIO PCG-C1MSX, TM5800 Stage-2 takeover, SMM off):
   - quiesce ESP (cancel request, reset controller, lower IRQ/DRQ), issue ATA FLUSH CACHE
@@ -111,13 +112,24 @@ RTC_UPDATING = 0x80
 WAKE_SECONDS = 8
 
 # Real-stage-2 deadlines: start the serial-A shutdown request early enough for Dross init's
-# 20 s filesystem drain (DRAIN_NS) plus service/graphics stop, with a small margin before the
-# loader watchdog for an emergency reset.  The watchdog remains the only emergency fallback.
+# 20 s filesystem drain (DRAIN_NS) plus service/graphics stop, with a margin before the loader
+# watchdog for the S4 execution and emergency reset.  The watchdog remains the only emergency
+# fallback.  The margin must cover S4's own bounded waits (OHCI ~0.14 s, KBC/EC ~2.4 s, up to
+# 3 s to observe a failed SLP_EN plus status output) without relying on the watchdog first.
+# The loader also reloads the watchdog immediately before the Stage-2 handoff, so slow loader
+# work (framebuffer/audio/NTFS resolve) does not silently consume this margin.
 S4_GRACE_SECONDS = 30
-S4_WATCHDOG_MARGIN_SECONDS = 5
-DEADLINE_HZ = 860_050_000 / (1 << 20)   # TSC >> 20 (same unit as the proven RV32 S4 deadline)
+S4_WATCHDOG_MARGIN_SECONDS = 10
+TSC_HZ = 860_050_000
+DEADLINE_SHIFT = 20
+DEADLINE_HZ = TSC_HZ / (1 << DEADLINE_SHIFT)   # TSC >> 20 ticks per second
 SERIAL_SHUTDOWN_CMD = b"shutdown\r"
 SERIAL_CMD_LEN = len(SERIAL_SHUTDOWN_CMD)
+
+
+def deadline_ticks(seconds: int) -> int:
+    """TSC >> 20 ticks in `seconds`, floored (one tick is ~1.22 ms)."""
+    return (int(seconds) * TSC_HZ) >> DEADLINE_SHIFT
 
 # PCI config addresses / IDs (bus 0, function 0; see docs/HARDWARE.md table)
 PMU_BDF = 0x80008800       # ALi M7101 00:11.0
@@ -148,6 +160,7 @@ S4_ST_ABORT_RTC = 6         # RTC alarm programming/readback failed
 S4_ST_ABORT_PM1 = 7         # no valid PM1_CNT (SCI_EN) or RTC wake enable did not read back
 S4_ST_ABORT_PMU = 8         # ALi M7101 S4 prep did not read back
 S4_ST_EMERGENCY = 9         # S4 write did not power off; 3 s emergency watchdog armed
+S4_ST_CLEAN_LATE = 10       # guest VIA2 arrived after grace timeout; clean S4 accepted
 
 # S4_STATE (machine flow, distinct from S4_STATUS)
 S4_S_IDLE = 0
@@ -198,12 +211,17 @@ def _stvi(a, name: str, imm: int, tmp: int = R_TMP2, idx: int = 0) -> None:
     _stv(a, name, tmp, idx)
 
 
-def _deadline_now(a, d: int, tmp: int) -> None:
-    """d = TSC >> 20 (32-bit); same deadline clock as rv32_stage2_s4."""
-    a.rdcsr1_tsc_hi(d)
-    a.rdcsr1_tsc_lo(tmp)
-    a.shli(d, d, 12)
-    a.shri(tmp, tmp, 20)
+def _deadline_now(a, d: int, tmp: int, tmp2: int) -> None:
+    """d = low 32 bits of the tear-free 64-bit TSC >> 20.
+
+    The full 64-bit TSC is read with the stock CMS `hi, lo, hi` tear-free pattern, then
+    reduced to the low 32 bits of TSC >> 20.  Callers compare the modular unsigned elapsed
+    against a captured start (`S4_TSC_START`), so a carry through the 32-bit TSC>>20 boundary
+    (about every 60.6 days if the firmware did not reset the TSC at boot) is harmless.
+    """
+    a.emit_rd_hw_time(d, tmp, tmp2)    # d = (TSC >> 6) lo, tmp = (TSC >> 6) hi
+    a.shri(d, d, 14)
+    a.shli(tmp, tmp, 18)
     a.or_(d, d, tmp)
 
 
@@ -1027,40 +1045,53 @@ def _emit_flow(a, deadline_s: int) -> None:
     for i, ch in enumerate(SERIAL_SHUTDOWN_CMD):
         _stvi(a, "S4_SER", ch, idx=i)
     if deadline_s and deadline_s > 0:
-        _deadline_now(a, R_V0, R_V1)
-        a.addl(R_V0, R_V0, int(deadline_s * DEADLINE_HZ))
-        _stv(a, "S4_DEADLINE", R_V0)
+        # Capture the start once; deadlines are modular elapsed intervals from here, so a
+        # carry through the 32-bit TSC>>20 boundary (~60.6 days after TSC zero) is harmless.
+        _deadline_now(a, R_V1, R_TMP, R_TMP2)
+        _stv(a, "S4_TSC_START", R_V1)
+        remaining = deadline_ticks(deadline_s)
+        grace_end = remaining + deadline_ticks(S4_GRACE_SECONDS)
+        assert 0 < remaining < grace_end < (1 << 32)
+        _stvi(a, "S4_DEADLINE", remaining)
+        _stvi(a, "S4_GRACE", grace_end)
     else:
+        _stvi(a, "S4_TSC_START", 0)
         _stvi(a, "S4_DEADLINE", 0)
+        _stvi(a, "S4_GRACE", 0)
     a.ret()
 
     # Called from platform_poll every poll; only scratch V/A/TMP registers are clobbered.
     a.label("s4_poll")
     a.push_lr(R_LR)
+    _ldv(a, R_V0, "S4_DEADLINE")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "s4p_ret")
     _ldv(a, R_V0, "S4_STATE")
     a.cmpi(R_V0, S4_S_REQ)
     a.br_cc(CC_E, "s4p_req")
     a.cmpi(R_V0, S4_S_IDLE)
     a.br_cc(CC_NE, "s4p_ret")
+    _deadline_now(a, R_V1, R_TMP, R_TMP2)
+    _ldv(a, R_V2, "S4_TSC_START")
+    a.sub(R_V1, R_V1, R_V2)            # unsigned modular elapsed since s4_init
     _ldv(a, R_V0, "S4_DEADLINE")
-    a.cmpi(R_V0, 0)
-    a.br_cc(CC_E, "s4p_ret")
-    _deadline_now(a, R_V1, R_TMP2)
     a.cmp(R_V1, R_V0)
-    a.br_cc(CC_B, "s4p_ret")           # now < deadline
+    a.br_cc(CC_B, "s4p_ret")           # elapsed < remaining
     _stvi(a, "S4_STATE", S4_S_REQ)
     _stvi(a, "S4_STATUS", S4_ST_DEADLINE_REQ)
     _stvi(a, "S4_SER_IDX", 0)
-    a.movl(R_TMP, int(S4_GRACE_SECONDS * DEADLINE_HZ))
-    a.add(R_V1, R_V1, R_TMP)
-    _stv(a, "S4_GRACE", R_V1)
     status_text("S4:deadline\n")
+    a.br("s4p_inject")
     a.label("s4p_req")
-    _deadline_now(a, R_V1, R_TMP2)
+    _deadline_now(a, R_V1, R_TMP, R_TMP2)
+    _ldv(a, R_V2, "S4_TSC_START")
+    a.sub(R_V1, R_V1, R_V2)
     _ldv(a, R_V0, "S4_GRACE")
     a.cmp(R_V1, R_V0)
     a.br_cc(CC_B, "s4p_inject")
-    # Grace expired: mark failure and leave the machine powered for the watchdog emergency.
+    # Grace expired: mark the deadline failure and leave the machine powered.  No automatic
+    # S4 is forced; the watchdog is the emergency bound, but a later clean VIA2 is accepted
+    # by s4_guest_shutdown as a late clean S4 (still flush-verified).
     _stvi(a, "S4_STATE", S4_S_FAILED)
     _stvi(a, "S4_STATUS", S4_ST_TIMEOUT)
     status_text("S4:timeout\n")
@@ -1085,7 +1116,7 @@ def _emit_flow(a, deadline_s: int) -> None:
     a.label("s4_guest_shutdown")
     _ldv(a, R_V0, "S4_STATE")
     a.cmpi(R_V0, S4_S_FAILED)
-    a.br_cc(CC_E, "s4_failed_halt")
+    a.br_cc(CC_E, "s4_clean_late")
     a.cmpi(R_V0, S4_S_REQ)
     a.br_cc(CC_E, "s4_clean_deadline")
     _stvi(a, "S4_STATUS", S4_ST_CLEAN)
@@ -1095,8 +1126,10 @@ def _emit_flow(a, deadline_s: int) -> None:
     _stvi(a, "S4_STATUS", S4_ST_CLEAN_DEADLINE)
     status_text("S4:clean-deadline\n")
     a.br("s4_execute")
-    a.label("s4_failed_halt")
-    a.br("s4_failed_halt", commit=True)
+    a.label("s4_clean_late")
+    _stvi(a, "S4_STATUS", S4_ST_CLEAN_LATE)
+    status_text("S4:clean-late\n")
+    a.br("s4_execute")
 
     a.label("s4_execute")
     a.movl(R_SP, STAGE2_STACK_TOP)

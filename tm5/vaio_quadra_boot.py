@@ -217,9 +217,11 @@ def s4_deadline_for_wdt_seconds(wdt_real_sec: int) -> int:
 
     Dross init's storage drain budget is 20 s (`storage_shutdown::DRAIN_NS`) plus service and
     graphics stop, so the serial-A `shutdown` request is sent `S4_GRACE_SECONDS` (30 s) before
-    the loader watchdog, leaving `S4_WATCHDOG_MARGIN_SECONDS` after the grace window.  If the
-    commanded window is not positive the deadline is disabled and the watchdog stays the only
-    (emergency) bound.
+    the loader watchdog, leaving `S4_WATCHDOG_MARGIN_SECONDS` (10 s) after the grace window for
+    the S4 sequence and emergency status.  The loader reloads the watchdog immediately before
+    the Stage-2 handoff so pre-Stage-2 work does not consume this window.  If the commanded
+    window is not positive the deadline is disabled and the watchdog stays the only (emergency)
+    bound.
     """
     from quadra_stage2_s4 import S4_GRACE_SECONDS, S4_WATCHDOG_MARGIN_SECONDS
 
@@ -736,7 +738,7 @@ def main() -> int:
     ap.add_argument("--d-drive-file", default=DEFAULT_D_DRIVE_FILE)
     ap.add_argument("--wdt-sec", type=int, default=DEFAULT_WDT_SEC,
                     help="ALi M7101 watchdog emergency bound in seconds (<=63 exact, else rounded up "
-                         "to minutes); the runtime asks the guest to shut down 30 s earlier + 5 s margin")
+                         "to minutes); the runtime asks the guest to shut down 30 s earlier + 10 s margin")
     ap.add_argument("--no-wdt", action="store_true",
                     help="leave the ALi M7101 watchdog disarmed (for interactive desktop sessions)")
     ap.add_argument("--screen", type=parse_screen, default=DEFAULT_SCREEN,

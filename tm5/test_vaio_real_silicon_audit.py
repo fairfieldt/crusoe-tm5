@@ -605,6 +605,19 @@ class VaioRealSiliconAuditTests(unittest.TestCase):
         self.assertIn("20020207 23:55 ZERO-FLASH fib(20) = 6765!", src)
         self.assertIn("arm_ali_m7101_watchdog(0x5EU)", src)
         self.assertIn("arm_ali_m7101_watchdog(0x42U)", src)
+        # The configured Stage-2 watchdog is first armed to catch loader hangs, then reloaded
+        # after wbinvd immediately before WRMSR so slow framebuffer/audio/NTFS work cannot eat
+        # the Stage-2 deadline window.
+        runtime_arm = "arm_ali_m7101_watchdog((uint8_t)RV32_WDT_REGCC);"
+        first = src.index(runtime_arm)
+        radeon = src.index("radeon_m6_set_1280x600_xrgb8888();", first)
+        reload_arm = src.index(runtime_arm, radeon)
+        wbinvd = src.rindex("wbinvd();", 0, reload_arm)
+        wrmsr = src.index("wrmsr_ret(0x8086C0DFU", reload_arm)
+        self.assertLess(first, radeon)
+        self.assertLess(radeon, wbinvd)
+        self.assertLess(wbinvd, reload_arm)
+        self.assertLess(reload_arm, wrmsr)
 
     def test_bank0_stock_bundles_and_stage1_to_stage4_and_p5_in_tm5(self) -> None:
         bank0_path = EVIDENCE_DIR / "transmeta-flash-bank0-run1-20261213.bin"
