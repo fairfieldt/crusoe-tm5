@@ -163,7 +163,8 @@ S4_ST_ABORT_PM1 = 7         # no valid PM1_CNT (SCI_EN) or RTC wake enable did n
 S4_ST_ABORT_PMU = 8         # ALi M7101 S4 prep did not read back
 S4_ST_EMERGENCY = 9         # S4 write did not power off; 3 s emergency watchdog armed
 S4_ST_CLEAN_LATE = 10       # guest VIA2 arrived after grace timeout; clean S4 accepted
-S4_ST_ABORT_OHCI = 11       # OHCI controller/BAR config lookup failed
+S4_ST_ABORT_OHCI = 11       # OHCI config/invalid BAR or verified stop failed
+S4_ST_ABORT_AUDIO = 12      # present audio device had invalid BAR or stop proof failed
 
 # S4_STATE (machine flow, distinct from S4_STATUS)
 S4_S_IDLE = 0
@@ -957,11 +958,13 @@ def _emit_pm1_pmu(a) -> None:
 
 
 def _emit_ohci_audio(a) -> None:
-    # Stop one OHCI controller: R_A0 = BAR.  Mirrors usb_controller_stop (vaio_usb_hid.h) plus
-    # the root-hub power-off from the proven Stage-2 S4 sequence.
+    # Stop one OHCI controller: R_A0 = validated BAR0 -> R_V0 = 1 verified / 0 failed.
+    # Mirrors usb_controller_stop (vaio_usb_hid.h) plus root-hub power-off from the proven
+    # Stage-2 S4 sequence, with readback proof for HCFS, list enables, interrupts and DMA.
     a.label("s4_ohci_stop")
     a.push_lr(R_LR)
-    a.push(R_M0)
+    for r in (R_M0, R_M1, R_M2):
+        a.push(r)
     a.mov(R_M0, R_A0)
 
     # Interrupts off and clear pending status before touching the lists.
@@ -983,30 +986,76 @@ def _emit_ohci_audio(a) -> None:
     a.movl(R_A0, 50000)
     a.call("s4_delay_us")
 
-    # USBRESET (HcControl=0), then HostControllerReset (HcCommandStatus=1).
+    # HCFS=USBRESET plus list/IE/IR clears, preserving only RWC bit 9.
     a.addi(R_A0, R_M0, 0x04)
-    a.addi(R_A1, 63, 0)
+    a.call("s4_mmio_read32")
+    a.andl(R_V0, R_V0, 0x200)
+    a.mov(R_M1, R_V0)
+    a.addi(R_A0, R_M0, 0x04)
+    a.mov(R_A1, R_M1)
     a.call("s4_mmio_write32")
+    # Verify: HCFS/CBSR/PLE/IE/CLE/BLE/IR/RWE all clear (RWC may remain).
+    a.addi(R_A0, R_M0, 0x04)
+    a.call("s4_mmio_read32")
+    a.andl(R_V0, R_V0, 0x5FF)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_NE, "s4ohs_fail")
+    # HostControllerReset (HcCommandStatus bit 0), bounded wait for self-clear.
     a.addi(R_A0, R_M0, 0x08)
     a.addi(R_A1, 63, 1)
     a.call("s4_mmio_write32")
-    a.movl(R_A0, 20000)
+    a.movl(R_M2, 200)                   # 200 ms ceiling (HCR completes in ~10 us)
+    a.label("s4ohs_wh")
+    a.addi(R_A0, R_M0, 0x08)
+    a.call("s4_mmio_read32")
+    a.testi(R_V0, 1)
+    a.br_cc(CC_E, "s4ohs_hcr_ok")
+    a.movl(R_A0, 1000)
     a.call("s4_delay_us")
-    # No HCCA / list head / periodic schedule DMA.
+    a.addi(R_M2, R_M2, -1)
+    a.cmpi(R_M2, 0)
+    a.br_cc(CC_NE, "s4ohs_wh")
+    a.br("s4ohs_fail")
+    a.label("s4ohs_hcr_ok")
+    a.movl(R_A0, 3000)
+    a.call("s4_delay_us")
+    # No HCCA / list head / periodic schedule DMA: zero and verify each readback.
     for off in (0x18, 0x20, 0x28, 0x40):
         a.addi(R_A0, R_M0, off)
         a.addi(R_A1, 63, 0)
         a.call("s4_mmio_write32")
+    for off in (0x18, 0x20, 0x28, 0x40):
+        a.addi(R_A0, R_M0, off)
+        a.call("s4_mmio_read32")
+        a.cmpi(R_V0, 0)
+        a.br_cc(CC_NE, "s4ohs_fail")
+    # Clear interrupt status once more and verify MIE is off in HcInterruptEnable.
     a.addi(R_A0, R_M0, 0x0C)
     a.movl(R_A1, 0xFFFFFFFF)
     a.call("s4_mmio_write32")
-    a.pop(R_M0)
+    a.addi(R_A0, R_M0, 0x10)
+    a.addi(R_A1, 63, 0)
+    a.call("s4_mmio_write32")
+    a.addi(R_A0, R_M0, 0x10)
+    a.call("s4_mmio_read32")
+    a.testl(R_V0, 0x80000000)
+    a.br_cc(CC_NE, "s4ohs_fail")
+    a.addi(R_V0, 63, 1)
+    a.br("s4ohs_ret")
+    a.label("s4ohs_fail")
+    a.addi(R_V0, 63, 0)
+    a.label("s4ohs_ret")
+    for r in (R_M2, R_M1, R_M0):
+        a.pop(r)
     a.pop_lr_ret()
 
-    # Read each OHCI BAR0 from PCI config, validate the controller ID and BAR, then stop it.
-    # Returns R_V0 = 1 if both controllers were found and stopped, 0 on any invalid config.
+    # Read each OHCI BAR0 from PCI config, validate the controller ID/BAR, verify the stop
+    # (HCFS reset, HCR clear, DMA pointers zero, interrupts off), then clear PCI BUS_MASTER
+    # and verify it.  Returns R_V0 = 1 if both controllers passed, 0 otherwise.
     a.label("s4_ohci_quiesce")
     a.push_lr(R_LR)
+    a.push(R_M0)
+    a.push(R_M1)
     for bdf in OHCI_BDFS:
         a.movl(R_A0, bdf)
         a.call("s4_pci_read32")
@@ -1023,30 +1072,51 @@ def _emit_ohci_audio(a) -> None:
         a.br_cc(CC_E, "s4oh_fail")
         a.mov(R_A0, R_V0)
         a.call("s4_ohci_stop")
+        a.cmpi(R_V0, 0)
+        a.br_cc(CC_E, "s4oh_fail")
+        # Clear and verify PCI command BUS_MASTER (bit 2), preserving other command bits.
+        a.movl(R_A0, bdf | 0x04)
+        a.call("s4_pci_read32")
+        a.andl(R_V0, R_V0, ~0x00000004 & 0xFFFFFFFF)
+        a.mov(R_M1, R_V0)
+        a.movl(R_A0, bdf | 0x04)
+        a.mov(R_A1, R_M1)
+        a.call("s4_pci_write32")
+        a.movl(R_A0, bdf | 0x04)
+        a.call("s4_pci_read32")
+        a.testl(R_V0, 0x00000004)
+        a.br_cc(CC_NE, "s4oh_fail")
     a.addi(R_V0, 63, 1)
     a.br("s4oh_ret")
     a.label("s4oh_fail")
     a.addi(R_V0, 63, 0)
     a.label("s4oh_ret")
+    a.pop(R_M1)
+    a.pop(R_M0)
     a.pop_lr_ret()
 
-    # Stop ALi M5451 AC'97 audio DMA and interrupts (I/O BAR0 read from PCI config), then
-    # clear PCI bus-master.  Absent or invalid audio is skipped (not a failure).
+    # Stop ALi M5451 AC'97 audio DMA and interrupts (I/O BAR0 read from PCI config), clear
+    # and verify PCI BUS_MASTER.  A truly absent function (ID 0xFFFFFFFF) is skipped; an
+    # unexpected ID or an invalid I/O BAR is a quiesce failure (R_V0 = 0).
     a.label("s4_audio_stop")
     a.push_lr(R_LR)
     a.push(R_M0)
     a.push(R_M1)
     a.movl(R_A0, AUDIO_BDF)
     a.call("s4_pci_read32")
+    a.cmpl(R_V0, 0xFFFFFFFF)
+    a.br_cc(CC_E, "s4aud_ok")
     a.cmpl(R_V0, AUDIO_ID)
-    a.br_cc(CC_NE, "s4aud_done")
+    a.br_cc(CC_NE, "s4aud_fail")
     a.movl(R_A0, AUDIO_BDF | 0x10)
     a.call("s4_pci_read32")
     a.testi(R_V0, 1)                   # I/O BAR
-    a.br_cc(CC_E, "s4aud_done")
+    a.br_cc(CC_E, "s4aud_fail")
     a.andl(R_V0, R_V0, 0xFFFFFFFC)
     a.cmpi(R_V0, 0)
-    a.br_cc(CC_E, "s4aud_done")
+    a.br_cc(CC_E, "s4aud_fail")
+    a.cmpl(R_V0, 0x10000)              # 16-bit I/O port range
+    a.br_cc(CC_AE, "s4aud_fail")
     a.mov(R_M1, R_V0)
 
     for off, val in ((0x84, 0xFFFFFFFF), (0xA4, 0), (0x98, 0xFFFFFFFF), (0xB0, 0x00008C00)):
@@ -1059,7 +1129,7 @@ def _emit_ohci_audio(a) -> None:
             a.movl(R_A1, val)
         a.call("s4_out32")
 
-    # Clear PCI command BUS_MASTER (bit 2), preserving other command bits.
+    # Clear and verify PCI command BUS_MASTER (bit 2), preserving other command bits.
     a.movl(R_A0, AUDIO_BDF | 0x04)
     a.call("s4_pci_read32")
     a.andl(R_V0, R_V0, ~0x00000004 & 0xFFFFFFFF)
@@ -1067,7 +1137,16 @@ def _emit_ohci_audio(a) -> None:
     a.movl(R_A0, AUDIO_BDF | 0x04)
     a.mov(R_A1, R_M0)
     a.call("s4_pci_write32")
-    a.label("s4aud_done")
+    a.movl(R_A0, AUDIO_BDF | 0x04)
+    a.call("s4_pci_read32")
+    a.testl(R_V0, 0x00000004)
+    a.br_cc(CC_NE, "s4aud_fail")
+    a.label("s4aud_ok")
+    a.addi(R_V0, 63, 1)
+    a.br("s4aud_ret")
+    a.label("s4aud_fail")
+    a.addi(R_V0, 63, 0)
+    a.label("s4aud_ret")
     a.pop(R_M1)
     a.pop(R_M0)
     a.pop_lr_ret()
@@ -1200,6 +1279,8 @@ def _emit_flow(a, deadline_s: int) -> None:
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "s4_abort_ohci")
     a.call("s4_audio_stop")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "s4_abort_audio")
     progress("S4:usb\n")
     # 3. Quiet keyboard/stick.
     a.call("s4_quiet_kbd_stick")
@@ -1236,6 +1317,7 @@ def _emit_flow(a, deadline_s: int) -> None:
     for label, code, text in (
         ("s4_abort_flush", S4_ST_ABORT_FLUSH, "S4:abort-flush\n"),
         ("s4_abort_ohci", S4_ST_ABORT_OHCI, "S4:abort-ohci\n"),
+        ("s4_abort_audio", S4_ST_ABORT_AUDIO, "S4:abort-audio\n"),
         ("s4_abort_rtc", S4_ST_ABORT_RTC, "S4:abort-rtc\n"),
         ("s4_abort_pm1", S4_ST_ABORT_PM1, "S4:abort-pm1\n"),
         ("s4_abort_pmu", S4_ST_ABORT_PMU, "S4:abort-pmu\n"),

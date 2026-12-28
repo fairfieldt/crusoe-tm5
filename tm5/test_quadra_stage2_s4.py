@@ -67,8 +67,10 @@ class Vaio:
             s4.AUDIO_BDF | 0x04: 0x00000005,  # IO_DECODE | BUS_MASTER
             s4.AUDIO_BDF | 0x10: 0x00001801,  # I/O BAR0 -> 0x1800
             s4.OHCI_BDFS[0] | 0x00: s4.OHCI_ID,
+            s4.OHCI_BDFS[0] | 0x04: 0x00000017,  # IO | MEM | BUS_MASTER
             s4.OHCI_BDFS[0] | 0x10: 0x40103000,  # Linux-assigned BAR (not E8103000)
             s4.OHCI_BDFS[1] | 0x00: s4.OHCI_ID,
+            s4.OHCI_BDFS[1] | 0x04: 0x00000017,
             s4.OHCI_BDFS[1] | 0x10: 0x000E0000,
         }
         self.mmio: dict[int, int] = {}
@@ -85,6 +87,11 @@ class Vaio:
         self.saw_inject = False
         self.redraws = 0
         self.redraw_text: list[str] = []
+        self.mmio_reads: list[tuple[int, int]] = []
+        self.ohci_stuck_hcr = False     # HcCommandStatus.HCR never self-clears
+        self.ohci_stuck_hcs = False     # HcControl.HCFS stays non-reset
+        self.ohci_stuck_dma = False     # DMA pointer writes do not stick zero
+        self.ohci_stuck_bm = False      # PCI BUS_MASTER bit does not clear
 
     # ---- I/O port hooks ----
     def out8(self, port: int, val: int) -> None:
@@ -146,16 +153,34 @@ class Vaio:
     def out32(self, port: int, val: int) -> None:
         self.writes.append(("out32", port, val & 0xFFFFFFFF))
 
+    def _ohci_bases(self) -> set[int]:
+        return {self.pci.get(s4.OHCI_BDFS[i] | 0x10, 0) & ~0xF for i in range(2)}
+
     def mmio_write(self, addr: int, val: int) -> None:
-        self.writes.append(("mmio", addr, val & 0xFFFFFFFF))
-        self.mmio[addr] = val & 0xFFFFFFFF
+        val &= 0xFFFFFFFF
+        self.writes.append(("mmio", addr, val))
+        stored = val
+        off = addr & 0xFFF
+        if (addr & ~0xFFF) in self._ohci_bases():
+            if off == 0x08 and (val & 1) and not self.ohci_stuck_hcr:
+                stored = val & ~1        # HostControllerReset self-clears
+            elif off == 0x04 and self.ohci_stuck_hcs:
+                stored = val | 0x80      # model a controller stuck operational
+            elif off in (0x18, 0x20, 0x28, 0x40) and val == 0 and self.ohci_stuck_dma:
+                stored = 0x12345000      # model a DMA pointer that will not clear
+        self.mmio[addr] = stored
 
     def mmio_read(self, addr: int) -> int:
-        return self.mmio.get(addr, 0)
+        val = self.mmio.get(addr, 0)
+        self.mmio_reads.append((addr, val))
+        return val
 
     def pci_write(self, cfg: int, val: int) -> None:
-        self.writes.append(("pci", cfg, val & 0xFFFFFFFF))
-        self.pci[cfg] = val & 0xFFFFFFFF
+        val &= 0xFFFFFFFF
+        self.writes.append(("pci", cfg, val))
+        if self.ohci_stuck_bm and cfg in (s4.OHCI_BDFS[0] | 4, s4.OHCI_BDFS[1] | 4):
+            val |= 4
+        self.pci[cfg] = val
 
     def pci_read(self, cfg: int) -> int:
         return self.pci.get(cfg, 0xFFFFFFFF)
@@ -318,6 +343,10 @@ class S4SequenceTests(unittest.TestCase):
                           (0x18B0, 0x00008C00)):
             self.assertIn(("out32", port, val), log)
         self.assertIn(("pci", s4.AUDIO_BDF | 4, 0x00000001), log)
+        # Both OHCI controllers had BUS_MASTER cleared and verified.
+        for bdf in s4.OHCI_BDFS:
+            self.assertIn(("pci", bdf | 4, 0x00000013), log)
+            self.assertFalse(any(e[0] == "pci" and e[1] == (bdf | 4) and (e[2] & 4) for e in log))
         # 4. RTC alarm: seconds/minutes/hours/day + alarm-on, verified
         cmos = [e for e in log if e[0] == "cmos"]
         self.assertEqual(cmos, [
@@ -378,6 +407,40 @@ class S4SequenceTests(unittest.TestCase):
                 self.assertEqual(dev.off_writes, [])
                 self.assertGreaterEqual(dev.redraws, 3)
                 self.assertIn("S4:abort-ohci", dev.status_text)
+                self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG
+                                     for e in dev.writes))
+
+    def test_ohci_stuck_hcr_dma_hcfs_or_busmaster_aborts(self):
+        for attr in ("ohci_stuck_hcr", "ohci_stuck_hcs", "ohci_stuck_dma", "ohci_stuck_bm"):
+            with self.subTest(attr=attr):
+                dev = Vaio()
+                setattr(dev, attr, True)
+                how, dev, c = self.run_clean(dev)
+                self.assertEqual(how, "spin")
+                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+                self.assertFalse(dev.powered_off)
+                self.assertEqual(dev.off_writes, [])
+                self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
+                self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG
+                                     for e in dev.writes))
+
+    def test_present_audio_invalid_bar_or_id_aborts(self):
+        for label, key, value in (
+            ("zero bar", s4.AUDIO_BDF | 0x10, 0x00000000),
+            ("not io bar", s4.AUDIO_BDF | 0x10, 0x00001800),
+            ("out of range", s4.AUDIO_BDF | 0x10, 0x0001FF01),
+            ("unexpected id", s4.AUDIO_BDF | 0x00, 0x12345678),
+        ):
+            with self.subTest(label=label):
+                dev = Vaio()
+                dev.pci[key] = value
+                how, dev, c = self.run_clean(dev)
+                self.assertEqual(how, "spin")
+                self.assertEqual(status(c), s4.S4_ST_ABORT_AUDIO)
+                self.assertFalse(dev.powered_off)
+                self.assertEqual(dev.off_writes, [])
+                self.assertFalse(any(e[0] == "out32" for e in dev.writes))
+                self.assertIn("S4:abort-audio", dev.redraw_text[-1])
                 self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG
                                      for e in dev.writes))
 
@@ -709,6 +772,25 @@ class QuiesceTests(unittest.TestCase):
     @staticmethod
     def _read(c, addr: int, n: int) -> bytes:
         return c.mem.read(tm5.RAM, addr, n)
+
+    def test_s4_redraw_preserves_s4_state_and_work_scratch(self):
+        c, syms = make_cpu(0)
+        dev = Vaio()
+        init_cpu(c, syms)
+        fields = {"S4_STATE": 2, "S4_STATUS": 0x12345678, "S4_DEADLINE": 0x0BADF00D,
+                  "S4_GRACE": 0x55AA55AA}
+        for name, val in fields.items():
+            self._write(c, A(name), struct.pack("<I", val))
+        work = [0x11110000 + i for i in range(s4.S4_WORK_WORDS)]
+        self._write(c, A("S4_WORK"), struct.pack("<20I", *work))
+        before = {name: self._read(c, A(name), 4) for name in fields}
+        before_work = self._read(c, A("S4_WORK"), 4 * s4.S4_WORK_WORDS)
+        how = run(c, dev, syms, "s4_redraw", tsc=5 << 30)
+        self.assertEqual(how, "ret")
+        self.assertEqual(dev.redraws, 1)
+        for name in fields:
+            self.assertEqual(self._read(c, A(name), 4), before[name], name)
+        self.assertEqual(self._read(c, A("S4_WORK"), 4 * s4.S4_WORK_WORDS), before_work)
 
     def test_hud_force_draw_dispatches_hud_and_scc(self):
         c, syms = self._cpu()
