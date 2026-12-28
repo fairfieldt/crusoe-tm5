@@ -92,6 +92,8 @@ class Vaio:
         self.ohci_stuck_hcs = False     # HcControl.HCFS stays non-reset
         self.ohci_stuck_dma = False     # DMA pointer writes do not stick zero
         self.ohci_stuck_bm = False      # PCI BUS_MASTER bit does not clear
+        self.ohci_mie_stuck = False     # MIE cannot be cleared by HcInterruptDisable
+        self.ohci_intx_unsupported = False  # PCI command Interrupt Disable bit reads 0
 
     # ---- I/O port hooks ----
     def out8(self, port: int, val: int) -> None:
@@ -180,9 +182,11 @@ class Vaio:
         elif off == 0x0C:                # HcInterruptStatus (W1C)
             self.mmio[base + 0x0C] = self.mmio.get(base + 0x0C, 0) & ~val
         elif off == 0x10:                # HcInterruptEnable (write-1-to-set)
-            self.mmio[base + 0x10] = self.mmio.get(base + 0x10, 0) | val
+            nv = self.mmio.get(base + 0x10, 0) | val
+            self.mmio[base + 0x10] = nv | (0x80000000 if self.ohci_mie_stuck else 0)
         elif off == 0x14:                # HcInterruptDisable (write-1-to-clear)
-            self.mmio[base + 0x10] = self.mmio.get(base + 0x10, 0) & ~val
+            nv = self.mmio.get(base + 0x10, 0) & ~val
+            self.mmio[base + 0x10] = nv | (0x80000000 if self.ohci_mie_stuck else 0)
         elif off in (0x18, 0x20, 0x28, 0x40):
             self.mmio[base + off] = (0x12345000 if self.ohci_stuck_dma and val == 0 else val)
         else:
@@ -201,8 +205,11 @@ class Vaio:
     def pci_write(self, cfg: int, val: int) -> None:
         val &= 0xFFFFFFFF
         self.writes.append(("pci", cfg, val))
-        if self.ohci_stuck_bm and cfg in (s4.OHCI_BDFS[0] | 4, s4.OHCI_BDFS[1] | 4):
-            val |= 4
+        if cfg in (s4.OHCI_BDFS[0] | 4, s4.OHCI_BDFS[1] | 4):
+            if self.ohci_stuck_bm:
+                val |= 4
+            if self.ohci_intx_unsupported:
+                val &= ~0x400
         self.pci[cfg] = val
 
     def pci_read(self, cfg: int) -> int:
@@ -436,48 +443,85 @@ class S4SequenceTests(unittest.TestCase):
                 self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG
                                      for e in dev.writes))
 
-    def test_ohci_stuck_hcr_dma_hcfs_or_busmaster_aborts(self):
-        for attr in ("ohci_stuck_hcr", "ohci_stuck_hcs", "ohci_stuck_dma", "ohci_stuck_bm"):
+    def test_ohci_fallback_degrades_cleanly_with_hard_proof(self):
+        # Full verified stop fails (HCR/HCS/DMA/MIE), but the hard proof
+        # (verified PCI BUS_MASTER=0 + verified interrupt disable) succeeds.
+        for attr in ("ohci_stuck_hcr", "ohci_stuck_hcs", "ohci_stuck_dma", "ohci_mie_stuck"):
             with self.subTest(attr=attr):
                 dev = Vaio()
                 setattr(dev, attr, True)
                 how, dev, c = self.run_clean(dev)
-                self.assertEqual(how, "spin")
-                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
-                self.assertFalse(dev.powered_off)
-                self.assertEqual(dev.off_writes, [])
-                self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
-                self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG
-                                     for e in dev.writes))
+                self.assertEqual(how, "off")
+                self.assertEqual(status(c), s4.S4_ST_CLEAN_DEGRADED)
+                self.assertTrue(dev.powered_off)
+                self.assertIn(("io_quiesce", 1), dev.writes)
+                self.assertIn("S4:usb-fallback", dev.status_text)
+                self.assertIn("S4:usb-fallback", dev.redraw_text[-1])
+                self.assertNotIn("S4:abort-ohci", dev.status_text)
+                self.assertEqual(dev.off_writes, [(0x8004, 0x3001)])
+                # Both OHCI bus masters are verified clear and PCI INTx disable set on the
+                # fallback path.
+                for bdf in s4.OHCI_BDFS:
+                    self.assertFalse(dev.pci[bdf | 4] & 4)
+                    self.assertTrue(dev.pci[bdf | 4] & 0x400)
+
+    def test_ohci_fallback_requires_interrupt_and_busmaster_proof(self):
+        # MIE stuck and PCI INTx disable unsupported: no interrupt proof -> abort.
+        dev = Vaio()
+        dev.ohci_mie_stuck = True
+        dev.ohci_intx_unsupported = True
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+        self.assertFalse(dev.powered_off)
+        self.assertEqual(dev.off_writes, [])
+        self.assertIn("CHK=0000000A V1=80000000 V2=00000013", dev.status_text)
+        self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
+        # BUS_MASTER never verifies clear -> abort with CHK8 (no fallback can help).
+        dev = Vaio()
+        dev.ohci_stuck_bm = True
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+        self.assertFalse(dev.powered_off)
+        self.assertEqual(dev.off_writes, [])
+        self.assertIn("CHK=00000008", dev.status_text)
+        self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
 
     def test_ohci_diagnostics_report_bdf_bar_check_and_values(self):
         cases = [
-            ("id", {s4.OHCI_BDFS[0] | 0x00: 0xFFFFFFFF}, None,
+            ("id", {s4.OHCI_BDFS[0] | 0x00: 0xFFFFFFFF}, (), "abort",
              "OHCI BDF=80007800 BAR=00000000\nCHK=00000001 V1=FFFFFFFF V2=523710B9\n"),
-            ("bar io", {s4.OHCI_BDFS[0] | 0x10: 0x00000001}, None,
+            ("bar io", {s4.OHCI_BDFS[0] | 0x10: 0x00000001}, (), "abort",
              "OHCI BDF=80007800 BAR=00000001\nCHK=00000002 V1=00000001 V2=00000000\n"),
-            ("bar zero", {s4.OHCI_BDFS[0] | 0x10: 0x00000000}, None,
+            ("bar zero", {s4.OHCI_BDFS[0] | 0x10: 0x00000000}, (), "abort",
              "OHCI BDF=80007800 BAR=00000000\nCHK=00000003 V1=00000000 V2=00000000\n"),
-            ("hcr", {}, "ohci_stuck_hcr",
+            ("hcr", {}, ("ohci_stuck_hcr",), "degraded",
              "OHCI BDF=80007800 BAR=40103000\nCHK=00000005 V1=00000001 V2=00000000\n"),
-            ("dma", {}, "ohci_stuck_dma",
+            ("dma", {}, ("ohci_stuck_dma",), "degraded",
              "OHCI BDF=80007800 BAR=40103000\nCHK=00000006 V1=12345000 V2=00000018\n"),
-            ("hcs", {}, "ohci_stuck_hcs",
+            ("hcs", {}, ("ohci_stuck_hcs",), "degraded",
              "OHCI BDF=80007800 BAR=40103000\nCHK=00000009 V1=00000080 V2=00000000\n"),
-            ("busmaster", {}, "ohci_stuck_bm",
+            ("mie+intx", {}, ("ohci_mie_stuck", "ohci_intx_unsupported"), "abort",
+             "CHK=0000000A V1=80000000 V2=00000013\n"),
+            ("busmaster", {}, ("ohci_stuck_bm",), "abort",
              "OHCI BDF=80007800 BAR=40103000\nCHK=00000008 V1=00000017 V2=00000000\n"),
         ]
-        for label, overrides, flag, expected in cases:
+        for label, overrides, flags, outcome, expected in cases:
             with self.subTest(label=label):
                 dev = Vaio()
                 dev.pci.update(overrides)
-                if flag:
+                for flag in flags:
                     setattr(dev, flag, True)
                 how, dev, c = self.run_clean(dev)
-                self.assertEqual(how, "spin")
-                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+                self.assertEqual(how, "off" if outcome == "degraded" else "spin")
+                self.assertEqual(status(c), s4.S4_ST_CLEAN_DEGRADED if outcome == "degraded"
+                                 else s4.S4_ST_ABORT_OHCI)
                 self.assertIn(expected, dev.status_text)
-                self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
+                if outcome == "abort":
+                    self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
+                else:
+                    self.assertIn("S4:usb-fallback", dev.status_text)
 
     def test_present_audio_invalid_bar_or_id_aborts(self):
         for label, key, value in (

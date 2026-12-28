@@ -165,6 +165,7 @@ S4_ST_EMERGENCY = 9         # S4 write did not power off; 3 s emergency watchdog
 S4_ST_CLEAN_LATE = 10       # guest VIA2 arrived after grace timeout; clean S4 accepted
 S4_ST_ABORT_OHCI = 11       # OHCI config/invalid BAR or verified stop failed
 S4_ST_ABORT_AUDIO = 12      # present audio device had invalid BAR or stop proof failed
+S4_ST_CLEAN_DEGRADED = 13   # clean guest/ATA but OHCI used verified busmaster/IRQ fallback
 
 # S4_STATE (machine flow, distinct from S4_STATUS)
 S4_S_IDLE = 0
@@ -1129,10 +1130,106 @@ def _emit_ohci_audio(a) -> None:
         a.pop(r)
     a.pop_lr_ret()
 
-    # Read each OHCI BAR0 from PCI config, validate the controller ID/BAR, verify the stop
-    # (HCFS reset, HCR clear, DMA pointers zero, interrupts off), then clear PCI BUS_MASTER
-    # and verify it.  Returns R_V0 = 1 if both controllers passed, 0 otherwise; on failure
-    # emits "OHCI BDF=... BAR=... CHK=... V1=... V2=..." through the existing HUD/SCC ring.
+    # Print the per-controller OHCI diagnostic recorded in S4_WORK (failure or fallback).
+    a.label("s4_ohci_diag")
+    a.push_lr(R_LR)
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_BDF)
+    _status_text(a, "OHCI BDF=")
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex32")
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_BAR)
+    _status_text(a, " BAR=")
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex32")
+    _status_text(a, "\nCHK=")
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_CHK)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex32")
+    _status_text(a, " V1=")
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_V1)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex32")
+    _status_text(a, " V2=")
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_V2)
+    a.mov(R_A0, R_V0)
+    a.call("s4_status_hex32")
+    _status_text(a, "\n")
+    a.pop_lr_ret()
+
+    # Hard fallback when the full OHCI reset/verification fails: issue control-reset,
+    # root-hub power-off and DMA-pointer cleanup, then require independently verified
+    # PCI BUS_MASTER=0 and interrupt proof (HcInterruptEnable.MIE clear OR PCI command
+    # Interrupt Disable bit10 readback set).  Returns R_V0=1 if that proof holds.
+    a.label("s4_ohci_fallback")
+    a.push_lr(R_LR)
+    for r in (R_M0, R_M1, R_M2, R_M3):
+        a.push(r)
+    a.mov(R_M0, R_A0)
+    for off, val in ((0x14, 0xFFFFFFFF), (0x0C, 0xFFFFFFFF), (0x10, 0)):
+        a.addi(R_A0, R_M0, off)
+        if val == 0:
+            a.addi(R_A1, 63, 0)
+        else:
+            a.movl(R_A1, val)
+        a.call("s4_mmio_write32")
+    a.addi(R_A0, R_M0, 0x04)
+    a.call("s4_mmio_read32")
+    a.andl(R_V0, R_V0, 0x200)
+    a.mov(R_M1, R_V0)
+    a.addi(R_A0, R_M0, 0x04)
+    a.mov(R_A1, R_M1)
+    a.call("s4_mmio_write32")
+    a.addi(R_A0, R_M0, 0x50)
+    a.addi(R_A1, 63, 1)
+    a.call("s4_mmio_write32")
+    for off in (0x54, 0x58, 0x5C):
+        a.addi(R_A0, R_M0, off)
+        a.movl(R_A1, 0x200)
+        a.call("s4_mmio_write32")
+    a.movl(R_A0, 3000)
+    a.call("s4_delay_us")
+    for off in (0x18, 0x20, 0x28, 0x40):
+        a.addi(R_A0, R_M0, off)
+        a.addi(R_A1, 63, 0)
+        a.call("s4_mmio_write32")
+    a.addi(R_A0, R_M0, 0x10)
+    a.call("s4_mmio_read32")
+    a.mov(R_M2, R_V0)                  # HcInterruptEnable readback
+    # Set PCI command Interrupt Disable (bit10) and clear BUS_MASTER (bit2), verify.
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_BDF)
+    a.ori(R_A0, R_V0, 4)
+    a.call("s4_pci_read32")
+    a.andl(R_V0, R_V0, ~0x00000004 & 0xFFFFFFFF)
+    a.orl(R_V0, R_V0, 0x00000400)
+    a.mov(R_M3, R_V0)
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_BDF)
+    a.ori(R_A0, R_V0, 4)
+    a.mov(R_A1, R_M3)
+    a.call("s4_pci_write32")
+    _ldv(a, R_V0, "S4_WORK", W_OHCI_BDF)
+    a.ori(R_A0, R_V0, 4)
+    a.call("s4_pci_read32")
+    a.testl(R_V0, 0x00000004)
+    a.br_cc(CC_NE, "ohfb_fail")
+    a.mov(R_V1, R_M2)
+    irq_ok = a.uid("ohfb_irqok")
+    a.testl(R_V1, 0x80000000)
+    a.br_cc(CC_E, irq_ok)
+    a.testl(R_V0, 0x00000400)
+    a.br_cc(CC_NE, irq_ok)
+    a.label("ohfb_fail")
+    chk_fail(10, R_M2, R_V0)
+    a.addi(R_V0, 63, 0)
+    a.br("ohfb_ret")
+    a.label(irq_ok)
+    a.addi(R_V0, 63, 1)
+    a.label("ohfb_ret")
+    for r in (R_M3, R_M2, R_M1, R_M0):
+        a.pop(r)
+    a.pop_lr_ret()
+
+    # Read each OHCI BAR0 from PCI config, validate the controller ID/BAR, attempt the
+    # verified stop twice, then the hard fallback proof; clear/verify PCI BUS_MASTER.
     a.label("s4_ohci_quiesce")
     a.push_lr(R_LR)
     a.push(R_M0)
@@ -1173,12 +1270,29 @@ def _emit_ohci_audio(a) -> None:
         chk_fail(3, R_V0, v2_imm=0)
         a.br("s4oh_fail")
         a.label(notfff)
-        a.mov(R_A0, R_V0)
+        a.mov(R_M0, R_V0)
+        a.mov(R_A0, R_M0)
         a.call("s4_ohci_stop")
         stop_ok = a.uid("oh_stopok")
         a.cmpi(R_V0, 0)
         a.br_cc(CC_NE, stop_ok)
+        a.movl(R_A0, 5000)
+        a.call("s4_delay_us")
+        a.mov(R_A0, R_M0)
+        a.call("s4_ohci_stop")
+        a.cmpi(R_V0, 0)
+        a.br_cc(CC_NE, stop_ok)
+        # Full stop failed twice: require the hard busmaster+interrupt fallback proof.
+        a.mov(R_A0, R_M0)
+        a.call("s4_ohci_fallback")
+        fb_ok = a.uid("oh_fbok")
+        a.cmpi(R_V0, 0)
+        a.br_cc(CC_NE, fb_ok)
         a.br("s4oh_fail")
+        a.label(fb_ok)
+        a.call("s4_ohci_diag")
+        _status_text(a, "S4:usb-fallback\n")
+        _stvi(a, "S4_STATUS", S4_ST_CLEAN_DEGRADED)
         a.label(stop_ok)
         # Clear and verify PCI command BUS_MASTER (bit 2), preserving other command bits.
         a.movl(R_A0, bdf | 0x04)
@@ -1199,27 +1313,7 @@ def _emit_ohci_audio(a) -> None:
     a.addi(R_V0, 63, 1)
     a.br("s4oh_ret")
     a.label("s4oh_fail")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_BDF)
-    _status_text(a, "OHCI BDF=")
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_BAR)
-    _status_text(a, " BAR=")
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, "\nCHK=")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_CHK)
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, " V1=")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_V1)
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, " V2=")
-    _ldv(a, R_V0, "S4_WORK", W_OHCI_V2)
-    a.mov(R_A0, R_V0)
-    a.call("s4_status_hex32")
-    _status_text(a, "\n")
+    a.call("s4_ohci_diag")
     a.addi(R_V0, 63, 0)
     a.label("s4oh_ret")
     a.pop(R_M1)

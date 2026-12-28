@@ -205,12 +205,21 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   HcControl is re-asserted to USBRESET/RWC and re-read, then HCCA/control/bulk head pointers
   and periodic start are re-read as zero and MIE is verified clear.  HcFmInterval is never
   written (ALi M5237 quirk).  Then clear and verify PCI command BUS_MASTER for each controller.
-  A missing ID, invalid memory BAR, stuck HCR/HCFS/DMA/MIE or BUS_MASTER readback aborts
-  `S4:abort-ohci`; diagnostics are emitted only on failure as two SCC-A/HUD lines:
-  `OHCI BDF=xxxxxxxx BAR=xxxxxxxx` and `CHK=xxxxxxxx V1=xxxxxxxx V2=xxxxxxxx`, with
-  CHK codes 1=ID, 2=BAR not memory, 3=BAR zero/all-ones, 5=HCR timeout, 6=DMA readback,
-  7=MIE still set, 8=BUS_MASTER readback, 9=post-HCR HcControl state (V1=readback,
-  V2=expected/offset).  It reads
+  A missing ID or invalid memory BAR aborts `S4:abort-ohci`.  If the full stop proof fails
+  twice (for example a stuck HCR/HCFS/DMA pointer or unclearable MIE), a bounded fallback
+  issues HcControl reset, root-hub power-off and DMA-zero writes and then requires hard
+  independent proof: PCI BUS_MASTER reads 0, and either HcInterruptEnable.MIE reads 0 or
+  PCI command Interrupt Disable (bit 10) reads 1.  A failed fallback proof aborts
+  `S4:abort-ohci`; a passed fallback continues to the unchanged audio/RTC/PM1/PMU/EC/SLP proofs,
+  marks `S4_STATUS = S4_ST_CLEAN_DEGRADED` and appends `S4:usb-fallback`.  This guarantees
+  no OHCI bus-master DMA and no OHCI interrupt delivery, but it is explicitly degraded: it
+  does not prove the controller finished HCR or that root-hub power-off took effect, so it
+  is not claimed as a clean full reset and residual BIOS-0211 risk remains.  Diagnostics are
+  emitted on failure and on fallback as two SCC-A/HUD lines: `OHCI BDF=xxxxxxxx BAR=xxxxxxxx`
+  and `CHK=xxxxxxxx V1=xxxxxxxx V2=xxxxxxxx`, with CHK codes 1=ID, 2=BAR not memory,
+  3=BAR zero/all-ones, 5=HCR timeout, 6=DMA readback, 7=MIE still set, 8=BUS_MASTER readback,
+  9=post-HCR HcControl state, 10=fallback proof failed (V1=MIE/HcInterruptEnable readback,
+  V2=PCI command readback; V1/V2 are readback/offset as named).  It reads
   the ALi M5451 I/O BAR0 from config, stops its AC'97 audio DMA/channels, and clears/verifies
   PCI BUS_MASTER; a truly absent function (ID `0xFFFFFFFF`) is skipped, while a present device
   with an unexpected ID or invalid/out-of-range I/O BAR aborts `S4:abort-audio`.  Then it
@@ -267,10 +276,11 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   boundary of TSC>>20 (about 60.6 days after TSC zero if firmware did not reset it) cannot
   invert the comparison.
 - **Status.**  `S4_STATUS` in SYS state records idle/request/clean/clean-deadline/timeout/
-  abort-flush/abort-ohci/abort-rtc/abort-pm1/abort-pmu/emergency/clean-late.  The same events are appended
+  abort-flush/abort-ohci/abort-rtc/abort-pm1/abort-pmu/emergency/clean-late/clean-degraded.  The same events are appended
   to the SCC-A diagnostic text ring shown by the HUD/camera (`S4:clean`, `S4:clean-deadline`,
   `S4:deadline`, `S4:timeout`, `S4:abort-flush`, `S4:abort-ohci`, `S4:abort-rtc`,
-  `S4:abort-pm1`, `S4:abort-pmu`, `S4:abort-audio`, `S4:emergency`, `S4:clean-late`, plus
+  `S4:abort-pm1`, `S4:abort-pmu`, `S4:abort-audio`, `S4:emergency`, `S4:clean-late`,
+  `S4:usb-fallback`, plus
   progress lines above).  `s4_redraw` only calls `plat_now` + `hud_force_draw`; tests assert
   it does not alter `S4_STATE`/`S4_STATUS`/deadline/grace or the `S4_WORK` scratch array.
 - **Offline tests.**  `tm5/test_quadra_stage2_s4.py` executes the generated Stage-2 binary on
