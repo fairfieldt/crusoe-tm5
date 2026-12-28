@@ -78,6 +78,8 @@ static const uint8_t composite[] = {
 void _start(void) {
     uint32_t pa = 0x00A00000U, n = usb_hid_setup(pa), at[4] = {0, 0, 0, 0};
     vu32 *h = (vu32 *)(pa + 0x200U);
+    ps("M5237 "); ph(usb_is_m5237(0x523710B9U)); ph(usb_is_m5237(0x52371B36U)); ph(usb_is_m5237(0x523710B9U));
+    ps("\n");
     uint32_t cls = 2;
     usb_hid_iface_t ifs[USB_HID_EPS];
     uint32_t ni = usb_parse_config(composite, sizeof(composite), &cls, ifs, USB_HID_EPS);
@@ -169,6 +171,7 @@ class TestVaioUsbHid(unittest.TestCase):
         for name, devices, found, active, ncs in (("hub", HUB, 4, 1, 2), ("root", ROOT, 2, 1, 1)):
             with self.subTest(name):
                 text = self.run_with(devices, 10)
+                self.assertIn("M5237 00000001 00000000 00000001 ", text)
                 self.assertIn("PARSE 00000002 00000002 00000001 00000001 00000001 00000008 "
                               "00000002 00000002 00000002 00000004 ", text)
                 self.assertIn(f"FOUND 00000002 {found:08x} {active:08x} 00002000 ", text)
@@ -190,6 +193,7 @@ class TestVaioUsbHid(unittest.TestCase):
 
     def test_no_devices(self) -> None:
         text = self.run_with(("pci-ohci,id=o1",), 0)
+        self.assertIn("M5237 00000001 00000000 00000001 ", text)
         self.assertIn("PARSE 00000002 00000002 00000001 00000001 00000001 00000008 "
                       "00000002 00000002 00000002 00000004 ", text)
         self.assertIn("FOUND 00000000 00000000 00000000 00002000 ", text)

@@ -284,9 +284,16 @@ static int usb_controller_stop(vu32 *op) {
     return (state & 0xC0U) == 0U && (op[0x10 >> 2] & 0x80000000U) == 0U;
 }
 
-/* One start of a controller and a look at all its ports.  `initreset` is Linux's OHCI_QUIRK_INITRESET:
- * the VAIO's ALi M5237 (10b9:5237) is statically known to need it (ohci-pci.c), and any controller whose
- * HcFmInterval/HcPeriodicStart read back bogus gets it as a retry too (ohci-hcd.c). */
+/* PCI 10b9:5237 (ALi M5237) is the controller Linux's drivers/usb/host/ohci-pci.c assigns
+ * OHCI_QUIRK_INITRESET to; the VAIO's two OHCI functions are both 10b9:5237 (docs/HARDWARE.md).  In
+ * drivers/usb/host/ohci-hcd.c ohci_run(), the quirk writes hc_control's reset state after HCR, before
+ * programming the head EDs/HCCA/HcFmInterval/HcPeriodicStart, and a bogus frame-register readback retries
+ * the whole sequence once (even without a static quirk). */
+static uint32_t usb_is_m5237(uint32_t id) {
+    return ((id & 0xFFFFU) == 0x10B9U && (id >> 16) == 0x5237U) ? 1U : 0U;
+}
+
+/* One start of a controller and a look at all its ports.  `initreset` is Linux's OHCI_QUIRK_INITRESET. */
 static void usb_controller(vu32 *op, uint32_t pa, uint32_t hc, uint32_t initreset) {
     usb_hc_t h = {op, pa, pa + 0x100U * hc, (vu32 *)(uintptr_t)(pa + 0x300U + 0x20U * hc), 1U};
     h.ctl[0] = 0x4000U;
@@ -355,7 +362,7 @@ static uint32_t usb_hid_setup(uint32_t pa) {
     for (uint8_t dev = 0; dev < 32U && hc < 2U; dev++) {
         uint32_t id = pci_read32(0, dev, 0, 0x00);
         if ((id & 0xFFFFU) == 0xFFFFU || (pci_read32(0, dev, 0, 0x08) >> 8) != 0x0C0310U) continue;
-        uint32_t m5237 = ((id & 0xFFFFU) == 0x10B9U && (id >> 16) == 0x5237U) ? 1U : 0U;
+        uint32_t m5237 = usb_is_m5237(id);
         uint32_t bar = pci_read32(0, dev, 0, 0x10) & ~0xFU;
         if (bar == 0U) continue;
         pci_write16(0, dev, 0, 0x04, (uint16_t)(pci_read16(0, dev, 0, 0x04) | 6U)); /* memory, bus master */
