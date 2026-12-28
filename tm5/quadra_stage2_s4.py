@@ -1352,7 +1352,7 @@ def _emit_flow(a, deadline_s: int) -> None:
     a.label("s4_redraw")
     a.push_lr(R_LR)
     a.call("plat_now")
-    a.call("hud_force_draw")
+    a.call("s4_screen_draw")           # full-screen legible diagnostic (falls back to HUD)
     a.pop_lr_ret()
 
     a.label("s4_init")
