@@ -288,8 +288,9 @@ def _emit_low_io(a) -> None:
     a.ret()
 
     # Uncached 32-bit PCI/VGA MMIO (OHCI BARs)
-    a.label("s4_mmio_read32")          # R_A0=phys -> R_V0 (address used directly, like Radeon reads)
-    a.ld32_mmio(R_V0, R_A0)
+    a.label("s4_mmio_read32")          # R_A0=phys -> R_V0
+    a.mov(R_TMP, R_A0)
+    a.ld32_mmio(R_V0, R_TMP)
     a.nop()
     a.nop()
     a.ret()
@@ -1181,9 +1182,9 @@ def _emit_ohci_audio(a) -> None:
         a.mov(R_M0, R_V0)
         # Probe HcRevision (offset 0) before any register writes.  Standard OHCI 1.0/1.1
         # reports 0x10/0x11.  If the raw config BAR value does not read as OHCI at all,
-        # try the CPU-window translation BAR-0xA8000000 (raw BAR is the PCI bus address;
-        # CPU PA 0x40000000..0x402FFFFF maps to bus 0xE8000000..0xE82FFFFF).  Only a probe
-        # returning 0x10/0x11 is accepted; anything else aborts with CHK=4.
+        # try the documented CPU-window translation BAR-0xA8000000, only for BARs inside
+        # the PCI MMIO window 0xE8000000..0xE82FFFFF (CPU 0x40000000..0x402FFFFF).  Only a
+        # probe returning 0x10/0x11 is accepted; anything else aborts with CHK=4.
         a.mov(R_A0, R_M0)
         a.call("s4_mmio_read32")
         _stv(a, "S4_WORK", R_V0, idx=W_OHCI_REV_BUS)
@@ -1193,9 +1194,11 @@ def _emit_ohci_audio(a) -> None:
         a.cmpi(R_V0, 0x11)
         a.br_cc(CC_E, bus_ok)
         probe_fail = a.uid("oh_prfail")
-        a.cmpl(R_M0, 0xA8000000)
-        a.br_cc(CC_BE, probe_fail)
-        a.cmpl(R_M0, 0xF0000000)
+        # Only the documented PCI memory window E8000000..E82FFFFF (upper bound E8300000)
+        # may be translated by -0xA8000000 to CPU 40000000..402FFFFF.
+        a.cmpl(R_M0, 0xE8000000)
+        a.br_cc(CC_B, probe_fail)
+        a.cmpl(R_M0, 0xE8300000)
         a.br_cc(CC_AE, probe_fail)
         a.addl(R_M1, R_M0, (-0xA8000000) & 0xFFFFFFFF)
         a.mov(R_A0, R_M1)

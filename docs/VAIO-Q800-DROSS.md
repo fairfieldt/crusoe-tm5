@@ -199,13 +199,18 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   BIOS/Linux-assigned, never fixed — e.g. `0x40103000`/`0x000E0000` in a Linux boot, and an
   absent controller or invalid memory BAR aborts with `S4:abort-ohci`).  Before any OHCI
   register write it probes HcRevision (offset 0) via `ld32_mmio` (`#86a`) at the raw config
-  BAR and accepts only `0x10`/`0x11`; if that fails and the BAR is in the `0xE8000000` bus
-  window it probes the CPU-window translation `BAR-0xA8000000` (e.g. `0xE8103000` ->
-  `0x40103000`) with the same required value.  Both probe results and the chosen access base
-  are recorded and printed (`OHCI R1=... R2=... A=...`); if neither probe returns a valid
-  OHCI revision it aborts with `CHK=4` and no register writes occur.  `s4_mmio_read32` issues
-  `ld32_mmio(R_V0, R_A0)` directly, matching the proven inline Radeon/Virtual read style
-  instead of routing through `R_TMP`.  It then stops both ALi M5237
+  BAR and accepts only `0x10`/`0x11`; if that fails and the BAR is inside the documented PCI
+  memory window `0xE8000000..0xE8300000` (CPU `0x40000000..0x40300000`) it probes the
+  CPU-window translation `BAR-0xA8000000` (e.g. `0xE8103000` -> `0x40103000`) with the same
+  required value.  No other address range is translated.  Both probe results and the chosen
+  access base are recorded and printed (`OHCI R1=... R2=... A=...`); if neither probe returns
+  a valid OHCI revision it aborts with `CHK=4` and no register writes occur.  `s4_mmio_read32`
+  keeps the original `mov R_TMP,R_A0; ld32_mmio(R_V0,R_TMP); nop; nop; ret` wrapper: native
+  instruction tests execute both wrappers for real and confirm arguments/results are not
+  clobbered, so a direct-`R_A0` variant was reverted as speculative.  The physical
+  `CHK=9 V1=F0002D5C` read is not an OHCI control value; if a load did not take effect, `R_V0`
+  would still hold the raw TSC low 32 bits left by `s4_delay_us`, so that value alone does not
+  identify a register bit pattern.  It then stops both ALi M5237
   OHCI controllers with verified readback: interrupts disabled, root-hub power off, HcControl
   HCFS/list/IE/IR cleared (RWC preserved), bounded wait for HcCommandStatus.HCR self-clear;
   because HCR leaves OHCI in SUSPEND with HcInterruptEnable.MIE set, interrupts are disabled
