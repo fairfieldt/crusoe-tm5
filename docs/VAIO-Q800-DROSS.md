@@ -206,27 +206,39 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
     documented store window (`0xE8000000..0xE8300000` bus identity, CPU
     `0x40000000..0x40300000` + `0xA8000000`, or legacy `0x000C0000..0x000E1000` identity),
     and command bit1 memory decode set.  Any failure aborts `S4:abort-ohci` with no stores.
-  - Historical open-loop open stores (the physical RV32 S4 proof did not read OHCI back):
-    root-hub ClearGlobalPower `+0x50=1`, ClearPortPower `+0x54/+0x58/+0x5C=0x200`,
-    settle 50 ms, `HcControl(+0x04)=0` (USBRESET), `HcCommandStatus(+0x08)=1` (HCR), then
-    20 ms + 200 ms settle.  Each store polls `sr8` and ends with `FLUSHB; FENCE`, draining the
-    posted write.  `HcFmInterval` is never written.
+  - Chipset interrupt guarantee (proven 8-bit `#io` path, `s4_pic_mask`): write master IMR
+    port `0x21=0xFF` and slave IMR `0xA1=0xFF`, then read both back and require `0xFF/0xFF`.
+    This VAIO has two 8259s, no APIC of either kind and one shared line for all PCI
+    (`docs/HARDWARE.md`), so a verified all-masked pair means no IRQ from OHCI, audio or any
+    other source can be delivered to the CPU while S4 runs.  The loader also masks both IMRs
+    at boot; this re-asserts and verifies it at shutdown.  Failure aborts
+    `S4:abort-irq` (prints `PIC M=xxxxxxxx S=xxxxxxxx`) without power-off.
+  - Historical open-loop OHCI stores (the physical RV32 S4 proof did not read OHCI back):
+    `HcInterruptDisable(+0x14)=0xFFFFFFFF`, root-hub ClearGlobalPower `+0x50=1`,
+    ClearPortPower `+0x54/+0x58/+0x5C=0x200`, settle 50 ms, `HcControl(+0x04)=0` (USBRESET),
+    `HcCommandStatus(+0x08)=1` (HCR), then 20 ms + 200 ms settle.  Each store polls `sr8`
+    and ends with `FLUSHB; FENCE`, draining the posted write.  `HcFmInterval` is never
+    written.  The interrupt-disable store is best-effort device silence; the proven
+    interrupt guarantee is the verified PIC IMR mask above.
   - Verified config-space quiesce gate after the stores: read PCI command/status at config
     `+0x04`; write only the low 16 bits (`local6[0x13]=0xB3`, byte enables `0x3`; the upper
-    16-bit status W1C half is never written) with `(cmd & 0xFFF8) | 0x0400` — clears I/O
-    decode (bit0), memory decode (bit1), BUS_MASTER (bit2), preserves other command bits and
-    sets Interrupt Disable (bit10) — then read back and require exact equal.  Any stuck
-    decode/BUS_MASTER/INTx bit aborts `S4:abort-ohci` without power-off.  This proves config
-    quiesce only: no OHCI bus-master DMA, no BAR decode, INTx disabled.  It does NOT verify
-    HcControl/HCR completion, root-hub power state, or VBUS cut.
+    16-bit status W1C half is never written) with `cmd & 0xFFF8` — clears I/O decode (bit0),
+    memory decode (bit1) and BUS_MASTER (bit2), preserving every other command bit — then
+    read back and require exact equal.  Interrupt Disable (bit10) is NOT required: these are
+    legacy PCI 2.2 devices and the physical run on `3c3659f`/`91ed900c` proved bit10 reads
+    back 0 (`CHK=5 V1=00000010 V2=00000410` at BAR `E8103000`, i.e. bits 0-2 did clear).
+    Any stuck decode/BUS_MASTER bit aborts `S4:abort-ohci` without power-off.  This proves
+    config quiesce (no bus-master DMA, no BAR decode) plus the chipset IRQ mask; it does NOT
+    verify HcControl/HCR completion, root-hub power state, or VBUS cut.
   - The ALi M5451 (`00:06.0`) follows the same gate: absent function (`ID 0xFFFFFFFF`) is
     skipped; a present function must have the expected ID and a valid 16-bit I/O BAR, stops
-    channels while I/O decode is enabled (`0x84/0xA4/0x98/0xB0`), then writes/verifies the
-    same low-16 command gate; stuck bits or invalid BAR abort `S4:abort-audio`.  Diagnostics
-    are emitted only on failure: `OHCI|AUDIO BDF=xxxxxxxx BAR=xxxxxxxx` and
-    `CHK=xxxxxxxx V1=xxxxxxxx V2=xxxxxxxx` with CHK codes: 1=ID mismatch, 2=invalid BAR,
-    3=BAR outside documented windows, 4=memory decode off before stores, 5=command-gate
-    readback mismatch (V1=readback low16, V2=expected).
+    channels while I/O decode is enabled (`0x84/0xA4/0x98/0xB0`), waits 5 ms, then
+    writes/verifies the same low-16 command gate; stuck bits or invalid BAR abort
+    `S4:abort-audio`.  Diagnostics are emitted only on failure:
+    `OHCI|AUDIO BDF=xxxxxxxx BAR=xxxxxxxx` and `CHK=xxxxxxxx V1=xxxxxxxx V2=xxxxxxxx` with
+    CHK codes: 1=ID mismatch, 2=invalid BAR, 3=BAR outside documented windows, 4=memory
+    decode off before stores, 5=command-gate readback mismatch (V1=readback low16,
+    V2=expected).
   - It then quiets the pointing stick/keyboard, programs and reads back the CMOS RTC alarm
     8 s ahead (including day register `0x0D` bits 0-5, with day `0` when the alarm crosses
     midnight; BCD/binary and 12/24-hour formats supported), clears PM1 RTC/wake status and
@@ -251,7 +263,7 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   `S4:cfg-quiesced` (OHCI/audio config-space quiesce gate passed),
   `S4:rtc`, `S4:pm1`, `S4:pmu`, `S4:ec`; a failure immediately appends and redraws
   `S4:abort-ohci`, `S4:abort-flush`, `S4:abort-rtc`, `S4:abort-pm1`, `S4:abort-pmu`,
-  `S4:abort-audio`,
+  `S4:abort-audio`, `S4:abort-irq`,
   `S4:timeout`, or `S4:emergency`.  Thus a frozen last frame followed by the watchdog no longer
   hides which check failed.  The guest q800 kernel's compiled `SYSTEM_EXIT` path writes
   `DDRB`/`PRB` at `0x50002400`/`0x50002000` and then executes `stop #0x2700`; native Stage-2
@@ -281,9 +293,9 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   boundary of TSC>>20 (about 60.6 days after TSC zero if firmware did not reset it) cannot
   invert the comparison.
 - **Status.**  `S4_STATUS` in SYS state records idle/request/clean/clean-deadline/timeout/
-  abort-flush/abort-ohci/abort-rtc/abort-pm1/abort-pmu/emergency/clean-late.  The same events are appended
+  abort-flush/abort-irq/abort-ohci/abort-rtc/abort-pm1/abort-pmu/emergency/clean-late.  The same events are appended
   to the SCC-A diagnostic text ring shown by the HUD/camera (`S4:clean`, `S4:clean-deadline`,
-  `S4:deadline`, `S4:timeout`, `S4:abort-flush`, `S4:abort-ohci`, `S4:abort-rtc`,
+  `S4:deadline`, `S4:timeout`, `S4:abort-flush`, `S4:abort-irq`, `S4:abort-ohci`, `S4:abort-rtc`,
   `S4:abort-pm1`, `S4:abort-pmu`, `S4:abort-audio`, `S4:emergency`, `S4:clean-late`, plus
   progress lines above).  `s4_redraw` only calls `plat_now` + `hud_force_draw`; tests assert
   it does not alter `S4_STATE`/`S4_STATUS`/deadline/grace or the `S4_WORK` scratch array.
