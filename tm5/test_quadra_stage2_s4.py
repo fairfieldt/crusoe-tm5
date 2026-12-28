@@ -284,7 +284,7 @@ def run(c, dev: Vaio, syms: dict[str, int], entry: str, *, tsc: int | None = Non
         "s4_out8", "s4_in8", "s4_out16", "s4_in16", "s4_out32",
         "s4_mmio_write32", "s4_pci_read32", "s4_pci_write32", "s4_pci_write16lo",
         "s4_delay_us", "scc_status_byte", "scc_a_inject", "io_quiesce",
-        "hud_force_draw"]
+        "hud_force_draw", "s4_screen_draw"]
     if real_status:
         hook_names.remove("scc_status_byte")
     hooks = {syms[k]: k for k in hook_names}
@@ -336,7 +336,7 @@ def run(c, dev: Vaio, syms: dict[str, int], entry: str, *, tsc: int | None = Non
             elif name == "io_quiesce":
                 dev.writes.append(("io_quiesce", dev.quiesce_rc))
                 c.regs[R_V0] = dev.quiesce_rc
-            elif name == "hud_force_draw":
+            elif name in ("hud_force_draw", "s4_screen_draw"):
                 dev.redraws += 1
                 dev.redraw_text.append(dev.status_text)
             elif name == "s4_spin":
@@ -1087,6 +1087,90 @@ class QuiesceTests(unittest.TestCase):
         for name in fields:
             self.assertEqual(self._read(c, A(name), 4), before[name], name)
         self.assertEqual(self._read(c, A("S4_WORK"), 4 * s4.S4_WORK_WORDS), before_work)
+
+    def test_s4_screen_draw_full_screen_scaled_text(self):
+        from quadra_stage2_hud import (  # noqa: E402
+            SCC_TXT_FONT, ascii_font_words, ascii_glyph_rows,
+        )
+        c, syms = self._cpu()
+        self._write(c, A("FLAGS"), struct.pack("<I", QCFG_F_HUD))
+        W, H, stride = 320, 200, 320 * 4
+        self._write(c, qio.LAYOUT["dafb_fb_phys"], struct.pack("<I", 0x100000))
+        self._write(c, qio.LAYOUT["dafb_fb_kind"], struct.pack("<I", 0))
+        self._write(c, qio.LAYOUT["dafb_drawn_mode"], struct.pack("<I", 0))
+        self._write(c, qio.LAYOUT["dafb_fb_w"], struct.pack("<I", W))
+        self._write(c, qio.LAYOUT["dafb_fb_h"], struct.pack("<I", H))
+        self._write(c, qio.LAYOUT["dafb_fb_stride"], struct.pack("<I", stride))
+        for i, w in enumerate(ascii_font_words()):
+            self._write(c, SCC_TXT_FONT + 4 * i, struct.pack("<I", w))
+        lines = ["S4:Q", "S4:ABORT-RTC"]
+        self._write(c, qio.SCC_TXT_CL, struct.pack("<I", len(lines)))
+        for li, text in enumerate(lines):
+            self._write(c, qio.SCC_TXT_LEN + 4 * li, struct.pack("<I", len(text)))
+            for ci, ch in enumerate(text):
+                addr = qio.SCC_TXT_GRID + 4 * (li * qio.SCC_TXT_COLS + ci)
+                self._write(c, addr, struct.pack("<I", ord(ch)))
+        for li in range(len(lines), qio.SCC_TXT_LINES):
+            self._write(c, qio.SCC_TXT_LEN + 4 * li, struct.pack("<I", 0))
+        BG, FG = 0x00101820, 0x00FFFFFF
+        fb = {}
+        calls = [0]
+        c.csrs[tm5.LINK] = SENT
+        c.pc = syms["s4_screen_draw"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 2_000_000:
+            pc = c.pc
+            if pc == syms["fb_store"]:
+                off = c.read_reg(R_A0)
+                fb[off] = c.read_reg(R_A1) & 0xFFFFFFFF
+                calls[0] += 1
+                c.pc = c.read_link(); c.steps += 1; continue
+            if pc == syms["hw_mul64"]:
+                prod = (c.read_reg(R_A0) & 0xFFFFFFFF) * (c.read_reg(R_A1) & 0xFFFFFFFF)
+                c.regs[R_V0] = prod & 0xFFFFFFFF
+                c.regs[R_V1] = (prod >> 32) & 0xFFFFFFFF
+                c.pc = c.read_link(); c.steps += 1; continue
+            c.step()
+        self.assertEqual(c.pc, SENT)
+        # scale = min((W-16)//(6*maxlen), (H-16)//(8*n), 5) = min(4, 11, 5) = 4
+        sc = 4
+        x0 = (W - 6 * sc * len("S4:ABORT-RTC")) // 2
+        y0 = (H - 8 * sc * len(lines)) // 2
+        expected = {}
+        for li, text in enumerate(lines):
+            for ci, ch in enumerate(text):
+                rows = ascii_glyph_rows(ch.upper())
+                for ry in range(7):
+                    bits = rows[ry]
+                    for rx in range(5):
+                        if bits & (1 << (4 - rx)):
+                            gx = x0 + ci * 6 * sc + rx * sc
+                            gy = y0 + li * 8 * sc + ry * sc
+                            for yy in range(gy, gy + sc):
+                                for xx in range(gx, gx + sc):
+                                    expected[yy * stride + xx * 4] = FG
+        self.assertEqual(len(fb), W * H)
+        self.assertEqual(sum(1 for v in fb.values() if v == FG), len(expected))
+        for off, val in expected.items():
+            self.assertEqual(fb.get(off), val)
+        # background everywhere else
+        outside = [off for off, v in fb.items() if v == FG]
+        self.assertEqual(set(outside), set(expected))
+        # No framebuffer -> fallback to hud_force_draw, no pixel stores.
+        self._write(c, qio.LAYOUT["dafb_fb_phys"], struct.pack("<I", 0))
+        fb2 = []
+        c.csrs[tm5.LINK] = SENT
+        c.pc = syms["s4_screen_draw"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 2000:
+            if c.pc == syms["hud_force_draw"]:
+                fb2.append("hud")
+                c.pc = c.read_link(); c.steps += 1; continue
+            if c.pc == syms["fb_store"]:
+                fb2.append("fb")
+                c.pc = c.read_link(); c.steps += 1; continue
+            c.step()
+        self.assertEqual(fb2, ["hud"])
 
     def test_hud_force_draw_dispatches_hud_and_scc(self):
         c, syms = self._cpu()

@@ -257,8 +257,15 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   M7101 watchdog for 3 s and records `S4_ST_EMERGENCY`, never clean completion.
 - **Visible S4 progress/abort.**  `s4_guest_shutdown` runs synchronously inside `platform_poll`
   and does not return once it starts the S4 sequence, so the periodic HUD stops.  The runtime
-  therefore force-redraws the HUD and the SCC-A text (`hud_force_draw`, independent of the
-  250 ms cadence) at S4 entry, after each completed phase and on every abort/timeout/emergency.
+  therefore redraws at S4 entry, after each completed phase and on every abort/timeout/emergency.
+  The redraw is now a full-screen legible shutdown diagnostic (`s4_screen_draw`): after the
+  guest has stopped it clears the visible linear framebuffer (K=0 LFB) and draws the non-empty
+  SCC-A ring lines in chronological order using the same 5x7 font at scale 1..5 chosen to fit
+  the framebuffer (`s = min((fb_w-16)/(6*maxlen), (fb_h-16)/(8*n), 5)`, at least 1), centred,
+  white on dark background.  The earlier physical runs on `c3c8bcaa`/`91ed900c` and
+  `0bb00059`/`e73ac2c8` only had the tiny bottom-left SCC fallback overlapping the HUD, which the
+  camera could not decode; the full-screen text has no HUD/desktop overlap.  With no usable
+  linear framebuffer (emulator/banked mode or no drawn mode) it falls back to `hud_force_draw`.
   Progress lines in the retained SCC-A text are `S4:q` (after io quiesce),
   `S4:cfg-quiesced` (OHCI/audio config-space quiesce gate passed),
   `S4:rtc`, `S4:pm1`, `S4:pmu`, `S4:ec`; a failure immediately appends and redraws

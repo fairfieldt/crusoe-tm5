@@ -3392,7 +3392,7 @@ def emit_quadra_sys(a, *, addr32: bool = False) -> None:
 
 
 # Labels SYS needs from the IO half (the platform module stubs any that are missing)
-HUD_LABELS = ("hud_init", "hud_poll", "hud_force_draw")
+HUD_LABELS = ("hud_init", "hud_poll", "hud_force_draw", "s4_screen_draw")
 IO_LABELS = ("io_init", "io_poll", "io_next_deadline", "esp_rd", "esp_wr", "pdma_rd", "pdma_wr",
              "asc_rd", "asc_wr", "sonic_rd", "sonic_wr", "scc_rd", "scc_wr", "swim_rd", "swim_wr",
              "dafb_rd", "dafb_wr", "vram_written", "io_quiesce", "scc_a_inject",
