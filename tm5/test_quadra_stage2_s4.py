@@ -405,8 +405,11 @@ class S4SequenceTests(unittest.TestCase):
         how, dev, c = self.run_clean()
         self.assertEqual(how, "off")
         self.assertEqual(status(c), s4.S4_ST_CLEAN)
-        # HUD/SCC-A status was force-redrawn at S4 start and after each completed phase.
-        self.assertEqual(dev.redraws, 7)
+        # Full-screen status redrawn at S4 start and after io_quiesce/OHCI+audio/RTC/PM1;
+        # no rendering after final PMU/EC prep before SLP.
+        self.assertEqual(dev.redraws, 5)
+        self.assertIn("S4:pmu", dev.status_text)
+        self.assertIn("S4:ec", dev.status_text)
         log = dev.writes
         self.assertEqual(log[0], ("io_quiesce", 1))
         self.assertIn("S4:cfg-quiesced", dev.status_text)
@@ -1088,6 +1091,49 @@ class QuiesceTests(unittest.TestCase):
             self.assertEqual(self._read(c, A(name), 4), before[name], name)
         self.assertEqual(self._read(c, A("S4_WORK"), 4 * s4.S4_WORK_WORDS), before_work)
 
+    def test_s4_screen_glyph_scaled_blocks(self):
+        from quadra_stage2_hud import (  # noqa: E402
+            SCC_TXT_FONT, ascii_font_words, ascii_glyph_rows,
+        )
+        c, syms = self._cpu()
+        for i, w in enumerate(ascii_font_words()):
+            self._write(c, SCC_TXT_FONT + 4 * i, struct.pack("<I", w))
+        sc = 3
+        c.regs[R_M2] = sc
+        c.regs[R_M3] = 640
+        c.regs[R_A0] = 7      # x
+        c.regs[R_A1] = 5      # y
+        c.regs[R_A2] = ord("A") - 32
+        fb = {}
+        c.csrs[tm5.LINK] = SENT
+        c.pc = syms["s4_screen_glyph"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 100_000:
+            pc = c.pc
+            if pc == syms["fb_store"]:
+                fb[c.read_reg(R_A0)] = c.read_reg(R_A1) & 0xFFFFFFFF
+                c.pc = c.read_link(); c.steps += 1; continue
+            if pc == syms["hw_mul64"]:
+                prod = (c.read_reg(R_A0) & 0xFFFFFFFF) * (c.read_reg(R_A1) & 0xFFFFFFFF)
+                c.regs[R_V0] = prod & 0xFFFFFFFF
+                c.regs[R_V1] = (prod >> 32) & 0xFFFFFFFF
+                c.pc = c.read_link(); c.steps += 1; continue
+            c.step()
+        self.assertEqual(c.pc, SENT)
+        exp = {}
+        rows = ascii_glyph_rows("A")
+        for ry in range(7):
+            bits = rows[ry]
+            for rx in range(5):
+                if bits & (1 << (4 - rx)):
+                    for sy in range(sc):
+                        for sx in range(sc):
+                            xx = 7 + rx * sc + sx
+                            yy = 5 + ry * sc + sy
+                            exp[yy * 640 + xx * 4] = 0x00FFFFFF
+        self.assertEqual(len(fb), 7 * 5 * sc * sc)
+        self.assertEqual({k: v for k, v in fb.items() if v == 0x00FFFFFF}, exp)
+
     def test_s4_screen_draw_full_screen_scaled_text(self):
         from quadra_stage2_hud import (  # noqa: E402
             SCC_TXT_FONT, ascii_font_words, ascii_glyph_rows,
@@ -1132,10 +1178,11 @@ class QuiesceTests(unittest.TestCase):
                 c.pc = c.read_link(); c.steps += 1; continue
             c.step()
         self.assertEqual(c.pc, SENT)
-        # scale = min((W-16)//(6*maxlen), (H-16)//(8*n), 5) = min(4, 11, 5) = 4
-        sc = 4
-        x0 = (W - 6 * sc * len("S4:ABORT-RTC")) // 2
-        y0 = (H - 8 * sc * len(lines)) // 2
+        # Fixed layout for 40 cols x 6 lines: s=min((W-16)//240,(H-16)//48,5)=1,
+        # x0=(W-40*6*s)//2, y0=(H-6*8*s)//2.
+        sc = max(1, min((W - 16) // (6 * 40), (H - 16) // 48, 5))
+        x0 = (W - 40 * 6 * sc) // 2
+        y0 = (H - 6 * 8 * sc) // 2
         expected = {}
         for li, text in enumerate(lines):
             for ci, ch in enumerate(text):
@@ -1156,6 +1203,68 @@ class QuiesceTests(unittest.TestCase):
         # background everywhere else
         outside = [off for off, v in fb.items() if v == FG]
         self.assertEqual(set(outside), set(expected))
+        # Second call with one more ring line: must NOT clear the full framebuffer again;
+        # only the old text rectangle + newly drawn glyph pixels.  Final image must match a
+        # fresh render of all three lines at the same fixed scale/layout.
+        first_stores = calls[0]
+        glyph_pixels = sum(len(t) for t in lines) * 5 * 7 * sc * sc
+        self.assertEqual(first_stores, W * H + glyph_pixels)
+        lines.append("S4:PM1")
+        self._write(c, qio.SCC_TXT_LEN + 4 * 2, struct.pack("<I", len(lines[2])))
+        for ci, ch in enumerate(lines[2]):
+            addr = qio.SCC_TXT_GRID + 4 * (2 * qio.SCC_TXT_COLS + ci)
+            self._write(c, addr, struct.pack("<I", ord(ch)))
+        self._write(c, qio.SCC_TXT_CL, struct.pack("<I", len(lines)))
+        calls[0] = 0
+        fb.clear()
+        c.csrs[tm5.LINK] = SENT
+        c.pc = syms["s4_screen_draw"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 2_000_000:
+            pc = c.pc
+            if pc == syms["fb_store"]:
+                off = c.read_reg(R_A0)
+                fb[off] = c.read_reg(R_A1) & 0xFFFFFFFF
+                calls[0] += 1
+                c.pc = c.read_link(); c.steps += 1; continue
+            if pc == syms["hw_mul64"]:
+                prod = (c.read_reg(R_A0) & 0xFFFFFFFF) * (c.read_reg(R_A1) & 0xFFFFFFFF)
+                c.regs[R_V0] = prod & 0xFFFFFFFF
+                c.regs[R_V1] = (prod >> 32) & 0xFFFFFFFF
+                c.pc = c.read_link(); c.steps += 1; continue
+            c.step()
+        self.assertEqual(c.pc, SENT)
+        # Exact bounded work: old text rect = (prev_n * 8 * s) rows x (prev_maxlen * 6 * s) cols,
+        # plus 35*s*s stores per glyph cell of all current lines; never W*H.
+        second_stores = calls[0]
+        rect = (2 * 8 * sc) * (12 * 6 * sc)
+        glyphs = sum(len(t) for t in lines) * 35 * sc * sc
+        self.assertEqual(second_stores, rect + glyphs)
+        self.assertLess(second_stores, W * H, "second update must clear only the text rect")
+        # The writes we see on the second call should not cover the whole screen.
+        covered = len(fb)
+        self.assertLess(covered, W * H)
+        # Compare against an independently computed frame: previous cleared rect is BG, new
+        # text drawn on top.  Any pixel outside old rect and new glyphs is unchanged black.
+        exp2 = {}
+        rect_w = 12 * 6 * sc
+        rect_h = 2 * 8 * sc
+        for yy in range(y0, y0 + rect_h):
+            for xx in range(x0, x0 + rect_w):
+                exp2[yy * stride + xx * 4] = BG
+        for li, text in enumerate(lines):
+            for ci, ch in enumerate(text):
+                rows = ascii_glyph_rows(ch.upper())
+                for ry in range(7):
+                    bits = rows[ry]
+                    for rx in range(5):
+                        gx = x0 + ci * 6 * sc + rx * sc
+                        gy = y0 + li * 8 * sc + ry * sc
+                        on = bool(bits & (1 << (4 - rx)))
+                        for yy in range(gy, gy + sc):
+                            for xx in range(gx, gx + sc):
+                                exp2[yy * stride + xx * 4] = FG if on else BG
+        self.assertEqual(fb, exp2)
         # No framebuffer -> fallback to hud_force_draw, no pixel stores.
         self._write(c, qio.LAYOUT["dafb_fb_phys"], struct.pack("<I", 0))
         fb2 = []

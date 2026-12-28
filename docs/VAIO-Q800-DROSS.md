@@ -259,13 +259,24 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   and does not return once it starts the S4 sequence, so the periodic HUD stops.  The runtime
   therefore redraws at S4 entry, after each completed phase and on every abort/timeout/emergency.
   The redraw is now a full-screen legible shutdown diagnostic (`s4_screen_draw`): after the
-  guest has stopped it clears the visible linear framebuffer (K=0 LFB) and draws the non-empty
-  SCC-A ring lines in chronological order using the same 5x7 font at scale 1..5 chosen to fit
-  the framebuffer (`s = min((fb_w-16)/(6*maxlen), (fb_h-16)/(8*n), 5)`, at least 1), centred,
-  white on dark background.  The earlier physical runs on `c3c8bcaa`/`91ed900c` and
-  `0bb00059`/`e73ac2c8` only had the tiny bottom-left SCC fallback overlapping the HUD, which the
-  camera could not decode; the full-screen text has no HUD/desktop overlap.  With no usable
-  linear framebuffer (emulator/banked mode or no drawn mode) it falls back to `hud_force_draw`.
+  guest has stopped it clears the visible linear framebuffer (K=0 LFB) ONCE per S4 entry, then
+  draws the non-empty SCC-A ring lines in chronological order in a fixed 40-column x 6-line
+  layout with the same 5x7 font at scale 1..5 (`s = min((fb_w-16)/(6*40), (fb_h-16)/48, 5)`,
+  at least 1), white on dark background (`0x00101820`), centred.  Later updates clear only the
+  previous text rectangle (`prev_n*8*s` rows x `prev_maxlen*6*s` columns) plus the cells they
+  redraw, never the full framebuffer.  Work per call is therefore bounded by the fb clear once
+  (`fb_w*fb_h` fb_store calls; 768k at 1280x600) plus glyph cells (`35*s*s` stores per char)
+  and the small text rect; a native full frame clear is estimated at ~0.12s from the documented
+  ~130 cycles/store, but this has not been physically timed.  The earlier physical runs on
+  `c3c8bcaa`/`91ed900c` and `0bb00059`/`e73ac2c8` only had the tiny bottom-left SCC fallback
+  overlapping the HUD, which the camera could not decode; the full-screen text has no
+  HUD/desktop overlap.  With no usable linear framebuffer (emulator/banked mode, no drawn mode)
+  or without the HUD/recorder flag it falls back to `hud_force_draw`.  `s4_redraw` is called at
+  S4 entry, after io_quiesce (`S4:q`), after the OHCI/audio gate (`S4:cfg-quiesced`), after RTC
+  (`S4:rtc`), after PM1 wake setup (`S4:pm1`), and on abort/timeout/emergency.  After a
+  successful PMU S4 prep and EC notify there is NO rendering before the PM1 SLP writes (the
+  `S4:pmu`/`S4:ec` text is only appended to the ring; the emergency redraw happens after the
+  3s emergency watchdog is armed), so no fb_store/sr8 wait can strand the shutdown.
   Progress lines in the retained SCC-A text are `S4:q` (after io quiesce),
   `S4:cfg-quiesced` (OHCI/audio config-space quiesce gate passed),
   `S4:rtc`, `S4:pm1`, `S4:pmu`, `S4:ec`; a failure immediately appends and redraws

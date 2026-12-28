@@ -229,6 +229,8 @@ def _build_layout() -> dict[str, int]:
         # bytes one per u32 cell, and RTC/PM1 work fields.
         ("S4_STATE", 1), ("S4_STATUS", 1), ("S4_TSC_START", 1), ("S4_DEADLINE", 1),
         ("S4_GRACE", 1), ("S4_SER_IDX", 1), ("S4_SER", 10), ("S4_WORK", 28),
+        # Full-screen shutdown diagnostic state: [0]=init, [1]=last_n, [2]=last_maxlen, [3]=spare
+        ("S4_SCR", 6),
     ]
     out: dict[str, int] = {}
     off = 0

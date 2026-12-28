@@ -1491,11 +1491,13 @@ def _emit_flow(a, deadline_s: int) -> None:
     a.call("s4_pmu_s4_prep")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "s4_abort_pmu")
-    progress("S4:pmu\n")
+    # Final S4 prep: no framebuffer rendering after this point until SLP (fb_store can wait on
+    # sr8; the ring text is still appended so an emergency redraw can show it if SLP fails).
+    status_text("S4:pmu\n")
     a.movl(R_A0, 50000)
     a.call("s4_delay_us")
     a.call("s4_ec_notify")
-    progress("S4:ec\n")
+    status_text("S4:ec\n")
     # 7. Enter S4; if the machine does not switch off in 3 s, arm the 3 s emergency watchdog.
     # S4_STATUS stays CLEAN / CLEAN_DEADLINE through a successful poweroff, and is overwritten
     # with EMERGENCY only if the machine is still running after the S4 write.

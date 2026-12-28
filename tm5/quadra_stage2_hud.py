@@ -1023,14 +1023,31 @@ def emit_s4_screen(a, e) -> None:
     """Full-screen legible shutdown diagnostic (S4 path only, after the guest has stopped).
 
     Called from s4_redraw (quadra_stage2_s4) in place of the tiny HUD/SCC overlay.  It clears
-    the visible linear framebuffer and draws the SCC-A ring's non-empty lines (the S4 status/
-    abort messages and any last guest serial lines) with the same 5x7 glyphs at scale 1..5
-    chosen to fit the framebuffer, so the last S4 phase/abort is readable from the camera with
-    no HUD overlap.  Falls back to hud_force_draw when there is no usable linear framebuffer
-    (emulator/banked mode or no displayed mode).  Preserves M/V/T/A/F registers.
+    the visible linear framebuffer ONCE per S4 entry, then on later updates clears only the
+    previous text rectangle and redraws.  Draws the non-empty SCC-A ring lines (S4 status/abort
+    and diagnostic lines) centred in the framebuffer with the 5x7 SCC font at a fixed scale
+    chosen for 40 columns x 6 lines (up to 5), white on dark, so the last phase/abort is
+    readable with no HUD overlap.  Falls back to hud_force_draw when there is no usable linear
+    framebuffer (emulator/banked mode or no displayed mode).  Preserves M/V/T/A/F registers.
+
+    Timing: the one full clear is fb_w*fb_h fb_store calls (768k at 1280x600); later updates
+    clear only prev_n rows * prev_maxlen*6*s columns (~small) plus the drawn glyph pixels.
+    Called from s4_redraw at S4 entry and after io_quiesce/OHCI+audio/RTC/PM1 (and on aborts);
+    no rendering is done after PMU/EC prep before SLP.
     """
     BG = 0x00101820
     FG = 0x00FFFFFF
+    SCR_COLS = 40                     # layout columns; scale chosen so 40 cols x 6 lines fit
+
+    def lds(r: int, name: str, idx: int = 0) -> None:
+        a.movl(R_TMP, SYS(name, idx))
+        a.ld32_cms(r, R_TMP)
+
+    def sts(name: str, r: int, idx: int = 0) -> None:
+        assert r != R_TMP
+        a.movl(R_TMP, SYS(name, idx))
+        a.st32_cms(R_TMP, r)
+
     savg = (R_T0, R_T1, R_T2, R_T3, R_T4, R_T5, R_V0, R_V1, R_V2, R_V3, R_V4, R_V5)
     # s4_screen_glyph: A0 = x pixel, A1 = y pixel, A2 = glyph index 0..94
     a.label("s4_screen_glyph")
@@ -1045,7 +1062,7 @@ def emit_s4_screen(a, e) -> None:
     e.call("hw_mul64")
     a.shli(R_V2, R_T0, 2)
     a.add(R_V2, R_V2, R_V0)
-    # V1 = rowstep = fb_stride * scale (computed after the offset multiply, which clobbers V1)
+    # V1 = rowstep = fb_stride * scale (after the offset multiply, which clobbers V1)
     a.mov(R_A0, R_M3)
     a.mov(R_A1, R_M2)
     a.addi(R_A2, 63, 0)
@@ -1120,7 +1137,7 @@ def emit_s4_screen(a, e) -> None:
     e.ld(R_M3, "dafb_fb_stride")
     e.br_if(R_M0, "<u", 64, "s4sd_done")
     e.br_if(R_M1, "<u", 24, "s4sd_done")
-    # First pass over the 6-line ring: count non-empty lines (T1) and max length (T2).
+    # First pass over the 6-line ring: count non-empty lines (V5) and max length (V1).
     a.movl(R_TMP, SCC_TXT_CL)
     a.ld32_cms(R_T0, R_TMP)
     a.addi(R_T0, R_T0, 1)
@@ -1148,49 +1165,48 @@ def emit_s4_screen(a, e) -> None:
     a.addi(R_T4, R_T4, 1)
     e.br_if(R_T4, "<u", SCC_TXT_LINES, "s4sd_cnt_loop")
     e.br_if(R_T1, "==", 0, "s4sd_done")
-    # scale = min((w-16)/(6*maxlen), (h-16)/(8*n), 5); at least 1
+    sts("S4_SCR", R_T1, 3)              # new n (survives helper clobbers)
+    sts("S4_SCR", R_T2, 4)              # new maxlen
+    # Fixed scale for SCR_COLS x 6 lines: min((w-16)/(6*40), (h-16)/(48), 5), >= 1
     a.addi(R_A1, R_M0, -16)
-    a.shli(R_A2, R_T2, 2)
-    a.shli(R_V0, R_T2, 1)
-    a.add(R_A2, R_A2, R_V0)
+    e.li(R_A2, 6 * SCR_COLS)
     a.addi(R_A0, 63, 0)
     e.call("udiv64_32")
     a.mov(R_T3, R_V0)
     a.addi(R_A1, R_M1, -16)
-    a.shli(R_A2, R_T1, 3)
+    e.li(R_A2, 48)
     a.addi(R_A0, 63, 0)
     e.call("udiv64_32")
-    a.mov(R_V1, R_V0)
-    e.br_if(R_T3, ">=u", Reg(R_V1), "s4sd_s1")
-    a.mov(R_V1, R_T3)
+    a.mov(R_V2, R_V0)
+    e.br_if(R_T3, ">=u", Reg(R_V2), "s4sd_s1")
+    a.mov(R_V2, R_T3)
     a.label("s4sd_s1")
-    a.movl(R_V2, 5)
-    e.br_if(R_V1, "<=u", Reg(R_V2), "s4sd_s2")
-    a.mov(R_V1, R_V2)
+    e.li(R_V3, 5)
+    e.br_if(R_V2, "<=u", Reg(R_V3), "s4sd_s2")
+    a.mov(R_V2, R_V3)
     a.label("s4sd_s2")
-    e.br_if(R_V1, "!=", 0, "s4sd_s3")
-    e.li(R_V1, 1)
+    e.br_if(R_V2, "!=", 0, "s4sd_s3")
+    e.li(R_V2, 1)
     a.label("s4sd_s3")
-    a.mov(R_M2, R_V1)
-    # block_w = maxlen * 6 * scale; block_h = n * 8 * scale
-    a.shli(R_V0, R_M2, 2)
-    a.shli(R_V1, R_M2, 1)
-    a.add(R_V0, R_V0, R_V1)              # 6*scale
-    a.mov(R_A0, R_T2)
-    a.mov(R_A1, R_V0)
+    a.mov(R_M2, R_V2)                   # scale
+    # x0 = (fb_w - SCR_COLS*6*s)/2 ; y0 = (fb_h - 6*8*s)/2
+    a.mov(R_A0, R_M2)
+    e.li(R_A1, 6 * SCR_COLS)
     a.addi(R_A2, 63, 0)
     e.call("hw_mul64")
     a.sub(R_M4, R_M0, R_V0)
-    a.shri(R_M4, R_M4, 1)                # x0
-    a.mov(R_V3, R_M4)                    # keep x0
-    a.shli(R_V0, R_M2, 3)                # 8*scale
-    a.mov(R_A0, R_T1)
-    a.mov(R_A1, R_V0)
+    a.shri(R_M4, R_M4, 1)
+    a.shli(R_V0, R_M2, 3)               # 8*s
+    a.mov(R_A0, R_V0)
+    e.li(R_A1, 6)
     a.addi(R_A2, 63, 0)
     e.call("hw_mul64")
     a.sub(R_M5, R_M1, R_V0)
-    a.shri(R_M5, R_M5, 1)                # y0
-    # Clear the whole visible framebuffer.
+    a.shri(R_M5, R_M5, 1)
+    # Screen state: S4_SCR[0] init, [1] prev_n, [2] prev_maxlen, [3] new_n, [4] new_maxlen.
+    lds(R_V3, "S4_SCR", 0)
+    e.br_if(R_V3, "!=", 0, "s4sd_partial")
+    # First call: full screen clear.
     a.movl(R_V4, BG)
     e.li(R_T0, 0)
     e.li(R_T1, 0)
@@ -1211,6 +1227,62 @@ def emit_s4_screen(a, e) -> None:
     a.addi(R_T0, R_T0, 1)
     a.br("s4sd_clr_row")
     a.label("s4sd_clr_done")
+    e.li(R_V3, 1)
+    sts("S4_SCR", R_V3, 0)
+    a.br("s4sd_clear_ok")
+    # Later calls: clear only the previous text rectangle (prev_n rows x prev_maxlen cols).
+    a.label("s4sd_partial")
+    lds(R_T0, "S4_SCR", 1)              # prev_n
+    e.br_if(R_T0, "==", 0, "s4sd_clear_ok")
+    lds(R_T2, "S4_SCR", 2)              # prev_maxlen
+    a.movl(R_V4, BG)
+    # rows in pixels = prev_n * 8 * scale (T0)
+    a.shli(R_V3, R_M2, 3)
+    a.mov(R_A0, R_T0)
+    a.mov(R_A1, R_V3)
+    a.addi(R_A2, 63, 0)
+    e.call("hw_mul64")
+    a.mov(R_T0, R_V0)                   # rows left
+    # pixel cols = prev_maxlen * 6 * scale (T3)
+    a.mov(R_A0, R_T2)
+    e.li(R_A1, 6)
+    a.addi(R_A2, 63, 0)
+    e.call("hw_mul64")
+    a.mov(R_V5, R_V0)
+    a.mov(R_A0, R_M2)
+    a.mov(R_A1, R_V5)
+    a.addi(R_A2, 63, 0)
+    e.call("hw_mul64")
+    a.mov(R_T4, R_V0)                   # cols per row
+    # starting byte offset = y0*stride + x0*4 (T1)
+    a.mov(R_A0, R_M5)
+    a.mov(R_A1, R_M3)
+    a.addi(R_A2, 63, 0)
+    e.call("hw_mul64")
+    a.mov(R_T1, R_V0)
+    a.shli(R_V0, R_M4, 2)
+    a.add(R_T1, R_T1, R_V0)
+    a.label("s4sd_prow")
+    e.br_if(R_T0, "==", 0, "s4sd_clear_ok")
+    e.li(R_T2, 0)
+    a.mov(R_T3, R_T1)
+    a.label("s4sd_ppx")
+    e.br_if(R_T2, ">=u", Reg(R_T4), "s4sd_pnext")
+    a.mov(R_A0, R_T3)
+    a.mov(R_A1, R_V4)
+    e.call("fb_store")
+    a.addi(R_T3, R_T3, 4)
+    a.addi(R_T2, R_T2, 1)
+    a.br("s4sd_ppx")
+    a.label("s4sd_pnext")
+    a.add(R_T1, R_T1, R_M3)
+    a.addi(R_T0, R_T0, -1)
+    a.br("s4sd_prow")
+    a.label("s4sd_clear_ok")
+    lds(R_V3, "S4_SCR", 3)
+    sts("S4_SCR", R_V3, 1)              # prev_n = new n
+    lds(R_V3, "S4_SCR", 4)
+    sts("S4_SCR", R_V3, 2)              # prev_maxlen = new maxlen
     # Draw the non-empty ring lines in chronological order starting at (CL+1)%6.
     a.movl(R_TMP, SCC_TXT_CL)
     a.ld32_cms(R_T0, R_TMP)
@@ -1277,7 +1349,6 @@ def emit_s4_screen(a, e) -> None:
     e.call("hud_force_draw")
     a.label("s4sd_done")
     e.leave(*saved)
-
 
 def emit_quadra_hud(a) -> None:
     e = E(a)
