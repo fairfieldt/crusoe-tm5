@@ -51,6 +51,7 @@ from quadra_stage2_hud import (
     glyph_rows,
     hud_geometry,
     scc_geometry,
+    scc_rects,
 )
 
 PROG_AUTOPOLL = r"""
@@ -261,25 +262,58 @@ class TestHudUnit(unittest.TestCase):
         self.assertTrue(Q_RESERVED <= SCC_TXT_BASE < SCC_TXT_BASE + SCC_TXT_SIZE <= 0x00C00000)
         self.assertTrue(SCC_TXT_FONT < SCC_TXT_CELL < SCC_TXT_MODE < SCC_TXT_BASE + SCC_TXT_SIZE)
         self.assertEqual(SCC_TXT_NROWS, SCC_TXT_LINES + 1)
-        self.assertTrue(32 <= SCC_TXT_COLS <= 48)
+        self.assertEqual(SCC_TXT_COLS, 80)
+        self.assertEqual(SCC_TXT_ROW_H, 8)
+        self.assertEqual(SCC_TXT_NROWS * SCC_TXT_ROW_H, 56)               # fits the 60-px top strip
+        self.assertEqual(SCC_TXT_COLS * 6, 480)
 
-        # always the bottom-left overlay (the panel camera clips the right edge)
-        self.assertEqual(scc_geometry(1280, 600, 640), (8, 522))
-        self.assertEqual(scc_geometry(1120, 600, 640), (8, 522))
-        self.assertEqual(scc_geometry(800, 600, 640), (8, 522))
-        self.assertEqual(scc_geometry(1280, 600, 1280), (8, 522))
-        self.assertEqual(scc_geometry(640, 480, 640), (8, 402))
-        self.assertEqual(scc_geometry(1280, 60, 640), (8, 0))           # too short: top-aligned
+        # qualified 1280x600 / 640x480: top border at (240, 0), no overlap with HUD/Mac/recorder
+        self.assertEqual(scc_geometry(1280, 600, 640), (240, 0))
+        self.assertEqual(scc_geometry(800, 600, 640), (240, 0))
+        self.assertEqual(scc_geometry(1024, 600, 640), (240, 0))
+        # fallbacks: full-bleed/centered Mac leaves no 56-px top strip clear, or fb too small
+        self.assertEqual(scc_geometry(1280, 600, 1280, 600), (8, 536))
+        self.assertEqual(scc_geometry(1280, 600, 1280), (240, 0))       # 1280x480 Mac: top strip free
+        self.assertEqual(scc_geometry(640, 480, 640), (8, 416))
+        self.assertEqual(scc_geometry(1280, 60, 640), (8, 0))
+        # prove the qualified 1280x600 layout has no pixel overlap with HUD, recorder or the Mac
+        r = scc_rects(1280, 600, 640)
+        self.assertEqual(r["scc"], (240, 0, 480, 56))
+        self.assertEqual(r["mac"], (320, 60, 640, 480))
+        self.assertEqual(r["hud"][0], 94)                                # 94..225
+        self.assertEqual(r["rec"][0], 1054)                              # 1054..1185
+        self.assertLessEqual(r["hud"][0] + r["hud"][2], r["scc"][0])
+        self.assertLessEqual(r["scc"][0] + r["scc"][2], r["rec"][0])
+        self.assertLessEqual(r["scc"][1] + r["scc"][3], r["mac"][1])
+        for name in ("hud", "rec", "mac"):
+            ox, oy, ow, oh = r[name]
+            sx, sy, sw, sh = r["scc"]
+            self.assertTrue(sx + sw <= ox or ox + ow <= sx or sy + sh <= oy or oy + oh <= sy,
+                            (name, r[name], r["scc"]))
+        # every common smaller layout either qualifies clear or uses the bottom-left fallback
+        for fw, fh, mw, mh in ((1280, 600, 640, 480), (1280, 600, 1280, 600), (800, 600, 640, 480),
+                               (640, 480, 640, 480), (1024, 600, 640, 480), (1120, 600, 640, 480)):
+            sx, sy = scc_geometry(fw, fh, mw, mh)
+            self.assertTrue(0 <= sx <= fw - 480 and 0 <= sy <= fh - 56, (fw, fh, mw))
+            if (sx, sy) == (240, 0):
+                rr = scc_rects(fw, fh, mw, mh)
+                self.assertEqual(rr["scc"], (240, 0, 480, 56))
+                for name in ("hud", "rec", "mac"):
+                    ox, oy, ow, oh = rr[name]
+                    self.assertTrue(240 + 480 <= ox or ox + ow <= 240 or oy >= 56 or oy + oh <= 0,
+                                    (fw, fh, mw, name, rr[name]))
 
-        # capture/display model: CR ignored, LF advances, lowercase uppercased, 40 cols, 6-line ring
+        # capture/display model: CR ignored, LF advances, lowercase uppercased, 80 cols, 6-line ring
         self.assertEqual(scc_model(""), [" " * SCC_TXT_COLS] * SCC_TXT_LINES + ["NL 00000000".ljust(SCC_TXT_COLS)])
         rows = scc_model('launcher: lists oscar-term\r\nlauncher: started "Notepad"\n')
         self.assertEqual(rows[3].rstrip(), "LAUNCHER: LISTS OSCAR-TERM")
         self.assertEqual(rows[4].rstrip(), 'LAUNCHER: STARTED "NOTEPAD"')
         self.assertEqual(rows[5].rstrip(), "")
         self.assertEqual(rows[6].rstrip(), "NL 00000002")
-        rows = scc_model("x" * 45 + "\n")
-        self.assertEqual(rows[4].rstrip(), "X" * 40)
+        rows = scc_model("x" * 85 + "\n")
+        self.assertEqual(rows[4].rstrip(), "X" * 80)
+        rows = scc_model("app: error: " + "abc123: " * 10 + "\n")        # 80 columns show a full error
+        self.assertEqual(rows[4].rstrip(), ("APP: ERROR: " + "ABC123: " * 10)[:80])
         rows = scc_model("".join(f"line{k}\n" for k in range(1, 9)))       # 8 lines: 5 kept + current
         self.assertEqual([r.rstrip() for r in rows],
                          ["LINE4", "LINE5", "LINE6", "LINE7", "LINE8", "", "NL 00000008"])
@@ -389,7 +423,7 @@ class TestHudEmulator(unittest.TestCase):
             self.assertGreaterEqual(val["IT"], val["IL"], msg)
             self.assertEqual((val["SC"], val["S0"], val["PL"]), (0, 0, 0), msg)
 
-    def run_scc(self, text: str, max_insns: int = 600_000) -> tuple[list[str], dict[str, object]]:
+    def run_scc(self, text: str, max_insns: int = 600_000) -> tuple[list[str], dict[str, str], dict[str, object]]:
         """Program writes `text` byte by byte to ESCC-A data (0x5000C006), then spins with HUD on."""
         from quadra_stage2_common import QCFG_F_HUD, QCFG_F_QEMU_EXIT, QCFG_F_TSC_CLOCK
         from quadra_stage2_harness import make_test_rom, run_quadra_native
@@ -410,21 +444,27 @@ class TestHudEmulator(unittest.TestCase):
             ppm = Path(td) / "scc.ppm"
             self.assertTrue(ppm.exists(), nat["serial"][-2000:])
             rows = read_scc_text(ppm)
-        return rows, nat
+            hud_rows = read_hud(ppm)
+        return rows, hud_rows, nat
 
     def test_scc_text(self) -> None:
         lines = ["launcher: lists oscar-term oscar-notepad",
                  "launcher: started oscar-notepad",
                  'first window frame "Untitled - Notepad"',
-                 "0123456789012345678901234567890123456789EXTRA",
+                 "app oscar-notepad: error: could not map window 1234567890",
                  "panic: restarting"]
         text = "".join(x + "\r\n" for x in lines)
-        got, nat = self.run_scc(text)
+        got, hud_rows, nat = self.run_scc(text)
         want = scc_model(text)
         self.assertEqual(got, want, "\n".join(got))
         self.assertEqual(want[-1].rstrip(), "NL 00000005")
         self.assertEqual(want[2].rstrip(), "FIRST WINDOW FRAME \"UNTITLED - NOTEPAD\"")
-        self.assertEqual(want[3].rstrip(), "0123456789012345678901234567890123456789")
+        self.assertEqual(want[3].rstrip(), "APP OSCAR-NOTEPAD: ERROR: COULD NOT MAP WINDOW 1234567890")
+        # 800x600 / 640x480 also qualifies for the top border (240, 0): the HUD and the SCC text
+        # must both decode fully from the same screendump (no overlap, nothing overwritten)
+        msg = "\n".join(f"{k} {v}" for k, v in hud_rows.items())
+        self.assertNotIn("?", msg)
+        self.assertGreater(int(hud_rows["HB"], 16), 0, msg)
         rep = nat["report"]
         self.assertIsNotNone(rep, nat["serial"][-2000:])
         words = [struct.unpack_from(">I", rep["mem"], i)[0] for i in range(0, len(rep["mem"]), 4)]
