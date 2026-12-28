@@ -1,0 +1,15 @@
+MODEL-ONLY benchmark: QEMU TM5800 TCG model wall time, NOT physical VAIO speed.
+No physical hardware was run.  This is not a hardware performance claim.
+date_utc=2026-12-28T05:58:39Z
+host=macOS-27.0.1-arm64-arm-64bit-Mach-O
+qemu=/tmp/m040jit/qfst-build/qemu-system-tm5 sha256=ac9f8734d26d422ad8bd0b3eeac8b9cf7aa983372b9eeb44ffc1bc2bb1754d25
+fixture=tm5/test_m68k040_jit.py PROG_JIT_CCR_BENCH: 1000 TRAP #0 syscalls alternating
+  256-byte compiler-style 4-byte memcpy/memset loops with MOVE CCR save/restore each iteration
+interpreter: model_host_elapsed_s=3.866 RET=749201 JR=0 BLK=0 INS=0 XI=0 JITBAIL4=0
+jit_default_threshold: model_host_elapsed_s=1.117 RET=749201 JR=737960 BLK=7 INS=66 XI=1 JITBAIL4=52
+jit_threshold_1: model_host_elapsed_s=1.054 RET=749201 JR=739399 BLK=11 INS=75 XI=1 JITBAIL4=56
+architectural_equality=interpreter==jit_default_threshold==jit_threshold_1 (full report + RAM window)
+scope_note=MOVE CCR (42C0) and MOVE to CCR (44C0) translated; existing interpreter reference; no hardware runs
+command=QEMU_TM5=/tmp/m040jit/qfst-build/qemu-system-tm5 PYTHONPATH=tm5 python3 -m unittest -v test_m68k040_jit.TestM68k040Jit.test_move_ccr_syscall_copy_model_benchmark
+note=JITBAIL4 above counts every untranslated line-4 opcode attempted in this fixture (RTE/STOP), not MOVE CCR; dedicated form/accounting tests assert MOVE 42C0/44C0 translate with no line-4 bail.
+note=Results are QEMU TM5800 TCG model host wall times on this host, model-only; no physical VAIO hardware run and no physical-speed claim.
