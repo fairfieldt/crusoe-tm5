@@ -195,9 +195,12 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
 - **Quiesce and S4 order.**  `io_quiesce` cancels pending ESP work, resets ESP and drops its
   IRQ/DRQ, lowers emulated ASC/SONIC IRQs, then issues a bounded ATA FLUSH CACHE (`0xE7`) and
   checks BSY/status.  A failed or timed-out flush aborts before any power-off decision.  Major
-  work then stops both ALi M5237 OHCI controllers (interrupt disable/clear, root-hub power off,
-  USBRESET/HCR, HCCA/head pointers zeroed), stops the ALi M5451 AC'97 audio DMA/channels and
-  clears its PCI bus-master bit, quiets the pointing stick/keyboard, programs and reads back
+  work then reads the two OHCI BAR0s from PCI config (`00:0f.0`, `00:14.0`; they are
+  BIOS/Linux-assigned, never fixed — e.g. `0x40103000`/`0x000E0000` in a Linux boot, and an
+  absent controller or invalid memory BAR aborts with `S4:abort-ohci`), stops both ALi M5237
+  OHCI controllers (interrupt disable/clear, root-hub power off, USBRESET/HCR, HCCA/head
+  pointers zeroed), reads the ALi M5451 I/O BAR0 from config, stops its AC'97 audio
+  DMA/channels and clears its PCI bus-master bit, quiets the pointing stick/keyboard, programs and reads back
   the CMOS RTC alarm 8 s ahead (including day register `0x0D` bits 0-5, with day `0` when the
   alarm crosses midnight; BCD/binary and 12/24-hour formats supported), clears PM1 RTC/wake
   status and enables/verifies `RTC_EVENT`, performs the Sony ALi M7101 PMU GP14/S4 prep plus
@@ -207,11 +210,23 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   (`docs/TM5800-REAL-SILICON-QUIRKS.md` §4.2).  The S4 code probes both, prefers `0x8004` when
   it is not `0xFFFF` and has `SCI_EN` (bit 0), and only falls back to `0x8086` when that is the
   valid one; otherwise it aborts without power-off.
-- **Abort vs. emergency.**  Any failed proof (flush, RTC readback/UIP timeout, no valid
-  `PM1_CNT`/`SCI_EN`, RTC wake-enable readback, PMU GP14/S4 readback) records a status and
-  spins **without** writing `SLP_EN`; the loader watchdog is then the only emergency bound.  If
-  the S4 write itself does not switch the machine off within 3 s, the runtime arms the ALi
+- **Abort vs. emergency.**  Any failed proof (flush, OHCI config, RTC readback/UIP timeout,
+  no valid `PM1_CNT`/`SCI_EN`, RTC wake-enable readback, PMU GP14/S4 readback) records a status
+  and spins **without** writing `SLP_EN`; the loader watchdog is then the only emergency bound.
+  If the S4 write itself does not switch the machine off within 3 s, the runtime arms the ALi
   M7101 watchdog for 3 s and records `S4_ST_EMERGENCY`, never clean completion.
+- **Visible S4 progress/abort.**  `s4_guest_shutdown` runs synchronously inside `platform_poll`
+  and does not return once it starts the S4 sequence, so the periodic HUD stops.  The runtime
+  therefore force-redraws the HUD and the SCC-A text (`hud_force_draw`, independent of the
+  250 ms cadence) at S4 entry, after each completed phase and on every abort/timeout/emergency.
+  Progress lines in the retained SCC-A text are `S4:q` (after io quiesce), `S4:usb` (OHCI/audio),
+  `S4:rtc`, `S4:pm1`, `S4:pmu`, `S4:ec`; a failure immediately appends and redraws
+  `S4:abort-ohci`, `S4:abort-flush`, `S4:abort-rtc`, `S4:abort-pm1`, `S4:abort-pmu`,
+  `S4:timeout`, or `S4:emergency`.  Thus a frozen last frame followed by the watchdog no longer
+  hides which check failed.  The guest q800 kernel's compiled `SYSTEM_EXIT` path writes
+  `DDRB`/`PRB` at `0x50002400`/`0x50002000` and then executes `stop #0x2700`; native Stage-2
+  processes the VIA2 PRB write to set `SHUTDOWN` and checks it before handling the STOPped CPU,
+  so the guest STOP cannot suppress the S4 dispatch.
 - **Probe deadline.**  The ELF builder derives the deadline from `--wdt-sec`: actual watchdog
   seconds minus a 30 s shutdown-request grace (covering Dross init's 20 s `DRAIN_NS` plus
   service/graphics stop) and a 10 s margin for the S4 sequence/emergency status.  For
@@ -236,10 +251,10 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   boundary of TSC>>20 (about 60.6 days after TSC zero if firmware did not reset it) cannot
   invert the comparison.
 - **Status.**  `S4_STATUS` in SYS state records idle/request/clean/clean-deadline/timeout/
-  abort-flush/abort-rtc/abort-pm1/abort-pmu/emergency/clean-late.  The same events are appended
+  abort-flush/abort-ohci/abort-rtc/abort-pm1/abort-pmu/emergency/clean-late.  The same events are appended
   to the SCC-A diagnostic text ring shown by the HUD/camera (`S4:clean`, `S4:clean-deadline`,
-  `S4:deadline`, `S4:timeout`, `S4:abort-flush`, `S4:abort-rtc`, `S4:abort-pm1`,
-  `S4:abort-pmu`, `S4:emergency`, `S4:clean-late`).
+  `S4:deadline`, `S4:timeout`, `S4:abort-flush`, `S4:abort-ohci`, `S4:abort-rtc`,
+  `S4:abort-pm1`, `S4:abort-pmu`, `S4:emergency`, `S4:clean-late`, plus progress lines above).
 - **Offline tests.**  `tm5/test_quadra_stage2_s4.py` executes the generated Stage-2 binary on
   the TM5800 interpreter with device models for CMOS/PM1/PMU/PCI/KBC/OHCI/M5451/SCC and asserts
   exact register writes, ordering, all abort paths, deadline injection/grace timeout and the
