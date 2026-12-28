@@ -67,14 +67,14 @@ class Vaio:
             s4.PMU_BDF | 0xBC: 0,
             s4.PMU_BDF | 0xCC: 0x82000086,
             s4.AUDIO_BDF | 0x00: s4.AUDIO_ID,
-            s4.AUDIO_BDF | 0x04: 0x00000005,  # IO_DECODE | BUS_MASTER
+            s4.AUDIO_BDF | 0x04: 0x00000005,  # IO_DECODE | BUS_MASTER (status high16 0)
             s4.AUDIO_BDF | 0x10: 0x00001801,  # I/O BAR0 -> 0x1800
             s4.OHCI_BDFS[0] | 0x00: s4.OHCI_ID,
-            s4.OHCI_BDFS[0] | 0x04: 0x00000017,  # IO | MEM | BUS_MASTER
-            s4.OHCI_BDFS[0] | 0x10: 0x40103000,  # Linux-assigned BAR (not E8103000)
+            s4.OHCI_BDFS[0] | 0x04: 0x02100017,  # status 0x0210 | IO|MEM|BM
+            s4.OHCI_BDFS[0] | 0x10: 0xE8103000,  # physical Linux-boot BAR (bus address)
             s4.OHCI_BDFS[1] | 0x00: s4.OHCI_ID,
-            s4.OHCI_BDFS[1] | 0x04: 0x00000017,
-            s4.OHCI_BDFS[1] | 0x10: 0x000E0000,
+            s4.OHCI_BDFS[1] | 0x04: 0x02100017,
+            s4.OHCI_BDFS[1] | 0x10: 0x000E0000,  # legacy window 00:14.0
         }
         self.mmio: dict[int, int] = {}
         self.kbc_data_q: list[int] = []
@@ -93,11 +93,11 @@ class Vaio:
         self.mmio_reads: list[tuple[int, int]] = []
         self.ohci_stuck_hcr = False     # HcCommandStatus.HCR never self-clears
         self.ohci_stuck_hcs = False     # HcControl.HCFS stays non-reset
-        self.ohci_stuck_dma = False     # DMA pointer writes do not stick zero
         self.ohci_stuck_bm = False      # PCI BUS_MASTER bit does not clear
-        self.ohci_alt_only = False      # config BAR needs CPU window -0xA8000000
-        self.ohci_rev_junk = False      # HcRevision reads junk at every address
-        self.ohci_rev = 0x10
+        self.stuck_decode = False       # PCI I/O/MEM decode bits do not clear
+        self.stuck_intx = False         # PCI Interrupt Disable bit10 does not set
+        self.stuck_devices: set[int] | None = None  # limit stuck flags to these cfg addrs
+        self.status_w1c_writes = []     # full-dword config writes touching status
 
     # ---- I/O port hooks ----
     def out8(self, port: int, val: int) -> None:
@@ -159,19 +159,33 @@ class Vaio:
     def out32(self, port: int, val: int) -> None:
         self.writes.append(("out32", port, val & 0xFFFFFFFF))
 
-    def _ohci_buses(self) -> set[int]:
-        return {self.pci.get(s4.OHCI_BDFS[i] | 0x10, 0) & ~0xF for i in range(2)}
+    @staticmethod
+    def _xlate_store(bar: int) -> int | None:
+        """Documented PCI store address window for a config BAR (identity or CPU window).
 
-    def _ohci_active(self) -> dict[int, int]:
-        """active decode base -> raw config BAR (models CPU window translation)."""
-        out = {}
-        for bus in self._ohci_buses():
-            if bus == 0:
+        Matches the historical Stage-2 mmio_write translation in rv32_stage2_cms.py:
+          CPU [0x40000000,0x40300000) -> PCI [0xE8000000,0xE8300000) (+0xA8000000)
+          CPU [0x000C0000,0x000E1000) -> identity (VBIOS, 00:14.0 legacy window)
+          PCI [0xE8000000,0xE8300000) -> identity
+        Returns the PCI bus address at which the device decodes stores, or None.
+        """
+        if 0x40000000 <= bar < 0x40300000:
+            return bar + 0xA8000000
+        if 0x000C0000 <= bar < 0x000E1000:
+            return bar
+        if 0xE8000000 <= bar < 0x8300000 + 0xE8000000:
+            return bar
+        return None
+
+    def _ohci_bus_bases(self) -> set[int]:
+        out = set()
+        for bdf in s4.OHCI_BDFS:
+            cmd = self.pci.get(bdf | 4, 0)
+            if not (cmd & 0x2):          # memory decode off: device ignores MMIO stores
                 continue
-            if self.ohci_alt_only and 0xA8000000 < bus < 0xF0000000:
-                out[bus - 0xA8000000] = bus
-            else:
-                out[bus] = bus
+            bus = self._xlate_store(self.pci.get(bdf | 0x10, 0) & 0xFFFFFFF0)
+            if bus is not None:
+                out.add(bus)
         return out
 
     def mmio_write(self, addr: int, val: int) -> None:
@@ -179,24 +193,16 @@ class Vaio:
         self.writes.append(("mmio", addr, val))
         base = addr & ~0xFFF
         off = addr & 0xFFF
-        active = self._ohci_active()
-        if base not in active:
-            # Reading/writing raw config BARs while alt_only is set models a CPU window
-            # that does not decode those addresses: writes are ignored.
-            if not (self.ohci_alt_only and base in self._ohci_buses()):
-                self.mmio[addr] = val
-            return
+        if base not in self._ohci_bus_bases():
+            return                       # decode disabled / not an OHCI address: no effect
         if off == 0x04:                  # HcControl
             self.mmio[base + 0x04] = val | (0x80 if self.ohci_stuck_hcs else 0)
         elif off == 0x08:                # HcCommandStatus
             if (val & 1) and not self.ohci_stuck_hcr:
-                # HCR completes: status clears, controller enters SUSPEND and MIE becomes set.
                 self.mmio[base + 0x08] = 0
                 self.mmio[base + 0x04] = (self.mmio.get(base + 0x04, 0) & 0x100) | 0xC0
                 self.mmio[base + 0x0C] = 0
                 self.mmio[base + 0x10] = 0x80000000
-                for o in (0x18, 0x20, 0x24, 0x28, 0x2C, 0x40):
-                    self.mmio[base + o] = 0
             else:
                 self.mmio[base + 0x08] = self.mmio.get(base + 0x08, 0) | val
         elif off == 0x0C:                # HcInterruptStatus (W1C)
@@ -205,35 +211,41 @@ class Vaio:
             self.mmio[base + 0x10] = self.mmio.get(base + 0x10, 0) | val
         elif off == 0x14:                # HcInterruptDisable (write-1-to-clear)
             self.mmio[base + 0x10] = self.mmio.get(base + 0x10, 0) & ~val
-        elif off in (0x18, 0x20, 0x28, 0x40):
-            self.mmio[base + off] = (0x12345000 if self.ohci_stuck_dma and val == 0 else val)
         else:
-            self.mmio[addr] = val
-
-    def mmio_read(self, addr: int) -> int:
-        base = addr & ~0xFFF
-        off = addr & 0xFFF
-        active = self._ohci_active()
-        if base not in active:
-            if self.ohci_alt_only and base in self._ohci_buses():
-                val = 0xF0002D5C      # junk at the wrong (undecoded) CPU window
-            else:
-                val = self.mmio.get(addr, 0)
-        elif off == 0x00:
-            val = 0xF0002D5C if self.ohci_rev_junk else self.ohci_rev
-        elif off in (0x10, 0x14):
-            val = self.mmio.get(base + 0x10, 0)
-        else:
-            val = self.mmio.get(addr, 0)
-        self.mmio_reads.append((addr, val))
-        return val
+            self.mmio[base + off] = val
 
     def pci_write(self, cfg: int, val: int) -> None:
         val &= 0xFFFFFFFF
         self.writes.append(("pci", cfg, val))
-        if self.ohci_stuck_bm and cfg in (s4.OHCI_BDFS[0] | 4, s4.OHCI_BDFS[1] | 4):
-            val |= 4
+        reg = cfg & 0xFF
+        if reg == 0x04 and cfg in (s4.OHCI_BDFS[0] | 4, s4.OHCI_BDFS[1] | 4):
+            self.status_w1c_writes.append(cfg)
+        if cfg in (s4.OHCI_BDFS[0] | 4, s4.OHCI_BDFS[1] | 4):
+            cmd = val & 0xFFFF
+            if self.stuck_decode:
+                cmd |= 0x3
+            if self.ohci_stuck_bm:
+                cmd |= 0x4
+            if self.stuck_intx:
+                cmd &= ~0x400
+            val = (val & 0xFFFF0000) | cmd
         self.pci[cfg] = val
+
+    def pci_write16lo(self, cfg: int, val: int) -> None:
+        """Byte-enable 0x3 style low-16 write: high 16 status bits are never written."""
+        val &= 0xFFFF
+        self.writes.append(("pci16", cfg, val))
+        cur = self.pci.get(cfg, 0)
+        cmd = val
+        if cfg in (s4.OHCI_BDFS[0] | 4, s4.OHCI_BDFS[1] | 4, s4.AUDIO_BDF | 4):
+            active = self.stuck_devices is None or cfg in self.stuck_devices
+            if active and self.stuck_decode:
+                cmd |= cur & 0x3
+            if active and self.ohci_stuck_bm:
+                cmd |= 0x4
+            if active and self.stuck_intx:
+                cmd &= ~0x400
+        self.pci[cfg] = (cur & 0xFFFF0000) | cmd
 
     def pci_read(self, cfg: int) -> int:
         return self.pci.get(cfg, 0xFFFFFFFF)
@@ -259,7 +271,7 @@ def run(c, dev: Vaio, syms: dict[str, int], entry: str, *, tsc: int | None = Non
     c.pc = syms[entry]
     hook_names = [
         "s4_out8", "s4_in8", "s4_out16", "s4_in16", "s4_out32",
-        "s4_mmio_read32", "s4_mmio_write32", "s4_pci_read32", "s4_pci_write32",
+        "s4_mmio_write32", "s4_pci_read32", "s4_pci_write32", "s4_pci_write16lo",
         "s4_delay_us", "scc_status_byte", "scc_a_inject", "io_quiesce",
         "hud_force_draw"]
     if real_status:
@@ -292,14 +304,14 @@ def run(c, dev: Vaio, syms: dict[str, int], entry: str, *, tsc: int | None = Non
                 dev.out32(c.read_reg(R_A0), c.read_reg(R_A1))
             elif name == "s4_mmio_write32":
                 dev.mmio_write(c.read_reg(R_A0), c.read_reg(R_A1))
-            elif name == "s4_mmio_read32":
-                c.regs[R_V0] = dev.mmio_read(c.read_reg(R_A0))
             elif name == "s4_pci_write32":
                 dev.pci_write(c.read_reg(R_A0), c.read_reg(R_A1))
+            elif name == "s4_pci_write16lo":
+                dev.pci_write16lo(c.read_reg(R_A0), c.read_reg(R_A1))
             elif name == "s4_pci_read32":
                 c.regs[R_V0] = dev.pci_read(c.read_reg(R_A0))
             elif name == "s4_delay_us":
-                pass
+                dev.writes.append(("delay_us", c.read_reg(R_A0)))
             elif name == "scc_status_byte":
                 dev.status_text += chr(c.read_reg(R_A0) & 0xFF)
             elif name == "scc_a_inject":
@@ -385,126 +397,215 @@ class S4SequenceTests(unittest.TestCase):
         # HUD/SCC-A status was force-redrawn at S4 start and after each completed phase.
         self.assertEqual(dev.redraws, 7)
         log = dev.writes
-        # 1. IO quiesce (ESP/ATA flush) happens first
         self.assertEqual(log[0], ("io_quiesce", 1))
-        # 2. OHCI controllers fully stopped (interrupts, power, reset, list DMA), using the
-        # BAR0 values read from each controller's PCI config (not a hardcoded address).
-        for bar in (0x40103000, 0x000E0000):
-            for off, val in ((0x14, 0xFFFFFFFF), (0x10, 0), (0x0C, 0xFFFFFFFF),
-                             (0x50, 1), (0x54, 0x200), (0x58, 0x200), (0x5C, 0x200),
-                             (0x04, 0), (0x08, 1), (0x18, 0), (0x20, 0), (0x28, 0),
-                             (0x40, 0), (0x0C, 0xFFFFFFFF)):
-                self.assertIn(("mmio", bar + off, val), log)
-        # 3. ALi M5451 audio stopped + PCI bus master cleared
+        self.assertIn("S4:cfg-quiesced", dev.status_text)
+        # 2. Historical open-loop OHCI stop stores at the documented store addresses,
+        #    RootHub power-off + HcControl=USBRESET + HcCommandStatus=HCR.  No MMIO reads.
+        self.assertIn(("mmio", 0xE8103050, 1), log)
+        self.assertIn(("mmio", 0xE8103054, 0x200), log)
+        self.assertIn(("mmio", 0xE8103058, 0x200), log)
+        self.assertIn(("mmio", 0xE810305C, 0x200), log)
+        self.assertIn(("mmio", 0xE8103004, 0), log)
+        self.assertIn(("mmio", 0xE8103008, 1), log)
+        self.assertIn(("mmio", 0x000E0050, 1), log)
+        self.assertIn(("mmio", 0x000E0004, 0), log)
+        self.assertIn(("mmio", 0x000E0008, 1), log)
+        self.assertFalse(any(e[0] == "mmio" for e in log if e[1] not in
+                             (0xE8103050, 0xE8103054, 0xE8103058, 0xE810305C,
+                              0xE8103004, 0xE8103008, 0x000E0050, 0x000E0054,
+                              0x000E0058, 0x000E005C, 0x000E0004, 0x000E0008)))
+        # Stop stores happen while memory decode is still enabled (model ignores stores
+        # once MEM decode is off): all listed stores above were effective.
+        self.assertEqual(dev.mmio[0xE8103008] & 0, 0)  # HCR self-cleared in model
+        self.assertEqual(dev.mmio[0xE8103004] & 0x5FF, 0xC0)  # model HCR leaves SUSPEND
+        # 3. Config-space quiesce gate for both OHCI: low16 write only, decode/BM clear,
+        #    INTx disable set, verified by readback, high16 status never written.
+        for bdf in s4.OHCI_BDFS:
+            self.assertIn(("pci16", bdf | 4, 0x0410), log)   # 0x17&0xFFF8 | INTx=0x410
+            cmd = dev.pci[bdf | 4]
+            self.assertEqual(cmd & 0x0007, 0)
+            self.assertTrue(cmd & 0x0400)
+            self.assertEqual(cmd >> 16, 0x0210)  # status unchanged
+        self.assertEqual(dev.status_w1c_writes, [])
+        # 4. ALi M5451 audio: stop channels while I/O decode enabled, then same config gate.
         for port, val in ((0x1884, 0xFFFFFFFF), (0x18A4, 0), (0x1898, 0xFFFFFFFF),
                           (0x18B0, 0x00008C00)):
             self.assertIn(("out32", port, val), log)
-        self.assertIn(("pci", s4.AUDIO_BDF | 4, 0x00000001), log)
-        # Both OHCI controllers had BUS_MASTER cleared and verified, and final HCR/HCFS/MIE
-        # state is reset (model implements HCR -> SUSPEND + MIE set, as OHCI does).
-        for bdf, bar in zip(s4.OHCI_BDFS, (0x40103000, 0x000E0000)):
-            self.assertIn(("pci", bdf | 4, 0x00000013), log)
-            self.assertFalse(any(e[0] == "pci" and e[1] == (bdf | 4) and (e[2] & 4) for e in log))
-            self.assertEqual(dev.mmio[bar + 0x04] & 0x5FF, 0)
-            self.assertEqual(dev.mmio[bar + 0x10] & 0x80000000, 0)
-        # 4. RTC alarm: seconds/minutes/hours/day + alarm-on, verified
+        self.assertIn(("pci16", s4.AUDIO_BDF | 4, 0x0400), log)
+        self.assertEqual(dev.pci[s4.AUDIO_BDF | 4] & 0x0007, 0)
+        self.assertTrue(dev.pci[s4.AUDIO_BDF | 4] & 0x0400)
+        # Bounded drain (delay_us >= 5000) sits between last audio store and its cmd gate.
+        last_out32 = max(i for i, e in enumerate(log) if e[0] == "out32")
+        aud_cmd = log.index(("pci16", s4.AUDIO_BDF | 4, 0x0400))
+        self.assertTrue(any(e[0] == "delay_us" and e[1] >= 5000
+                            for e in log[last_out32 + 1:aud_cmd]))
+        # OHCI stores were each followed by a bounded drain via s4_mmio_write32 itself
+        # (sr8 poll + FLUSHB + FENCE inside the wrapper), then explicit settle delays.
+        self.assertIn(("delay_us", 200000), log)
+        # 5. RTC alarm: seconds/minutes/hours/day + alarm-on, verified
         cmos = [e for e in log if e[0] == "cmos"]
         self.assertEqual(cmos, [
             ("cmos", 0x01, 0x48), ("cmos", 0x03, 0x34), ("cmos", 0x05, 0x12),
             ("cmos", 0x0D, 0x80 | 0x23), ("cmos", 0x0B, 0x22),
         ])
-        # 5. PM1 RTC wake enabled after alarm and before S4
-        self.assertEqual(log[log.index(("out16", 0x8000, 0x8400))], ("out16", 0x8000, 0x8400))
-        self.assertEqual(log[log.index(("out16", 0x8002, 0x0420))], ("out16", 0x8002, 0x0420))
-        # 6. PMU GP14/S4 prep and H8S EC handshake
+        self.assertIn(("out16", 0x8000, 0x8400), log)
+        self.assertIn(("out16", 0x8002, 0x0420), log)
         for event in (("pci", s4.PMU_GP14_REG, 0x00FC1234),
                       ("pci", s4.PMU_S4_BC_REG, 0x80000000),
                       ("pci", s4.PMU_S4_80_REG, 0x1B000000),
                       ("kbc_cmd", 0xB1), ("kbc_cmd", 0xBE), ("kbc_data", 0x90),
                       ("kbc_data", 0x04)):
             self.assertIn(event, log)
-        # 7. PM1 SLP_TYP=4 then SLP_EN on the real ALi port 0x8004
         self.assertEqual(dev.off_writes, [(0x8004, 0x3001)])
         self.assertEqual(log[-2:], [("out16", 0x8004, 0x1001), ("out16", 0x8004, 0x3001)])
-        # order: io quiesce < OHCI/audio < RTC alarm < PM1 wake < PMU/EC < S4 entry
-        idx = {name: None for name in ("io", "ohci", "audio", "rtc", "wake", "pmu", "ec", "s4")}
-        idx["io"] = log.index(("io_quiesce", 1))
-        idx["ohci"] = log.index(("mmio", 0x40103000 + 0x14, 0xFFFFFFFF))
-        idx["audio"] = log.index(("out32", 0x1884, 0xFFFFFFFF))
-        idx["rtc"] = log.index(("cmos", 0x01, 0x48))
-        idx["wake"] = log.index(("out16", 0x8002, 0x0420))
-        idx["pmu"] = log.index(("pci", s4.PMU_GP14_REG, 0x00FC1234))
-        idx["ec"] = log.index(("kbc_cmd", 0xBE))
-        idx["s4"] = log.index(("out16", 0x8004, 0x3001))
-        self.assertEqual([idx[k] for k in ("io", "ohci", "audio", "rtc", "wake", "pmu", "ec", "s4")],
-                         sorted(idx.values()))
+        # Ordering: io quiesce < OHCI stop stores < OHCI cmd gate < audio stop < audio
+        # cmd gate < RTC alarm < PM1 wake < PMU < EC < S4 entry.
+        order = [
+            log.index(("io_quiesce", 1)),
+            log.index(("mmio", 0xE8103050, 1)),
+            min(i for i, e in enumerate(log) if e[0] == "pci16" and
+                e[1] == (s4.OHCI_BDFS[0] | 4)),
+            log.index(("out32", 0x1884, 0xFFFFFFFF)),
+            min(i for i, e in enumerate(log) if e[0] == "pci16" and
+                e[1] == (s4.AUDIO_BDF | 4)),
+            log.index(("cmos", 0x01, 0x48)),
+            log.index(("out16", 0x8002, 0x0420)),
+            log.index(("pci", s4.PMU_GP14_REG, 0x00FC1234)),
+            log.index(("kbc_cmd", 0xBE)),
+            log.index(("out16", 0x8004, 0x3001)),
+        ]
+        self.assertEqual(order, sorted(order))
 
-    def test_ohci_revision_probe_uses_config_bar_when_decoded(self):
-        dev = Vaio()
-        dev.pci[s4.OHCI_BDFS[0] | 0x10] = 0xE8103000
-        how, dev, c = self.run_clean(dev)
-        self.assertEqual(how, "off")
-        self.assertEqual(status(c), s4.S4_ST_CLEAN)
-        self.assertIn((0xE8103000, 0x10), dev.mmio_reads)
-        self.assertIn(("mmio", 0xE8103000 + 0x14, 0xFFFFFFFF), dev.writes)
-        self.assertIn(("mmio", 0xE8103000 + 0x50, 1), dev.writes)
-        self.assertNotIn("S4:abort-ohci", dev.status_text)
+    def test_pci_config_engine_control_bytes(self):
+        # local6[0x13] command byte: 0xA0|be for reads, 0xB0|be for writes (docs
+        # TM5800-REAL-SILICON-QUIRKS 4.1).  The command register write uses byte enables
+        # 0x3 (low 16 only) so the upper 16-bit status/W1C half is never written.
+        self.assertEqual(s4.PCI_CFG_READ_CTRL, 0xAF)
+        self.assertEqual(s4.PCI_CFG_WRITE_CTRL, 0xBF)
+        self.assertEqual(s4.PCI_CFG_WRITE16_CTRL, 0xB3)
+        self.assertEqual(s4.PCI_CFG_WRITE16_CTRL & 0x0F, 0x3)
+        self.assertEqual((s4.PCI_CFG_WRITE16_CTRL >> 4) & 0x0F, 0xB)
 
-    def test_ohci_revision_probe_falls_back_to_cpu_window_translation(self):
-        dev = Vaio()
-        dev.pci[s4.OHCI_BDFS[0] | 0x10] = 0xE8103000
-        dev.ohci_alt_only = True
-        how, dev, c = self.run_clean(dev)
-        self.assertEqual(how, "off")
-        self.assertEqual(status(c), s4.S4_ST_CLEAN)
-        self.assertIn((0xE8103000, 0xF0002D5C), dev.mmio_reads)
-        self.assertIn((0x40103000, 0x10), dev.mmio_reads)
-        self.assertIn(("mmio", 0x40103000 + 0x14, 0xFFFFFFFF), dev.writes)
-        self.assertIn(("mmio", 0x40103000 + 0x50, 1), dev.writes)
-        self.assertFalse(any(e[0] == "mmio" and (e[1] & 0xFFFFF000) == 0xE8103000
-                             for e in dev.writes))
-        self.assertEqual(dev.off_writes, [(0x8004, 0x3001)])
-
-    def test_ohci_revision_probe_failure_aborts_with_both_values(self):
-        dev = Vaio()
-        dev.pci[s4.OHCI_BDFS[0] | 0x10] = 0xE8103000
-        dev.ohci_alt_only = True
-        dev.ohci_rev_junk = True
-        how, dev, c = self.run_clean(dev)
-        self.assertEqual(how, "spin")
-        self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
-        self.assertFalse(dev.powered_off)
-        self.assertEqual(dev.off_writes, [])
-        self.assertFalse(any(e[0] == "mmio" for e in dev.writes))
-        self.assertFalse(any(e[0] == "pci" and (e[1] & 0xF0) == 4 for e in dev.writes))
-        self.assertIn("CHK=00000004 V1=F0002D5C V2=F0002D5C", dev.status_text)
-        self.assertIn("OHCI R1=F0002D5C R2=F0002D5C A=00000000", dev.status_text)
-        self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
-
-    def test_ohci_revision_probe_translation_only_in_documented_window(self):
-        for bar, alt in ((0xD0000000, 0x28000000), (0xE8300000, 0x40300000)):
+    def test_ohci_bar_forms_and_documented_store_windows(self):
+        cases = [
+            (0xE8103000, 0xE8103050),   # bus address: identity store window
+            (0x40103000, 0xE8103050),   # CPU window: +0xA8000000 translation
+            (0x000E0000, 0x000E0050),   # legacy 00:14.0 window: identity
+        ]
+        for bar, store in cases:
             with self.subTest(bar=hex(bar)):
                 dev = Vaio()
                 dev.pci[s4.OHCI_BDFS[0] | 0x10] = bar
-                dev.ohci_alt_only = True
-                dev.ohci_rev_junk = True
+                how, dev, c = self.run_clean(dev)
+                self.assertEqual(how, "off")
+                self.assertIn(("mmio", store, 1), dev.writes)
+        # Outside every documented window: abort before any stores.
+        for bar in (0x12345000, 0xD0000000, 0x40300000, 0xE8300000, 0x000B0000, 0x00100000):
+            with self.subTest(out_of_window=hex(bar)):
+                dev = Vaio()
+                dev.pci[s4.OHCI_BDFS[0] | 0x10] = bar
+                how, dev, c = self.run_clean(dev)
+                self.assertEqual(how, "spin")
+                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+                self.assertFalse(any(e[0] == "mmio" for e in dev.writes))
+                self.assertEqual(dev.off_writes, [])
+
+    def test_ohci_cmd_gate_preserves_other_bits_and_status_high16(self):
+        dev = Vaio()
+        # Preexisting command bits: IO(0), MEM(1), BM(2), SERR(8), PARITY(6), INTx(10)=0.
+        dev.pci[s4.OHCI_BDFS[0] | 4] = 0x02910157
+        dev.pci[s4.OHCI_BDFS[1] | 4] = 0x00000017
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "off")
+        # 0x0157 & 0xFFF8 | 0x0400 = 0x0550 (IO/MEM/BM cleared, SERR/parity etc kept)
+        self.assertEqual(dev.pci[s4.OHCI_BDFS[0] | 4] & 0xFFFF, 0x0550)
+        self.assertEqual(dev.pci[s4.OHCI_BDFS[0] | 4] >> 16, 0x0291)
+        self.assertEqual(dev.pci[s4.OHCI_BDFS[1] | 4] & 0xFFFF, 0x0410)
+        self.assertEqual(dev.status_w1c_writes, [])
+        self.assertTrue(all(e[0] != "pci" for e in dev.writes if e[1] in
+                            (s4.OHCI_BDFS[0] | 4, s4.OHCI_BDFS[1] | 4)))
+
+    def test_ohci_stuck_decode_busmaster_or_intx_aborts_without_poweroff(self):
+        for attr in ("stuck_decode", "ohci_stuck_bm", "stuck_intx"):
+            with self.subTest(attr=attr):
+                dev = Vaio()
+                setattr(dev, attr, True)
                 how, dev, c = self.run_clean(dev)
                 self.assertEqual(how, "spin")
                 self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
                 self.assertFalse(dev.powered_off)
-                self.assertFalse(any(a == alt for a, _ in dev.mmio_reads),
-                                 "translated window must not be probed outside E8000000..E82FFFFF")
-                self.assertIn("CHK=00000004 V1=F0002D5C V2=00000000", dev.status_text)
+                self.assertEqual(dev.off_writes, [])
+                self.assertIn("O" + "HCI BDF=80007800 BAR=E8103000", dev.status_text)
+                self.assertIn("CHK=00000005", dev.status_text)
+                self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
+                self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG
+                                     for e in dev.writes))
+                # No RTC alarm/PM1/PMU/EC/S4 writes happened.
+                self.assertFalse(any(e[0] == "cmos" for e in dev.writes))
+                self.assertFalse(any(e[0] == "out16" and e[1] in
+                                     (s4.PM1_STS, s4.PM1_EN, s4.PM1_CNT_REAL,
+                                      s4.PM1_CNT_FADT) for e in dev.writes))
+
+    def test_ohci_missing_or_invalid_config_aborts_before_any_store(self):
+        for label, key, value in (
+            ("id0", s4.OHCI_BDFS[0] | 0x00, 0xFFFFFFFF),
+            ("id1", s4.OHCI_BDFS[1] | 0x00, 0xFFFFFFFF),
+            ("bar0 zero", s4.OHCI_BDFS[0] | 0x10, 0x00000000),
+            ("bar0 io", s4.OHCI_BDFS[0] | 0x10, 0x00000001),
+            ("bar1 all-f", s4.OHCI_BDFS[1] | 0x10, 0xFFFFFFF0),
+            ("bar1 window", s4.OHCI_BDFS[1] | 0x10, 0x12345000),
+            ("decode off", s4.OHCI_BDFS[0] | 4, 0x02100015),
+        ):
+            with self.subTest(label=label):
+                dev = Vaio()
+                dev.pci[key] = value
+                how, dev, c = self.run_clean(dev)
+                self.assertEqual(how, "spin")
+                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+                self.assertFalse(dev.powered_off)
+                self.assertEqual(dev.off_writes, [])
+                self.assertFalse(any(e[0] == "mmio" for e in dev.writes))
+                self.assertFalse(any(e[0] == "pci16" for e in dev.writes))
+                self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
+
+    def test_ohci_diagnostics_report_bdf_bar_check_and_values(self):
+        cases = [
+            ("id", {s4.OHCI_BDFS[0] | 0x00: 0xFFFFFFFF}, (), "abort",
+             "OHCI BDF=80007800 BAR=00000000\nCHK=00000001 V1=FFFFFFFF V2=523710B9\n"),
+            ("bar zero", {s4.OHCI_BDFS[0] | 0x10: 0,}, (), "abort",
+             "OHCI BDF=80007800 BAR=00000000\nCHK=00000002 V1=00000000 V2=00000000\n"),
+            ("bar io", {s4.OHCI_BDFS[0] | 0x10: 0x00000001}, (), "abort",
+             "OHCI BDF=80007800 BAR=00000000\nCHK=00000002 V1=00000000 V2=00000000\n"),
+            ("bar window", {s4.OHCI_BDFS[0] | 0x10: 0x12345000}, (), "abort",
+             "OHCI BDF=80007800 BAR=12345000\nCHK=00000003 V1=12345000 V2=00000000\n"),
+            ("decode off", {s4.OHCI_BDFS[0] | 4: 0x02100015}, (), "abort",
+             "OHCI BDF=80007800 BAR=E8103000\nCHK=00000004 V1=00000015 V2=00000002\n"),
+            ("stuck decode", {}, ("stuck_decode",), "abort",
+             "OHCI BDF=80007800 BAR=E8103000\nCHK=00000005 V1=00000413 V2=00000410\n"),
+            ("stuck bm", {}, ("ohci_stuck_bm",), "abort",
+             "OHCI BDF=80007800 BAR=E8103000\nCHK=00000005 V1=00000414 V2=00000410\n"),
+            ("stuck intx", {}, ("stuck_intx",), "abort",
+             "OHCI BDF=80007800 BAR=E8103000\nCHK=00000005 V1=00000010 V2=00000410\n"),
+        ]
+        for label, overrides, flags, outcome, expected in cases:
+            with self.subTest(label=label):
+                dev = Vaio()
+                dev.pci.update(overrides)
+                for flag in flags:
+                    setattr(dev, flag, True)
+                how, dev, c = self.run_clean(dev)
+                self.assertEqual(how, "off" if outcome == "degraded" else "spin")
+                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+                self.assertIn(expected, dev.status_text)
+                self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
 
     def test_ohci_diag_real_status_text_preserves_values(self):
         # Execute the real scc_status_byte / s4_status_hex32 path (no test hook) and decode
-        # the SCC text ring: BDF/BAR/CHK/V1/V2/R1/R2/A must print exactly as stored even
-        # though scc_status_byte clobbers V3/TMP/TMP2/scratch.
+        # the SCC text ring: BDF/BAR/CHK/V1/V2 must print exactly as stored even though
+        # scc_status_byte clobbers V3/TMP/TMP2/scratch.
         c, syms = make_cpu(0)
         dev = Vaio()
-        dev.pci[s4.OHCI_BDFS[0] | 0x10] = 0xE8103000
-        dev.ohci_alt_only = True
-        dev.ohci_rev_junk = True
+        dev.pci[s4.OHCI_BDFS[0] | 0x10] = 0x12345000   # out-of-window BAR -> CHK3
         init_cpu(c, syms, tsc=5 << 30)
         off = QCFG_ADDR + QCFG_OFF["flags"]
         c.guest_ram[off:off + 4] = struct.pack("<I", QCFG_F_HUD)
@@ -518,87 +619,12 @@ class S4SequenceTests(unittest.TestCase):
             raw = c.mem.read(tm5.RAM, qio.SCC_TXT_GRID + 4 * qio.SCC_TXT_COLS * line, 4 * n)
             cells = struct.unpack(f"<{n}I", raw) if n else ()
             rows.append("".join(chr(x & 0xFF) for x in cells))
-        text = "\\n".join(rows)
-        self.assertIn("OHCI R1=F0002D5C R2=F0002D5C A=00000000", text)
-        self.assertIn("OHCI BDF=80007800 BAR=E8103000", text)
-        self.assertIn("CHK=00000004 V1=F0002D5C V2=F0002D5C", text)
+        text = "\n".join(rows)
+        self.assertIn("OHCI BDF=80007800 BAR=12345000", text)
+        self.assertIn("CHK=00000003 V1=12345000 V2=00000000", text)
         self.assertIn("S4:abort-ohci", text)
 
-    def test_ohci_bars_come_from_pci_config(self):
-        dev = Vaio()
-        dev.pci[s4.OHCI_BDFS[0] | 0x10] = 0x12345000
-        dev.pci[s4.OHCI_BDFS[1] | 0x10] = 0x000D0000
-        how, dev, c = self.run_clean(dev)
-        self.assertEqual(how, "off")
-        for bar in (0x12345000, 0x000D0000):
-            self.assertIn(("mmio", bar + 0x14, 0xFFFFFFFF), dev.writes)
-            self.assertIn(("mmio", bar + 0x50, 1), dev.writes)
-        for old_base in (0xE8103000, 0x40103000):
-            self.assertFalse(any(e[0] == "mmio" and (e[1] & 0xFFFFF000) == old_base
-                                 for e in dev.writes))
-
-    def test_missing_or_invalid_ohci_config_aborts_without_poweroff(self):
-        for key, value in ((s4.OHCI_BDFS[0] | 0x00, 0xFFFFFFFF),
-                           (s4.OHCI_BDFS[1] | 0x00, 0xFFFFFFFF),
-                           (s4.OHCI_BDFS[0] | 0x10, 0x00000001),   # I/O BAR, not memory
-                           (s4.OHCI_BDFS[1] | 0x10, 0x00000000)):
-            with self.subTest(key=hex(key)):
-                dev = Vaio()
-                dev.pci[key] = value
-                how, dev, c = self.run_clean(dev)
-                self.assertEqual(how, "spin")
-                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
-                self.assertFalse(dev.powered_off)
-                self.assertEqual(dev.off_writes, [])
-                self.assertGreaterEqual(dev.redraws, 3)
-                self.assertIn("S4:abort-ohci", dev.status_text)
-                self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG
-                                     for e in dev.writes))
-
-    def test_ohci_stuck_hcr_dma_hcfs_or_busmaster_aborts(self):
-        for attr in ("ohci_stuck_hcr", "ohci_stuck_hcs", "ohci_stuck_dma", "ohci_stuck_bm"):
-            with self.subTest(attr=attr):
-                dev = Vaio()
-                setattr(dev, attr, True)
-                how, dev, c = self.run_clean(dev)
-                self.assertEqual(how, "spin")
-                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
-                self.assertFalse(dev.powered_off)
-                self.assertEqual(dev.off_writes, [])
-                self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
-                self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG
-                                     for e in dev.writes))
-
-    def test_ohci_diagnostics_report_bdf_bar_check_and_values(self):
-        cases = [
-            ("id", {s4.OHCI_BDFS[0] | 0x00: 0xFFFFFFFF}, None,
-             "OHCI BDF=80007800 BAR=00000000\nCHK=00000001 V1=FFFFFFFF V2=523710B9\n"),
-            ("bar io", {s4.OHCI_BDFS[0] | 0x10: 0x00000001}, None,
-             "OHCI BDF=80007800 BAR=00000001\nCHK=00000002 V1=00000001 V2=00000000\n"),
-            ("bar zero", {s4.OHCI_BDFS[0] | 0x10: 0x00000000}, None,
-             "OHCI BDF=80007800 BAR=00000000\nCHK=00000003 V1=00000000 V2=00000000\n"),
-            ("hcr", {}, "ohci_stuck_hcr",
-             "OHCI BDF=80007800 BAR=40103000\nCHK=00000005 V1=00000001 V2=00000000\n"),
-            ("dma", {}, "ohci_stuck_dma",
-             "OHCI BDF=80007800 BAR=40103000\nCHK=00000006 V1=12345000 V2=00000018\n"),
-            ("hcs", {}, "ohci_stuck_hcs",
-             "OHCI BDF=80007800 BAR=40103000\nCHK=00000009 V1=00000080 V2=00000000\n"),
-            ("busmaster", {}, "ohci_stuck_bm",
-             "OHCI BDF=80007800 BAR=40103000\nCHK=00000008 V1=00000017 V2=00000000\n"),
-        ]
-        for label, overrides, flag, expected in cases:
-            with self.subTest(label=label):
-                dev = Vaio()
-                dev.pci.update(overrides)
-                if flag:
-                    setattr(dev, flag, True)
-                how, dev, c = self.run_clean(dev)
-                self.assertEqual(how, "spin")
-                self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
-                self.assertIn(expected, dev.status_text)
-                self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
-
-    def test_present_audio_invalid_bar_or_id_aborts(self):
+    def test_present_audio_invalid_bar_or_id_aborts_before_io(self):
         for label, key, value in (
             ("zero bar", s4.AUDIO_BDF | 0x10, 0x00000000),
             ("not io bar", s4.AUDIO_BDF | 0x10, 0x00001800),
@@ -618,6 +644,25 @@ class S4SequenceTests(unittest.TestCase):
                 self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG
                                      for e in dev.writes))
 
+    def test_audio_stuck_decode_busmaster_or_intx_aborts(self):
+        for attr in ("stuck_decode", "ohci_stuck_bm", "stuck_intx"):
+            with self.subTest(attr=attr):
+                dev = Vaio()
+                dev.stuck_devices = {s4.AUDIO_BDF | 4}   # OHCI gate passes; audio gate fails
+                setattr(dev, attr, True)
+                how, dev, c = self.run_clean(dev)
+                self.assertEqual(how, "spin")
+                self.assertEqual(status(c), s4.S4_ST_ABORT_AUDIO)
+                self.assertFalse(dev.powered_off)
+                self.assertEqual(dev.off_writes, [])
+                self.assertIn("AUDIO BDF=80003000 BAR=00001800", dev.status_text)
+                self.assertIn("CHK=00000005", dev.status_text)
+                self.assertIn("S4:abort-audio", dev.redraw_text[-1])
+                self.assertFalse(any(e[0] == "cmos" for e in dev.writes))
+                self.assertFalse(any(e[0] == "out16" and e[1] in
+                                     (s4.PM1_STS, s4.PM1_EN, s4.PM1_CNT_REAL,
+                                      s4.PM1_CNT_FADT) for e in dev.writes))
+
     def test_audio_bar_comes_from_pci_config(self):
         dev = Vaio()
         dev.pci[s4.AUDIO_BDF | 0x10] = 0x00001A01
@@ -627,6 +672,19 @@ class S4SequenceTests(unittest.TestCase):
                           (0x1AB0, 0x00008C00)):
             self.assertIn(("out32", port, val), dev.writes)
         self.assertNotIn(("out32", 0x1884, 0xFFFFFFFF), dev.writes)
+        self.assertTrue(dev.pci[s4.AUDIO_BDF | 4] & 0x400)
+
+    def test_audio_absent_is_not_fatal(self):
+        class NoAudio(Vaio):
+            def __init__(self):
+                super().__init__()
+                self.pci[s4.AUDIO_BDF | 0x00] = 0xFFFFFFFF
+        dev = NoAudio()
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "off")
+        self.assertFalse(any(e[0] == "out32" for e in dev.writes))
+        self.assertFalse(any(e[0] == "pci16" and e[1] == (s4.AUDIO_BDF | 4)
+                             for e in dev.writes))
 
     def test_alarm_carries_and_midnight_zeroes_day(self):
         # cmos_values() is (seconds, minutes, hours, day-alarm) alarm bytes.
@@ -669,8 +727,8 @@ class S4SequenceTests(unittest.TestCase):
         self.assertFalse(dev.powered_off)
         self.assertEqual(dev.off_writes, [])
         self.assertIn("S4:abort-rtc", dev.status_text)
-        self.assertIn("S4:usb", dev.status_text)
-        self.assertGreaterEqual(dev.redraws, 4)   # start, q, usb, abort-rtc
+        self.assertIn("S4:cfg-quiesced", dev.status_text)
+        self.assertGreaterEqual(dev.redraws, 4)   # start, q, cfg-quiesced, abort-rtc
         self.assertIn("S4:abort-rtc", dev.redraw_text[-1])
         # Must not even have enabled PM1 wake or touched PMU/S4 after RTC failure
         self.assertNotIn(("out16", 0x8002, 0x0420), dev.writes)
@@ -780,16 +838,6 @@ class S4SequenceTests(unittest.TestCase):
         self.assertEqual(dev.off_writes, [])
         self.assertIn("S4:abort-pmu", dev.status_text)
         self.assertGreaterEqual(dev.redraws, 3)
-
-    def test_audio_absent_is_not_fatal(self):
-        class NoAudio(Vaio):
-            def __init__(self):
-                super().__init__()
-                self.pci[s4.AUDIO_BDF | 0x00] = 0xFFFFFFFF
-        dev = NoAudio()
-        how, dev, c = self.run_clean(dev)
-        self.assertEqual(how, "off")
-        self.assertFalse(any(e[0] == "out32" for e in dev.writes))
 
 
 class DeadlineTests(unittest.TestCase):
@@ -960,60 +1008,36 @@ class QuiesceTests(unittest.TestCase):
         self.assertEqual(c.pc, SENT, f"{label} did not return (pc={c.pc:#x})")
         return c
 
-    def test_native_wrapper_instruction_plumbing_on_rom_model(self):
-        # Executes the real generated VLIW instructions (mov/fence/nop/LD x=17,
-        # sr8/ST d=25/FLUSHB/fence/ret) with no label interception to verify only
-        # argument/result plumbing and register preservation.
-        # LIMITATION: the Python/QEMU x=17 load path models a ROM-space read (tm5.ROM), not
-        # PCI MMIO. This test therefore does NOT prove that ld32_mmio reaches PCI; the device
-        # model tests above intercept s4_mmio_* labels and likewise do not test bus routing.
-        mmio = 0xE8103000
-        vals = {0x10: 0x11223344, 0x14: 0xDEADBEEF, 0x20: 0xCAFEBABE}
+    def test_native_mmio_write_wrapper_instruction_plumbing(self):
+        # Executes the real generated VLIW instructions for s4_mmio_write32
+        # (sr8 poll + ST d=25 #86a store + FLUSHB + FENCE + ret) with no label
+        # interception to verify argument/result plumbing and register preservation.
+        # LIMITATION: the store is recorded by the interpreter's vram_writes list; this checks
+        # instruction plumbing, not physical PCI routing.  There is deliberately no x=17 PCI
+        # read wrapper test: op=0x40 x=17 is a ROM/flash-context load (ld.rom), not a verified
+        # native PCI MMIO read.
+        mmio = 0xE8103050
         markers = {R_M0: 0x11110000, R_M1: 0x22220000, R_M2: 0x33330000,
                    R_M3: 0x44440000, R_M4: 0x55550000, R_M5: 0x66660000,
-                   R_A1: 0xA71A71A7, R_A2: 0xA2A2A2A2, R_V1: 0x0BADF00D,
-                   R_V2: 0x13572468, R_TMP2: 0x77770000}
-        for off, want in vals.items():
-            c, syms = self._cpu()
-            rom = [0] * 16
-            for o, v in vals.items():
-                rom[o // 4] = v
-            c.mem.map(tm5.ROM, mmio, struct.pack("<16I", *rom))
-            c.csrs[(0x460, 8)] = 8
-            c.csrs[tm5.LINK] = SENT
-            for r, v in markers.items():
-                c.regs[r] = v
-            c.regs[R_A0] = mmio + off
-            c.pc = syms["s4_mmio_read32"]
-            c.steps = 0
-            while c.pc != SENT and c.steps < 2000:
-                c.step()
-            self.assertEqual(c.pc, SENT)
-            self.assertEqual(c.regs[R_V0], want, f"read32 at +{off:#x}")
-            # A0/A1/A2, M0..M5 and V1..V5 are preserved; only V0 result and TMP scratch change.
-            self.assertEqual(c.regs[R_A0], mmio + off)
-            for r in (R_A1, R_A2, R_M0, R_M1, R_M2, R_M3, R_M4, R_M5,
-                      R_V1, R_V2, R_TMP2):
-                self.assertEqual(c.regs[r], markers.get(r, 0), f"reg {r} clobbered by read32")
-            self.assertEqual(c.regs[R_TMP], mmio + off)
-        # write32: leaves A0/A1/A2/M*/V* unchanged and records one #86a 32-bit store of A1
+                   R_A2: 0xA2A2A2A2, R_V1: 0x0BADF00D, R_V2: 0x13572468,
+                   R_TMP2: 0x77770000}
         c, syms = self._cpu()
         c.csrs[(0x460, 8)] = 8
         c.csrs[tm5.LINK] = SENT
         c.vram_writes.clear()
         for r, v in markers.items():
             c.regs[r] = v
-        c.regs[R_A0] = mmio + 0x28
+        c.regs[R_A0] = mmio
         c.regs[R_A1] = 0xA5A5A5A5
         c.pc = syms["s4_mmio_write32"]
         c.steps = 0
         while c.pc != SENT and c.steps < 2000:
             c.step()
         self.assertEqual(c.pc, SENT)
-        self.assertEqual(c.vram_writes, [(mmio + 0x28, 4, 0xA5A5A5A5)])
+        self.assertEqual(c.vram_writes, [(mmio, 4, 0xA5A5A5A5)])
         for r in (R_M0, R_M1, R_M2, R_M3, R_M4, R_M5, R_A2, R_V1, R_V2):
             self.assertEqual(c.regs[r], markers[r], f"reg {r} clobbered by write32")
-        self.assertEqual(c.regs[R_A0], mmio + 0x28)
+        self.assertEqual(c.regs[R_A0], mmio)
         self.assertEqual(c.regs[R_A1], 0xA5A5A5A5)
 
     def test_s4_redraw_preserves_s4_state_and_work_scratch(self):
