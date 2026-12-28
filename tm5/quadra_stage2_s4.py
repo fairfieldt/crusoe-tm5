@@ -22,7 +22,8 @@ Two entry points end the Quadra runtime on a physical VAIO:
 Hardware sequence (physical VAIO PCG-C1MSX, TM5800 Stage-2 takeover, SMM off):
   - quiesce ESP (cancel request, reset controller, lower IRQ/DRQ), issue ATA FLUSH CACHE
     and verify completion/status; abort without power-off if that proof fails;
-  - stop both ALi M5237 OHCI controllers (interrupts off, status cleared, list enables and
+  - read both ALi M5237 OHCI BAR0s from PCI config and stop each (interrupts off,
+    status cleared, list enables and
     HCCA/head pointers cleared, root-hub port power off) and the ALi M5451 AC'97 audio DMA
     (stop channels, mask/clear interrupts, clear PCI bus-master);
   - quiet the pointing stick and keyboard (bounded, same commands as drossrst/vaio-agent);
@@ -134,9 +135,10 @@ def deadline_ticks(seconds: int) -> int:
 # PCI config addresses / IDs (bus 0, function 0; see docs/HARDWARE.md table)
 PMU_BDF = 0x80008800       # ALi M7101 00:11.0
 PMU_ID = 0x710110B9
-AUDIO_BDF = 0x80003000     # ALi M5451 00:06.0, I/O BAR0 0x1800
+AUDIO_BDF = 0x80003000     # ALi M5451 00:06.0 (BAR0 is read from PCI config)
 AUDIO_ID = 0x545110B9
-AUDIO_IO_BAR = 0x1800
+OHCI_BDFS = (0x80007800, 0x8000A000)   # ALi M5237 00:0f.0 and 00:14.0
+OHCI_ID = 0x523710B9
 PMU_GP14_REG = PMU_BDF | 0x88
 PMU_S4_BC_REG = PMU_BDF | 0xBC
 PMU_S4_80_REG = PMU_BDF | 0x80
@@ -145,9 +147,9 @@ WDT_RESET_ENABLE = 0x02000000
 WDT_SECONDS_MODE = 0x00000040   # low byte 0x40 | N = seconds mode (0x80 | N = minutes)
 WDT_EMERGENCY_SECONDS = 3
 
-# The two OHCI controllers' BARs from docs/HARDWARE.md (00:0f.0 -> 0xE8103000,
-# 00:14.0 -> 0x000E0000).  They are memory BARs in the PCI MMIO window.
-OHCI_BARS = (0xE8103000, 0x000E0000)
+# OHCI BAR0 is NOT fixed: the BIOS/Linux assignment differs by boot and sibling
+# (docs/HARDWARE.md: "BARs are whatever the BIOS assigned and differ between siblings: read
+# them from config space").  s4_ohci_quiesce reads it from 00:0f.0 / 00:14.0 config space.
 
 # SYS state status values (stored in S4_STATUS; reported in HUD/serial status text too)
 S4_ST_IDLE = 0
@@ -161,6 +163,7 @@ S4_ST_ABORT_PM1 = 7         # no valid PM1_CNT (SCI_EN) or RTC wake enable did n
 S4_ST_ABORT_PMU = 8         # ALi M7101 S4 prep did not read back
 S4_ST_EMERGENCY = 9         # S4 write did not power off; 3 s emergency watchdog armed
 S4_ST_CLEAN_LATE = 10       # guest VIA2 arrived after grace timeout; clean S4 accepted
+S4_ST_ABORT_OHCI = 11       # OHCI controller/BAR config lookup failed
 
 # S4_STATE (machine flow, distinct from S4_STATUS)
 S4_S_IDLE = 0
@@ -1000,18 +1003,56 @@ def _emit_ohci_audio(a) -> None:
     a.pop(R_M0)
     a.pop_lr_ret()
 
-    # Stop ALi M5451 AC'97 audio DMA and interrupts (I/O BAR0 0x1800), then clear PCI
-    # bus-master.  Absent device is skipped (not a failure).
+    # Read each OHCI BAR0 from PCI config, validate the controller ID and BAR, then stop it.
+    # Returns R_V0 = 1 if both controllers were found and stopped, 0 on any invalid config.
+    a.label("s4_ohci_quiesce")
+    a.push_lr(R_LR)
+    for bdf in OHCI_BDFS:
+        a.movl(R_A0, bdf)
+        a.call("s4_pci_read32")
+        a.cmpl(R_V0, OHCI_ID)
+        a.br_cc(CC_NE, "s4oh_fail")
+        a.movl(R_A0, bdf | 0x10)
+        a.call("s4_pci_read32")
+        a.testi(R_V0, 1)               # memory BAR (not I/O)
+        a.br_cc(CC_NE, "s4oh_fail")
+        a.andl(R_V0, R_V0, 0xFFFFFFF0)
+        a.cmpi(R_V0, 0)
+        a.br_cc(CC_E, "s4oh_fail")
+        a.cmpl(R_V0, 0xFFFFFFF0)
+        a.br_cc(CC_E, "s4oh_fail")
+        a.mov(R_A0, R_V0)
+        a.call("s4_ohci_stop")
+    a.addi(R_V0, 63, 1)
+    a.br("s4oh_ret")
+    a.label("s4oh_fail")
+    a.addi(R_V0, 63, 0)
+    a.label("s4oh_ret")
+    a.pop_lr_ret()
+
+    # Stop ALi M5451 AC'97 audio DMA and interrupts (I/O BAR0 read from PCI config), then
+    # clear PCI bus-master.  Absent or invalid audio is skipped (not a failure).
     a.label("s4_audio_stop")
     a.push_lr(R_LR)
     a.push(R_M0)
+    a.push(R_M1)
     a.movl(R_A0, AUDIO_BDF)
     a.call("s4_pci_read32")
     a.cmpl(R_V0, AUDIO_ID)
     a.br_cc(CC_NE, "s4aud_done")
+    a.movl(R_A0, AUDIO_BDF | 0x10)
+    a.call("s4_pci_read32")
+    a.testi(R_V0, 1)                   # I/O BAR
+    a.br_cc(CC_E, "s4aud_done")
+    a.andl(R_V0, R_V0, 0xFFFFFFFC)
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "s4aud_done")
+    a.mov(R_M1, R_V0)
 
     for off, val in ((0x84, 0xFFFFFFFF), (0xA4, 0), (0x98, 0xFFFFFFFF), (0xB0, 0x00008C00)):
-        a.movl(R_A0, AUDIO_IO_BAR + off)
+        a.mov(R_A0, R_M1)
+        a.movl(R_A2, off)
+        a.add(R_A0, R_A0, R_A2)
         if val == 0:
             a.addi(R_A1, 63, 0)
         else:
@@ -1027,6 +1068,7 @@ def _emit_ohci_audio(a) -> None:
     a.mov(R_A1, R_M0)
     a.call("s4_pci_write32")
     a.label("s4aud_done")
+    a.pop(R_M1)
     a.pop(R_M0)
     a.pop_lr_ret()
 
@@ -1037,6 +1079,13 @@ def _emit_flow(a, deadline_s: int) -> None:
         for ch in text:
             a.addi(R_A0, 63, ord(ch))
             a.call("scc_status_byte")
+
+    # Force HUD + SCC-A status redraw while S4 runs outside platform_poll (start/abort/emergency).
+    a.label("s4_redraw")
+    a.push_lr(R_LR)
+    a.call("plat_now")
+    a.call("hud_force_draw")
+    a.pop_lr_ret()
 
     a.label("s4_init")
     _stvi(a, "S4_STATE", S4_S_IDLE)
@@ -1095,6 +1144,7 @@ def _emit_flow(a, deadline_s: int) -> None:
     _stvi(a, "S4_STATE", S4_S_FAILED)
     _stvi(a, "S4_STATUS", S4_ST_TIMEOUT)
     status_text("S4:timeout\n")
+    a.call("s4_redraw")
     a.br("s4p_ret")
     a.label("s4p_inject")
     _ldv(a, R_V0, "S4_SER_IDX")
@@ -1131,36 +1181,47 @@ def _emit_flow(a, deadline_s: int) -> None:
     status_text("S4:clean-late\n")
     a.br("s4_execute")
 
+    def progress(text: str) -> None:
+        status_text(text)
+        a.call("s4_redraw")
+
     a.label("s4_execute")
     a.movl(R_SP, STAGE2_STACK_TOP)
     _stvi(a, "S4_STATE", S4_S_RUNNING)
+    a.call("s4_redraw")                # show S4:clean* before any long quiesce step
     # 1. ESP/ATA quiesce + flush + deassert emulated IRQs.  A failed flush proof aborts
     #    before any poweroff decision.
     a.call("io_quiesce")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "s4_abort_flush")
-    # 2. Host USB OHCI DMA/IRQs and AC'97 audio DMA/IRQs.
-    for bar in OHCI_BARS:
-        a.movl(R_A0, bar)
-        a.call("s4_ohci_stop")
+    progress("S4:q\n")
+    # 2. Host USB OHCI DMA/IRQs (BAR0 from config) and AC'97 audio DMA/IRQs.
+    a.call("s4_ohci_quiesce")
+    a.cmpi(R_V0, 0)
+    a.br_cc(CC_E, "s4_abort_ohci")
     a.call("s4_audio_stop")
+    progress("S4:usb\n")
     # 3. Quiet keyboard/stick.
     a.call("s4_quiet_kbd_stick")
     # 4. RTC alarm + day-of-month, verified by readback.
     a.call("s4_rtc_set_alarm")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "s4_abort_rtc")
+    progress("S4:rtc\n")
     # 5. ACPI/PM1 port selection, RTC wake event enable, readback.
     a.call("s4_pm1_select_wake")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "s4_abort_pm1")
+    progress("S4:pm1\n")
     # 6. Sony PMU S4 prep (GP14 VBUS cut + S4 bits) and H8S EC handshake.
     a.call("s4_pmu_s4_prep")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_E, "s4_abort_pmu")
+    progress("S4:pmu\n")
     a.movl(R_A0, 50000)
     a.call("s4_delay_us")
     a.call("s4_ec_notify")
+    progress("S4:ec\n")
     # 7. Enter S4; if the machine does not switch off in 3 s, arm the 3 s emergency watchdog.
     # S4_STATUS stays CLEAN / CLEAN_DEADLINE through a successful poweroff, and is overwritten
     # with EMERGENCY only if the machine is still running after the S4 write.
@@ -1169,18 +1230,19 @@ def _emit_flow(a, deadline_s: int) -> None:
     a.call("s4_delay_us")
     a.call("s4_pmu_arm_watchdog")
     _stvi(a, "S4_STATUS", S4_ST_EMERGENCY)
-    status_text("S4:emergency\n")
+    progress("S4:emergency\n")
     a.br("s4_spin")
 
     for label, code, text in (
         ("s4_abort_flush", S4_ST_ABORT_FLUSH, "S4:abort-flush\n"),
+        ("s4_abort_ohci", S4_ST_ABORT_OHCI, "S4:abort-ohci\n"),
         ("s4_abort_rtc", S4_ST_ABORT_RTC, "S4:abort-rtc\n"),
         ("s4_abort_pm1", S4_ST_ABORT_PM1, "S4:abort-pm1\n"),
         ("s4_abort_pmu", S4_ST_ABORT_PMU, "S4:abort-pmu\n"),
     ):
         a.label(label)
         _stvi(a, "S4_STATUS", code)
-        status_text(text)
+        progress(text)
         a.br("s4_spin")
     a.label("s4_spin")
     a.br("s4_spin", commit=True)

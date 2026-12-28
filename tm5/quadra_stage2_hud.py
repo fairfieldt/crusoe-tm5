@@ -1109,6 +1109,27 @@ def emit_quadra_hud(a) -> None:
     a.br("hp_draw")
     a.label("hp_ret")
     a.ret()
+    # Force an immediate refresh outside the periodic hud_poll cadence (S4 status/abort paths,
+    # while platform_poll is no longer running). Same gates as hp_draw; preserves T0..T5/M0..M5/
+    # F0..F3 like hud_draw/scc_draw, clobbers V*, A*, TMP*.
+    a.label("hud_force_draw")
+    e.enter()
+    lds(R_V0, "FLAGS")
+    e.br_bits(R_V0, shown, "hfd_ret", set_=False)
+    lds(R_V0, "FLAGS")
+    e.br_bits(R_V0, QCFG_F_FB, "hfd_ret", set_=False)
+    lds(R_V0, "FLAGS")
+    e.br_bits(R_V0, QCFG_F_HUD, "hfd_rec", set_=False)
+    e.call("hud_draw")
+    a.label("hfd_rec")
+    if rec:
+        lds(R_V0, "FLAGS")
+        e.br_bits(R_V0, QCFG_F_BOOTREC, "hfd_scc", set_=False)
+        e.call("rec_draw")
+        a.label("hfd_scc")
+    e.call("scc_draw")
+    a.label("hfd_ret")
+    e.leave()
     # One refresh: the HUD (QCFG_F_HUD), the boot recorder (QCFG_F_BOOTREC, JIT builds), and
     # the SCC-A serial text (drawn with either flag).
     a.label("hp_draw")
