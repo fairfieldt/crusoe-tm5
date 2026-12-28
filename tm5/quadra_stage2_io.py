@@ -5050,10 +5050,10 @@ SCC_TXT_CC = SCC_TXT_BASE + 0x04        # column in it (0..SCC_TXT_COLS)
 SCC_TXT_NL = SCC_TXT_BASE + 0x08        # newline (0x0A) count (u32, wraps)
 SCC_TXT_BYTES = SCC_TXT_BASE + 0x0C     # TX bytes seen (0 = nothing to draw)
 SCC_TXT_LINES = 6                       # ring of lines displayed (oldest .. current)
-SCC_TXT_COLS = 40                       # 40 chars x 6 px = 240 px at the 6x10 HUD font
+SCC_TXT_COLS = 80                       # 80 chars x 6 px = 480 px (full error lines) at pitch 8
 SCC_TXT_GRID = SCC_TXT_BASE + 0x10      # u32 cell[SCC_TXT_LINES][SCC_TXT_COLS]
 SCC_TXT_LEN = SCC_TXT_GRID + 4 * SCC_TXT_LINES * SCC_TXT_COLS     # u32 length[lines] (0..COLS)
-assert SCC_TXT_LEN + 4 * SCC_TXT_LINES <= 0x00B84000
+assert SCC_TXT_LEN + 4 * SCC_TXT_LINES <= 0x00B90000
 
 
 def emit_scc(e: E) -> None:
@@ -5385,9 +5385,9 @@ def emit_scc(e: E) -> None:
             e.br_if(R_V1, ">=u", SCC_TXT_COLS, sc_cr)   # line full: byte dropped
             a.movl(R_TMP, SCC_TXT_CL)
             a.ld32_cms(R_V2, R_TMP)             # line
-            a.shli(R_A0, R_V2, 5)
-            a.shli(R_A1, R_V2, 3)
-            a.add(R_A0, R_A0, R_A1)             # line * 40
+            a.shli(R_A0, R_V2, 6)
+            a.shli(R_A1, R_V2, 4)
+            a.add(R_A0, R_A0, R_A1)             # line * 80
             a.add(R_A0, R_A0, R_V1)             # + col
             a.movl(R_A1, SCC_TXT_GRID)
             a.shladd(R_A0, R_A0, R_A1, 2)

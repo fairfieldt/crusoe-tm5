@@ -37,9 +37,11 @@ Rows (all values hex; "a|b" = a in the upper 16 bits, b in the lower 16 bits):
   LD  x86 loader i8042 diag (phys 0x1FF04: st0 | cfg0<<8 | aux-ack<<16 | st1<<24)
 SCC-A text (also with QCFG_F_HUD or QCFG_F_BOOTREC; quadra_stage2_io.scc_wr records every ESCC
 channel A TX byte, Dross's q800 serial console): the last SCC_TXT_LINES (6) lines of up to
-SCC_TXT_COLS (40) characters, uppercase ASCII, as a bottom-left overlay (x=8, y=fb_height-78,
-6x10-pixel cells; e.g. 8,522 at 800x600 and 1280x600 — the panel camera clips the right edge);
-the last row is "NL xxxxxxxx" (newline count, hex).  Drawn only once a TX byte exists.
+SCC_TXT_COLS (80) characters, uppercase ASCII, in 6x8-pixel cells (7 rows = 56 px), plus a last
+row "NL xxxxxxxx" (newline count, hex).  Qualified layout: top border at (240, 0) when that
+480x56 px block fits clear of the centered Mac screen, the HUD and the boot recorder (1280x600
+with a 640x480 Mac: HUD x 94..225, Mac y 60..539, recorder x 1054..1185); otherwise the
+bottom-left fallback (8, fb_height - 64).  Drawn only once a TX byte exists; drawn with either flag.
 68040 JIT (zero in interpreter-only builds; "since refresh" = since the previous HUD refresh,
 16-bit fields saturate at FFFF, 24-bit at FFFFFF).  JP, JX and JI only exist in builds that count every
 exit ($M68K040_JIT_STATS=1, measurement builds) and in interpreter-only ones:
@@ -124,6 +126,7 @@ from m68k_stage2_bus import (
     R_T4,
     R_T5,
     R_TMP,
+    R_TMP2,
     R_V0,
     R_V1,
     R_V2,
@@ -303,21 +306,57 @@ def ascii_font_words() -> list[int]:
     return out
 
 
-SCC_TXT_ROW_H = 10
+SCC_TXT_ROW_H = 8                            # 7-px glyph + 1-px gap: 7 rows = 56 px
 SCC_TXT_NROWS = SCC_TXT_LINES + 1           # text lines + "NL xxxxxxxx"
 SCC_TXT_NCELLS = SCC_TXT_NROWS * SCC_TXT_COLS
+SCC_TXT_MAX_SCALE = 1                       # fixed 6x8-px cells (5x7 font)
 SCC_TXT_FONT = SCC_TXT_LEN + 4 * SCC_TXT_LINES              # u32 ascii_font_words()
 SCC_TXT_CELL = SCC_TXT_FONT + 4 * 2 * len(ASCII_CHARS)      # u32 shadow, row * COLS + col
 SCC_TXT_MODE = SCC_TXT_CELL + 4 * SCC_TXT_NCELLS            # dafb_drawn_mode last drawn (-1: redraw)
 SCC_TXT_END = SCC_TXT_MODE + 4
 SCC_TXT_SIZE = (SCC_TXT_END - SCC_TXT_BASE + 0xFF) & ~0xFF
-assert SCC_TXT_SIZE <= 0x1000 and SCC_TXT_BASE + SCC_TXT_SIZE <= 0x00B84000
+assert SCC_TXT_SIZE <= 0x2000 and SCC_TXT_BASE + SCC_TXT_SIZE <= 0x00B90000
 
 
-def scc_geometry(fb_w: int, fb_h: int, mac_w: int) -> tuple[int, int]:
-    """Python mirror of scc_draw's origin: always the bottom-left overlay (the panel camera clips
-    the right edge; x = 8, y = fb_h - height - 8)."""
-    return 8, max(0, fb_h - (SCC_TXT_LINES + 1) * SCC_TXT_ROW_H - 8)
+def scc_geometry(fb_w: int, fb_h: int, mac_w: int, mac_h: int = 480) -> tuple[int, int]:
+    """Python mirror of scc_draw's origin and qualification.
+
+    Qualified: the top border at (240, 0) when the 480x56 px block (80 cols x 7 rows, pitch 8)
+    fits the framebuffer and is disjoint from the centered Mac screen, the HUD and the boot
+    recorder columns (1280x600 with a 640x480 Mac: HUD 94..225, Mac 320..959 x 60..539, recorder
+    1054..1185).  Otherwise the bottom-left fallback (8, fb_h - 64)."""
+    from quadra_stage2_bootrec import N_REC_ROWS, rec_geometry
+
+    w, h = SCC_TXT_COLS * 6, SCC_TXT_NROWS * SCC_TXT_ROW_H
+    mw, mh = min(mac_w, fb_w), min(mac_h, fb_h)
+    bx, by = (fb_w - mw) // 2, (fb_h - mh) // 2
+
+    def hits(x: int, y: int, rw: int, rh: int) -> bool:
+        return x < 240 + w and x + rw > 240 and y < h and y + rh > 0
+
+    if fb_w >= 240 + w and fb_h >= h and not hits(bx, by, mw, mh):
+        hg = hud_geometry(fb_w, fb_h, mac_w)
+        if hg is None or not hits(hg[0], hg[1], COLS * CELL_W * hg[2], N_ROWS * ROW_H * hg[2]):
+            rx, ry, rs = rec_geometry(fb_w, fb_h, mac_w)
+            if not hits(rx, ry, COLS * CELL_W * rs, N_REC_ROWS * ROW_H * rs):
+                return 240, 0
+    return 8, max(0, fb_h - h - 8)
+
+
+def scc_rects(fb_w: int, fb_h: int, mac_w: int, mac_h: int = 480) -> dict[str, tuple[int, int, int, int]]:
+    """Occupied rectangles (x, y, w, h) for the non-overlap tests: SCC text, HUD, recorder, Mac."""
+    from quadra_stage2_bootrec import N_REC_ROWS, rec_geometry
+
+    x0, y0 = scc_geometry(fb_w, fb_h, mac_w, mac_h)
+    hg = hud_geometry(fb_w, fb_h, mac_w)
+    rx, ry, rs = rec_geometry(fb_w, fb_h, mac_w)
+    mw, mh = min(mac_w, fb_w), min(mac_h, fb_h)
+    return {
+        "scc": (x0, y0, SCC_TXT_COLS * 6, SCC_TXT_NROWS * SCC_TXT_ROW_H),
+        "hud": (0, 0, 0, 0) if hg is None else (hg[0], hg[1], COLS * CELL_W * hg[2], N_ROWS * ROW_H * hg[2]),
+        "rec": (rx, ry, COLS * CELL_W * rs, N_REC_ROWS * ROW_H * rs),
+        "mac": ((fb_w - mw) // 2, (fb_h - mh) // 2, mw, mh),
+    }
 
 
 # HUD rows: (label, value source).  See the module docstring.
@@ -704,10 +743,11 @@ def emit_scc_draw(a, e) -> None:
     """scc_draw: SCC-A diagnostic serial text (quadra_stage2_io.SCC_TXT_*), drawn with QCFG_F_HUD
     or QCFG_F_BOOTREC once any TX byte has been recorded.  Shows the ring's last SCC_TXT_LINES
     lines (uppercase ASCII, SCC_TXT_COLS chars each) and a row "NL xxxxxxxx" (newline count in
-    hex).  Origin: always the bottom-left overlay (scc_geometry: x=8, y=fb_height-78), since
-    the panel camera clips the right edge.
-    Fixed 6x10 pixel cells at scale 1; only cells whose glyph changed are drawn (shadow in
-    SCC_TXT_CELL), so a refresh costs 280 shadow compares plus the changed glyphs.  Saves
+    hex).  Origin (scc_geometry): the top border at (240, 0) when the 480x56 px block is clear
+    of the centered Mac screen, the HUD and the boot recorder (1280x600 / 640x480: HUD x
+    94..225, Mac y 60..539, recorder x 1054..1185), else the bottom-left fallback (8,
+    fb_height - 64).  Fixed 6x8-pixel cells; only cells whose glyph changed are drawn (shadow in
+    SCC_TXT_CELL), so a refresh costs 560 shadow compares plus the changed glyphs.  Saves
     T0..T5, M0..M5, F0..F3; clobbers V0..V5, A0..A2, TMP, TMP2, like hud_draw."""
     saved = (R_T0, R_T1, R_T2, R_T3, R_T4, R_T5, R_M0, R_M1, R_M2, R_M3, R_M4, R_M5,
              R_F0, R_F1, R_F2, R_F3)
@@ -736,19 +776,112 @@ def emit_scc_draw(a, e) -> None:
     a.addi(R_V0, R_V0, 4)
     e.br_if(R_V0, "<u", Reg(R_V1), "sd_inv")
     a.label("sd_geom")
-    e.call("dafb_mode_params")                  # A0 = mode -> V0 depth
+    e.call("dafb_mode_params")                  # A0 = mode -> V0 depth, V1 mac_w, V2 mac_h
     e.br_if(R_V0, "==", 0, "sd_ret")
+    e.ld(R_V0, "dafb_fb_w")
     e.ld(R_V3, "dafb_fb_h")
     e.ld(R_M3, "dafb_fb_stride")
-    # always the bottom-left overlay (x = 8, y = fb_h - h - 8): the VAIO camera clips the right
-    # edge of the panel, so the right border is not usable for the serial text.
-    e.li(R_M0, 8)
+    e.br_if(R_V1, "<=u", Reg(R_V0), "sd_mw1")   # clamp the Mac size to the framebuffer
+    a.mov(R_V1, R_V0)
+    a.label("sd_mw1")
+    e.br_if(R_V2, "<=u", Reg(R_V3), "sd_mh1")
+    a.mov(R_V2, R_V3)
+    a.label("sd_mh1")
+    a.sub(R_A0, R_V0, R_V1)
+    a.shri(R_A0, R_A0, 1)                       # A0 = bx (border width)
+    a.sub(R_A1, R_V3, R_V2)
+    a.shri(R_A1, R_A1, 1)                       # A1 = by
+
+    def disjoint_or_fail(x: int, y: int, rw: int, rh: int, fail: str) -> None:
+        """Branch to `fail` if rect (x, y, rw, rh) intersects the 480x56 block at (240, 0)."""
+        sk = e.uid("sdq")
+        e.li(R_TMP, 240 + w)
+        e.br_if(x, ">=u", Reg(R_TMP), sk)
+        a.add(R_TMP2, x, rw)
+        e.li(R_TMP, 240)
+        e.br_if(R_TMP2, "<=u", Reg(R_TMP), sk)
+        e.li(R_TMP, h)
+        e.br_if(y, ">=u", Reg(R_TMP), sk)
+        a.add(R_TMP2, y, rh)
+        e.br_if(R_TMP2, "==", 0, sk)
+        a.br(fail)
+        a.label(sk)
+
+    e.li(R_V5, 0)                               # qualified = 0
+    e.li(R_TMP, 240 + w)
+    e.br_if(R_V0, "<u", Reg(R_TMP), "sd_qual_done")     # fb_w < 720
+    e.li(R_TMP, h)
+    e.br_if(R_V3, "<u", Reg(R_TMP), "sd_qual_done")     # fb_h < 56
+    disjoint_or_fail(R_A0, R_A1, R_V1, R_V2, "sd_qual_done")    # centered Mac screen
+    # HUD column, same scale rule as hud_draw (2 / 1 / off)
+    e.li(R_V4, 1)
+    e.li(R_TMP, 2 * 70)
+    e.br_if(R_A0, "<u", Reg(R_TMP), "sd_hs1")
+    e.li(R_TMP, 8 + N_ROWS * ROW_H * 2)
+    e.br_if(R_V3, "<u", Reg(R_TMP), "sd_hs1")
+    e.li(R_V4, 2)
+    a.br("sd_hs_ok")
+    a.label("sd_hs1")
+    e.li(R_TMP, 70)
+    e.br_if(R_A0, "<u", Reg(R_TMP), "sd_q_ok")  # no HUD column
+    e.li(R_TMP, 8 + N_ROWS * ROW_H)
+    e.br_if(R_V3, "<u", Reg(R_TMP), "sd_q_ok")
+    a.label("sd_hs_ok")
+    e.li(R_T0, COLS * CELL_W)                   # HUD w = 66*scale
+    e.li(R_T3, N_ROWS * ROW_H)                  # HUD h = N_ROWS*ROW_H*scale
+    hs = e.uid("sdhs")
+    e.br_if(R_V4, "==", 1, hs)
+    a.shli(R_T0, R_T0, 1)
+    a.shli(R_T3, R_T3, 1)
+    a.label(hs)
+    a.sub(R_T1, R_A0, R_T0)
+    a.shri(R_T1, R_T1, 1)                       # HUD x
+    a.sub(R_T4, R_V3, R_T3)
+    a.shri(R_T4, R_T4, 1)                       # HUD y
+    disjoint_or_fail(R_T1, R_T4, R_T0, R_T3, "sd_qual_done")
+    a.label("sd_q_ok")
+    # boot recorder column (rec_geometry)
+    e.li(R_V4, 1)
+    e.li(R_TMP, 1024)
+    e.br_if(R_V0, "<u", Reg(R_TMP), "sd_rs_ok")
+    e.li(R_TMP, 8 + N_REC_ROWS * ROW_H * 2)
+    e.br_if(R_V3, "<u", Reg(R_TMP), "sd_rs_ok")
+    e.li(R_V4, 2)
+    a.label("sd_rs_ok")
+    e.li(R_T0, COLS * CELL_W)                   # recorder w = 66*scale
+    e.li(R_T3, N_REC_ROWS * ROW_H)              # recorder h = N_REC_ROWS*ROW_H*scale
+    rs = e.uid("sdrs")
+    e.br_if(R_V4, "==", 1, rs)
+    a.shli(R_T0, R_T0, 1)
+    a.shli(R_T3, R_T3, 1)
+    a.label(rs)
+    e.br_if(R_A0, ">=u", Reg(R_T0), "sd_rx_b")
+    a.sub(R_T1, R_V0, R_T0)
+    a.addi(R_T1, R_T1, -8)
+    a.br("sd_rx_done")
+    a.label("sd_rx_b")
+    a.sub(R_T1, R_V0, R_A0)                     # fb_w - border
+    a.sub(R_TMP, R_A0, R_T0)
+    a.shri(R_TMP, R_TMP, 1)
+    a.add(R_T1, R_T1, R_TMP)
+    a.label("sd_rx_done")
+    a.sub(R_T4, R_V3, R_T3)
+    a.shri(R_T4, R_T4, 1)                       # recorder y
+    disjoint_or_fail(R_T1, R_T4, R_T0, R_T3, "sd_qual_done")
+    e.li(R_V5, 1)                               # qualified: top border at (240, 0)
+    a.label("sd_qual_done")
+    e.br_if(R_V5, "!=", 0, "sd_top")
+    e.li(R_M0, 8)                               # bottom-left fallback
     e.li(R_V0, h + 8)
     e.br_if(R_V3, ">=u", Reg(R_V0), "sd_yov")
     e.li(R_M1, 0)
     a.br("sd_go")
     a.label("sd_yov")
     a.sub(R_M1, R_V3, R_V0)
+    a.br("sd_go")
+    a.label("sd_top")
+    e.li(R_M0, 240)
+    e.li(R_M1, 0)
     a.label("sd_go")
     # first displayed row is the oldest line after the current one: (CL + 1) % LINES
     a.movl(R_TMP, SCC_TXT_CL)
@@ -767,10 +900,10 @@ def emit_scc_draw(a, e) -> None:
     a.label("sd_col")
     e.li(R_A0, 0)
     e.br_if(R_M5, ">=u", Reg(R_T0), "sd_cell")
-    a.shli(R_V0, R_M4, 5)
-    a.shli(R_V1, R_M4, 3)
+    a.shli(R_V0, R_M4, 6)
+    a.shli(R_V1, R_M4, 4)
     a.add(R_V0, R_V0, R_V1)
-    a.add(R_V0, R_V0, R_M5)                     # line*40 + col
+    a.add(R_V0, R_V0, R_M5)                     # line*80 + col
     a.movl(R_V1, SCC_TXT_GRID)
     a.shladd(R_V0, R_V0, R_V1, 2)
     a.ld32_cms(R_V2, R_V0)                      # recorded byte
@@ -826,14 +959,14 @@ def emit_scc_draw(a, e) -> None:
     e.leave(*saved)
 
     # scc_cell(A0 = ASCII glyph 0..94, A1 = col, A2 = color; M0 = x0, M1 = y0, M2 = row, M3 =
-    # fb stride): draw the 5x7 glyph at (x0 + col*6, y0 + row*10) if it differs from the shadow.
+    # fb stride): draw the 5x7 glyph at (x0 + col*6, y0 + row*8) if it differs from the shadow.
     # T1/T2 = font rows, T3 = color, T4 = rows left, T5 = line offset, F1 = pixels left,
     # F2 = bits, F3 = pixel offset.  Preserves T0, M0..M5 and A2's callers' state.
     a.label("scc_cell")
-    a.shli(R_V0, R_M2, 5)
-    a.shli(R_V1, R_M2, 3)
+    a.shli(R_V0, R_M2, 6)
+    a.shli(R_V1, R_M2, 4)
     a.add(R_V0, R_V0, R_V1)
-    a.add(R_V0, R_V0, R_A1)                     # idx = row*40 + col
+    a.add(R_V0, R_V0, R_A1)                     # idx = row*80 + col
     a.movl(R_V1, SCC_TXT_CELL)
     a.shladd(R_V1, R_V0, R_V1, 2)
     a.ld32_cms(R_V2, R_V1)
@@ -853,9 +986,7 @@ def emit_scc_draw(a, e) -> None:
     a.add(R_V0, R_V0, R_V1)
     a.add(R_V0, R_V0, R_M0)                     # x
     a.shli(R_T5, R_V0, 2)                       # 4*x
-    a.shli(R_V0, R_M2, 3)
-    a.shli(R_V1, R_M2, 1)
-    a.add(R_V0, R_V0, R_V1)                     # row*10
+    a.shli(R_V0, R_M2, 3)                       # row*8 (pitch 8)
     a.add(R_A0, R_V0, R_M1)                     # y
     a.mov(R_A1, R_M3)
     e.li(R_A2, 0)
