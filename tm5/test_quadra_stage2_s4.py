@@ -92,6 +92,9 @@ class Vaio:
         self.ohci_stuck_hcs = False     # HcControl.HCFS stays non-reset
         self.ohci_stuck_dma = False     # DMA pointer writes do not stick zero
         self.ohci_stuck_bm = False      # PCI BUS_MASTER bit does not clear
+        self.ohci_alt_only = False      # config BAR needs CPU window -0xA8000000
+        self.ohci_rev_junk = False      # HcRevision reads junk at every address
+        self.ohci_rev = 0x10
 
     # ---- I/O port hooks ----
     def out8(self, port: int, val: int) -> None:
@@ -153,16 +156,32 @@ class Vaio:
     def out32(self, port: int, val: int) -> None:
         self.writes.append(("out32", port, val & 0xFFFFFFFF))
 
-    def _ohci_bases(self) -> set[int]:
+    def _ohci_buses(self) -> set[int]:
         return {self.pci.get(s4.OHCI_BDFS[i] | 0x10, 0) & ~0xF for i in range(2)}
+
+    def _ohci_active(self) -> dict[int, int]:
+        """active decode base -> raw config BAR (models CPU window translation)."""
+        out = {}
+        for bus in self._ohci_buses():
+            if bus == 0:
+                continue
+            if self.ohci_alt_only and 0xA8000000 < bus < 0xF0000000:
+                out[bus - 0xA8000000] = bus
+            else:
+                out[bus] = bus
+        return out
 
     def mmio_write(self, addr: int, val: int) -> None:
         val &= 0xFFFFFFFF
         self.writes.append(("mmio", addr, val))
         base = addr & ~0xFFF
         off = addr & 0xFFF
-        if base not in self._ohci_bases():
-            self.mmio[addr] = val
+        active = self._ohci_active()
+        if base not in active:
+            # Reading/writing raw config BARs while alt_only is set models a CPU window
+            # that does not decode those addresses: writes are ignored.
+            if not (self.ohci_alt_only and base in self._ohci_buses()):
+                self.mmio[addr] = val
             return
         if off == 0x04:                  # HcControl
             self.mmio[base + 0x04] = val | (0x80 if self.ohci_stuck_hcs else 0)
@@ -191,7 +210,15 @@ class Vaio:
     def mmio_read(self, addr: int) -> int:
         base = addr & ~0xFFF
         off = addr & 0xFFF
-        if base in self._ohci_bases() and off in (0x10, 0x14):
+        active = self._ohci_active()
+        if base not in active:
+            if self.ohci_alt_only and base in self._ohci_buses():
+                val = 0xF0002D5C      # junk at the wrong (undecoded) CPU window
+            else:
+                val = self.mmio.get(addr, 0)
+        elif off == 0x00:
+            val = 0xF0002D5C if self.ohci_rev_junk else self.ohci_rev
+        elif off in (0x10, 0x14):
             val = self.mmio.get(base + 0x10, 0)
         else:
             val = self.mmio.get(addr, 0)
@@ -404,6 +431,48 @@ class S4SequenceTests(unittest.TestCase):
         idx["s4"] = log.index(("out16", 0x8004, 0x3001))
         self.assertEqual([idx[k] for k in ("io", "ohci", "audio", "rtc", "wake", "pmu", "ec", "s4")],
                          sorted(idx.values()))
+
+    def test_ohci_revision_probe_uses_config_bar_when_decoded(self):
+        dev = Vaio()
+        dev.pci[s4.OHCI_BDFS[0] | 0x10] = 0xE8103000
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "off")
+        self.assertEqual(status(c), s4.S4_ST_CLEAN)
+        self.assertIn((0xE8103000, 0x10), dev.mmio_reads)
+        self.assertIn(("mmio", 0xE8103000 + 0x14, 0xFFFFFFFF), dev.writes)
+        self.assertIn(("mmio", 0xE8103000 + 0x50, 1), dev.writes)
+        self.assertNotIn("S4:abort-ohci", dev.status_text)
+
+    def test_ohci_revision_probe_falls_back_to_cpu_window_translation(self):
+        dev = Vaio()
+        dev.pci[s4.OHCI_BDFS[0] | 0x10] = 0xE8103000
+        dev.ohci_alt_only = True
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "off")
+        self.assertEqual(status(c), s4.S4_ST_CLEAN)
+        self.assertIn((0xE8103000, 0xF0002D5C), dev.mmio_reads)
+        self.assertIn((0x40103000, 0x10), dev.mmio_reads)
+        self.assertIn(("mmio", 0x40103000 + 0x14, 0xFFFFFFFF), dev.writes)
+        self.assertIn(("mmio", 0x40103000 + 0x50, 1), dev.writes)
+        self.assertFalse(any(e[0] == "mmio" and (e[1] & 0xFFFFF000) == 0xE8103000
+                             for e in dev.writes))
+        self.assertEqual(dev.off_writes, [(0x8004, 0x3001)])
+
+    def test_ohci_revision_probe_failure_aborts_with_both_values(self):
+        dev = Vaio()
+        dev.pci[s4.OHCI_BDFS[0] | 0x10] = 0xE8103000
+        dev.ohci_alt_only = True
+        dev.ohci_rev_junk = True
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_OHCI)
+        self.assertFalse(dev.powered_off)
+        self.assertEqual(dev.off_writes, [])
+        self.assertFalse(any(e[0] == "mmio" for e in dev.writes))
+        self.assertFalse(any(e[0] == "pci" and (e[1] & 0xF0) == 4 for e in dev.writes))
+        self.assertIn("CHK=00000004 V1=F0002D5C V2=F0002D5C", dev.status_text)
+        self.assertIn("OHCI R1=F0002D5C R2=F0002D5C A=00000000", dev.status_text)
+        self.assertIn("S4:abort-ohci", dev.redraw_text[-1])
 
     def test_ohci_bars_come_from_pci_config(self):
         dev = Vaio()
