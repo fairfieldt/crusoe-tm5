@@ -210,7 +210,12 @@ in `tm5/quadra_stage2_s4.py` with the shutdown quiesce hooks in `tm5/quadra_stag
   clobbered, so a direct-`R_A0` variant was reverted as speculative.  The physical
   `CHK=9 V1=F0002D5C` read is not an OHCI control value; if a load did not take effect, `R_V0`
   would still hold the raw TSC low 32 bits left by `s4_delay_us`, so that value alone does not
-  identify a register bit pattern.  It then stops both ALi M5237
+  identify a register bit pattern.  The subsequent physical probe run returned `R1=R2=FFFFFFFF`
+  and `A=00000000`, aborting `CHK=4` before any register write.  Stock CMS/ISA identify
+  `op=0x40 x=17` as a ROM/flash-context load (`ld.rom`, used for the `0xFFFFFE00` bank footer),
+  not a proven native PCI MMIO read; the Python/QEMU models map it to ROM/emulated MMIO and
+  therefore cannot validate PCI reachability.  The probe is retained only as a fail-closed
+  guard; no further #86a address probes should be added.  It then stops both ALi M5237
   OHCI controllers with verified readback: interrupts disabled, root-hub power off, HcControl
   HCFS/list/IE/IR cleared (RWC preserved), bounded wait for HcCommandStatus.HCR self-clear;
   because HCR leaves OHCI in SUSPEND with HcInterruptEnable.MIE set, interrupts are disabled

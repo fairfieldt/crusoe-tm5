@@ -5,7 +5,9 @@ The generated native Stage-2 binary is executed on the TM5800 interpreter with t
 device access labels intercepted by Python models that log every register access.  This checks
 the exact order and values of the quiesce, RTC alarm (including day CMOS 0x0D), PM1 wake/SCI
 selection, PMU/EC S4 prep and SLP_TYP/SLP_EN writes, plus the bounded deadline serial-A
-shutdown request and all abort/failure paths.
+shutdown request and all abort/failure paths.  The s4_mmio_* hooks model register semantics,
+not the physical PCI routing of #86a; the one unhooked wrapper test runs on the interpreter's
+ROM-space x=17 model and only checks argument/result plumbing, not PCI reachability.
 """
 
 from __future__ import annotations
@@ -958,10 +960,13 @@ class QuiesceTests(unittest.TestCase):
         self.assertEqual(c.pc, SENT, f"{label} did not return (pc={c.pc:#x})")
         return c
 
-    def test_mmio_wrappers_native_instructions_preserve_args_and_result(self):
-        # Execute the real generated VLIW instructions (mov/fence/nop/LD x=17,
-        # sr8/ST d=25/FLUSHB/fence/ret) with no label interception.  The interpreter's
-        # #p80/#86a load reads the ROM space, which we map with known data.
+    def test_native_wrapper_instruction_plumbing_on_rom_model(self):
+        # Executes the real generated VLIW instructions (mov/fence/nop/LD x=17,
+        # sr8/ST d=25/FLUSHB/fence/ret) with no label interception to verify only
+        # argument/result plumbing and register preservation.
+        # LIMITATION: the Python/QEMU x=17 load path models a ROM-space read (tm5.ROM), not
+        # PCI MMIO. This test therefore does NOT prove that ld32_mmio reaches PCI; the device
+        # model tests above intercept s4_mmio_* labels and likewise do not test bus routing.
         mmio = 0xE8103000
         vals = {0x10: 0x11223344, 0x14: 0xDEADBEEF, 0x20: 0xCAFEBABE}
         markers = {R_M0: 0x11110000, R_M1: 0x22220000, R_M2: 0x33330000,
