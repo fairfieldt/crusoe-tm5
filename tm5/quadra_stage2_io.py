@@ -5441,6 +5441,102 @@ def emit_scc(e: E) -> None:
         e.call(f"scc{c}_settx")
         e.leave(R_M0)
 
+    # scc_a_inject(R_A0 = byte) -> R_V0 = 1 if the channel-A receiver accepted it, 0 if busy.
+    # Used by the VAIO Stage-2 deadline to type the ordinary `shutdown` command into the
+    # guest's SCC-A console (q800-console) exactly as a host serial chardev would.
+    a.label("scc_a_inject")
+    e.enter(R_M0)
+    a.mov(R_M0, R_A0)
+    e.ld(R_V0, "scc1_rxint")
+    sai_busy = e.uid("sai_b")
+    sai_done = e.uid("sai_d")
+    e.br_if(R_V0, "!=", 0, sai_busy)
+    e.st("scc1_rx", R_M0)
+    rmw("r", 1, 0, or_mask=0x01)        # RR0.RXAV
+    e.sti("scc1_rxint", 1)
+    e.sti("scc1_rx_svc", 1)
+    rmw("r", 1, 3, or_mask=0x20)        # RR3.RX char available
+    hilo(R_V0, 1, 0x30, 0x0C)
+    str_(0, 2, R_V0)
+    e.call("scc1_upd")
+    a.addi(R_V0, 63, 1)
+    a.br(sai_done)
+    a.label(sai_busy)
+    a.addi(R_V0, 63, 0)
+    a.label(sai_done)
+    e.leave(R_M0)
+
+    # scc_status_byte(R_A0 = byte): append a byte to the same bounded SCC-A diagnostic text
+    # ring the HUD draws (and mirror to COM1 when QCFG_F_COM1_TRACE is set).  The S4/status
+    # messages are thus visible to the camera and serial logs without touching guest state.
+    a.label("scc_status_byte")
+    e.enter(R_M0, R_V0, R_V1, R_V2)
+    a.mov(R_M0, R_A0)
+    a.movl(R_TMP, QCFG_ADDR)
+    a.addi(R_TMP, R_TMP, QCFG_OFF["flags"])
+    a.ld32_phys(R_V0, R_TMP)
+    ssb_skip = e.uid("ssb_s")
+    a.testl(R_V0, QCFG_F_HUD | QCFG_F_BOOTREC)
+    e.bcc(CC_E, ssb_skip)
+    a.movl(R_TMP, SCC_TXT_BYTES)
+    a.ld32_cms(R_V1, R_TMP)
+    a.addi(R_V1, R_V1, 1)
+    a.st32_cms(R_TMP, R_V1)
+    ssb_cr = e.uid("ssb_cr")
+    a.cmpi(R_M0, 0x0D)
+    e.bcc(CC_E, ssb_cr)
+    ssb_nl = e.uid("ssb_nl")
+    a.cmpi(R_M0, 0x0A)
+    e.bcc(CC_E, ssb_nl)
+    a.movl(R_TMP, SCC_TXT_CC)
+    a.ld32_cms(R_V1, R_TMP)
+    e.br_if(R_V1, ">=u", SCC_TXT_COLS, ssb_cr)
+    a.movl(R_TMP, SCC_TXT_CL)
+    a.ld32_cms(R_V2, R_TMP)
+    a.shli(R_A0, R_V2, 6)
+    a.shli(R_A1, R_V2, 4)
+    a.add(R_A0, R_A0, R_A1)
+    a.add(R_A0, R_A0, R_V1)
+    a.movl(R_A1, SCC_TXT_GRID)
+    a.shladd(R_A0, R_A0, R_A1, 2)
+    a.st32_cms(R_A0, R_M0)
+    a.addi(R_V1, R_V1, 1)
+    a.movl(R_TMP, SCC_TXT_CC)
+    a.st32_cms(R_TMP, R_V1)
+    a.movl(R_TMP, SCC_TXT_LEN)
+    a.shladd(R_TMP, R_V2, R_TMP, 2)
+    a.st32_cms(R_TMP, R_V1)
+    e.br(ssb_cr)
+    a.label(ssb_nl)
+    a.movl(R_TMP, SCC_TXT_NL)
+    a.ld32_cms(R_V1, R_TMP)
+    a.addi(R_V1, R_V1, 1)
+    a.st32_cms(R_TMP, R_V1)
+    a.movl(R_TMP, SCC_TXT_CL)
+    a.ld32_cms(R_V2, R_TMP)
+    a.addi(R_V2, R_V2, 1)
+    ssb_cl = e.uid("ssb_cl")
+    e.br_if(R_V2, "<u", SCC_TXT_LINES, ssb_cl)
+    e.li(R_V2, 0)
+    a.label(ssb_cl)
+    a.movl(R_TMP, SCC_TXT_CL)
+    a.st32_cms(R_TMP, R_V2)
+    a.movl(R_TMP, SCC_TXT_CC)
+    e.li(R_V3, 0)
+    a.st32_cms(R_TMP, R_V3)
+    a.movl(R_TMP, SCC_TXT_LEN)
+    a.shladd(R_TMP, R_V2, R_TMP, 2)
+    a.st32_cms(R_TMP, R_V3)
+    a.label(ssb_cr)
+    a.testi(R_V0, QCFG_F_COM1_TRACE)
+    ssb_tr = e.uid("ssb_tr")
+    e.bcc(CC_E, ssb_tr)
+    a.mov(R_A0, R_M0)
+    a.call("com1_putc")
+    a.label(ssb_tr)
+    a.label(ssb_skip)
+    e.leave(R_M0, R_V0, R_V1, R_V2)
+
     # scc_init: escc_reset (state already zeroed by io_init)
     a.label("scc_init")
     for c in (0, 1):
@@ -6511,6 +6607,108 @@ def emit_io_core(e: E) -> None:
     a.ret()
 
 
+def emit_quiesce(e: E) -> None:
+    """Shutdown quiesce hooks for the VAIO S4 sequence (quadra_stage2_s4)."""
+    a = e.a
+
+    # Paced 8-bit ISA read: io_in8(R_A0=port) -> R_V0=byte (test hook for the flush path).
+    a.label("io_in8")
+    a.mov(R_A2, R_A0)
+    a.mov(0, 63)
+    a.in8_r0_r40()
+    a.nop()
+    a.nop()
+    a.andl(R_V0, 0, 0xFF)
+    a.ret()
+
+    # Bounded wait for ATA BSY clear (10 s); -> R_V0=1 ok, 0 timeout.
+    a.label("ide_wait_not_bsy_bounded")
+    e.enter(R_M0, R_M1, R_M2, R_M3)
+    e.li(R_M2, 0x540BE400)             # 10,000,000,000 ns lo
+    e.li(R_M3, 2)                      # 10 s hi
+    e.call("plat_now")
+    a.mov(R_M0, R_V0)
+    a.mov(R_M1, R_V1)
+    a.label("iwnbb_lp")
+    e.li(R_A0, 0x3F6)
+    e.call("io_in8")
+    e.br_bits(R_V0, 0x80, "iwnbb_ok", set_=False)
+    e.call("plat_now")
+    e.sub64(R_V2, R_V3, R_V0, R_V1, R_M0, R_M1)
+    e.br64_lt(R_V2, R_V3, R_M2, R_M3, "iwnbb_lp")
+    e.li(R_V0, 0)
+    a.br("iwnbb_done")
+    a.label("iwnbb_ok")
+    e.li(R_V0, 1)
+    a.label("iwnbb_done")
+    e.leave(R_M0, R_M1, R_M2, R_M3)
+
+    # ide_flush_cache_checked(R_A0 = drive select 0xE0/0xF0) -> R_V0 = 1 ok / 0 failed or timeout.
+    # ATA FLUSH CACHE (0xE7) with bounded BSY waits and status ERR/DF verification.
+    a.label("ide_flush_cache_checked")
+    e.enter(R_M0, R_M1, R_M2, R_M3, R_M4)
+    a.mov(R_M4, R_A0)
+    e.call("ide_wait_not_bsy_bounded")
+    e.br_if(R_V0, "==", 0, "ifcc_fail")
+    e.li(R_A0, 0x1F6)
+    a.mov(R_A1, R_M4)
+    e.call("port_out8_sync")
+    for _ in range(4):
+        e.li(R_A0, 0x3F6)
+        e.call("io_in8")
+    e.li(R_A0, 0x1F7)
+    e.li(R_A1, 0xE7)
+    e.call("port_out8_sync")
+    e.call("ide_wait_not_bsy_bounded")
+    e.br_if(R_V0, "==", 0, "ifcc_fail")
+    e.li(R_A0, 0x1F7)
+    e.call("io_in8")
+    e.br_bits(R_V0, 0x21, "ifcc_fail")  # ERR or DF after FLUSH CACHE
+    e.li(R_V0, 1)
+    a.br("ifcc_done")
+    a.label("ifcc_fail")
+    e.li(R_V0, 0)
+    a.label("ifcc_done")
+    e.leave(R_M0, R_M1, R_M2, R_M3, R_M4)
+
+    # disk_flush_checked() -> R_V0 = 1 ok / 0 failed.  Diskless (QDISK_NONE) has nothing to
+    # flush; a configured disk that cannot be selected or whose flush fails returns 0.
+    a.label("disk_flush_checked")
+    e.enter()
+    e.ld(R_V0, "dev_mode")
+    dfc_none = e.uid("dfc_n")
+    dfc_bad = e.uid("dfc_b")
+    e.br_if(R_V0, "==", QDISK_NONE, dfc_none)
+    e.li(R_A0, 0)
+    e.call("disk_select")
+    e.br_if(R_A0, "==", -1, dfc_bad)
+    a.mov(R_A0, R_M4)
+    e.call("ide_flush_cache_checked")
+    a.br("dfc_done")
+    a.label(dfc_none)
+    e.li(R_V0, 1)
+    a.br("dfc_done")
+    a.label(dfc_bad)
+    e.li(R_V0, 0)
+    a.label("dfc_done")
+    e.leave()
+
+    # io_quiesce() -> R_V0 = 1 ok / 0 failed.  Cancel pending ESP work and drop its IRQ/DRQ,
+    # lower emulated ASC/SONIC glue IRQs, then flush the backing ATA write cache.
+    a.label("io_quiesce")
+    e.enter()
+    e.call("scsi_req_cancel")
+    e.call("esp_soft_reset")
+    e.li(R_A0, GLUE_IN_ASC)
+    e.li(R_A1, 0)
+    e.call("glue_set_irq")
+    e.li(R_A0, GLUE_IN_SONIC)
+    e.li(R_A1, 0)
+    e.call("glue_set_irq")
+    e.call("disk_flush_checked")
+    e.leave()
+
+
 def emit_quadra_io(a) -> None:
     """Emit every IO-owned label of the Quadra platform contract (see module docstring)."""
     e = E(a)
@@ -6522,6 +6720,7 @@ def emit_quadra_io(a) -> None:
         if fn is not None:
             fn(e)
     emit_stub_devices(e)
+    emit_quiesce(e)
     emit_io_core(e)
 
 

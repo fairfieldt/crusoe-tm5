@@ -70,9 +70,11 @@ import struct
 from cms_mod_loader import CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_NE
 from m68k040_stage2 import OFF4_ACCESS_FAULTS, OFF4_DUMP_ADDR, OFF4_DUMP_LEN, OFF4_POLL_EVERY
 from m68k_stage2_bus import (
+    CFG_FLAG_QUIET_COM1,
     HW_TSC_TICKS_PER_PS2,
     MAC_CONFIG_GUEST_ADDR,
     OFF_A0,
+    OFF_CFG_FLAGS,
     OFF_D0,
     OFF_HALTED,
     OFF_MAX_INSNS,
@@ -223,6 +225,10 @@ def _build_layout() -> dict[str, int]:
         ("HUD_PKT", 1), ("HUD_RAW", 1), ("HUD_KT", 1), ("HUD_KTD", 1), ("HUD_MT", 1),
         ("HUD_MTD", 1), ("HUD_APF", 1),
         *USB_FIELDS,
+        # VAIO shutdown/S4 plumbing (quadra_stage2_s4): state, deadline, serial-A command
+        # bytes one per u32 cell, and RTC/PM1 work fields.
+        ("S4_STATE", 1), ("S4_STATUS", 1), ("S4_DEADLINE", 1), ("S4_GRACE", 1),
+        ("S4_SER_IDX", 1), ("S4_SER", 10), ("S4_WORK", 20),
     ]
     out: dict[str, int] = {}
     off = 0
@@ -2991,6 +2997,7 @@ def _emit_poll(a) -> None:
     a.call("run_sys_timers")
     a.call("io_poll")
     a.call("hud_poll")                 # diagnostic HUD (preserves F0/F1; no-op without QCFG_F_HUD)
+    a.call("s4_poll")                  # VAIO deadline -> serial-A shutdown request / grace timeout
     ldv(a, R_V0, "SHUTDOWN")
     a.cmpi(R_V0, 0)
     a.br_cc(CC_NE, "pp_shutdown")
@@ -3026,6 +3033,11 @@ def _emit_poll(a) -> None:
     a.emit_com1_lit_str("Q:HALTED-FOREVER\r\n")
     a.br("flat_stop_report")
     a.label("pp_shutdown")
+    a.ld_st(R_V0, OFF_CFG_FLAGS)
+    a.testi(R_V0, CFG_FLAG_QUIET_COM1)
+    a.br_cc(CC_E, "pp_shutdown_emulator")
+    a.br("s4_guest_shutdown")          # VAIO: clean guest shutdown -> quiesce -> S4
+    a.label("pp_shutdown_emulator")
     a.emit_com1_lit_str("Q:SHUTDOWN\r\n")
     a.br("done_report")
 
@@ -3359,6 +3371,7 @@ def _emit_init(a, *, addr32: bool = False) -> None:
     a.emit_com1_lit_str("\r\n")
     a.call("io_init")
     a.call("hud_init")
+    a.call("s4_init")
     a.pop_lr_ret()
 
 
@@ -3382,7 +3395,8 @@ def emit_quadra_sys(a, *, addr32: bool = False) -> None:
 HUD_LABELS = ("hud_init", "hud_poll")
 IO_LABELS = ("io_init", "io_poll", "io_next_deadline", "esp_rd", "esp_wr", "pdma_rd", "pdma_wr",
              "asc_rd", "asc_wr", "sonic_rd", "sonic_wr", "scc_rd", "scc_wr", "swim_rd", "swim_wr",
-             "dafb_rd", "dafb_wr", "vram_written")
+             "dafb_rd", "dafb_wr", "vram_written", "io_quiesce", "scc_a_inject",
+             "scc_status_byte")
 
 __all__ = ["emit_quadra_sys", "build_quadra_sys_config", "QSYS_ADDR", "QSYS_MAGIC", "LAYOUT", "A",
            "IO_LABELS", "HUD_LABELS", "SYS_STATE_SIZE", "MAC_CONFIG_GUEST_ADDR"]

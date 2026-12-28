@@ -43,6 +43,10 @@ def emit_io_stubs(a) -> list[str]:
         if name == "io_next_deadline":
             a.movl(R_V0, 0xFFFFFFFF)
             a.movl(R_V1, 0xFFFFFFFF)
+        elif name == "io_quiesce":
+            a.movl(R_V0, 1)
+        elif name == "scc_a_inject":
+            a.movl(R_V0, 0)
         elif name.endswith("_rd"):
             a.movl(R_V0, 0)
         a.ret()
@@ -50,22 +54,28 @@ def emit_io_stubs(a) -> list[str]:
 
 
 def emit_quadra_platform(a, *, with_io: bool = True, addr32: bool = False,
-                         panel8: bool = False) -> list[str]:
+                         panel8: bool = False, s4_deadline_s: int = 0) -> list[str]:
     a.PANEL8 = panel8 and with_io
     emit_quadra_sys(a, addr32=addr32)
     if with_io:
         _emit_io(a)
+    from quadra_stage2_s4 import emit_quadra_s4
+
+    emit_quadra_s4(a, deadline_s=s4_deadline_s)
     return emit_io_stubs(a)
 
 
 def build_quadra_stage2_binary(*, with_io: bool = True, addr32: bool = False,
-                               panel8: bool = False) -> tuple[bytes, dict[str, int]]:
+                               panel8: bool = False, s4_deadline_s: int = 0) -> tuple[bytes, dict[str, int]]:
     """`addr32`: boot with PRAM preset to 32-bit addressing (quadra_stage2_common.PRAM_ADDR32).
-    `panel8`: 8 bpp host frame buffer while the Mac is at 8 bpp or below (quadra_stage2_panel8)."""
+    `panel8`: 8 bpp host frame buffer while the Mac is at 8 bpp or below (quadra_stage2_panel8).
+    `s4_deadline_s`: seconds after Stage-2 entry at which the VAIO deadline asks the guest's
+    serial-A init console to shut down (0 = no deadline; the watchdog stays emergency-only)."""
     info: dict[str, list[str]] = {}
 
     def plat(a) -> None:
-        info["stubs"] = emit_quadra_platform(a, with_io=with_io, addr32=addr32, panel8=panel8)
+        info["stubs"] = emit_quadra_platform(a, with_io=with_io, addr32=addr32, panel8=panel8,
+                                             s4_deadline_s=s4_deadline_s)
 
     raw, syms = build_m68k040_binary(platform_emit=plat)
     syms["__io_stubs"] = len(info.get("stubs", ()))

@@ -68,12 +68,14 @@ _BIN: dict[str, tuple[bytes, dict[str, int]]] = {}
 
 
 def quadra_binary(*, with_io: bool = True, addr32: bool = False,
-                  panel8: bool = False) -> tuple[bytes, dict[str, int]]:
-    key = ("io" if with_io else "sys") + ("32" if addr32 else "") + ("p8" if panel8 else "")
+                  panel8: bool = False, s4_deadline_s: int = 0) -> tuple[bytes, dict[str, int]]:
+    key = (("io" if with_io else "sys") + ("32" if addr32 else "") + ("p8" if panel8 else "")
+           + (f"-s4d{s4_deadline_s}" if s4_deadline_s else ""))
     if key not in _BIN:
         from quadra_stage2_platform import build_quadra_stage2_binary
 
-        raw, syms = build_quadra_stage2_binary(with_io=with_io, addr32=addr32, panel8=panel8)
+        raw, syms = build_quadra_stage2_binary(with_io=with_io, addr32=addr32, panel8=panel8,
+                                               s4_deadline_s=s4_deadline_s)
         if len(raw) & 7:
             raw += bytes(8 - (len(raw) & 7))
         _BIN[key] = (raw, syms)

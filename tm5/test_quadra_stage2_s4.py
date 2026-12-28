@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""Stage-2 VAIO shutdown/restart plumbing tests (quadra_stage2_s4 + IO quiesce).
+
+The generated native Stage-2 binary is executed on the TM5800 interpreter with the low-level
+device access labels intercepted by Python models that log every register access.  This checks
+the exact order and values of the quiesce, RTC alarm (including day CMOS 0x0D), PM1 wake/SCI
+selection, PMU/EC S4 prep and SLP_TYP/SLP_EN writes, plus the bounded deadline serial-A
+shutdown request and all abort/failure paths.
+"""
+
+from __future__ import annotations
+
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import quadra_stage2_io as qio  # noqa: E402
+import quadra_stage2_s4 as s4  # noqa: E402
+import tm5  # noqa: E402
+from m68k_stage2_bus import (  # noqa: E402
+    CFG_FLAG_QUIET_COM1, OFF_CFG_FLAGS, R_A0, R_A1, R_SP, R_STATE, R_V0, R_V1,
+    STAGE2_STACK_TOP, STAGE2_STATE_BASE,
+)
+from quadra_stage2_common import QCFG_ADDR, QCFG_F_HUD, QCFG_OFF  # noqa: E402
+from quadra_stage2_platform import build_quadra_stage2_binary  # noqa: E402
+from quadra_stage2_sys import A  # noqa: E402
+from test_rv32_jit_vliw import Stage2TestCPU  # noqa: E402
+
+SENT = 0x00999000
+TSC_HZ = 860_050_000
+
+_CODE: dict[int, tuple[bytes, dict[str, int]]] = {}
+
+
+def stage2(deadline_s: int = 0) -> tuple[bytes, dict[str, int]]:
+    if deadline_s not in _CODE:
+        _CODE[deadline_s] = build_quadra_stage2_binary(addr32=False, panel8=False,
+                                                       s4_deadline_s=deadline_s)
+    return _CODE[deadline_s]
+
+
+class Vaio:
+    """Models of the CMOS RTC, ALi M7101 PM1/PMU, i8042 KBC, OHCI MMIO, M5451 audio and
+    SCC-A injection, with every write logged in execution order."""
+
+    def __init__(self, time=(0x12, 0x34, 0x40), day=0x23, fmt=0x02):
+        self.cmos = {
+            0x00: time[2], 0x02: time[1], 0x04: time[0], 0x07: day,
+            0x0A: 0x26, 0x0B: fmt, 0x0C: 0, 0x0D: 0x8D,
+        }
+        self.cmos_idx = 0
+        self.cmos_stuck: set[int] = set()
+        self.pm = {s4.PM1_STS: 0, s4.PM1_EN: 0x0020, s4.PM1_CNT_REAL: 0x0001,
+                   s4.PM1_CNT_FADT: 0xFFFF}
+        self.pci = {
+            s4.PMU_BDF | 0x00: s4.PMU_ID,
+            s4.PMU_BDF | 0x80: 0x11000000,
+            s4.PMU_BDF | 0x88: 0x00FF1234,
+            s4.PMU_BDF | 0xBC: 0,
+            s4.PMU_BDF | 0xCC: 0x82000086,
+            s4.AUDIO_BDF | 0x00: s4.AUDIO_ID,
+            s4.AUDIO_BDF | 0x04: 0x00000005,  # IO_DECODE | BUS_MASTER
+        }
+        self.mmio: dict[int, int] = {}
+        self.kbc_data_q: list[int] = []
+        self.kbc_last_cmd: int | None = None
+        self.kbc_aux_next = False
+        self.writes: list[tuple] = []
+        self.status_text = ""
+        self.injected: list[int] = []
+        self.accept_inject = True
+        self.quiesce_rc = 1
+        self.powered_off = False
+        self.off_writes: list[tuple[int, int]] = []
+        self.saw_inject = False
+
+    # ---- I/O port hooks ----
+    def out8(self, port: int, val: int) -> None:
+        val &= 0xFF
+        if port == s4.CMOS_IDX:
+            self.cmos_idx = val
+            return
+        if port == s4.CMOS_DAT:
+            if self.cmos_idx not in self.cmos_stuck:
+                self.cmos[self.cmos_idx] = val
+            self.writes.append(("cmos", self.cmos_idx, val))
+            return
+        if port == s4.KBC_CMD:
+            self.kbc_last_cmd = val
+            self.kbc_aux_next = val == 0xD4
+            self.writes.append(("kbc_cmd", val))
+            return
+        if port == s4.KBC_DATA:
+            self.writes.append(("kbc_data", val))
+            if self.kbc_aux_next:
+                self.kbc_aux_next = False
+                if val == 0xF5:
+                    self.kbc_data_q.append(0xFA)
+            elif val == 0xFF:
+                self.kbc_data_q.extend((0xFA, 0xAA))
+            elif self.kbc_last_cmd == 0xBE and val == 0x04:
+                self.kbc_data_q.append(0x55)
+            return
+        self.writes.append(("out8", port, val))
+
+    def in8(self, port: int) -> int:
+        if port == s4.CMOS_DAT:
+            return self.cmos.get(self.cmos_idx, 0)
+        if port == s4.KBC_CMD:
+            return 0x01 if self.kbc_data_q else 0x00
+        if port == s4.KBC_DATA:
+            return self.kbc_data_q.pop(0) if self.kbc_data_q else 0
+        return 0xFF
+
+    def out16(self, port: int, val: int) -> None:
+        val &= 0xFFFF
+        self.writes.append(("out16", port, val))
+        if port in self.pm:
+            if port == s4.PM1_STS:
+                self.pm[port] &= ~val & 0xFFFF
+            else:
+                self.pm[port] = val
+            if port in (s4.PM1_CNT_REAL, s4.PM1_CNT_FADT) and val & s4.PM1_SLEEP_ENABLE:
+                self.powered_off = True
+                self.off_writes.append((port, val))
+        else:
+            self.writes.append(("out16_unknown", port, val))
+
+    def in16(self, port: int) -> int:
+        if port in self.pm:
+            return self.pm[port] & 0xFFFF
+        return 0xFFFF
+
+    def out32(self, port: int, val: int) -> None:
+        self.writes.append(("out32", port, val & 0xFFFFFFFF))
+
+    def mmio_write(self, addr: int, val: int) -> None:
+        self.writes.append(("mmio", addr, val & 0xFFFFFFFF))
+        self.mmio[addr] = val & 0xFFFFFFFF
+
+    def mmio_read(self, addr: int) -> int:
+        return self.mmio.get(addr, 0)
+
+    def pci_write(self, cfg: int, val: int) -> None:
+        self.writes.append(("pci", cfg, val & 0xFFFFFFFF))
+        self.pci[cfg] = val & 0xFFFFFFFF
+
+    def pci_read(self, cfg: int) -> int:
+        return self.pci.get(cfg, 0xFFFFFFFF)
+
+    # ---- semantic helpers ----
+    def log_index(self, event) -> int:
+        return self.writes.index(event)
+
+    def cmos_values(self):
+        return [self.cmos[r] for r in (s4.CMOS_REG_SEC_ALARM, s4.CMOS_REG_MIN_ALARM,
+                                       s4.CMOS_REG_HOUR_ALARM, s4.CMOS_REG_DAY_ALARM)]
+
+
+def run(c, dev: Vaio, syms: dict[str, int], entry: str, *, tsc: int | None = None,
+        max_steps: int = 500_000, stop_on_off: bool = True, stop_at: set[int] | None = None,
+        injected_by_step=None) -> str:
+    """Execute from `entry` until return/off/spin or budget; intercept hardware labels."""
+    if tsc is not None:
+        c.csrs[(0x4E0, 62)] = tsc & 0xFFFFFFFF
+        c.csrs[(0x4E0, 63)] = tsc >> 32
+    c.csrs[tm5.LINK] = SENT
+    c.pc = syms[entry]
+    hooks = {syms[k]: k for k in (
+        "s4_out8", "s4_in8", "s4_out16", "s4_in16", "s4_out32",
+        "s4_mmio_read32", "s4_mmio_write32", "s4_pci_read32", "s4_pci_write32",
+        "s4_delay_us", "scc_status_byte", "scc_a_inject", "io_quiesce")}
+    if stop_at:
+        for n in stop_at:
+            hooks[syms[n]] = n
+    hooks.setdefault(syms["s4_spin"], "s4_spin")
+    hooks.setdefault(syms["s4_failed_halt"], "s4_failed_halt")
+    start = c.steps
+    inject_cb = None
+    while c.steps - start < max_steps:
+        pc = c.pc
+        if pc == SENT:
+            return "ret"
+        if stop_on_off and dev.powered_off:
+            return "off"
+        name = hooks.get(pc)
+        if name is not None:
+            ret = c.read_link()
+            if name == "s4_out8":
+                dev.out8(c.read_reg(R_A0), c.read_reg(R_A1))
+            elif name == "s4_in8":
+                c.regs[R_V0] = dev.in8(c.read_reg(R_A0))
+            elif name == "s4_out16":
+                dev.out16(c.read_reg(R_A0), c.read_reg(R_A1))
+            elif name == "s4_in16":
+                c.regs[R_V0] = dev.in16(c.read_reg(R_A0))
+            elif name == "s4_out32":
+                dev.out32(c.read_reg(R_A0), c.read_reg(R_A1))
+            elif name == "s4_mmio_write32":
+                dev.mmio_write(c.read_reg(R_A0), c.read_reg(R_A1))
+            elif name == "s4_mmio_read32":
+                c.regs[R_V0] = dev.mmio_read(c.read_reg(R_A0))
+            elif name == "s4_pci_write32":
+                dev.pci_write(c.read_reg(R_A0), c.read_reg(R_A1))
+            elif name == "s4_pci_read32":
+                c.regs[R_V0] = dev.pci_read(c.read_reg(R_A0))
+            elif name == "s4_delay_us":
+                pass
+            elif name == "scc_status_byte":
+                dev.status_text += chr(c.read_reg(R_A0) & 0xFF)
+            elif name == "scc_a_inject":
+                byte = c.read_reg(R_A0) & 0xFF
+                dev.saw_inject = True
+                if dev.accept_inject:
+                    dev.injected.append(byte)
+                    c.regs[R_V0] = 1
+                else:
+                    c.regs[R_V0] = 0
+            elif name == "io_quiesce":
+                dev.writes.append(("io_quiesce", dev.quiesce_rc))
+                c.regs[R_V0] = dev.quiesce_rc
+            elif name == "s4_spin":
+                return "spin"
+            elif name == "s4_failed_halt":
+                return "failed_halt"
+            c.pc = ret
+            c.steps += 1
+            continue
+        try:
+            c.step()
+        except tm5.Stop as exc:
+            if exc.args and exc.args[0] == "unmodeled-port":
+                c.steps += 1
+                continue
+            raise
+    return "steps"
+
+
+def make_cpu(deadline_s: int = 0):
+    code, syms = stage2(deadline_s)
+    c = Stage2TestCPU(code, bytearray(0x200000), 0, enforce_silicon=True)
+    for r in range(62):
+        c.regs[r] = 0
+    c.regs[R_SP] = STAGE2_STACK_TOP
+    return c, syms
+
+
+def init_cpu(c, syms, *, tsc=5 << 30):
+    c.csrs[(0x4E0, 62)] = tsc & 0xFFFFFFFF
+    c.csrs[(0x4E0, 63)] = tsc >> 32
+    c.csrs[tm5.LINK] = SENT
+    c.pc = syms["s4_init"]
+    c.steps = 0
+    dev = Vaio()
+    # s4_init only writes CMS state; run with no interception other than return sentinel.
+    while c.pc != SENT and c.steps < 10_000:
+        c.step()
+    return dev
+
+
+def status(c) -> int:
+    return struct.unpack("<I", c.mem.read(tm5.RAM, A("S4_STATUS"), 4))[0]
+
+
+def state(c) -> int:
+    return struct.unpack("<I", c.mem.read(tm5.RAM, A("S4_STATE"), 4))[0]
+
+
+def rtc_value(c) -> int:
+    return struct.unpack("<I", c.mem.read(tm5.RAM, A("S4_SER_IDX"), 4))[0]
+
+
+class S4SequenceTests(unittest.TestCase):
+    maxDiff = None
+
+    def run_clean(self, dev: Vaio | None = None, *, deadline_s=0, tsc=5 << 30):
+        c, syms = make_cpu(deadline_s)
+        if dev is None:
+            dev = Vaio()
+        init_cpu(c, syms, tsc=tsc)
+        how = run(c, dev, syms, "s4_guest_shutdown", tsc=tsc)
+        return how, dev, c
+
+    def test_clean_shutdown_sequence_and_order(self):
+        how, dev, c = self.run_clean()
+        self.assertEqual(how, "off")
+        self.assertEqual(status(c), s4.S4_ST_CLEAN)
+        log = dev.writes
+        # 1. IO quiesce (ESP/ATA flush) happens first
+        self.assertEqual(log[0], ("io_quiesce", 1))
+        # 2. OHCI controllers fully stopped (interrupts, power, reset, list DMA)
+        for bar in s4.OHCI_BARS:
+            for off, val in ((0x14, 0xFFFFFFFF), (0x10, 0), (0x0C, 0xFFFFFFFF),
+                             (0x50, 1), (0x54, 0x200), (0x58, 0x200), (0x5C, 0x200),
+                             (0x04, 0), (0x08, 1), (0x18, 0), (0x20, 0), (0x28, 0),
+                             (0x40, 0), (0x0C, 0xFFFFFFFF)):
+                self.assertIn(("mmio", bar + off, val), log)
+        # 3. ALi M5451 audio stopped + PCI bus master cleared
+        for port, val in ((0x1884, 0xFFFFFFFF), (0x18A4, 0), (0x1898, 0xFFFFFFFF),
+                          (0x18B0, 0x00008C00)):
+            self.assertIn(("out32", port, val), log)
+        self.assertIn(("pci", s4.AUDIO_BDF | 4, 0x00000001), log)
+        # 4. RTC alarm: seconds/minutes/hours/day + alarm-on, verified
+        cmos = [e for e in log if e[0] == "cmos"]
+        self.assertEqual(cmos, [
+            ("cmos", 0x01, 0x48), ("cmos", 0x03, 0x34), ("cmos", 0x05, 0x12),
+            ("cmos", 0x0D, 0x80 | 0x23), ("cmos", 0x0B, 0x22),
+        ])
+        # 5. PM1 RTC wake enabled after alarm and before S4
+        self.assertEqual(log[log.index(("out16", 0x8000, 0x8400))], ("out16", 0x8000, 0x8400))
+        self.assertEqual(log[log.index(("out16", 0x8002, 0x0420))], ("out16", 0x8002, 0x0420))
+        # 6. PMU GP14/S4 prep and H8S EC handshake
+        for event in (("pci", s4.PMU_GP14_REG, 0x00FC1234),
+                      ("pci", s4.PMU_S4_BC_REG, 0x80000000),
+                      ("pci", s4.PMU_S4_80_REG, 0x1B000000),
+                      ("kbc_cmd", 0xB1), ("kbc_cmd", 0xBE), ("kbc_data", 0x90),
+                      ("kbc_data", 0x04)):
+            self.assertIn(event, log)
+        # 7. PM1 SLP_TYP=4 then SLP_EN on the real ALi port 0x8004
+        self.assertEqual(dev.off_writes, [(0x8004, 0x3001)])
+        self.assertEqual(log[-2:], [("out16", 0x8004, 0x1001), ("out16", 0x8004, 0x3001)])
+        # order: io quiesce < OHCI/audio < RTC alarm < PM1 wake < PMU/EC < S4 entry
+        idx = {name: None for name in ("io", "ohci", "audio", "rtc", "wake", "pmu", "ec", "s4")}
+        idx["io"] = log.index(("io_quiesce", 1))
+        idx["ohci"] = log.index(("mmio", s4.OHCI_BARS[0] + 0x14, 0xFFFFFFFF))
+        idx["audio"] = log.index(("out32", 0x1884, 0xFFFFFFFF))
+        idx["rtc"] = log.index(("cmos", 0x01, 0x48))
+        idx["wake"] = log.index(("out16", 0x8002, 0x0420))
+        idx["pmu"] = log.index(("pci", s4.PMU_GP14_REG, 0x00FC1234))
+        idx["ec"] = log.index(("kbc_cmd", 0xBE))
+        idx["s4"] = log.index(("out16", 0x8004, 0x3001))
+        self.assertEqual([idx[k] for k in ("io", "ohci", "audio", "rtc", "wake", "pmu", "ec", "s4")],
+                         sorted(idx.values()))
+
+    def test_alarm_carries_and_midnight_zeroes_day(self):
+        # cmos_values() is (seconds, minutes, hours, day-alarm) alarm bytes.
+        cases = [
+            ((0x09, 0x59, 0x55), 0x31, [0x03, 0x00, 0x10, 0x80 | 0x31]),
+            ((0x19, 0x09, 0x52), 0x31, [0x00, 0x10, 0x19, 0x80 | 0x31]),
+            ((0x23, 0x59, 0x59), 0x31, [0x07, 0x00, 0x00, 0x80]),
+        ]
+        for now, day, want in cases:
+            with self.subTest(now=now):
+                how, dev, c = self.run_clean(Vaio(time=now, day=day))
+                self.assertEqual(how, "off")
+                self.assertEqual(dev.cmos_values(), want)
+
+    def test_alarm_binary_and_12hour_formats(self):
+        # binary 24-hour: 10:20:05 +8 = 10:20:13 (no BCD conversion)
+        dev = Vaio(time=(0x0A, 0x14, 0x05), day=0x15, fmt=0x06)
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "off")
+        self.assertEqual(dev.cmos_values(), [13, 20, 10, 0x80 | 0x15])
+        self.assertEqual(dev.cmos[0x0B], 0x26)
+        # 12-hour BCD: 09:59:55 PM = 21:59:55 -> +8 = 22:00:03 = 10:00:03 PM
+        dev = Vaio(time=(0x89, 0x59, 0x55), day=0x23, fmt=0x00)
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "off")
+        self.assertEqual(dev.cmos_values(), [0x03, 0x00, 0x90, 0x80 | 0x23])
+        self.assertEqual(dev.cmos[0x0B], 0x20)
+        # 12-hour BCD noon 12:00:00 PM -> +8 = 12:00:08 PM
+        dev = Vaio(time=(0x92, 0x00, 0x00), day=0x05, fmt=0x00)
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "off")
+        self.assertEqual(dev.cmos_values(), [0x08, 0x00, 0x92, 0x80 | 0x05])
+
+    def test_rtc_readback_failure_aborts_without_poweroff(self):
+        dev = Vaio()
+        dev.cmos_stuck.add(0x01)
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_RTC)
+        self.assertFalse(dev.powered_off)
+        self.assertEqual(dev.off_writes, [])
+        self.assertIn("S4:abort-rtc", dev.status_text)
+        # Must not even have enabled PM1 wake or touched PMU/S4 after RTC failure
+        self.assertNotIn(("out16", 0x8002, 0x0420), dev.writes)
+        self.assertFalse(any(e[0] == "pci" and e[1] == s4.PMU_GP14_REG for e in dev.writes))
+
+    def test_flush_failure_aborts_before_any_poweroff_proof(self):
+        dev = Vaio()
+        dev.quiesce_rc = 0
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_FLUSH)
+        self.assertFalse(dev.powered_off)
+        # No OHCI/audio/RTC/PM1/PMU/S4 writes after failed flush proof
+        self.assertEqual(dev.writes[0], ("io_quiesce", 0))
+        self.assertFalse(any(e[0] == "mmio" for e in dev.writes))
+        self.assertFalse(any(e[0] == "cmos" for e in dev.writes))
+        self.assertEqual(dev.off_writes, [])
+        self.assertIn("S4:abort-flush", dev.status_text)
+
+    def test_pm1_port_selection_prefers_real_8004_and_falls_back_8086(self):
+        how, dev, c = self.run_clean()
+        self.assertEqual(how, "off")
+        self.assertEqual(dev.off_writes[0][0], 0x8004)
+        # 0x8004 floating (SMM off) -> use FADT 0x8086 when it has SCI_EN
+        dev = Vaio()
+        dev.pm[s4.PM1_CNT_REAL] = 0xFFFF
+        dev.pm[s4.PM1_CNT_FADT] = 0x0001
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "off")
+        self.assertEqual(dev.off_writes, [(0x8086, 0x3001)])
+        self.assertIn(("out16", 0x8086, 0x1001), dev.writes)
+
+    def test_pm1_invalid_aborts_without_poweroff(self):
+        for real, fadt in ((0xFFFF, 0xFFFF), (0x0000, 0xFFFE), (0x0000, 0x0000)):
+            with self.subTest(real=real, fadt=fadt):
+                dev = Vaio()
+                dev.pm[s4.PM1_CNT_REAL] = real
+                dev.pm[s4.PM1_CNT_FADT] = fadt
+                how, dev, c = self.run_clean(dev)
+                self.assertEqual(how, "spin")
+                self.assertEqual(status(c), s4.S4_ST_ABORT_PM1)
+                self.assertEqual(dev.off_writes, [])
+                self.assertIn("S4:abort-pm1", dev.status_text)
+
+    def test_pm1_wake_enable_readback_failure_aborts(self):
+        # Model that ignores PM1_EN RTC_EN write
+        class NoWake(Vaio):
+            def out16(self, port, val):
+                if port == s4.PM1_EN:
+                    self.writes.append(("out16", port, val & 0xFFFF))
+                    return
+                super().out16(port, val)
+        dev = NoWake()
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_PM1)
+        self.assertEqual(dev.off_writes, [])
+
+    def test_pmu_prep_failure_aborts(self):
+        class BadPmu(Vaio):
+            def pci_write(self, cfg, val):
+                if cfg == s4.PMU_GP14_REG:
+                    super().pci_write(cfg, val | 0x00030000)
+                else:
+                    super().pci_write(cfg, val)
+        dev = BadPmu()
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_PMU)
+        self.assertEqual(dev.off_writes, [])
+        self.assertIn("S4:abort-pmu", dev.status_text)
+
+    def test_s4_not_powering_off_arms_3s_watchdog_as_emergency(self):
+        c, syms = make_cpu(0)
+        dev = Vaio()
+        init_cpu(c, syms)
+        how = run(c, dev, syms, "s4_guest_shutdown", stop_on_off=False,
+                  stop_at={"s4_spin"})
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_EMERGENCY)
+        wdt = [e for e in dev.writes if e[0] == "pci" and e[1] == s4.PMU_WDT_REG]
+        self.assertTrue(wdt, "emergency watchdog was not armed")
+        self.assertEqual(wdt[-1][2], 0x82000043)  # preserves bit31, reset enable + seconds + 3 s
+        self.assertIn("S4:emergency", dev.status_text)
+
+    def test_rtc_uip_timeout_aborts_without_poweroff(self):
+        dev = Vaio()
+        dev.cmos[s4.CMOS_REG_A] = 0xA6   # UIP stuck set
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_RTC)
+        self.assertEqual(dev.off_writes, [])
+        self.assertIn("S4:abort-rtc", dev.status_text)
+
+    def test_pmu_id_mismatch_aborts_without_poweroff(self):
+        class BadId(Vaio):
+            def __init__(self):
+                super().__init__()
+                self.pci[s4.PMU_BDF] = 0x12345678
+        dev = BadId()
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "spin")
+        self.assertEqual(status(c), s4.S4_ST_ABORT_PMU)
+        self.assertEqual(dev.off_writes, [])
+        self.assertIn("S4:abort-pmu", dev.status_text)
+
+    def test_audio_absent_is_not_fatal(self):
+        class NoAudio(Vaio):
+            def __init__(self):
+                super().__init__()
+                self.pci[s4.AUDIO_BDF | 0x00] = 0xFFFFFFFF
+        dev = NoAudio()
+        how, dev, c = self.run_clean(dev)
+        self.assertEqual(how, "off")
+        self.assertFalse(any(e[0] == "out32" for e in dev.writes))
+
+
+class DeadlineTests(unittest.TestCase):
+    def _cpu(self, deadline_s=5):
+        c, syms = make_cpu(deadline_s)
+        dev = Vaio()
+        init_cpu(c, syms, tsc=5 << 30)
+        return c, syms, dev
+
+    def poll(self, c, syms, dev, tsc):
+        how = run(c, dev, syms, "s4_poll", tsc=tsc, max_steps=50_000)
+        self.assertEqual(how, "ret")
+
+    def test_before_deadline_is_silent(self):
+        c, syms, dev = self._cpu(5)
+        start = 5 << 30
+        deadline_now = start >> 20
+        before = (deadline_now - 10) << 20
+        self.poll(c, syms, dev, before)
+        self.assertEqual(state(c), s4.S4_S_IDLE)
+        self.assertEqual(dev.injected, [])
+        self.assertEqual(dev.writes, [])
+
+    def test_deadline_injects_serial_shutdown_then_waits_for_via2(self):
+        c, syms, dev = self._cpu(5)
+        start = 5 << 30
+        deadline_ticks = (start >> 20) + int(5 * s4.DEADLINE_HZ)
+        t = (deadline_ticks + 1) << 20
+        self.poll(c, syms, dev, t)
+        self.assertEqual(state(c), s4.S4_S_REQ)
+        self.assertEqual(status(c), s4.S4_ST_DEADLINE_REQ)
+        self.assertEqual(dev.injected, [ord("s")])  # first byte accepted on the trigger poll
+        # Each later poll injects the next byte once the ESCC RX register is free.
+        for _ in range(20):
+            self.poll(c, syms, dev, t)
+            if len(dev.injected) == len(s4.SERIAL_SHUTDOWN_CMD):
+                break
+        self.assertEqual(bytes(dev.injected), s4.SERIAL_SHUTDOWN_CMD)
+        self.assertIn("S4:deadline", dev.status_text)
+        # Still waiting inside grace: no poweroff/PM1 writes
+        self.assertFalse(dev.powered_off)
+        # Guest init finishes its drain and writes VIA2 poweroff -> clean-deadline S4
+        how = run(c, dev, syms, "s4_guest_shutdown", tsc=t)
+        self.assertEqual(how, "off")
+        self.assertEqual(status(c), s4.S4_ST_CLEAN_DEADLINE)
+        self.assertIn("S4:clean-deadline", dev.status_text)
+
+    def test_busy_receiver_does_not_advance_command_index(self):
+        c, syms, dev = self._cpu(5)
+        start = 5 << 30
+        deadline_ticks = (start >> 20) + int(5 * s4.DEADLINE_HZ)
+        t = (deadline_ticks + 1) << 20
+        dev.accept_inject = False
+        self.poll(c, syms, dev, t)
+        for _ in range(5):
+            self.poll(c, syms, dev, t)
+        self.assertEqual(dev.injected, [])
+        self.assertEqual(rtc_value(c), 0)
+        self.assertEqual(status(c), s4.S4_ST_DEADLINE_REQ)
+
+    def test_grace_timeout_marks_failure_without_s4_and_no_poweroff(self):
+        c, syms, dev = self._cpu(5)
+        start = 5 << 30
+        deadline_ticks = (start >> 20) + int(5 * s4.DEADLINE_HZ)
+        t = (deadline_ticks + 1) << 20
+        self.poll(c, syms, dev, t)
+        for _ in range(10):
+            self.poll(c, syms, dev, t)
+        self.assertEqual(bytes(dev.injected), s4.SERIAL_SHUTDOWN_CMD)
+        after_grace = (deadline_ticks + int(s4.S4_GRACE_SECONDS * s4.DEADLINE_HZ) + 2) << 20
+        self.poll(c, syms, dev, after_grace)
+        self.assertEqual(state(c), s4.S4_S_FAILED)
+        self.assertEqual(status(c), s4.S4_ST_TIMEOUT)
+        self.assertFalse(dev.powered_off)
+        self.assertNotIn(("io_quiesce", 1), dev.writes)
+        self.assertIn("S4:timeout", dev.status_text)
+        # A late VIA2 write cannot become a forced/S4 exit after the grace failure.
+        how = run(c, dev, syms, "s4_guest_shutdown", tsc=after_grace)
+        self.assertEqual(how, "failed_halt")
+        self.assertFalse(dev.powered_off)
+        self.assertEqual(status(c), s4.S4_ST_TIMEOUT)
+
+    def test_no_deadline_build_is_disabled(self):
+        c, syms, dev = self._cpu(0)
+        t = 999 << 30
+        self.poll(c, syms, dev, t)
+        self.assertEqual(state(c), s4.S4_S_IDLE)
+        self.assertEqual(dev.writes, [])
+
+
+class QuiesceTests(unittest.TestCase):
+    def _cpu(self):
+        code, syms = stage2(0)
+        c = Stage2TestCPU(code, bytearray(0x200000), 0)
+        for r in range(62):
+            c.regs[r] = 0
+        c.regs[R_SP] = STAGE2_STACK_TOP
+        c.csrs[tm5.LINK] = SENT
+        return c, syms
+
+    @staticmethod
+    def _write(c, addr: int, data: bytes) -> None:
+        region, off = c.mem.locate(tm5.RAM, addr, len(data))
+        region[off:off + len(data)] = data
+
+    @staticmethod
+    def _read(c, addr: int, n: int) -> bytes:
+        return c.mem.read(tm5.RAM, addr, n)
+
+    def test_scc_status_byte_records_hud_text_ring(self):
+        c, syms = self._cpu()
+        c.guest_ram[QCFG_ADDR + QCFG_OFF["flags"]:QCFG_ADDR + QCFG_OFF["flags"] + 4] = \
+            struct.pack("<I", QCFG_F_HUD)
+        c.regs[R_A0] = ord("A")
+        c.pc = syms["scc_status_byte"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 20_000:
+            c.step()
+        self.assertEqual(c.pc, SENT)
+        self.assertEqual(struct.unpack("<I", self._read(c, qio.SCC_TXT_BYTES, 4))[0], 1)
+        self.assertEqual(struct.unpack("<I", self._read(c, qio.SCC_TXT_CC, 4))[0], 1)
+        cell = struct.unpack("<I", self._read(c, qio.SCC_TXT_GRID, 4))[0]
+        self.assertEqual(cell, ord("A"))
+
+    def test_pp_shutdown_viaio_build_takes_s4_path(self):
+        c, syms = self._cpu()
+        c.regs[R_STATE] = STAGE2_STATE_BASE
+        self._write(c, STAGE2_STATE_BASE + OFF_CFG_FLAGS,
+                    struct.pack("<I", CFG_FLAG_QUIET_COM1))
+        c.csrs[tm5.LINK] = SENT
+        c.pc = syms["pp_shutdown"]
+        c.steps = 0
+        reached = None
+        while c.pc not in (SENT, syms["s4_guest_shutdown"]) and c.steps < 20_000:
+            if c.pc == syms["com1_putc"]:
+                c.pc = c.read_link(); c.steps += 1; continue
+            c.step()
+            if c.pc == syms["s4_guest_shutdown"]:
+                reached = "s4"
+                break
+        self.assertEqual(reached, "s4")
+        # Emulator builds (quiet flag clear) keep the old Q:SHUTDOWN/done_report path.
+        self._write(c, STAGE2_STATE_BASE + OFF_CFG_FLAGS, struct.pack("<I", 0))
+        c.csrs[tm5.LINK] = SENT
+        c.pc = syms["pp_shutdown"]
+        c.steps = 0
+        reached = None
+        while c.pc != SENT and c.steps < 20_000:
+            if c.pc == syms["com1_putc"]:
+                c.pc = c.read_link(); c.steps += 1; continue
+            if c.pc == syms["done_report"]:
+                reached = "emulator"
+                break
+            if c.pc == syms["s4_guest_shutdown"]:
+                reached = "s4"
+                break
+            c.step()
+        self.assertEqual(reached, "emulator")
+
+    def test_scc_a_inject_sets_rx_status_and_reports_business(self):
+        c, syms = self._cpu()
+        hooks = {syms["glue_set_irq"]: "glue_set_irq"}
+        self._write(c, qio.LAYOUT["scc1_rxint"], struct.pack("<I", 0))
+        self._write(c, qio.LAYOUT["scc1_rx"], struct.pack("<I", 0))
+        for i in range(16):
+            self._write(c, qio.LAYOUT["scc1_r"] + 4 * i, struct.pack("<I", 0))
+        c.regs[R_A0] = 0x41
+        c.pc = syms["scc_a_inject"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 20_000:
+            if hooks.get(c.pc) == "glue_set_irq":
+                c.pc = c.read_link(); c.steps += 1; continue
+            c.step()
+        self.assertEqual(c.pc, SENT)
+        self.assertEqual(c.regs[R_V0], 1)
+        self.assertEqual(struct.unpack("<I", self._read(c, qio.LAYOUT["scc1_rx"], 4))[0], 0x41)
+        self.assertEqual(struct.unpack("<I", self._read(c, qio.LAYOUT["scc1_rxint"], 4))[0], 1)
+        r0 = struct.unpack("<I", self._read(c, qio.LAYOUT["scc1_r"], 4))[0]
+        r3 = struct.unpack("<I", self._read(c, qio.LAYOUT["scc1_r"] + 12, 4))[0]
+        self.assertTrue(r0 & 0x01)   # RXAVAIL
+        self.assertTrue(r3 & 0x20)   # RX char available
+        # Receiver busy while the guest has not read the byte
+        c.regs[R_A0] = 0x42
+        c.pc = syms["scc_a_inject"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 20_000:
+            if hooks.get(c.pc) == "glue_set_irq":
+                c.pc = c.read_link(); c.steps += 1; continue
+            c.step()
+        self.assertEqual(c.regs[R_V0], 0)
+
+    def test_disk_flush_timeout_is_bounded(self):
+        code, syms = stage2(0)
+        c = Stage2TestCPU(code, bytearray(0x200000), 0)
+        for r in range(62):
+            c.regs[r] = 0
+        c.regs[R_SP] = STAGE2_STACK_TOP
+        region, off = c.mem.locate(tm5.RAM, qio.LAYOUT["dev_mode"], 4)
+        region[off:off + 4] = struct.pack("<I", qio.QDISK_IDE_SLAVE)
+        c.csrs[tm5.LINK] = SENT
+        c.pc = syms["disk_flush_checked"]
+        c.steps = 0
+        calls = [0]
+        plat_calls = [0]
+        while c.pc != SENT and c.steps < 200_000:
+            pc = c.pc
+            if pc == syms["port_out8_sync"]:
+                c.pc = c.read_link(); c.steps += 1; continue
+            if pc == syms["io_in8"]:
+                port = c.read_reg(R_A0)
+                c.regs[R_V0] = 0x80 if port == 0x3F6 else 0x00  # BSY stuck
+                calls[0] += 1
+                c.pc = c.read_link(); c.steps += 1; continue
+            if pc == syms["plat_now"]:
+                plat_calls[0] += 1
+                ns = plat_calls[0] * 1_000_000_000
+                c.regs[R_V0] = ns & 0xFFFFFFFF
+                c.regs[R_V1] = ns >> 32
+                c.pc = c.read_link(); c.steps += 1; continue
+            c.step()
+        self.assertEqual(c.pc, SENT)
+        self.assertEqual(c.regs[R_V0], 0)
+        self.assertLess(plat_calls[0], 100)
+        self.assertGreater(calls[0], 0)
+
+    def test_io_quiesce_order(self):
+        c, syms = self._cpu()
+        calls = []
+        hooks = {syms[k]: k for k in ("scsi_req_cancel", "esp_soft_reset",
+                                      "glue_set_irq", "disk_flush_checked")}
+        c.pc = syms["io_quiesce"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 100_000:
+            name = hooks.get(c.pc)
+            if name:
+                if name == "glue_set_irq":
+                    calls.append((name, c.read_reg(R_A0), c.read_reg(R_A1)))
+                else:
+                    calls.append((name,))
+                if name == "disk_flush_checked":
+                    c.regs[R_V0] = 1
+                c.pc = c.read_link()
+                c.steps += 1
+                continue
+            c.step()
+        self.assertEqual(calls, [
+            ("scsi_req_cancel",),
+            ("esp_soft_reset",),
+            ("glue_set_irq", 5, 0),      # GLUE_IN_ASC
+            ("glue_set_irq", 2, 0),      # GLUE_IN_SONIC
+            ("disk_flush_checked",),
+        ])
+        self.assertEqual(c.regs[R_V0], 1)
+
+    def test_disk_flush_issues_ata_flush_cache_and_checks_status(self):
+        code, syms = stage2(0)
+        c = Stage2TestCPU(code, bytearray(0x200000), 0)
+        for r in range(62):
+            c.regs[r] = 0
+        c.regs[R_SP] = STAGE2_STACK_TOP
+        # dev_mode = QDISK_IDE_SLAVE; dev_blocks etc not needed for IDE mode.
+        dev_mode_addr = qio.LAYOUT["dev_mode"]
+        region, off = c.mem.locate(tm5.RAM, dev_mode_addr, 4)
+        region[off:off + 4] = struct.pack("<I", qio.QDISK_IDE_SLAVE)
+        status_val = [0x40]  # DRDY
+        writes = []
+        time_val = [0]
+
+        c.csrs[tm5.LINK] = SENT
+        c.pc = syms["disk_flush_checked"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 200_000:
+            pc = c.pc
+            if pc == syms["port_out8_sync"]:
+                writes.append((c.read_reg(R_A0), c.read_reg(R_A1)))
+                c.pc = c.read_link()
+                c.steps += 1
+                continue
+            if pc == syms["io_in8"]:
+                port = c.read_reg(R_A0)
+                val = status_val[0] if port == 0x3F6 else (0x00 if port == 0x1F7 else 0)
+                c.regs[R_V0] = val
+                c.pc = c.read_link()
+                c.steps += 1
+                continue
+            if pc == syms["plat_now"]:
+                time_val[0] += 1_000_000
+                c.regs[R_V0] = time_val[0] & 0xFFFFFFFF
+                c.regs[R_V1] = time_val[0] >> 32
+                c.pc = c.read_link()
+                c.steps += 1
+                continue
+            c.step()
+        self.assertEqual(c.pc, SENT)
+        self.assertEqual(c.regs[R_V0], 1)
+        self.assertIn((0x1F6, 0xF0), writes)       # slave drive select
+        self.assertIn((0x1F7, 0xE7), writes)       # ATA FLUSH CACHE
+        self.assertLess(writes.index((0x1F6, 0xF0)), writes.index((0x1F7, 0xE7)))
+
+    def test_disk_flush_reports_error_status(self):
+        code, syms = stage2(0)
+        c = Stage2TestCPU(code, bytearray(0x200000), 0)
+        for r in range(62):
+            c.regs[r] = 0
+        c.regs[R_SP] = STAGE2_STACK_TOP
+        region, off = c.mem.locate(tm5.RAM, qio.LAYOUT["dev_mode"], 4)
+        region[off:off + 4] = struct.pack("<I", qio.QDISK_IDE_SLAVE)
+        c.csrs[tm5.LINK] = SENT
+        c.pc = syms["disk_flush_checked"]
+        c.steps = 0
+        while c.pc != SENT and c.steps < 200_000:
+            pc = c.pc
+            if pc == syms["port_out8_sync"]:
+                c.pc = c.read_link(); c.steps += 1; continue
+            if pc == syms["io_in8"]:
+                port = c.read_reg(R_A0)
+                val = 0x40
+                if port == 0x3F6:
+                    val = 0x40          # BSY clear
+                elif port == 0x1F7:
+                    val = 0x41          # RDY | ERR after FLUSH CACHE
+                c.regs[R_V0] = val
+                c.pc = c.read_link(); c.steps += 1; continue
+            if pc == syms["plat_now"]:
+                c.regs[R_V0] = 0; c.regs[R_V1] = 0
+                c.pc = c.read_link(); c.steps += 1; continue
+            c.step()
+        self.assertEqual(c.pc, SENT)
+        self.assertEqual(c.regs[R_V0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
