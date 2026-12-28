@@ -46,6 +46,11 @@ from test_m68k040_stage2 import (
     compile_c,
     make_image,
     parse_040_report,
+    prog_pflush_8k,
+    prog_pflush_alias_copy,
+    prog_pflush_code_remap,
+    prog_pflush_dfc_4k,
+    prog_pflush_self_page,
     run_ref_040,
 )
 from test_m68k_stage2_cms import (
@@ -2145,6 +2150,45 @@ class TestM68k040Jit(unittest.TestCase):
         """Early exits from in-block loops, nested loops, same-page and cross-page calls."""
         st = self.check("chain", make_image(assemble(PROG_JIT_CHAIN)))
         self.assertGreater(st.get("CHN", 0), 0, "no exit was chained")
+
+    def test_pflush_dfc_and_4k_8k(self) -> None:
+        """PFLUSH(An) DFC-aware mode selection, undefined-DFC fallback, 4K single-half and 8K
+        two-half invalidation (model manual semantics; QEMU clears the whole ATC)."""
+        for name, gen in (("pflush4k", prog_pflush_dfc_4k), ("pflush8k", prog_pflush_8k)):
+            src, exp = gen()
+            st = self.check(name, make_image(assemble(src)), ref=False,
+                            dump=(0x20000, 4 * len(exp)), min_blocks=0)
+            vals = list(struct.unpack_from(">" + str(len(exp)) + "I", self.last_report["mem"]))
+            self.assertEqual(vals, exp, f"{name}: PFLUSH behavior mismatch")
+            self.assertGreaterEqual(st.get("BLK", 0), 0)
+
+    def test_pflush_code_page_remap(self) -> None:
+        """Remap a translated supervisor code page with PFLUSH(An); user-only PFLUSH must not
+        leave a stale shared physical block or corrupt the supervisor call path."""
+        src, exp = prog_pflush_code_remap()
+        st = self.check("pflushcode", make_image(assemble(src)), ref=False,
+                        dump=(0x20000, 4 * len(exp)))
+        vals = list(struct.unpack_from(">" + str(len(exp)) + "I", self.last_report["mem"]))
+        self.assertEqual(vals, exp)
+        self.assertGreaterEqual(st.get("BLK", 0), 1)
+
+    def test_pflush_self_code_page(self) -> None:
+        """PFLUSH(An) on the executing supervisor page drops the cached fetch page; the next
+        sequential fetch must come from the new physical mapping."""
+        src, exp = prog_pflush_self_page()
+        st = self.check("pflushself", make_image(assemble(src)), ref=False, dump=(0x20000, 4))
+        self.assertEqual(struct.unpack_from(">I", self.last_report["mem"])[0], exp)
+        self.assertGreaterEqual(st.get("BLK", 0), 0)
+
+    def test_pflush_alias_syscall_copy(self) -> None:
+        """Representative alias + TRAP syscall + compiler memcpy/memset loop with DFC=5
+        PFLUSH (An) per call; interpreter and JIT must retire and log identically."""
+        src, exp = prog_pflush_alias_copy(39)
+        st = self.check("pflushalias", make_image(assemble(src)), ref=False,
+                        dump=(0x24000, 4 * len(exp)))
+        vals = list(struct.unpack_from(">" + str(len(exp)) + "I", self.last_report["mem"]))
+        self.assertEqual(vals, exp)
+        self.assertGreaterEqual(st.get("BLK", 0), 1)
 
     def test_mmu_context_switch(self) -> None:
         """Same VA, different PA code/data under alternating URP/SRP (blocks keyed by host page)."""
